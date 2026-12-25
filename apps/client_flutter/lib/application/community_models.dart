@@ -781,6 +781,7 @@ class CommunityMapConfig {
     required this.westLon,
     required this.northLat,
     required this.eastLon,
+    this.radiusMeters,
   });
 
   final bool tileProxyEnabled;
@@ -793,6 +794,20 @@ class CommunityMapConfig {
   final double westLon;
   final double northLat;
   final double eastLon;
+  final int? radiusMeters;
+
+  /// Clean human-readable radius badge (e.g. `500 m`, `1 km`, `5 km`, `10 km`).
+  String? get formattedRadius {
+    final int? r = radiusMeters;
+    if (r == null || r <= 0) return null;
+    if (r >= 1000 && r % 1000 == 0) {
+      return '${r ~/ 1000} km';
+    }
+    if (r >= 1000) {
+      return '${(r / 1000.0).toStringAsFixed(1)} km';
+    }
+    return '$r m';
+  }
 
   bool get hasValidBounds =>
       centerLat.isFinite &&
@@ -828,6 +843,10 @@ class MarketMerchantItem {
     this.verifiedByCommunity = true,
     this.hasPublicMapPin = false,
     this.productCount = 0,
+    this.openingHours = '',
+    this.acceptsLightning = false,
+    this.acceptsOnchain = false,
+    this.source = 'community_verified',
   });
 
   final String id;
@@ -844,6 +863,19 @@ class MarketMerchantItem {
   final bool verifiedByCommunity;
   final bool hasPublicMapPin;
   final int productCount;
+  final String openingHours;
+  final bool acceptsLightning;
+  final bool acceptsOnchain;
+  final String source;
+
+  /// True when this listing is an external OpenStreetMap Bitcoin merchant without
+  /// a verified Kijiji community storefront account (`ADR-0007` §9.3).
+  bool get isExternalOsmMerchant =>
+      !verifiedByCommunity ||
+      source == 'osm_external' ||
+      source == 'btcmap_regional' ||
+      merchantPubkey == null ||
+      merchantPubkey!.trim().isEmpty;
 
   /// True when public storefront coordinates are finite and within Web Mercator bounds.
   bool get hasValidCoordinates =>
@@ -871,6 +903,10 @@ class MarketMerchantItem {
     bool? verifiedByCommunity,
     bool? hasPublicMapPin,
     int? productCount,
+    String? openingHours,
+    bool? acceptsLightning,
+    bool? acceptsOnchain,
+    String? source,
   }) {
     return MarketMerchantItem(
       id: id ?? this.id,
@@ -887,11 +923,15 @@ class MarketMerchantItem {
       verifiedByCommunity: verifiedByCommunity ?? this.verifiedByCommunity,
       hasPublicMapPin: hasPublicMapPin ?? this.hasPublicMapPin,
       productCount: productCount ?? this.productCount,
+      openingHours: openingHours ?? this.openingHours,
+      acceptsLightning: acceptsLightning ?? this.acceptsLightning,
+      acceptsOnchain: acceptsOnchain ?? this.acceptsOnchain,
+      source: source ?? this.source,
     );
   }
 }
 
-/// Pure-Dart cache & parser for Sprint B2 live community + regional BTCMap
+/// Pure-Dart cache & parser for live community + OpenStreetMap Bitcoin merchant
 /// payloads (`fetch_map_merchants` / `query_cached_map_merchants`).
 ///
 /// Strictly enforces `ADR-0007` `SEC-ADR07-01` (NEVER parses or accepts any
@@ -983,18 +1023,27 @@ class LiveMapMerchantsCache {
         final double rawMaxZoom =
             ((bbox['max_zoom'] as num?)?.toDouble() ?? 17.0)
                 .clamp(rawMinZoom, 17.0);
-        final double defaultZoom = 14.5.clamp(rawMinZoom, rawMaxZoom);
+        final double rawDefaultZoom =
+            ((bbox['default_zoom'] as num?)?.toDouble() ??
+                    (dto['default_zoom'] as num?)?.toDouble() ??
+                    14.5)
+                .clamp(rawMinZoom, rawMaxZoom);
+        final int? rawRadius = (bbox['radius_meters'] as num?)?.toInt() ??
+            (dto['radius_meters'] as num?)?.toInt();
+        final int? cleanRadius =
+            (rawRadius != null && rawRadius > 0) ? rawRadius : null;
         final CommunityMapConfig candidate = CommunityMapConfig(
           tileProxyEnabled: tileProxyEnabled,
           centerLat: centerLat,
           centerLon: centerLon,
-          defaultZoom: defaultZoom,
+          defaultZoom: rawDefaultZoom,
           minZoom: rawMinZoom,
           maxZoom: rawMaxZoom,
           southLat: minLat,
           westLon: minLon,
           northLat: maxLat,
           eastLon: maxLon,
+          radiusMeters: cleanRadius,
         );
         if (candidate.hasValidBounds) {
           parsedConfig = candidate;
@@ -1011,10 +1060,12 @@ class LiveMapMerchantsCache {
       for (int i = 0; i < rawMerchants.length; i++) {
         final Map<String, dynamic>? m = _tryDecodeMap(rawMerchants[i]);
         if (m == null) continue;
-        final String source =
+        final String rawSource =
             (m['source'] ?? '').toString().trim().toLowerCase();
-        final bool isCommunityVerified = source == 'community_verified' &&
+        final bool isCommunityVerified = rawSource == 'community_verified' &&
             (m['verified_by_community'] as bool?) == true;
+        final String normalizedSource =
+            isCommunityVerified ? 'community_verified' : 'osm_external';
         final String? rawPubkey =
             _nonEmptyString(m['merchant_pubkey'])?.toLowerCase();
         final String? canonicalPubkey =
@@ -1036,9 +1087,20 @@ class LiveMapMerchantsCache {
         final String cleanCategory = _nonEmptyString(m['category']) ??
             (isCommunityVerified
                 ? 'Verified Community Merchant'
-                : 'Regional Bitcoin Merchant');
-        final String cleanLandmark =
-            _nonEmptyString(m['landmark_label']) ?? fallbackNeighborhood;
+                : 'OpenStreetMap Bitcoin Shop');
+        final String? rawNeighborhood = _nonEmptyString(m['neighborhood']);
+        final String? rawLandmark = _nonEmptyString(m['landmark_label']);
+        final String? safeLandmark = (rawLandmark != null &&
+                !rawLandmark.toLowerCase().contains('btcmap'))
+            ? rawLandmark
+            : null;
+        final String cleanNeighborhood =
+            rawNeighborhood ?? safeLandmark ?? fallbackNeighborhood;
+        final String cleanOpeningHours =
+            _nonEmptyString(m['opening_hours']) ?? '';
+        final bool acceptsLightning =
+            (m['accepts_lightning'] as bool?) ?? isCommunityVerified;
+        final bool acceptsOnchain = (m['accepts_onchain'] as bool?) ?? false;
         final int? osmNodeId = (m['osm_node_id'] as num?)?.toInt();
         final String cleanId = _nonEmptyString(m['id']) ??
             (osmNodeId != null ? 'osm_$osmNodeId' : 'map_pin_$i');
@@ -1048,7 +1110,7 @@ class LiveMapMerchantsCache {
           name: cleanName,
           merchantPubkey: isCommunityVerified ? canonicalPubkey : null,
           specialty: cleanCategory,
-          neighborhood: cleanLandmark,
+          neighborhood: cleanNeighborhood,
           acceptsSpark: isCommunityVerified,
           verified: isCommunityVerified,
           verifiedByCommunity: isCommunityVerified,
@@ -1056,6 +1118,10 @@ class LiveMapMerchantsCache {
           lon: hasCoords ? rawLon : null,
           hasPublicMapPin: hasCoords,
           productCount: 0,
+          openingHours: cleanOpeningHours,
+          acceptsLightning: acceptsLightning,
+          acceptsOnchain: acceptsOnchain,
+          source: normalizedSource,
         );
         if (isCommunityVerified) {
           if (seenCommunityIds.add(cleanId)) {
@@ -4216,4 +4282,46 @@ class ConfidentialReportSummary {
   final String targetRef;
   final bool isP0Urgent;
   final int createdAtUnix;
+}
+
+/// Verified preview of a Same-Relay Admin Dashboard QR/Code login challenge (`ADR-0006` §12).
+class AdminQrLoginPreview {
+  const AdminQrLoginPreview({
+    required this.success,
+    required this.message,
+    this.challengeId,
+    this.sasCode,
+    this.relayOrigin,
+    this.expiresAtUnix = 0,
+    this.errorCode,
+    this.traceId,
+  });
+
+  final bool success;
+  final String message;
+  final String? challengeId;
+  final String? sasCode;
+  final String? relayOrigin;
+  final int expiresAtUnix;
+  final String? errorCode;
+  final String? traceId;
+}
+
+/// Final outcome of approving a Same-Relay Admin Dashboard login via NIP-98 (`ADR-0006` §12).
+class AdminQrLoginResult {
+  const AdminQrLoginResult({
+    required this.success,
+    required this.approved,
+    required this.message,
+    this.expiresAtUnix = 0,
+    this.errorCode,
+    this.traceId,
+  });
+
+  final bool success;
+  final bool approved;
+  final String message;
+  final int expiresAtUnix;
+  final String? errorCode;
+  final String? traceId;
 }

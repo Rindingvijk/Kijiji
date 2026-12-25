@@ -61,6 +61,19 @@
 		file_server
 	}
 
+	# Self-Hosted Passwordless Admin Dashboard (`/admin` -> `/admin/` -> `/srv/admin`, ADR-0006 §12.2)
+	@admin_bare path /admin
+	handle @admin_bare {
+		redir /admin/ 308
+	}
+
+	handle_path /admin/* {
+		header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' wss:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+		root * /srv/admin
+		try_files {path} /index.html
+		file_server
+	}
+
 	# Privacy-First BBox OSM Raster Tile Proxy (`ADR-0007`): GET/HEAD only, empty query, canonical integer z=10..17
 	@tile_bad_method {
 		path /tiles /tiles/*
@@ -130,9 +143,9 @@
 	}
 	header -Server
 
-	# Hard-block non-Blossom relay, API, tile proxy, Web Companion, probe, and metrics paths
+	# Hard-block non-Blossom relay, API, tile proxy, Web Companion, Admin Dashboard, probe, and metrics paths
 	@blocked_media_routes {
-		path / /ws /ws/* /api /api/* /tiles /tiles/* /health /health/* /healthz /healthz/* /readyz /readyz/* /metrics /metrics/* /app /app/* /.well-known/*
+		path / /ws /ws/* /api /api/* /tiles /tiles/* /health /health/* /healthz /healthz/* /readyz /readyz/* /metrics /metrics/* /app /app/* /admin /admin/* /.well-known/*
 	}
 	handle @blocked_media_routes {
 		respond 404

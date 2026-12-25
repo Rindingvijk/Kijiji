@@ -1,6 +1,6 @@
 # ADR-0007: Embedded Interactive Community Merchant Map, Privacy-First Tile Proxy & Admin-Mediated OpenStreetMap / BTCMap Integration
 
-- **Status:** `Accepted (Approved by Human Operator Ramon Korpel 2026-12-20 after 3/3 Round 2 independent verification: security-auditor PASS, code-reviewer PASS, qa-strategist PASS)`
+- **Status:** `Accepted (Approved by Human Operator Ramon Korpel 2026-12-20 after 3/3 Round 2 independent verification: security-auditor PASS, code-reviewer PASS, qa-strategist PASS; Amended via §9 Amendment 1 Approved by Founder / Human Operator Ramon Korpel — 2026-12-25)`
 - **Date:** `2026-12-20`
 - **Authors:** `architect`
 - **Reviewers:** `security-auditor`, `qa-strategist`, `deploy-ops`, `code-reviewer`, `design`
@@ -382,3 +382,57 @@ flowchart TD
   - **`qa-strategist`:** **`PASS`** *(Verified Round 2 closures across `QA-ADR07-01`–`QA-ADR07-04`: `ClockPort`-driven LRU/TTL index with `(z, x, y)` tie-breaker, `Notify`/`oneshot` single-flight barrier with `0` wall-clock sleeps, `ClockPort`-backed token bucket & `Retry-After` cooldown, injectable `MapTileService` clock/fetcher/cache seams + 67-byte 1×1 PNG `OfflineTransparentTileProvider` across all 6 canonical states + Web fallback, and monotonic `0004_*`/`0005_*` SQLite/PostgreSQL migration parity).*
 - **Human Operator Formal Acceptance:** **Ramon Korpel — `Accepted` (`2026-12-20`)**.
 - **Governance Synchronization:** [`docs/architecture/BOUNDED_CONTEXTS_AND_TIER_MAP.md`](../architecture/BOUNDED_CONTEXTS_AND_TIER_MAP.md) updated on `2026-12-20` to reference `Accepted` `ADR-0007` and synchronize its §6.3 Blast-Radius Tier 1–3 paths while preserving `BC-01`–`BC-09` and `QA-P3-03` default-deny.
+
+---
+
+## 9. Amendment 1 — Pure OpenStreetMap Overpass Sync, Dynamic Radius Pan/Zoom Lock & Always-Visible Hybrid Map (Approved 2026-12-25)
+
+- **Approval:** Explicitly approved by Founder / Human Operator **Ramon Korpel** (`2026-12-25`, Sprint E HITL).
+- **Scope:** Narrowly supersedes the `api.btcmap.org` upstream sync source and `"BTCMap"` UI/Admin branding in `§§4.1, 4.2, 4.4, 6.2, 7`, extends map bounds to dynamic DB-backed radius presets with pan/zoom locking, and formalizes the hybrid `Verified · On Kijiji` + `OpenStreetMap · External` directory & always-visible map UX. All Zero-GPS invariants (`NEG-24A`/`NEG-24B`), client-pinned tile URL construction (`SEC-ADR07-01`), Tier-1 `ssrf.rs` pinning (`0` `reqwest`, `max_redirects = 0`), and Blast-Radius Tier 1–3 boundaries ([`BOUNDED_CONTEXTS_AND_TIER_MAP.md`](../architecture/BOUNDED_CONTEXTS_AND_TIER_MAP.md)) remain unconditionally preserved.
+
+### 9.1 Pure OpenStreetMap Overpass API ONLY (BTCMap API Dropped & Rebranded)
+1. **Strictly Pinned Overpass Upstream (`0` BTCMap API, `0` Client IP Leakage):**
+   - Drops `api.btcmap.org` completely. Server-side regional Bitcoin merchant sync executes strictly against the hard-pinned HTTPS OpenStreetMap Overpass API endpoint **`https://overpass-api.de/api/interpreter`** (port `443`, Tier-1 `core_protocol_engine::ssrf` post-DNS global-unicast IP pinning rejecting mixed RRsets, **`max_redirects = 0`**, **`<= 2 MiB`** streamed response cap, **`<= 15 s`** connect/read timeout, explicit identifying `User-Agent`, **`0` `reqwest`** per `deny.toml`, and **`0` client IP leakage**).
+   - Queries OSM elements inside the community's active derived bounding box matching **`currency:XBT=yes`**, **`payment:lightning=yes`**, **`payment:bitcoin=yes`**, or **`payment:onchain=yes`**. Incoming records are sanitized (HTML/control/BiDi stripped/rejected, out-of-bbox records strictly dropped without clamping, valid coordinates rounded to 5-decimal `lat_e5`/`lon_e5`, hard-capped at `MAX_BTCMAP_CACHED_MERCHANTS = 500` rows, preserving last-good cache cleanly on upstream outage).
+2. **Zero `"BTCMap"` User-Facing Branding & Backwards-Compatible Wire `source`:**
+   - Removes all user-facing `"BTCMap"` copy/labels across Flutter UI (`apps/client_flutter/lib/presentation/**`, `l10n/**`) and Admin Dashboard (`apps/admin_web/**`), replacing them with **`"OpenStreetMap"`** / **`"Local Bitcoin Map"`**.
+   - Canonical wire `MapMerchantSource` serializes external OSM entries as **`"osm_external"`** (explicitly preserving **`#[serde(alias = "btcmap_regional")]`** for backwards-compatible deserialization and keeping `verified_by_community: false`).
+
+### 9.2 Dynamic Community Map Center, Strict Radius Presets (`500m`, `1km`, `5km`, `10km`) & Pan/Zoom Lock
+1. **Expand-Only Dual Migration `0005_admin_map_config_and_osm_fields.sql` (+ Drill-Only `.down.sql`):**
+   - Embedded monotonically via `include_str!` in `services/relay-server/src/db.rs` across BOTH **`migrations/relay_sqlite/0005_admin_map_config_and_osm_fields.sql`** and **`migrations/relay_postgres/0005_admin_map_config_and_osm_fields.sql`** (immediately after live `0004_merchant_storefronts.sql`; exact `INTEGER`/`BIGINT` & `CHECK` parity; `0` `.sqlx/` macro caches; Tier 1 per `BOUNDED_CONTEXTS_AND_TIER_MAP.md`):
+     - **`community_map_config` (`id = 1` singleton, `CHECK (id = 1)`):** `center_lat_e5` (`-8505110..=8505110`), `center_lon_e5` (`-18000000..=18000000`), **`radius_meters CHECK (radius_meters IN (500, 1000, 5000, 10000))`**, `tile_proxy_enabled CHECK (tile_proxy_enabled IN (0, 1))`, `osm_sync_enabled CHECK (osm_sync_enabled IN (0, 1))`, `last_osm_sync_unix`, `updated_at_unix`, `updated_by_pubkey`.
+     - **Expand `regional_btcmap_merchants`** *(table name retained expand-only for `N-1` zero-downtime compatibility)* with:
+       - `neighborhood TEXT NOT NULL DEFAULT ''`
+       - `opening_hours TEXT NOT NULL DEFAULT ''`
+       - `accepts_lightning INTEGER NOT NULL DEFAULT 0 CHECK (accepts_lightning IN (0, 1))`
+       - `accepts_onchain INTEGER NOT NULL DEFAULT 0 CHECK (accepts_onchain IN (0, 1))`
+   - `sovereign_export.rs` exports non-secret `community_map_config` alongside `verified_merchant_storefronts` while continuing to exclude `osm_oauth_credentials` and cached `regional_btcmap_merchants`.
+2. **Deterministic Radius-to-Zoom & Bounding-Box Lock Formula:**
+
+| Radius Preset (`radius_meters`) | `min_zoom` | `default_zoom` | `max_zoom` |
+|---|---|---|---|
+| **`500`** (`500 m`) | **`15`** | **`16`** | **`17`** |
+| **`1000`** (`1 km`) | **`14`** | **`15`** | **`17`** |
+| **`5000`** (`5 km`) | **`12`** | **`13`** | **`17`** |
+| **`10000`** (`10 km`) | **`11`** | **`13`** | **`17`** |
+
+   - **Derived `MapBoundingBox`:** From `center_lat = center_lat_e5 / 100_000.0` and `center_lon = center_lon_e5 / 100_000.0`, computes:
+     - `lat_delta = radius_m / 111_320.0`
+     - `lon_delta = radius_m / (111_320.0 * cos(center_lat).max(0.1))` *(with `center_lat` in radians)*
+     - Clamps `[center_lat - lat_delta, center_lon - lon_delta, center_lat + lat_delta, center_lon + lon_delta]` strictly within Web-Mercator WGS-84 bounds (`-85.0511..=85.0511`, `-180.0..=180.0`) AND within the `<= 1° × 1°` per-community span cap (`MAP_BBOX_MAX_SPAN_DEGREES_E5`).
+3. **Dynamic Server Tile Gate (`/tiles/{z}/{x}/{y}.png`):**
+   - Dynamically resolves the active `community_map_config` row (falling back cleanly to `.env` `PCA_MAP_BBOX` / `FF_MAP_TILE_PROXY_ENABLED` when no DB row exists yet) and rejects **`z < effective_min_zoom`** (`z` outside `effective_min_zoom..=17`) OR any tile outside the derived radius bounding box with **`404` (`ErrorCode::MapTileOutOfBounds`)** — triggering **`0` upstream calls** and **`0` disk writes**.
+4. **Always-Visible Interactive Flutter Map & Pan/Zoom Lock (`LocalMerchantMapSheet`):**
+   - Whenever tiles are enabled, `LocalMerchantMapSheet` **ALWAYS** renders the live interactive `FlutterMap` canvas — **even at `0` merchants**, displaying a subtle non-blocking bottom pill instead of replacing the map canvas with a static empty sticker!
+   - Locks map panning strictly inside the community radius bounding box via **`CameraConstraint.contain(bounds: bounds)`** and locks zoom-out strictly at **`minZoom = effective_min_zoom`** (`initialZoom = default_zoom`, `maxZoom = 17`). *(On Web `kIsWeb` when `tile_proxy_enabled == false`, retains the calm same-origin directory notice without weakening `/app/*` CSP.)*
+
+### 9.3 Hybrid Merchants Directory (`Market → Merchants` + Map)
+1. **Two Visually Distinct Merchant Tiers:** Both `Market → Merchants` (`market_tab.dart`) and `LocalMerchantMapSheet` render a unified hybrid roster:
+   - **`Verified · On Kijiji`** (`merchant_pubkey != null`, `source = "community_verified"`, `verified_by_community = true`): Displays Kijiji verified styling alongside **Nostr Shop Profile**, **Pay / Zap**, **Message** (`NIP-17`), and **Map Pin** actions.
+   - **`OpenStreetMap · External`** (`merchant_pubkey == null`, `source = "osm_external"`, `verified_by_community = false`): Explicitly **hides Nostr Profile & DM** actions; displays shop **name**, **category**, **neighborhood / address**, **Lightning & On-chain payment badges**, **opening hours**, and **Map Pin**.
+2. **Automatic `osm_node_id` Deduplication:** Once a Steward links an external OSM shop's `osm_node_id` to an active `VerifiedMerchant` storefront in `/admin/` (`PUT /api/v1/admin/map/merchants/{shop_pubkey}`), `GET /api/v1/map/merchants` automatically deduplicates the matching `regional_btcmap_merchants` row so the shop appears once as **`Verified · On Kijiji`**.
+
+### 9.4 Governance, R3.3 Redaction & Verification Delta
+1. **Hard Platform & Tier-Map Invariants:** Adds **`0` new C-ABI exports** (`17 prod / 0 test` locked), **`0` `reqwest`**, **`0` new Cargo/Dart dependencies**, and **`0` GPS permissions**. Every touched file remains strictly within existing Blast-Radius Tiers in [`BOUNDED_CONTEXTS_AND_TIER_MAP.md`](../architecture/BOUNDED_CONTEXTS_AND_TIER_MAP.md) (Tier 1: `migrations/relay_{sqlite,postgres}/0005_admin_map_config_and_osm_fields.sql`, `services/relay-server/src/{db.rs,admin_api/**,sovereign_export.rs}`, `crates/core-redaction/**`, `infra/compose/otel-collector.yaml`, `tests/neg_suites/**`; Tier 2: `services/relay-server/src/{map_tiles.rs,map_merchants.rs}`, `apps/client_flutter/lib/application/map/**`, `crates/test-doubles/**`; Tier 3: `apps/client_flutter/lib/presentation/**`, `apps/client_flutter/l10n/**`). Synchronizes `center_lat_e5` and `center_lon_e5` across both Stage-1 `crates/core-redaction` and Stage-2 `infra/compose/otel-collector.yaml`.
+2. **Verification Delta (`NEG-24` + Stage-6 Parity):** Extends offline Rust/Flutter tests (`OfflineTransparentTileProvider`, `VirtualClock`, Overpass mock double, `just test-storage-parity`) to verify: pinned `https://overpass-api.de/api/interpreter` (`ssrf.rs`, `max_redirects = 0`, `<= 2 MiB`, `<= 15 s`, `0` `api.btcmap.org` calls, `0` user-facing `"BTCMap"` copy); wire `source: "osm_external"` with `#[serde(alias = "btcmap_regional")]`; `0005_*` dual SQLite/PostgreSQL parity & `radius_meters IN (500, 1000, 5000, 10000)` `CHECK` enforcement; exact `500 m`/`1 km`/`5 km`/`10 km` zoom-lock table, `lat_delta`/`lon_delta` WGS-84 & `<= 1° × 1°` clamping, and `/tiles/*` `404` on `z < effective_min_zoom` or out-of-radius (`0` upstream calls); always-visible `FlutterMap` at `0` merchants with non-blocking bottom pill, `CameraConstraint.contain(bounds: bounds)`, and `minZoom = effective_min_zoom`; and hybrid `Verified · On Kijiji` vs. `OpenStreetMap · External` actions plus `osm_node_id` auto-deduplication.

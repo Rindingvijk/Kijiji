@@ -622,14 +622,25 @@ void main() {
       // Zero hardcoded "34 verified local merchants"
       expect(find.textContaining('34 verified local merchants'), findsNothing);
       expect(
-        find.text('3 verified local merchants · Your location is never tracked'),
+        find.text('3 verified · 1 OpenStreetMap · Your location is never tracked'),
         findsOneWidget,
       );
-      expect(find.byKey(const Key('market_non_merchant_footer')), findsOneWidget);
       expect(
         find.byKey(const Key('market_merchant_discount_merch_1')),
         findsOneWidget,
       );
+      await tester.dragUntilVisible(
+        find.byKey(const Key('market_non_merchant_footer')),
+        find.byKey(const Key('market_merchants_list')),
+        const Offset(0, -250),
+      );
+      expect(find.byKey(const Key('market_non_merchant_footer')), findsOneWidget);
+      await tester.dragUntilVisible(
+        find.byKey(const Key('market_btcmap_card')),
+        find.byKey(const Key('market_merchants_list')),
+        const Offset(0, 250),
+      );
+      await tester.pumpAndSettle();
 
       // Map Pin button is >= 44x44
       final Size pinSize =

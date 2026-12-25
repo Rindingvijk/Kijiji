@@ -14,7 +14,8 @@
 //!   on `LockAndWipeSession`, community switch, `CLOSED` revocation, and cold start (`SEC-M22-SPEC-03`).
 
 pub use adapter_relay_sync::http_client::{
-    HandlePutWireResponse, MapBoundingBoxWire, MapMerchantPinWire, MapMerchantsWireResponse,
+    AdminQrApproveWireResponse, AdminQrResolveWireResponse, HandlePutWireResponse,
+    MapBoundingBoxWire, MapMerchantPinWire, MapMerchantSourceWire, MapMerchantsWireResponse,
     MemberSelfProfileWireResult, PublicBtcFiatRateQuote,
 };
 use adapter_relay_sync::http_client::{
@@ -669,6 +670,56 @@ pub trait LiveNetworkTransport: Send + Sync {
             )
         })
     }
+
+    /// Resolves a compact 8-character admin login pairing code via
+    /// `POST https://<relay_host>/api/v1/admin/auth/qr-resolve` with NIP-98 auth (`ADR-0006` §12).
+    /// Defaults to fail-closed `RelayUnreachable` after strict relay origin validation.
+    fn resolve_admin_qr_login<'a>(
+        &'a self,
+        relay_wss_url: &'a str,
+        code: &'a str,
+        nip98_auth_json: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, AdminQrResolveWireResponse> {
+        let _ = (code, nip98_auth_json, cancel_rx);
+        Box::pin(async move {
+            let _ = adapter_relay_sync::http_client::validate_relay_origin_for_https(
+                relay_wss_url,
+                trace_id,
+            )?;
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-network feature not enabled"),
+            )
+        })
+    }
+
+    /// Approves an admin dashboard QR login challenge via
+    /// `POST https://<relay_host>/api/v1/admin/auth/qr-approve` with fresh NIP-98 auth (`ADR-0006` §12).
+    /// Defaults to fail-closed `RelayUnreachable` after strict relay origin validation.
+    #[allow(clippy::too_many_arguments)]
+    fn approve_admin_qr_login<'a>(
+        &'a self,
+        relay_wss_url: &'a str,
+        challenge_id: &'a str,
+        sas_code: &'a str,
+        nip98_auth_json: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, AdminQrApproveWireResponse> {
+        let _ = (challenge_id, sas_code, nip98_auth_json, cancel_rx);
+        Box::pin(async move {
+            let _ = adapter_relay_sync::http_client::validate_relay_origin_for_https(
+                relay_wss_url,
+                trace_id,
+            )?;
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-network feature not enabled"),
+            )
+        })
+    }
 }
 
 /// Fail-closed default transport active whenever `live-network` is NOT compiled (`0` TLS crates!).
@@ -1290,6 +1341,50 @@ impl LiveNetworkTransport for RustlsLiveNetworkTransport {
                 }
                 Ok(newest)
             })
+            .await
+        })
+    }
+
+    fn resolve_admin_qr_login<'a>(
+        &'a self,
+        relay_wss_url: &'a str,
+        code: &'a str,
+        nip98_auth_json: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, AdminQrResolveWireResponse> {
+        Box::pin(async move {
+            race_with_cancel(
+                cancel_rx,
+                trace_id,
+                self.https
+                    .resolve_admin_qr_login(relay_wss_url, code, nip98_auth_json, trace_id),
+            )
+            .await
+        })
+    }
+
+    fn approve_admin_qr_login<'a>(
+        &'a self,
+        relay_wss_url: &'a str,
+        challenge_id: &'a str,
+        sas_code: &'a str,
+        nip98_auth_json: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, AdminQrApproveWireResponse> {
+        Box::pin(async move {
+            race_with_cancel(
+                cancel_rx,
+                trace_id,
+                self.https.approve_admin_qr_login(
+                    relay_wss_url,
+                    challenge_id,
+                    sas_code,
+                    nip98_auth_json,
+                    trace_id,
+                ),
+            )
             .await
         })
     }

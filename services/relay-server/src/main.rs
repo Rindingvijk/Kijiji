@@ -10,8 +10,10 @@ use core_protocol_engine::nip42::RelayBootConfig;
 use core_redaction::RedactionGate;
 use core_types::{DirectoryCard7Fields, DomainError, ErrorCode};
 use relay_server::{
+    admin_api::{parse_admin_api_writes_enabled_env, parse_admin_extra_origins_env},
     admission::{parse_issue_invite_cli, run_issue_invite},
     db::{init_relay_db_pool, validate_database_url_policy},
+    map_merchants::{OsmOverpassSyncPort, PinnedHttpsOsmOverpassSync},
     map_tiles::{PinnedHttpsTileUpstream, RelayMapConfig, UnavailableTileUpstream},
     startup_preflight::{
         parse_feature_flags_env_config, parse_lnurl_env_config, parse_metrics_bind_addr,
@@ -200,14 +202,16 @@ async fn probe_local_readyz(target: SocketAddr) -> bool {
     )
 }
 
-/// Selects the boot [`TileUpstreamPort`] (`ADR-0007` §4.2):
-/// - `tile_proxy_enabled == true`: constructs live SSRF-pinned [`PinnedHttpsTileUpstream`]
-/// - `tile_proxy_enabled == false`: keeps fail-closed [`UnavailableTileUpstream`].
+/// Selects the boot [`TileUpstreamPort`] (`ADR-0007` §4.2, §9.2):
+/// - `tile_proxy_enabled == true` OR `admin_api_writes_enabled == true`: constructs live SSRF-pinned
+///   [`PinnedHttpsTileUpstream`] so enabling map tiles later via `/admin/` works immediately without restart.
+/// - Both `false`: keeps fail-closed [`UnavailableTileUpstream`].
 fn build_boot_tile_upstream(
     map_config: &RelayMapConfig,
+    admin_api_writes_enabled: bool,
     trace_id: &str,
 ) -> Result<Arc<dyn TileUpstreamPort>, DomainError> {
-    if map_config.tile_proxy_enabled {
+    if map_config.tile_proxy_enabled || admin_api_writes_enabled {
         let upstream = PinnedHttpsTileUpstream::new(&map_config.tile_upstream_base_url, trace_id)?;
         Ok(Arc::new(upstream))
     } else {
@@ -378,7 +382,29 @@ async fn main() -> ExitCode {
         }
     };
 
-    // ADR-0007 Slice 1: Fail closed pre-DB & pre-bind on invalid FF_MAP_* / PCA_MAP_BBOX / PCA_TILE_* (zero raw echo!)
+    // ADR-0006 §4.3 & §12: Fail closed pre-DB & pre-bind on invalid FF_ADMIN_API_WRITES_ENABLED / PCA_ADMIN_EXTRA_ORIGINS
+    let admin_api_writes_enabled = match parse_admin_api_writes_enabled_env(get_env_fail_closed, "boot") {
+        Ok(enabled) => enabled,
+        Err(e) => {
+            emit_boot_error(
+                e.code,
+                "invalid FF_ADMIN_API_WRITES_ENABLED configuration (fail-closed pre-bind exit)",
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let admin_extra_origins = match parse_admin_extra_origins_env(get_env_fail_closed, "boot") {
+        Ok(origins) => origins,
+        Err(e) => {
+            emit_boot_error(
+                e.code,
+                "invalid PCA_ADMIN_EXTRA_ORIGINS configuration (fail-closed pre-bind exit)",
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // ADR-0007 Slice 1 + §9 Amendment 1: Fail closed pre-DB & pre-bind on invalid FF_MAP_* / PCA_MAP_BBOX / PCA_TILE_*
     let map_config = match RelayMapConfig::from_env_lookup(get_env_fail_closed, "boot") {
         Ok(cfg) => cfg,
         Err(e) => {
@@ -389,16 +415,28 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let tile_upstream = match build_boot_tile_upstream(&map_config, "boot") {
-        Ok(u) => u,
-        Err(e) => {
-            emit_boot_error(
-                e.code,
-                "failed initializing ADR-0007 pinned HTTPS tile upstream (fail-closed pre-bind exit)",
-            );
-            return ExitCode::FAILURE;
-        }
-    };
+    let tile_upstream =
+        match build_boot_tile_upstream(&map_config, admin_api_writes_enabled, "boot") {
+            Ok(u) => u,
+            Err(e) => {
+                emit_boot_error(
+                    e.code,
+                    "failed initializing ADR-0007 pinned HTTPS tile upstream (fail-closed pre-bind exit)",
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+    let osm_overpass_sync: Arc<dyn OsmOverpassSyncPort> =
+        match PinnedHttpsOsmOverpassSync::new(&map_config.osm_overpass_url, "boot") {
+            Ok(client) => Arc::new(client),
+            Err(e) => {
+                emit_boot_error(
+                    e.code,
+                    "failed initializing ADR-0007 pinned HTTPS OSM Overpass upstream (fail-closed pre-bind exit)",
+                );
+                return ExitCode::FAILURE;
+            }
+        };
 
     let cfg = RelayServerConfig {
         community_slug: env::var("PCA_COMMUNITY_SLUG").unwrap_or_default(),
@@ -440,7 +478,7 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let state = match RelayAppState::try_new_with_ops_and_map(
+    let state = match RelayAppState::try_new_with_ops_map_and_admin(
         pool.clone(),
         cfg,
         feature_flags,
@@ -450,6 +488,9 @@ async fn main() -> ExitCode {
         Arc::new(OsCsprngEntropy),
         map_config,
         tile_upstream,
+        osm_overpass_sync,
+        admin_api_writes_enabled,
+        admin_extra_origins,
         "boot",
     )
     .await
@@ -699,7 +740,8 @@ mod tests {
         .unwrap();
         assert!(!disabled_cfg.tile_proxy_enabled);
         assert!(disabled_cfg.bbox.is_none());
-        let disabled_upstream = build_boot_tile_upstream(&disabled_cfg, "t-boot-off").unwrap();
+        let disabled_upstream =
+            build_boot_tile_upstream(&disabled_cfg, false, "t-boot-off").unwrap();
         let disabled_err = disabled_upstream
             .fetch_tile_png(15, 19736, 16502, "t-off-call")
             .unwrap_err();
@@ -708,6 +750,10 @@ mod tests {
             disabled_err.safe_detail.as_deref(),
             Some("tile upstream transport not configured")
         );
+
+        // 1b. When admin_api_writes_enabled == true, boot constructs live PinnedHttpsTileUpstream
+        //     even when env tile_proxy_enabled == false so enabling tiles via /admin/ works without restart!
+        assert!(build_boot_tile_upstream(&disabled_cfg, true, "t-boot-admin-on").is_ok());
 
         // 2. Empty PCA_MAP_BBOX="" MUST still fail closed!
         assert_eq!(
@@ -738,6 +784,6 @@ mod tests {
         .unwrap();
         assert!(enabled_cfg.tile_proxy_enabled);
         assert!(enabled_cfg.bbox.is_some());
-        assert!(build_boot_tile_upstream(&enabled_cfg, "t-boot-on").is_ok());
+        assert!(build_boot_tile_upstream(&enabled_cfg, false, "t-boot-on").is_ok());
     }
 }

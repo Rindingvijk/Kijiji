@@ -1,0 +1,401 @@
+(function (root) {
+  "use strict";
+
+  const HEX64_RE = /^[0-9a-f]{64}$/;
+
+  class AdminApiError extends Error {
+    constructor(message, status, code) {
+      super(message);
+      this.name = "AdminApiError";
+      this.status = status || 0;
+      this.code = code || "UNKNOWN_ERROR";
+    }
+  }
+
+  function assertHex64(raw, fieldLabel) {
+    if (typeof raw !== "string") {
+      throw new AdminApiError(fieldLabel + " must be a 64-character hex string", 400, "INVALID_HEX64");
+    }
+    const clean = raw.trim().toLowerCase();
+    if (!HEX64_RE.test(clean)) {
+      throw new AdminApiError(fieldLabel + " must be a 64-character hex string", 400, "INVALID_HEX64");
+    }
+    return clean;
+  }
+
+  function bytesToBase64(bytes) {
+    let binary = "";
+    const chunkSize = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      const slice = bytes.subarray(i, i + chunkSize);
+      binary += String.fromCharCode.apply(null, slice);
+    }
+    return root.btoa(binary);
+  }
+
+  async function sha256Hex(text) {
+    const encoded = new TextEncoder().encode(text);
+    const digest = await root.crypto.subtle.digest("SHA-256", encoded);
+    const bytes = new Uint8Array(digest);
+    let hex = "";
+    for (let i = 0; i < bytes.length; i += 1) {
+      hex += bytes[i].toString(16).padStart(2, "0");
+    }
+    return hex;
+  }
+
+  function hasNip07Extension() {
+    return Boolean(root.nostr && typeof root.nostr.signEvent === "function");
+  }
+
+  async function signNip98Header(method, apiPath, bodyText) {
+    if (!hasNip07Extension()) {
+      throw new AdminApiError(
+        "No Nostr browser extension detected. Install a NIP-07 extension or scan the QR code with your Kijiji app.",
+        0,
+        "NO_NIP07_EXTENSION",
+      );
+    }
+    const fullUrl = new URL(apiPath, root.location.origin).toString();
+    const upperMethod = String(method || "POST").toUpperCase();
+    const tags = [
+      ["u", fullUrl],
+      ["method", upperMethod],
+    ];
+    if (typeof bodyText === "string" && bodyText.length > 0) {
+      const bodySha = await sha256Hex(bodyText);
+      tags.push(["payload", bodySha]);
+    }
+    const unsignedEvent = {
+      kind: 27235,
+      created_at: Math.floor(Date.now() / 1000),
+      tags,
+      content: "",
+    };
+    const signedEvent = await root.nostr.signEvent(unsignedEvent);
+    if (!signedEvent || typeof signedEvent !== "object" || typeof signedEvent.sig !== "string") {
+      throw new AdminApiError("Nostr extension did not return a signed NIP-98 event", 0, "NIP98_SIGN_FAILED");
+    }
+    const jsonBytes = new TextEncoder().encode(JSON.stringify(signedEvent));
+    return "Nostr " + bytesToBase64(jsonBytes);
+  }
+
+  function createAdminApi(options) {
+    const opts = options || {};
+    const onSessionExpired = typeof opts.onSessionExpired === "function" ? opts.onSessionExpired : null;
+
+    // Strictly volatile RAM state — cleared on Sign Out, expiry, and pagehide
+    let sessionToken = null;
+    let csrfToken = null;
+    let authMethod = null;
+    let expiresAtUnix = 0;
+
+    function setVolatileSession(data) {
+      sessionToken = typeof data.session_token === "string" && data.session_token ? data.session_token : null;
+      csrfToken = typeof data.csrf_token === "string" && data.csrf_token ? data.csrf_token : null;
+      authMethod = typeof data.auth_method === "string" && data.auth_method ? data.auth_method : "qr_app";
+      expiresAtUnix = typeof data.expires_at_unix === "number" ? data.expires_at_unix : 0;
+    }
+
+    function wipeSession() {
+      sessionToken = null;
+      csrfToken = null;
+      authMethod = null;
+      expiresAtUnix = 0;
+    }
+
+    if (typeof root.addEventListener === "function") {
+      root.addEventListener("pagehide", wipeSession);
+    }
+
+    async function parseJsonSafe(response) {
+      const text = await response.text();
+      if (!text) return null;
+      try {
+        return JSON.parse(text);
+      } catch {
+        return { message: text };
+      }
+    }
+
+    async function request(method, apiPath, bodyObj, reqOpts) {
+      const upper = method.toUpperCase();
+      const cfg = reqOpts || {};
+      const isMutating = upper !== "GET" && upper !== "HEAD";
+
+      if (isMutating && apiPath.includes("?")) {
+        throw new AdminApiError("Mutating admin endpoints must not contain query parameters", 400, "FORBIDDEN_QUERY");
+      }
+
+      const headers = {
+        Accept: "application/json",
+      };
+
+      let bodyText = "";
+      if (bodyObj !== undefined && bodyObj !== null) {
+        bodyText = JSON.stringify(bodyObj);
+        headers["Content-Type"] = "application/json";
+      }
+
+      if (cfg.customAuthHeader) {
+        headers.Authorization = cfg.customAuthHeader;
+      } else if (!cfg.unauthenticated) {
+        if (!cfg.forceBearerCsrf && isMutating && authMethod === "nip07" && hasNip07Extension()) {
+          headers.Authorization = await signNip98Header(upper, apiPath, bodyText);
+          if (csrfToken) {
+            headers["X-Kijiji-Csrf"] = csrfToken;
+          }
+        } else {
+          if (sessionToken) {
+            headers.Authorization = "Bearer " + sessionToken;
+          }
+          if (isMutating && csrfToken) {
+            headers["X-Kijiji-Csrf"] = csrfToken;
+          }
+        }
+      }
+
+      const fetchOpts = {
+        method: upper,
+        headers,
+        cache: "no-store",
+        credentials: "same-origin",
+        referrerPolicy: "no-referrer",
+      };
+      if (isMutating && bodyText.length > 0) {
+        fetchOpts.body = bodyText;
+      }
+
+      let response;
+      try {
+        response = await root.fetch(apiPath, fetchOpts);
+      } catch (err) {
+        throw new AdminApiError(
+          "Could not reach community relay server. Check your connection and try again.",
+          0,
+          "NETWORK_ERROR",
+        );
+      }
+
+      const data = await parseJsonSafe(response);
+      if (!response.ok) {
+        const errCode = (data && (data.error || data.code)) || "HTTP_" + String(response.status);
+        const errMsg =
+          (data && (data.message || data.detail || data.error)) ||
+          "Request failed with status " + String(response.status);
+        if (response.status === 401 && !cfg.unauthenticated && !cfg.suppressExpiryHook) {
+          wipeSession();
+          if (onSessionExpired) {
+            onSessionExpired(String(errMsg));
+          }
+        }
+        throw new AdminApiError(String(errMsg), response.status, String(errCode));
+      }
+
+      return data;
+    }
+
+    return {
+      hasNip07Extension,
+      isAuthenticated() {
+        return Boolean(sessionToken);
+      },
+      getAuthMeta() {
+        return {
+          authenticated: Boolean(sessionToken),
+          authMethod,
+          expiresAtUnix,
+        };
+      },
+      wipeSession,
+
+      // Auth endpoints
+      async requestNip07Challenge() {
+        return request("POST", "/api/v1/admin/auth/challenge", {}, { unauthenticated: true });
+      },
+
+      async loginWithNip07() {
+        const challenge = await request("POST", "/api/v1/admin/auth/challenge", {}, { unauthenticated: true });
+        if (!challenge || typeof challenge.challenge_id !== "string") {
+          throw new AdminApiError("Relay returned an invalid auth challenge", 500, "INVALID_CHALLENGE");
+        }
+        const payload = { challenge_id: challenge.challenge_id };
+        const bodyText = JSON.stringify(payload);
+        const authHeader = await signNip98Header("POST", "/api/v1/admin/auth/login", bodyText);
+        const session = await request("POST", "/api/v1/admin/auth/login", payload, {
+          customAuthHeader: authHeader,
+          suppressExpiryHook: true,
+        });
+        setVolatileSession({
+          session_token: session.session_token,
+          csrf_token: session.csrf_token,
+          auth_method: session.auth_method || "nip07",
+          expires_at_unix: session.expires_at_unix,
+        });
+        return session;
+      },
+
+      async createQrChallenge() {
+        return request("POST", "/api/v1/admin/auth/qr-challenge", {}, { unauthenticated: true });
+      },
+
+      async pollQrChallenge(challengeId, pollSecret) {
+        const result = await request(
+          "POST",
+          "/api/v1/admin/auth/qr-poll",
+          {
+            challenge_id: String(challengeId),
+            poll_secret: String(pollSecret),
+          },
+          { unauthenticated: true },
+        );
+        if (result && result.status === "approved" && result.session_token) {
+          setVolatileSession({
+            session_token: result.session_token,
+            csrf_token: result.csrf_token,
+            auth_method: result.auth_method || "qr_app",
+            expires_at_unix: result.expires_at_unix,
+          });
+        }
+        return result;
+      },
+
+      async logout() {
+        try {
+          if (sessionToken) {
+            await request("POST", "/api/v1/admin/auth/logout", null, {
+              forceBearerCsrf: true,
+              suppressExpiryHook: true,
+            });
+          }
+        } catch {
+          // Always wipe local volatile RAM session even if relay already expired it
+        } finally {
+          wipeSession();
+        }
+      },
+
+      async getMe() {
+        return request("GET", "/api/v1/admin/me", null);
+      },
+
+      // Map & Location endpoints
+      async getMapConfig() {
+        return request("GET", "/api/v1/admin/map/config", null);
+      },
+
+      async putMapConfig(config) {
+        const lat = Number(config && config.center_lat);
+        const lon = Number(config && config.center_lon);
+        const radiusMeters = Math.trunc(Number(config && config.radius_meters));
+        if (!Number.isFinite(lat) || lat < -85.0511 || lat > 85.0511) {
+          throw new AdminApiError("Center latitude must be a finite number between -85.0511 and 85.0511", 400, "INVALID_COORDINATES");
+        }
+        if (!Number.isFinite(lon) || lon < -180 || lon > 180) {
+          throw new AdminApiError("Center longitude must be a finite number between -180 and 180", 400, "INVALID_COORDINATES");
+        }
+        if (!Number.isFinite(radiusMeters) || radiusMeters <= 0) {
+          throw new AdminApiError("Radius must be a valid preset in meters", 400, "INVALID_RADIUS");
+        }
+        return request("PUT", "/api/v1/admin/map/config", {
+          center_lat_e5: Math.round(lat * 100000),
+          center_lon_e5: Math.round(lon * 100000),
+          radius_meters: radiusMeters,
+          tile_proxy_enabled: Boolean(config.tile_proxy_enabled),
+          osm_sync_enabled: Boolean(config.osm_sync_enabled),
+        });
+      },
+
+      async syncOsmNow() {
+        return request("POST", "/api/v1/admin/map/osm-sync", null);
+      },
+
+      // Merchants endpoints
+      async getMerchants() {
+        return request("GET", "/api/v1/admin/merchants", null);
+      },
+
+      async putMerchantStorefront(shopPubkey, payload) {
+        const cleanHex = assertHex64(shopPubkey, "shop_pubkey");
+        const body = {
+          public_shop_lat_e5: Math.round(Number(payload.public_shop_lat_e5)),
+          public_shop_lon_e5: Math.round(Number(payload.public_shop_lon_e5)),
+          landmark_label: String(payload.landmark_label || "").trim(),
+          shop_name: String(payload.shop_name || "").trim(),
+          shop_category: String(payload.shop_category || "merchant").trim().toLowerCase(),
+          publish_public_pin: Boolean(payload.publish_public_pin),
+        };
+        if (payload.osm_node_id !== null && payload.osm_node_id !== undefined && String(payload.osm_node_id).trim() !== "") {
+          const parsedOsm = Number.parseInt(String(payload.osm_node_id).trim(), 10);
+          if (!Number.isFinite(parsedOsm) || parsedOsm <= 0) {
+            throw new AdminApiError("OpenStreetMap Node ID must be a positive integer", 400, "INVALID_OSM_ID");
+          }
+          body.osm_node_id = parsedOsm;
+        }
+        return request("PUT", "/api/v1/admin/map/merchants/" + cleanHex, body);
+      },
+
+      async deleteMerchantStorefront(shopPubkey) {
+        const cleanHex = assertHex64(shopPubkey, "shop_pubkey");
+        return request("DELETE", "/api/v1/admin/map/merchants/" + cleanHex, null);
+      },
+
+      // Members & Invites endpoints
+      async getMembers() {
+        return request("GET", "/api/v1/admin/members", null);
+      },
+
+      async putMemberRoles(pubkey, roles) {
+        const cleanHex = assertHex64(pubkey, "pubkey");
+        return request("PUT", "/api/v1/admin/members/" + cleanHex + "/roles", {
+          roles: Array.isArray(roles) ? roles.map((r) => String(r)) : [],
+        });
+      },
+
+      async postMemberBan(pubkey, banned, reason) {
+        const cleanHex = assertHex64(pubkey, "pubkey");
+        const cleanReason = String(reason || "").trim();
+        const body = { unban: !Boolean(banned) };
+        if (cleanReason) {
+          body.reason = cleanReason;
+        }
+        return request("POST", "/api/v1/admin/members/" + cleanHex + "/ban", body);
+      },
+
+      async getInvites() {
+        return request("GET", "/api/v1/admin/invites", null);
+      },
+
+      async createInvite(payload) {
+        const rawHours = Number(payload && payload.ttl_hours);
+        const rawSeconds =
+          payload && typeof payload.ttl_seconds === "number" && Number.isFinite(payload.ttl_seconds)
+            ? payload.ttl_seconds
+            : (Number.isFinite(rawHours) && rawHours > 0 ? rawHours : 24) * 3600;
+        const ttlSeconds = Math.min(604800, Math.max(300, Math.trunc(rawSeconds)));
+        const maxUses = Math.min(100, Math.max(1, Math.trunc(Number(payload && payload.max_uses) || 1)));
+        return request("POST", "/api/v1/admin/invites", {
+          role: String((payload && payload.role) || "neighbor"),
+          max_uses: maxUses,
+          ttl_seconds: ttlSeconds,
+        });
+      },
+
+      async deleteInvite(codeSha256) {
+        const cleanHex = assertHex64(codeSha256, "code_sha256");
+        return request("DELETE", "/api/v1/admin/invites/" + cleanHex, null);
+      },
+
+      // Audit Log endpoint
+      async getAuditLog() {
+        return request("GET", "/api/v1/admin/audit-log", null);
+      },
+    };
+  }
+
+  root.KijijiApi = Object.freeze({
+    AdminApiError,
+    createAdminApi,
+    hasNip07Extension,
+  });
+})(typeof globalThis !== "undefined" ? globalThis : window);

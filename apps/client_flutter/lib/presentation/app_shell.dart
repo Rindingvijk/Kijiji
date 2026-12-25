@@ -6,6 +6,7 @@
 /// Strictly Tier 3 (`CR-S0-02` / `DAG-03`): ZERO imports of `lib/core/security/` or `dart:ffi`.
 /// Routes 100% of domain, wallet, backup, and Web Companion operations through `AppRuntimeFacade`.
 
+import 'dart:async' show StreamSubscription;
 import 'dart:typed_data' show Uint8List;
 
 import 'package:cupertino_ui/cupertino_ui.dart'
@@ -40,6 +41,7 @@ import 'screens/sovereign_backup_sheet.dart';
 import 'screens/townsquare_thread_sheet.dart';
 import 'screens/wallet_contacts_sheet.dart';
 import 'screens/wallet_receipt_sheet.dart';
+import 'screens/workshop_admin_login_sheet.dart';
 import 'screens/workshop_drawers.dart';
 import 'screens/zap_sheet.dart';
 import 'theme.dart';
@@ -61,6 +63,7 @@ class SovereignCommunityApp extends StatefulWidget {
     this.onCommunityLeft,
     this.onResetToOnboarding,
     this.textPolishService = TextPolishService.disabled,
+    this.adminLoginDeepLinkBridge,
   });
 
   final AppRuntimeFacade facade;
@@ -71,6 +74,7 @@ class SovereignCommunityApp extends StatefulWidget {
   final VoidCallback? onCommunityLeft;
   final Future<void> Function()? onResetToOnboarding;
   final TextPolishService textPolishService;
+  final AdminLoginDeepLinkBridge? adminLoginDeepLinkBridge;
 
   @override
   State<SovereignCommunityApp> createState() => _SovereignCommunityAppState();
@@ -96,8 +100,57 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
   final TextEditingController _townsquareSearchController =
       TextEditingController();
   final TextEditingController _marketSearchController = TextEditingController();
+  final GlobalKey<NavigatorState> _navigatorKey = GlobalKey<NavigatorState>();
   bool _sensitiveTabLockHeld = false;
   ScreenSecurityController? _tabSecurityController;
+  StreamSubscription<String>? _adminLoginDeepLinkSub;
+  bool _adminLoginSheetOpen = false;
+
+  AdminLoginDeepLinkBridge get _deepLinkBridge =>
+      widget.adminLoginDeepLinkBridge ?? AdminLoginDeepLinkBridge.shared;
+
+  void _attachAdminLoginDeepLinkBridge() {
+    _adminLoginDeepLinkSub?.cancel();
+    _deepLinkBridge.startListening();
+    _adminLoginDeepLinkSub = _deepLinkBridge.uriStream.listen(
+      _handleIncomingAdminLoginUri,
+    );
+  }
+
+  Future<void> _consumePendingAdminLoginDeepLink() async {
+    final String? pendingUri = await _deepLinkBridge.consumePendingUri();
+    if (!mounted || pendingUri == null) return;
+    _handleIncomingAdminLoginUri(pendingUri);
+  }
+
+  void _handleIncomingAdminLoginUri(String rawUri) {
+    if (!mounted || _adminLoginSheetOpen) return;
+    if (widget.facade.isWebSurface &&
+        widget.facade.webAuthMode == WebAuthMode.unauthenticatedGate) {
+      return;
+    }
+    final String? sanitized =
+        AdminLoginDeepLinkBridge.sanitizeAdminLoginUri(rawUri);
+    if (sanitized == null) return;
+    final BuildContext? navContext = _navigatorKey.currentContext;
+    if (navContext == null || !navContext.mounted) return;
+    _openAdminDashboardLoginSheet(navContext, initialInput: sanitized);
+  }
+
+  void _openAdminDashboardLoginSheet(
+    BuildContext context, {
+    String? initialInput,
+  }) {
+    if (_adminLoginSheetOpen) return;
+    _adminLoginSheetOpen = true;
+    showWorkshopAdminLoginSheet(
+      context: context,
+      facade: widget.facade,
+      initialInput: initialInput,
+    ).whenComplete(() {
+      _adminLoginSheetOpen = false;
+    });
+  }
 
   bool get _isSensitiveTabActive =>
       !(widget.facade.isWebSurface &&
@@ -248,10 +301,12 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
     super.initState();
     _hydratePreferencesFromFacade(allowInitialLanguageOverride: true);
     _syncSensitiveTabSecurityLock();
+    _attachAdminLoginDeepLinkBridge();
     _loadInitialSyncStatus().ignore();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
         _refreshFiatRatesSilently(onlyIfStale: true).ignore();
+        _consumePendingAdminLoginDeepLink().ignore();
       }
     });
   }
@@ -259,6 +314,12 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
   @override
   void didUpdateWidget(covariant SovereignCommunityApp oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!identical(
+      oldWidget.adminLoginDeepLinkBridge,
+      widget.adminLoginDeepLinkBridge,
+    )) {
+      _attachAdminLoginDeepLinkBridge();
+    }
     if (!identical(oldWidget.facade, widget.facade)) {
       _hydratePreferencesFromFacade(allowInitialLanguageOverride: true);
       _loadInitialSyncStatus().ignore();
@@ -421,6 +482,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
 
   @override
   void dispose() {
+    _adminLoginDeepLinkSub?.cancel();
+    _adminLoginDeepLinkSub = null;
     _releaseSensitiveTabSecurityLock();
     _townsquareSearchController.dispose();
     _marketSearchController.dispose();
@@ -430,6 +493,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
+      navigatorKey: _navigatorKey,
       title: 'Kijiji',
       debugShowCheckedModeBanner: false,
       theme: buildKijijiTheme(),
@@ -2059,7 +2123,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
         final List<MarketProductItem> marketListings =
             widget.facade.loadMarketListings();
         final List<MarketMerchantItem> marketMerchants =
-            widget.facade.loadMarketMerchants();
+            widget.facade.loadAllMapMerchants();
         if (widget.facade.isLiveCommunityMode &&
             _marketSection == MarketSection.products &&
             marketListings.isEmpty) {
@@ -2482,6 +2546,11 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
               blockedHosts: widget.facade.privateCommunityHosts,
             ),
       ).ignore();
+      return;
+    }
+    if (tool.id == 'builtin_admin_dashboard_login' ||
+        tool.drawerType == 'admin_dashboard_login') {
+      _openAdminDashboardLoginSheet(context);
       return;
     }
     switch (tool.drawerType) {

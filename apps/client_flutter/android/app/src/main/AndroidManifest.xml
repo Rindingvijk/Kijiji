@@ -27,6 +27,15 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- Zero-permission Same-Relay Admin Dashboard QR deep-link (ADR-0006 §12) -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="kijiji-admin-login"
+                    android:host="v1" />
+            </intent-filter>
         </activity>
         <meta-data
             android:name="flutterEmbedding"

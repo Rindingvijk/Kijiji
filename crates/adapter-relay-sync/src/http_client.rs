@@ -81,6 +81,8 @@ pub const HANDLE_PUT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const MAP_MERCHANTS_TIMEOUT: Duration = Duration::from_secs(10);
 /// Single end-to-end deadline for `GET /api/v1/member/me` (`10 s`).
 pub const MEMBER_SELF_PROFILE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Single end-to-end deadline for `POST /api/v1/admin/auth/qr-{resolve,approve}` (`10 s`, `ADR-0006` §12).
+pub const ADMIN_QR_LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Single end-to-end deadline for public BTC fiat exchange rates (`6 s`, `H1`).
 pub const FIAT_RATES_TIMEOUT: Duration = Duration::from_secs(6);
 /// Single end-to-end deadline for Blossom upload/download (`30 s`, `SEC-M22-04`).
@@ -147,7 +149,7 @@ pub struct BlossomFetchWireResult {
 }
 
 /// Strictly typed community map bounding box matching `services/relay-server/src/map_tiles.rs::MapBoundingBoxDto`
-/// (`ADR-0007` §§4.2, 4.4, `SEC-ADR07-01`).
+/// (`ADR-0007` §§4.2, 4.4, 9.2, `SEC-ADR07-01`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MapBoundingBoxWire {
@@ -159,6 +161,10 @@ pub struct MapBoundingBoxWire {
     pub center_lon: f64,
     pub min_zoom: u8,
     pub max_zoom: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_zoom: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius_meters: Option<u32>,
 }
 
 impl MapBoundingBoxWire {
@@ -183,18 +189,50 @@ impl MapBoundingBoxWire {
     }
 }
 
+/// Trust-separation wire discriminator between Kijiji community-verified storefronts and
+/// external OpenStreetMap Bitcoin shops (`ADR-0007` §9.1 #2).
+///
+/// Serializes strictly as `"community_verified"` or `"osm_external"`, while preserving
+/// backwards-compatible deserialization of legacy `"btcmap_regional"` payloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MapMerchantSourceWire {
+    CommunityVerified,
+    #[serde(alias = "btcmap_regional")]
+    OsmExternal,
+}
+
+impl MapMerchantSourceWire {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CommunityVerified => "community_verified",
+            Self::OsmExternal => "osm_external",
+        }
+    }
+}
+
 /// Strictly typed merchant map pin matching `services/relay-server/src/map_merchants.rs::MapMerchantPinDto`
-/// (`ADR-0007` §§4.3, 4.4).
+/// (`ADR-0007` §§4.3, 4.4, 9.1–9.3).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MapMerchantPinWire {
     pub id: String,
     pub name: String,
     pub category: String,
+    #[serde(default)]
     pub landmark_label: String,
+    #[serde(default)]
+    pub neighborhood: String,
+    #[serde(default)]
+    pub opening_hours: String,
+    #[serde(default)]
+    pub accepts_lightning: bool,
+    #[serde(default)]
+    pub accepts_onchain: bool,
     pub lat: f64,
     pub lon: f64,
-    pub source: String,
+    pub source: MapMerchantSourceWire,
     pub verified_by_community: bool,
     #[serde(default)]
     pub merchant_pubkey: Option<String>,
@@ -203,7 +241,7 @@ pub struct MapMerchantPinWire {
     pub updated_at_unix: i64,
 }
 
-/// Strictly typed `GET /api/v1/map/merchants` wire response (`ADR-0007` `SEC-ADR07-01`).
+/// Strictly typed `GET /api/v1/map/merchants` wire response (`ADR-0007` `SEC-ADR07-01`, §9.2).
 /// Deliberately OMITS `tile_url_template`; `#[serde(deny_unknown_fields)]` rejects any server
 /// attempting to inject a tile URL template!
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -211,7 +249,39 @@ pub struct MapMerchantPinWire {
 pub struct MapMerchantsWireResponse {
     pub tile_proxy_enabled: bool,
     pub bbox: Option<MapBoundingBoxWire>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius_meters: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_zoom: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_osm_sync_unix: Option<i64>,
     pub merchants: Vec<MapMerchantPinWire>,
+}
+
+/// Validated `POST /api/v1/admin/auth/qr-resolve` response (`ADR-0006` §12).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminQrResolveWireResponse {
+    pub challenge_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_code: Option<String>,
+    pub sas_code: String,
+    pub relay_origin: String,
+    pub expires_at_unix: i64,
+}
+
+/// Validated `POST /api/v1/admin/auth/qr-approve` response (`ADR-0006` §12).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminQrApproveWireResponse {
+    pub approved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub challenge_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pubkey: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roles: Option<Vec<CommunityRole>>,
+    pub expires_at_unix: i64,
 }
 
 /// Strictly typed `PUT /api/v1/handles/{slot}` wire response matching
@@ -1008,7 +1078,33 @@ pub fn parse_map_merchants_http_response(
                 )
                 .with_detail("map merchants response exceeded 600-pin cap"));
             }
+            if let Some(rm) = parsed.radius_meters {
+                if rm == 0 || rm > 100_000 {
+                    return Err(DomainError::new(
+                        ErrorCode::RelayFailClosedMisconfigured,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail("map merchants radius_meters out of valid bounds"));
+                }
+            }
+            if let Some(dz) = parsed.default_zoom {
+                if !(10..=17).contains(&dz) {
+                    return Err(DomainError::new(
+                        ErrorCode::RelayFailClosedMisconfigured,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail("map merchants default_zoom out of valid bounds"));
+                }
+            }
             if let Some(ref bbox) = parsed.bbox {
+                let default_zoom_ok = bbox
+                    .default_zoom
+                    .is_none_or(|dz| dz >= bbox.min_zoom && dz <= bbox.max_zoom);
+                let radius_ok = bbox
+                    .radius_meters
+                    .is_none_or(|rm| rm > 0 && rm <= 100_000);
                 let valid_bbox = bbox.min_lat.is_finite()
                     && bbox.max_lat.is_finite()
                     && bbox.center_lat.is_finite()
@@ -1023,14 +1119,16 @@ pub fn parse_map_merchants_http_response(
                     && (-180.0..=180.0).contains(&bbox.center_lon)
                     && bbox.min_lat < bbox.max_lat
                     && bbox.min_lon < bbox.max_lon
-                    && bbox.min_zoom <= bbox.max_zoom;
+                    && bbox.min_zoom <= bbox.max_zoom
+                    && default_zoom_ok
+                    && radius_ok;
                 if !valid_bbox {
                     return Err(DomainError::new(
                         ErrorCode::RelayFailClosedMisconfigured,
                         MODULE_BOUNDARY,
                         trace_id,
                     )
-                    .with_detail("map merchants bbox coordinates or zoom bounds are invalid"));
+                    .with_detail("map merchants bbox coordinates, radius, or zoom bounds are invalid"));
                 }
             }
             for pin in &parsed.merchants {
@@ -1047,21 +1145,25 @@ pub fn parse_map_merchants_http_response(
                     )
                     .with_detail("map merchant pin has empty id or invalid WGS-84 coordinates"));
                 }
-                if !matches!(pin.source.as_str(), "community_verified" | "btcmap_regional") {
+                if pin.neighborhood.chars().count() > 160
+                    || pin.opening_hours.chars().count() > 160
+                    || has_forbidden_control_or_bidi(&pin.neighborhood, false)
+                    || has_forbidden_control_or_bidi(&pin.opening_hours, false)
+                {
                     return Err(DomainError::new(
                         ErrorCode::RelayFailClosedMisconfigured,
                         MODULE_BOUNDARY,
                         trace_id,
                     )
-                    .with_detail("map merchant pin has unrecognized source discriminator"));
+                    .with_detail("map merchant pin neighborhood or opening_hours failed hygiene validation"));
                 }
-                if pin.source == "btcmap_regional" && pin.verified_by_community {
+                if pin.source == MapMerchantSourceWire::OsmExternal && pin.verified_by_community {
                     return Err(DomainError::new(
                         ErrorCode::RelayFailClosedMisconfigured,
                         MODULE_BOUNDARY,
                         trace_id,
                     )
-                    .with_detail("external BTCMap pin cannot claim verified_by_community=true"));
+                    .with_detail("external OpenStreetMap pin cannot claim verified_by_community=true"));
                 }
                 if let Some(ref pk) = pin.merchant_pubkey {
                     if !is_canonical_hex64(pk) {
@@ -1423,6 +1525,273 @@ pub fn parse_member_self_profile_http_response(
         _ => Err(
             DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
                 .with_detail("member self-profile endpoint unavailable or unsupported"),
+        ),
+    }
+}
+
+/// Builds the canonical compact JSON body for `POST /api/v1/admin/auth/qr-resolve` so
+/// NIP-98 `payload` SHA-256 digests match outbound wire bytes identically (`ADR-0006` §12,
+/// matching `services/relay-server/src/admin_api/mod.rs` `AdminQrResolveRequest`).
+#[must_use]
+pub fn build_admin_qr_resolve_request_body(code: &str) -> String {
+    let trimmed = code.trim();
+    if trimmed.starts_with("qch_") {
+        serde_json::json!({ "challenge_id": trimmed }).to_string()
+    } else {
+        serde_json::json!({ "short_code": trimmed }).to_string()
+    }
+}
+
+/// Builds the canonical compact JSON body for `POST /api/v1/admin/auth/qr-approve` so
+/// NIP-98 `payload` SHA-256 digests match outbound wire bytes identically (`ADR-0006` §12).
+#[must_use]
+pub fn build_admin_qr_approve_request_body(challenge_id: &str, sas_code: &str) -> String {
+    serde_json::json!({
+        "challenge_id": challenge_id,
+        "sas_code": sas_code,
+    })
+    .to_string()
+}
+
+/// Validates a canonical admin QR challenge identifier (`8..=128` ASCII `[A-Za-z0-9_-]`).
+#[must_use]
+pub fn is_valid_admin_qr_challenge_id(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    (8..=128).contains(&trimmed.len())
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Validates a canonical 4-digit admin QR SAS verification code (`0000..=9999`).
+#[must_use]
+pub fn is_valid_admin_qr_sas_code(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.len() == 4 && trimmed.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Maps HTTP status & validates `POST /api/v1/admin/auth/qr-resolve` response fail-closed
+/// (`ADR-0006` §12, enforcing strict active relay origin pinning against phishing!).
+pub fn parse_admin_qr_resolve_http_response(
+    status: u16,
+    body: &[u8],
+    expected_relay_host: &str,
+    trace_id: &str,
+) -> Result<AdminQrResolveWireResponse, DomainError> {
+    if (300..400).contains(&status) {
+        return Err(DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("HTTP redirects are strictly blocked (max_redirects=0)"));
+    }
+    match status {
+        200 | 201 => {
+            if body.is_empty() || body.len() > JSON_API_MAX_BODY_BYTES {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("admin QR resolve response empty or exceeded 16 KiB cap"));
+            }
+            let parsed: AdminQrResolveWireResponse = serde_json::from_slice(body).map_err(|_| {
+                DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("admin QR resolve 2xx response failed strict schema validation")
+            })?;
+            let clean_challenge = parsed.challenge_id.trim();
+            let clean_sas = parsed.sas_code.trim();
+            let clean_origin_raw = parsed.relay_origin.trim().trim_end_matches('/');
+            if !is_valid_admin_qr_challenge_id(clean_challenge)
+                || !is_valid_admin_qr_sas_code(clean_sas)
+                || parsed.expires_at_unix <= 0
+            {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("admin QR resolve returned invalid challenge_id, sas_code, or expires_at_unix"));
+            }
+            let returned_host =
+                parse_and_validate_bare_https_origin(clean_origin_raw, trace_id).map_err(|_| {
+                    DomainError::new(
+                        ErrorCode::SignerRelayUrlMismatch,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail("admin QR resolve returned invalid relay_origin")
+                })?;
+            if !returned_host.eq_ignore_ascii_case(expected_relay_host) {
+                return Err(DomainError::new(
+                    ErrorCode::SignerRelayUrlMismatch,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("admin QR resolve relay_origin did not match active community host"));
+            }
+            let clean_short_code = match parsed.short_code.as_deref().map(str::trim) {
+                None | Some("") => None,
+                Some(sc) => {
+                    if sc.len() > 16 || !sc.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                        return Err(DomainError::new(
+                            ErrorCode::RelayFailClosedMisconfigured,
+                            MODULE_BOUNDARY,
+                            trace_id,
+                        )
+                        .with_detail("admin QR resolve returned malformed short_code"));
+                    }
+                    Some(sc.to_ascii_uppercase())
+                }
+            };
+            Ok(AdminQrResolveWireResponse {
+                challenge_id: clean_challenge.to_string(),
+                short_code: clean_short_code,
+                sas_code: clean_sas.to_string(),
+                relay_origin: format!("https://{}", returned_host.to_ascii_lowercase()),
+                expires_at_unix: parsed.expires_at_unix,
+            })
+        }
+        400 | 404 | 409 | 410 => Err(DomainError::new(
+            extract_server_error_code(body).unwrap_or(ErrorCode::AdmissionInviteInvalid),
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("admin login pairing code is invalid, unknown, or expired")),
+        401 => Err(DomainError::new(
+            ErrorCode::RelayAuthChallengeFailed,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("admin QR resolve NIP-98 authentication failed")),
+        403 => Err(DomainError::new(
+            extract_server_error_code(body).unwrap_or(ErrorCode::RelayChannelAclDenied),
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("admin QR resolve denied by community RBAC policy")),
+        429 => Err(DomainError::new(
+            ErrorCode::RelayRateLimited,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("admin QR resolve rate-limited")),
+        _ => Err(
+            DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                .with_detail("admin QR resolve endpoint returned unexpected HTTP status"),
+        ),
+    }
+}
+
+/// Maps HTTP status & validates `POST /api/v1/admin/auth/qr-approve` response fail-closed
+/// (`ADR-0006` §12).
+pub fn parse_admin_qr_approve_http_response(
+    status: u16,
+    body: &[u8],
+    trace_id: &str,
+) -> Result<AdminQrApproveWireResponse, DomainError> {
+    if (300..400).contains(&status) {
+        return Err(DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("HTTP redirects are strictly blocked (max_redirects=0)"));
+    }
+    match status {
+        200 | 201 => {
+            if body.is_empty() || body.len() > JSON_API_MAX_BODY_BYTES {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("admin QR approve response empty or exceeded 16 KiB cap"));
+            }
+            let parsed: AdminQrApproveWireResponse = serde_json::from_slice(body).map_err(|_| {
+                DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("admin QR approve 2xx response failed strict schema validation")
+            })?;
+            if !parsed.approved || parsed.expires_at_unix <= 0 {
+                return Err(DomainError::new(
+                    ErrorCode::RelayAuthChallengeFailed,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("admin QR approve response did not confirm approval"));
+            }
+            let clean_challenge_id = match parsed.challenge_id.as_deref().map(str::trim) {
+                None | Some("") => None,
+                Some(cid) => {
+                    if !is_valid_admin_qr_challenge_id(cid) {
+                        return Err(DomainError::new(
+                            ErrorCode::RelayFailClosedMisconfigured,
+                            MODULE_BOUNDARY,
+                            trace_id,
+                        )
+                        .with_detail("admin QR approve returned malformed challenge_id"));
+                    }
+                    Some(cid.to_string())
+                }
+            };
+            let clean_pubkey = match parsed.pubkey.as_deref().map(str::trim) {
+                None | Some("") => None,
+                Some(pk) => {
+                    if pk.len() != 64 || !pk.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err(DomainError::new(
+                            ErrorCode::RelayFailClosedMisconfigured,
+                            MODULE_BOUNDARY,
+                            trace_id,
+                        )
+                        .with_detail("admin QR approve returned malformed pubkey"));
+                    }
+                    Some(pk.to_ascii_lowercase())
+                }
+            };
+            Ok(AdminQrApproveWireResponse {
+                approved: parsed.approved,
+                challenge_id: clean_challenge_id,
+                pubkey: clean_pubkey,
+                roles: parsed.roles,
+                expires_at_unix: parsed.expires_at_unix,
+            })
+        }
+        400 | 404 | 409 | 410 => Err(DomainError::new(
+            extract_server_error_code(body).unwrap_or(ErrorCode::AdmissionInviteInvalid),
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("admin login challenge is invalid, expired, or already used")),
+        401 => Err(DomainError::new(
+            ErrorCode::RelayAuthChallengeFailed,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("admin QR approve NIP-98 authentication failed")),
+        403 => Err(DomainError::new(
+            extract_server_error_code(body).unwrap_or(ErrorCode::RelayChannelAclDenied),
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("admin QR approve denied by community RBAC policy")),
+        429 => Err(DomainError::new(
+            ErrorCode::RelayRateLimited,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("admin QR approve rate-limited")),
+        _ => Err(
+            DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                .with_detail("admin QR approve endpoint returned unexpected HTTP status"),
         ),
     }
 }
@@ -2309,6 +2678,223 @@ impl PinnedRelayHttpsClient {
         }
     }
 
+    /// Resolves a compact 8-character admin dashboard pairing code via
+    /// `POST https://<relay_host>/api/v1/admin/auth/qr-resolve` with NIP-98 authentication
+    /// (`ADR-0006` §12, SSRF-pinned post-DNS, `max_redirects = 0`, `<= 16 KiB` cap).
+    pub async fn resolve_admin_qr_login(
+        &self,
+        relay_wss_url: &str,
+        code: &str,
+        nip98_auth_json: &str,
+        trace_id: &str,
+    ) -> Result<AdminQrResolveWireResponse, DomainError> {
+        let (host, normalized_code, authorization_header, raw_x_nostr_auth) =
+            validate_admin_qr_resolve_args(relay_wss_url, code, nip98_auth_json, trace_id)?;
+        let body = Zeroizing::new(build_admin_qr_resolve_request_body(&normalized_code));
+        #[cfg(not(feature = "live-relay-tls"))]
+        {
+            let _ = (&host, &body, &authorization_header, raw_x_nostr_auth);
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-relay-tls feature not enabled"),
+            )
+        }
+        #[cfg(feature = "live-relay-tls")]
+        {
+            let fut = async {
+                let ips = resolve_host_ips(&host, REQUIRED_HTTPS_PORT, trace_id).await?;
+                let pinned_addr = select_pinned_https_dial_addr(
+                    &host,
+                    &ips,
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    trace_id,
+                )?;
+                self.resolve_admin_qr_login_pinned_addr(
+                    pinned_addr,
+                    &host,
+                    body.as_bytes(),
+                    &authorization_header,
+                    raw_x_nostr_auth,
+                    trace_id,
+                )
+                .await
+            };
+            tokio::time::timeout(ADMIN_QR_LOGIN_TIMEOUT, fut)
+                .await
+                .map_err(|_| {
+                    DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                        .with_detail("admin QR resolve HTTPS request exceeded 10s deadline")
+                })?
+        }
+    }
+
+    /// Injectable post-DNS IP-pinning seam for deterministic offline SSRF / DNS-rebind tests
+    /// against `POST /api/v1/admin/auth/qr-resolve`.
+    pub async fn resolve_admin_qr_login_with_resolved_ips(
+        &self,
+        relay_wss_url: &str,
+        resolved_ips: &[IpAddr],
+        code: &str,
+        nip98_auth_json: &str,
+        trace_id: &str,
+    ) -> Result<AdminQrResolveWireResponse, DomainError> {
+        let (host, normalized_code, authorization_header, raw_x_nostr_auth) =
+            validate_admin_qr_resolve_args(relay_wss_url, code, nip98_auth_json, trace_id)?;
+        let pinned_addr = select_pinned_https_dial_addr(
+            &host,
+            resolved_ips,
+            ErrorCode::RelayFailClosedMisconfigured,
+            trace_id,
+        )?;
+        let body = Zeroizing::new(build_admin_qr_resolve_request_body(&normalized_code));
+        #[cfg(not(feature = "live-relay-tls"))]
+        {
+            let _ = (pinned_addr, &body, &authorization_header, raw_x_nostr_auth);
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-relay-tls feature not enabled"),
+            )
+        }
+        #[cfg(feature = "live-relay-tls")]
+        {
+            tokio::time::timeout(
+                ADMIN_QR_LOGIN_TIMEOUT,
+                self.resolve_admin_qr_login_pinned_addr(
+                    pinned_addr,
+                    &host,
+                    body.as_bytes(),
+                    &authorization_header,
+                    raw_x_nostr_auth,
+                    trace_id,
+                ),
+            )
+            .await
+            .map_err(|_| {
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("admin QR resolve HTTPS request exceeded 10s deadline")
+            })?
+        }
+    }
+
+    /// Approves an admin dashboard QR login challenge via
+    /// `POST https://<relay_host>/api/v1/admin/auth/qr-approve` with fresh single-use NIP-98
+    /// (`ADR-0006` §12, SSRF-pinned post-DNS, `max_redirects = 0`, `<= 16 KiB` cap).
+    pub async fn approve_admin_qr_login(
+        &self,
+        relay_wss_url: &str,
+        challenge_id: &str,
+        sas_code: &str,
+        nip98_auth_json: &str,
+        trace_id: &str,
+    ) -> Result<AdminQrApproveWireResponse, DomainError> {
+        let (host, clean_challenge, clean_sas, authorization_header, raw_x_nostr_auth) =
+            validate_admin_qr_approve_args(
+                relay_wss_url,
+                challenge_id,
+                sas_code,
+                nip98_auth_json,
+                trace_id,
+            )?;
+        let body = Zeroizing::new(build_admin_qr_approve_request_body(
+            clean_challenge,
+            clean_sas,
+        ));
+        #[cfg(not(feature = "live-relay-tls"))]
+        {
+            let _ = (&host, &body, &authorization_header, raw_x_nostr_auth);
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-relay-tls feature not enabled"),
+            )
+        }
+        #[cfg(feature = "live-relay-tls")]
+        {
+            let fut = async {
+                let ips = resolve_host_ips(&host, REQUIRED_HTTPS_PORT, trace_id).await?;
+                let pinned_addr = select_pinned_https_dial_addr(
+                    &host,
+                    &ips,
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    trace_id,
+                )?;
+                self.approve_admin_qr_login_pinned_addr(
+                    pinned_addr,
+                    &host,
+                    body.as_bytes(),
+                    &authorization_header,
+                    raw_x_nostr_auth,
+                    trace_id,
+                )
+                .await
+            };
+            tokio::time::timeout(ADMIN_QR_LOGIN_TIMEOUT, fut)
+                .await
+                .map_err(|_| {
+                    DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                        .with_detail("admin QR approve HTTPS request exceeded 10s deadline")
+                })?
+        }
+    }
+
+    /// Injectable post-DNS IP-pinning seam for deterministic offline SSRF / DNS-rebind tests
+    /// against `POST /api/v1/admin/auth/qr-approve`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn approve_admin_qr_login_with_resolved_ips(
+        &self,
+        relay_wss_url: &str,
+        resolved_ips: &[IpAddr],
+        challenge_id: &str,
+        sas_code: &str,
+        nip98_auth_json: &str,
+        trace_id: &str,
+    ) -> Result<AdminQrApproveWireResponse, DomainError> {
+        let (host, clean_challenge, clean_sas, authorization_header, raw_x_nostr_auth) =
+            validate_admin_qr_approve_args(
+                relay_wss_url,
+                challenge_id,
+                sas_code,
+                nip98_auth_json,
+                trace_id,
+            )?;
+        let pinned_addr = select_pinned_https_dial_addr(
+            &host,
+            resolved_ips,
+            ErrorCode::RelayFailClosedMisconfigured,
+            trace_id,
+        )?;
+        let body = Zeroizing::new(build_admin_qr_approve_request_body(
+            clean_challenge,
+            clean_sas,
+        ));
+        #[cfg(not(feature = "live-relay-tls"))]
+        {
+            let _ = (pinned_addr, &body, &authorization_header, raw_x_nostr_auth);
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-relay-tls feature not enabled"),
+            )
+        }
+        #[cfg(feature = "live-relay-tls")]
+        {
+            tokio::time::timeout(
+                ADMIN_QR_LOGIN_TIMEOUT,
+                self.approve_admin_qr_login_pinned_addr(
+                    pinned_addr,
+                    &host,
+                    body.as_bytes(),
+                    &authorization_header,
+                    raw_x_nostr_auth,
+                    trace_id,
+                ),
+            )
+            .await
+            .map_err(|_| {
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("admin QR approve HTTPS request exceeded 10s deadline")
+            })?
+        }
+    }
+
     #[cfg(feature = "live-relay-tls")]
     async fn connect_tls_pinned(
         &self,
@@ -2726,6 +3312,176 @@ impl PinnedRelayHttpsClient {
         }
         parse_member_self_profile_http_response(resp.status, &resp.body, trace_id)
     }
+
+    #[cfg(feature = "live-relay-tls")]
+    async fn resolve_admin_qr_login_pinned_addr(
+        &self,
+        pinned_addr: SocketAddr,
+        host: &str,
+        body: &[u8],
+        authorization_header: &str,
+        raw_x_nostr_auth: Option<&str>,
+        trace_id: &str,
+    ) -> Result<AdminQrResolveWireResponse, DomainError> {
+        let mut tls = self.connect_tls_pinned(pinned_addr, host, trace_id).await?;
+        let origin_header = format!("https://{host}");
+        let mut headers: Vec<(&str, &str)> = Vec::with_capacity(6);
+        headers.push(("Content-Type", "application/json"));
+        headers.push(("Accept", "application/json"));
+        headers.push(("Origin", &origin_header));
+        headers.push(("Sec-Fetch-Site", "same-origin"));
+        headers.push(("Authorization", authorization_header));
+        if let Some(raw_json) = raw_x_nostr_auth {
+            headers.push(("X-Nostr-Auth", raw_json));
+        }
+        let resp = send_http11_request_over_stream(
+            &mut tls,
+            "POST",
+            host,
+            "/api/v1/admin/auth/qr-resolve",
+            &headers,
+            body,
+            JSON_API_MAX_BODY_BYTES,
+            ErrorCode::RelayFailClosedMisconfigured,
+            ErrorCode::RelayFailClosedMisconfigured,
+            trace_id,
+        )
+        .await?;
+        if matches!(resp.status, 200 | 201) {
+            let ct_ok = resp.content_type.as_deref().is_some_and(|ct| {
+                let media = ct.split(';').next().unwrap_or("").trim();
+                media.eq_ignore_ascii_case("application/json")
+            });
+            if !ct_ok {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("admin QR resolve 2xx Content-Type must be application/json"));
+            }
+        }
+        parse_admin_qr_resolve_http_response(resp.status, &resp.body, host, trace_id)
+    }
+
+    #[cfg(feature = "live-relay-tls")]
+    async fn approve_admin_qr_login_pinned_addr(
+        &self,
+        pinned_addr: SocketAddr,
+        host: &str,
+        body: &[u8],
+        authorization_header: &str,
+        raw_x_nostr_auth: Option<&str>,
+        trace_id: &str,
+    ) -> Result<AdminQrApproveWireResponse, DomainError> {
+        let mut tls = self.connect_tls_pinned(pinned_addr, host, trace_id).await?;
+        let origin_header = format!("https://{host}");
+        let mut headers: Vec<(&str, &str)> = Vec::with_capacity(6);
+        headers.push(("Content-Type", "application/json"));
+        headers.push(("Accept", "application/json"));
+        headers.push(("Origin", &origin_header));
+        headers.push(("Sec-Fetch-Site", "same-origin"));
+        headers.push(("Authorization", authorization_header));
+        if let Some(raw_json) = raw_x_nostr_auth {
+            headers.push(("X-Nostr-Auth", raw_json));
+        }
+        let resp = send_http11_request_over_stream(
+            &mut tls,
+            "POST",
+            host,
+            "/api/v1/admin/auth/qr-approve",
+            &headers,
+            body,
+            JSON_API_MAX_BODY_BYTES,
+            ErrorCode::RelayFailClosedMisconfigured,
+            ErrorCode::RelayFailClosedMisconfigured,
+            trace_id,
+        )
+        .await?;
+        if matches!(resp.status, 200 | 201) {
+            let ct_ok = resp.content_type.as_deref().is_some_and(|ct| {
+                let media = ct.split(';').next().unwrap_or("").trim();
+                media.eq_ignore_ascii_case("application/json")
+            });
+            if !ct_ok {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("admin QR approve 2xx Content-Type must be application/json"));
+            }
+        }
+        parse_admin_qr_approve_http_response(resp.status, &resp.body, trace_id)
+    }
+}
+
+fn validate_admin_qr_resolve_args<'a>(
+    relay_wss_url: &str,
+    code: &str,
+    nip98_auth_json: &'a str,
+    trace_id: &str,
+) -> Result<(String, String, String, Option<&'a str>), DomainError> {
+    let (_canonical_wss, host) = validate_relay_origin_for_https(relay_wss_url, trace_id)?;
+    let trimmed = code.trim();
+    let normalized = if trimmed.starts_with("qch_") {
+        if !is_valid_admin_qr_challenge_id(trimmed) {
+            return Err(DomainError::new(
+                ErrorCode::AdmissionInviteMalformed,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("invalid admin login challenge_id format"));
+        }
+        trimmed.to_string()
+    } else {
+        let sc: String = trimmed
+            .chars()
+            .filter(|c| !matches!(c, '-' | ' '))
+            .map(|c| c.to_ascii_uppercase())
+            .collect();
+        if sc.len() != 8 || !sc.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err(DomainError::new(
+                ErrorCode::AdmissionInviteMalformed,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("admin login pairing code must be 8 alphanumeric characters"));
+        }
+        sc
+    };
+    let (auth_hdr, raw_opt) = build_nip98_authorization_headers(nip98_auth_json, trace_id)?;
+    Ok((host, normalized, auth_hdr, raw_opt))
+}
+
+fn validate_admin_qr_approve_args<'a>(
+    relay_wss_url: &str,
+    challenge_id: &'a str,
+    sas_code: &'a str,
+    nip98_auth_json: &'a str,
+    trace_id: &str,
+) -> Result<(String, &'a str, &'a str, String, Option<&'a str>), DomainError> {
+    let (_canonical_wss, host) = validate_relay_origin_for_https(relay_wss_url, trace_id)?;
+    let clean_challenge = challenge_id.trim();
+    let clean_sas = sas_code.trim();
+    if !is_valid_admin_qr_challenge_id(clean_challenge) {
+        return Err(DomainError::new(
+            ErrorCode::AdmissionInviteMalformed,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("invalid admin login challenge_id format"));
+    }
+    if !is_valid_admin_qr_sas_code(clean_sas) {
+        return Err(DomainError::new(
+            ErrorCode::AdmissionInviteMalformed,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("admin login SAS code must be exactly 4 digits"));
+    }
+    let (auth_hdr, raw_opt) = build_nip98_authorization_headers(nip98_auth_json, trace_id)?;
+    Ok((host, clean_challenge, clean_sas, auth_hdr, raw_opt))
 }
 
 fn validate_handle_put_args<'a>(
@@ -3720,15 +4476,22 @@ mod tests {
         let too_many_pins = MapMerchantsWireResponse {
             tile_proxy_enabled: false,
             bbox: None,
+            radius_meters: None,
+            default_zoom: None,
+            last_osm_sync_unix: None,
             merchants: (0..=MAP_MERCHANTS_MAX_PINS)
                 .map(|i| MapMerchantPinWire {
-                    id: format!("btcmap:{i}"),
+                    id: format!("osm:{i}"),
                     name: "Shop".to_string(),
                     category: "merchant".to_string(),
                     landmark_label: "Area".to_string(),
+                    neighborhood: "Kimbo".to_string(),
+                    opening_hours: "Mo-Sa 08:00-18:00".to_string(),
+                    accepts_lightning: true,
+                    accepts_onchain: false,
                     lat: -1.3,
                     lon: 36.8,
-                    source: "btcmap_regional".to_string(),
+                    source: MapMerchantSourceWire::OsmExternal,
                     verified_by_community: false,
                     merchant_pubkey: None,
                     osm_node_id: None,
@@ -4211,6 +4974,315 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err_crlf.code, ErrorCode::RelayAuthChallengeFailed);
+    }
+
+    #[tokio::test]
+    async fn sprint_e_osm_map_wire_fields_and_admin_qr_http_parsers_fail_closed() {
+        // 1. MapBoundingBoxWire + MapMerchantPinWire OSM fields & source alias (`osm_external` + `btcmap_regional`)
+        let osm_payload = serde_json::json!({
+            "tile_proxy_enabled": true,
+            "bbox": {
+                "min_lat": -1.19,
+                "min_lon": 36.91,
+                "max_lat": -1.10,
+                "max_lon": 37.01,
+                "center_lat": -1.1462,
+                "center_lon": 36.9605,
+                "min_zoom": 12,
+                "max_zoom": 17,
+                "default_zoom": 13,
+                "radius_meters": 5000
+            },
+            "merchants": [
+                {
+                    "id": "osm:node-777",
+                    "name": "Kimbo Bitcoin Bakery",
+                    "category": "bakery",
+                    "landmark_label": "Ruiru-Kimbo Road",
+                    "neighborhood": "Kimbo Stage",
+                    "opening_hours": "Mo-Sa 06:30-19:00",
+                    "accepts_lightning": true,
+                    "accepts_onchain": true,
+                    "lat": -1.1470,
+                    "lon": 36.9610,
+                    "source": "osm_external",
+                    "verified_by_community": false,
+                    "osm_node_id": 777001,
+                    "updated_at_unix": 1700900000
+                },
+                {
+                    "id": "legacy:node-888",
+                    "name": "Legacy Alias Shop",
+                    "category": "cafe",
+                    "landmark_label": "Bypass",
+                    "lat": -1.1480,
+                    "lon": 36.9620,
+                    "source": "btcmap_regional",
+                    "verified_by_community": false,
+                    "updated_at_unix": 1700900000
+                }
+            ]
+        });
+        let parsed = parse_map_merchants_http_response(
+            200,
+            &serde_json::to_vec(&osm_payload).unwrap(),
+            "t-osm-e3",
+        )
+        .unwrap();
+        let bbox = parsed.bbox.as_ref().unwrap();
+        assert_eq!(bbox.radius_meters, Some(5000));
+        assert_eq!(bbox.default_zoom, Some(13));
+        assert_eq!(parsed.merchants.len(), 2);
+        assert_eq!(parsed.merchants[0].source, MapMerchantSourceWire::OsmExternal);
+        assert_eq!(parsed.merchants[0].neighborhood, "Kimbo Stage");
+        assert_eq!(parsed.merchants[0].opening_hours, "Mo-Sa 06:30-19:00");
+        assert!(parsed.merchants[0].accepts_lightning);
+        assert!(parsed.merchants[0].accepts_onchain);
+        // Backwards-compatible `btcmap_regional` normalizes cleanly to `OsmExternal` ("osm_external")!
+        assert_eq!(parsed.merchants[1].source, MapMerchantSourceWire::OsmExternal);
+        let reserialized = serde_json::to_string(&parsed).unwrap();
+        assert!(reserialized.contains("\"osm_external\""));
+        assert!(!reserialized.contains("btcmap_regional"));
+
+        // Spoofed `osm_external` claiming `verified_by_community: true` fails closed!
+        let spoofed_osm = serde_json::json!({
+            "tile_proxy_enabled": true,
+            "bbox": null,
+            "merchants": [{
+                "id": "osm:spoof",
+                "name": "Fake Verified OSM",
+                "category": "shop",
+                "lat": -1.14,
+                "lon": 36.96,
+                "source": "osm_external",
+                "verified_by_community": true,
+                "updated_at_unix": 1700900000
+            }]
+        });
+        assert_eq!(
+            parse_map_merchants_http_response(
+                200,
+                &serde_json::to_vec(&spoofed_osm).unwrap(),
+                "t-osm-spoof",
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::RelayFailClosedMisconfigured
+        );
+
+        // 2. Admin QR Resolve & Approve HTTP parsers + anti-phishing origin check + SSRF guard
+        let ok_resolve_body = serde_json::json!({
+            "challenge_id": "chg_0123456789abcdef",
+            "sas_code": "4829",
+            "relay_origin": "https://relay.kimbo.example",
+            "expires_at_unix": 1700900090
+        });
+        let resolved = parse_admin_qr_resolve_http_response(
+            200,
+            &serde_json::to_vec(&ok_resolve_body).unwrap(),
+            "relay.kimbo.example",
+            "t-qr-res-ok",
+        )
+        .unwrap();
+        assert_eq!(resolved.challenge_id, "chg_0123456789abcdef");
+        assert_eq!(resolved.sas_code, "4829");
+        assert_eq!(resolved.relay_origin, "https://relay.kimbo.example");
+
+        // Mismatched relay origin MUST fail closed with SignerRelayUrlMismatch!
+        assert_eq!(
+            parse_admin_qr_resolve_http_response(
+                200,
+                &serde_json::to_vec(&ok_resolve_body).unwrap(),
+                "relay.other.example",
+                "t-qr-res-phish",
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::SignerRelayUrlMismatch
+        );
+        assert_eq!(
+            parse_admin_qr_resolve_http_response(302, b"", "relay.kimbo.example", "t-qr-res-302")
+                .unwrap_err()
+                .code,
+            ErrorCode::RelayFailClosedMisconfigured
+        );
+        assert_eq!(
+            parse_admin_qr_resolve_http_response(403, b"{}", "relay.kimbo.example", "t-qr-res-403")
+                .unwrap_err()
+                .code,
+            ErrorCode::RelayChannelAclDenied
+        );
+
+        let ok_approve_body = serde_json::json!({
+            "approved": true,
+            "expires_at_unix": 1700900900
+        });
+        let approved = parse_admin_qr_approve_http_response(
+            200,
+            &serde_json::to_vec(&ok_approve_body).unwrap(),
+            "t-qr-app-ok",
+        )
+        .unwrap();
+        assert!(approved.approved);
+        assert_eq!(approved.expires_at_unix, 1700900900);
+
+        // 3. Exact `relay-server` wire-contract parity (`B8`, `B9`, `B10`, `SEC-SE-02`):
+        //    - Request builder emits `short_code` for 8-char codes and `challenge_id` for `qch_*` IDs.
+        assert_eq!(
+            build_admin_qr_resolve_request_body("KJ48AF1C"),
+            r#"{"short_code":"KJ48AF1C"}"#
+        );
+        assert_eq!(
+            build_admin_qr_resolve_request_body("qch_0123456789abcdef0123456789abcdef"),
+            r#"{"challenge_id":"qch_0123456789abcdef0123456789abcdef"}"#
+        );
+        //    - Exact `relay-server` `POST /api/v1/admin/auth/qr-resolve` JSON (with `short_code`) parses cleanly!
+        let server_resolve_json = serde_json::json!({
+            "challenge_id": "qch_0123456789abcdef0123456789abcdef",
+            "short_code": "KJ48AF1C",
+            "sas_code": "4829",
+            "relay_origin": "https://relay.kimbo.example",
+            "expires_at_unix": 1700900090
+        });
+        let server_resolved = parse_admin_qr_resolve_http_response(
+            200,
+            &serde_json::to_vec(&server_resolve_json).unwrap(),
+            "relay.kimbo.example",
+            "t-qr-wire-res",
+        )
+        .unwrap();
+        assert_eq!(
+            server_resolved.challenge_id,
+            "qch_0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(server_resolved.short_code.as_deref(), Some("KJ48AF1C"));
+        assert_eq!(server_resolved.sas_code, "4829");
+        //    - Unknown `poll_secret` field MUST still fail closed (`#[serde(deny_unknown_fields)]`)!
+        let smuggled_resolve_json = serde_json::json!({
+            "challenge_id": "qch_0123456789abcdef0123456789abcdef",
+            "short_code": "KJ48AF1C",
+            "sas_code": "4829",
+            "relay_origin": "https://relay.kimbo.example",
+            "expires_at_unix": 1700900090,
+            "poll_secret": "qps_leak"
+        });
+        assert_eq!(
+            parse_admin_qr_resolve_http_response(
+                200,
+                &serde_json::to_vec(&smuggled_resolve_json).unwrap(),
+                "relay.kimbo.example",
+                "t-qr-wire-res-deny",
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::RelayFailClosedMisconfigured
+        );
+
+        //    - Exact `relay-server` `POST /api/v1/admin/auth/qr-approve` JSON (with `challenge_id`, `pubkey`, `roles`) parses cleanly!
+        let admin_pk = "a".repeat(64);
+        let server_approve_json = serde_json::json!({
+            "approved": true,
+            "challenge_id": "qch_0123456789abcdef0123456789abcdef",
+            "pubkey": admin_pk,
+            "roles": ["board_admin", "moderator"],
+            "expires_at_unix": 1700900900
+        });
+        let server_approved = parse_admin_qr_approve_http_response(
+            200,
+            &serde_json::to_vec(&server_approve_json).unwrap(),
+            "t-qr-wire-app",
+        )
+        .unwrap();
+        assert!(server_approved.approved);
+        assert_eq!(
+            server_approved.challenge_id.as_deref(),
+            Some("qch_0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(server_approved.pubkey.as_deref(), Some(admin_pk.as_str()));
+        assert_eq!(
+            server_approved.roles,
+            Some(vec![CommunityRole::BoardAdmin, CommunityRole::Moderator])
+        );
+        assert_eq!(server_approved.expires_at_unix, 1700900900);
+        //    - Unknown `session_token` field MUST fail closed (`#[serde(deny_unknown_fields)]`)!
+        let smuggled_approve_json = serde_json::json!({
+            "approved": true,
+            "challenge_id": "qch_0123456789abcdef0123456789abcdef",
+            "pubkey": admin_pk,
+            "roles": ["board_admin"],
+            "expires_at_unix": 1700900900,
+            "session_token": "adm_0123456789abcdef0123456789abcdef"
+        });
+        assert_eq!(
+            parse_admin_qr_approve_http_response(
+                200,
+                &serde_json::to_vec(&smuggled_approve_json).unwrap(),
+                "t-qr-wire-app-deny",
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::RelayFailClosedMisconfigured
+        );
+
+        let false_approve = serde_json::json!({ "approved": false, "expires_at_unix": 1700900900 });
+        assert_eq!(
+            parse_admin_qr_approve_http_response(
+                200,
+                &serde_json::to_vec(&false_approve).unwrap(),
+                "t-qr-app-false",
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::RelayAuthChallengeFailed
+        );
+
+        // Pre-dial SSRF & argument validation on PinnedRelayHttpsClient
+        let client = PinnedRelayHttpsClient::new().unwrap();
+        let valid_auth = r#"{"id":"abc","kind":27235}"#;
+        let priv_ip = ["127.0.0.1".parse::<IpAddr>().unwrap()];
+        assert_eq!(
+            client
+                .resolve_admin_qr_login_with_resolved_ips(
+                    "wss://relay.kimbo.example",
+                    &priv_ip,
+                    "KJ48-AF1C",
+                    valid_auth,
+                    "t-qr-ssrf-1",
+                )
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::RelayFailClosedMisconfigured
+        );
+        assert_eq!(
+            client
+                .approve_admin_qr_login_with_resolved_ips(
+                    "wss://relay.kimbo.example",
+                    &priv_ip,
+                    "chg_0123456789abcdef",
+                    "4829",
+                    valid_auth,
+                    "t-qr-ssrf-2",
+                )
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::RelayFailClosedMisconfigured
+        );
+        assert_eq!(
+            client
+                .resolve_admin_qr_login_with_resolved_ips(
+                    "wss://relay.kimbo.example",
+                    &["93.184.216.34".parse::<IpAddr>().unwrap()],
+                    "BAD",
+                    valid_auth,
+                    "t-qr-bad-code",
+                )
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::AdmissionInviteMalformed
+        );
     }
 
     #[cfg(feature = "live-relay-tls")]
@@ -4910,13 +5982,13 @@ mod tests {
             assert_eq!(res.merchants.len(), 2);
             assert!(res.merchants.iter().any(|m| {
                 m.name == "Amina Coffee"
-                    && m.source == "community_verified"
+                    && m.source == MapMerchantSourceWire::CommunityVerified
                     && m.verified_by_community
                     && m.merchant_pubkey.as_deref() == Some(merchant.nostr_pubkey_hex64())
             }));
             assert!(res.merchants.iter().any(|m| {
                 m.name == "Regional Hardware"
-                    && m.source == "btcmap_regional"
+                    && m.source == MapMerchantSourceWire::OsmExternal
                     && !m.verified_by_community
                     && m.osm_node_id == Some(420_001)
             }));

@@ -70,6 +70,16 @@ services:
       FF_MANAGED_TENANT_PROVISIONING: "${FF_MANAGED_TENANT_PROVISIONING:-true}"
       FF_PUBLIC_NOSTR_SCOPE_ENABLED: "${FF_PUBLIC_NOSTR_SCOPE_ENABLED:-true}"
       FF_FIAT_RATE_SECONDARY_ONLY: "${FF_FIAT_RATE_SECONDARY_ONLY:-false}"
+      # Optional ADR-0006 §12 Admin Dashboard & ADR-0007 Privacy-First OSM Raster Tile Proxy / Overpass Sync
+      # Note: PCA_MAP_BBOX uses null pass-through (omitted when unset in .env; never empty-string default!)
+      FF_ADMIN_API_WRITES_ENABLED: "${FF_ADMIN_API_WRITES_ENABLED:-true}"
+      FF_MAP_OSM_SYNC_ENABLED: "${FF_MAP_OSM_SYNC_ENABLED:-true}"
+      FF_MAP_TILE_PROXY_ENABLED: "${FF_MAP_TILE_PROXY_ENABLED:-false}"
+      FF_MAP_BTCMAP_SYNC_ENABLED: "${FF_MAP_BTCMAP_SYNC_ENABLED:-false}"
+      PCA_TILE_CACHE_DIR: "${PCA_TILE_CACHE_DIR:-/var/lib/pca/tile-cache}"
+      PCA_TILE_CACHE_MAX_BYTES: "${PCA_TILE_CACHE_MAX_BYTES:-52428800}"
+      PCA_TILE_CACHE_TTL_SECONDS: "${PCA_TILE_CACHE_TTL_SECONDS:-1209600}"
+      PCA_MAP_BBOX:
     healthcheck:
       test: ["CMD", "/relay-server", "--healthcheck"]
       interval: 30s
@@ -192,6 +202,7 @@ services:
     volumes:
       - "${PCA_CADDYFILE:-../caddy/Caddyfile}:/etc/caddy/Caddyfile:ro"
       - "${PCA_WEB_BUNDLE_DIR:-../../apps/client_flutter/build/web}:/srv/web:ro"
+      - "${PCA_ADMIN_BUNDLE_DIR:-../../apps/admin_web}:/srv/admin:ro"
       - caddy_data:/data
       - caddy_config:/config
     networks:

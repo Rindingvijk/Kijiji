@@ -4,9 +4,11 @@
 /// - Products sub-tab: Horizontal category & filter chips (`All`, `Deals`, `My Listings`,
 ///   categories) + responsive 2-column visual product grid with live Spark-rate price anchoring,
 ///   status/discount pills, and Verified Shop badges; tapping any card opens `MarketProductDetailSheet`.
-/// - Merchants sub-tab: Tappable Sun-Gold `BTCMap · <Community>` card -> Zero-GPS
-///   `LocalMerchantMapSheet`, rich verified merchant cards with Blossom-pinned avatars,
-///   active discount pills, `>= 44x44` Map Pin buttons, and calm non-merchant footer hint.
+/// - Merchants sub-tab: Tappable Sun-Gold `Local Bitcoin Map · <Community>` card -> Zero-GPS
+///   `LocalMerchantMapSheet`, `All` / `On Kijiji` / `OpenStreetMap` filter pills, hybrid
+///   verified Kijiji merchant cards (Profile + Pay + Map Pin) and external OpenStreetMap
+///   Bitcoin shop cards (Lightning/On-chain/hours + Map Pin, zero Nostr profile/Pay),
+///   and calm non-merchant footer hint.
 ///
 /// Strictly Tier 3 (`DAG-03`): ZERO imports of `lib/core/security/` or `dart:ffi`.
 /// Strictly Stift icons only (`test/stift_icon_set_test.dart`).
@@ -77,7 +79,12 @@ class _MarketTabBodyState extends State<MarketTabBody> {
   static const String _kFilterDeals = 'Deals';
   static const String _kFilterMine = 'My Listings';
 
+  static const String _kMerchantFilterAll = 'all';
+  static const String _kMerchantFilterKijiji = 'kijiji';
+  static const String _kMerchantFilterOsm = 'osm';
+
   String _selectedFilter = _kFilterAll;
+  String _selectedMerchantFilter = _kMerchantFilterAll;
 
   List<({String id, String label, String keySuffix})> _buildFilterChips() {
     final List<({String id, String label, String keySuffix})> chips =
@@ -123,10 +130,10 @@ class _MarketTabBodyState extends State<MarketTabBody> {
     showLocalMerchantMapSheet(
       context: context,
       communityShortName: widget.snapshot.communityShortName,
-      merchants: <MarketMerchantItem>[
-        ...widget.merchants,
-        ...widget.regionalMapMerchants,
-      ],
+      merchants: AppRuntimeFacade.mergeAndDeduplicateMapMerchants(
+        widget.merchants,
+        widget.regionalMapMerchants,
+      ),
       focusedMerchant: focused,
       mapConfig: widget.mapConfig,
       activeRelayHost: widget.activeRelayHost,
@@ -285,23 +292,45 @@ class _MarketTabBodyState extends State<MarketTabBody> {
       );
     }
 
-    // Merchants Sub-Tab
-    final List<MarketMerchantItem> filteredMerchants = needle.isEmpty
-        ? widget.merchants
-        : widget.merchants
-            .where(
-              (MarketMerchantItem m) =>
-                  m.name.toLowerCase().contains(needle) ||
-                  m.specialty.toLowerCase().contains(needle) ||
-                  m.neighborhood.toLowerCase().contains(needle) ||
-                  (m.activeDiscountBadge?.toLowerCase().contains(needle) ??
-                      false),
-            )
-            .toList();
+    // Merchants Sub-Tab (Hybrid: Verified Kijiji Shops + OpenStreetMap Bitcoin Places, `ADR-0007` §9)
+    final List<MarketMerchantItem> allMerchants =
+        AppRuntimeFacade.mergeAndDeduplicateMapMerchants(
+      widget.merchants,
+      widget.regionalMapMerchants,
+    );
+    final int externalOsmCount = allMerchants
+        .where(
+          (MarketMerchantItem m) =>
+              !m.verifiedByCommunity ||
+              m.source == 'osm_external' ||
+              m.source == 'btcmap_regional',
+        )
+        .length;
+    final int verifiedKijijiCount = allMerchants.length - externalOsmCount;
 
-    final String merchantCountText = widget.merchants.length == 1
-        ? '1 verified local merchant · Your location is never tracked'
-        : '${widget.merchants.length} verified local merchants · Your location is never tracked';
+    final List<MarketMerchantItem> filteredMerchants =
+        allMerchants.where((MarketMerchantItem m) {
+      if (_selectedMerchantFilter == _kMerchantFilterKijiji &&
+          m.isExternalOsmMerchant) {
+        return false;
+      }
+      if (_selectedMerchantFilter == _kMerchantFilterOsm &&
+          !m.isExternalOsmMerchant) {
+        return false;
+      }
+      if (needle.isEmpty) return true;
+      return m.name.toLowerCase().contains(needle) ||
+          m.specialty.toLowerCase().contains(needle) ||
+          m.neighborhood.toLowerCase().contains(needle) ||
+          m.openingHours.toLowerCase().contains(needle) ||
+          (m.activeDiscountBadge?.toLowerCase().contains(needle) ?? false);
+    }).toList();
+
+    final String merchantCountText = externalOsmCount > 0
+        ? '$verifiedKijijiCount verified · $externalOsmCount OpenStreetMap · Your location is never tracked'
+        : (verifiedKijijiCount == 1
+            ? '1 verified local merchant · Your location is never tracked'
+            : '$verifiedKijijiCount verified local merchants · Your location is never tracked');
 
     return ListView(
       key: const Key('market_merchants_list'),
@@ -331,7 +360,7 @@ class _MarketTabBodyState extends State<MarketTabBody> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: <Widget>[
                         Text(
-                          'BTCMap · ${widget.snapshot.communityShortName}',
+                          'Local Bitcoin Map · ${widget.snapshot.communityShortName}',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
@@ -385,17 +414,49 @@ class _MarketTabBodyState extends State<MarketTabBody> {
             ),
           ),
         ),
+        if (allMerchants.isNotEmpty) ...<Widget>[
+          const SizedBox(height: 10),
+          SingleChildScrollView(
+            key: const Key('market_merchant_filter_chips'),
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: <Widget>[
+                _buildMerchantFilterChip(
+                  id: _kMerchantFilterAll,
+                  label: 'All',
+                  chipKey: const Key('market_merchant_filter_all'),
+                ),
+                const SizedBox(width: 8),
+                _buildMerchantFilterChip(
+                  id: _kMerchantFilterKijiji,
+                  label: 'On Kijiji',
+                  chipKey: const Key('market_merchant_filter_kijiji'),
+                ),
+                const SizedBox(width: 8),
+                _buildMerchantFilterChip(
+                  id: _kMerchantFilterOsm,
+                  label: 'OpenStreetMap',
+                  chipKey: const Key('market_merchant_filter_osm'),
+                ),
+              ],
+            ),
+          ),
+        ],
         const SizedBox(height: 12),
-        if (filteredMerchants.isEmpty && needle.isNotEmpty)
+        if (filteredMerchants.isEmpty &&
+            (needle.isNotEmpty || _selectedMerchantFilter != _kMerchantFilterAll))
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 20),
             child: EmptyStateStickerView(
               assetPath: 'assets/stickers/discounts_empty.png',
               title: 'No matching merchants',
               subtitle:
-                  'Try another search term or view all verified shops in ${widget.snapshot.communityShortName}.',
+                  'Try another filter or search term to view local Bitcoin shops in ${widget.snapshot.communityShortName}.',
               ctaLabel: 'Show All Merchants',
-              onCtaPressed: widget.onClearSearch,
+              onCtaPressed: () {
+                setState(() => _selectedMerchantFilter = _kMerchantFilterAll);
+                widget.onClearSearch();
+              },
               imageSize: 120,
             ),
           )
@@ -670,26 +731,98 @@ class _MarketTabBodyState extends State<MarketTabBody> {
     );
   }
 
+  Widget _buildMerchantFilterChip({
+    required String id,
+    required String label,
+    required Key chipKey,
+  }) {
+    final bool selected = _selectedMerchantFilter == id;
+    return ChoiceChip(
+      key: chipKey,
+      label: Text(label),
+      materialTapTargetSize: MaterialTapTargetSize.padded,
+      showCheckmark: false,
+      selected: selected,
+      selectedColor: KijijiTokens.surfaceEspresso,
+      backgroundColor: KijijiTokens.surfaceCardWhite,
+      side: BorderSide.none,
+      labelStyle: TextStyle(
+        fontSize: 12,
+        fontWeight: FontWeight.w800,
+        color: selected ? const Color(0xFFFFFFFF) : KijijiTokens.inkPrimary,
+      ),
+      onSelected: (_) => setState(() => _selectedMerchantFilter = id),
+    );
+  }
+
+  Widget _buildMerchantPaymentPill({
+    required Key key,
+    required StiftIconId icon,
+    required String label,
+  }) {
+    return Container(
+      key: key,
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+      decoration: BoxDecoration(
+        color: KijijiTokens.surfaceEditorialTint,
+        borderRadius: BorderRadius.circular(999),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          KijijiStiftIcon(
+            icon,
+            size: 11,
+            color: KijijiTokens.surfaceEspresso,
+          ),
+          const SizedBox(width: 3),
+          Text(
+            label,
+            style: const TextStyle(
+              fontSize: 10.5,
+              fontWeight: FontWeight.w700,
+              color: KijijiTokens.inkPrimary,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildMerchantCard(BuildContext context, MarketMerchantItem m) {
+    final bool isExternalOsm = m.isExternalOsmMerchant;
     final String? effectiveOrigin =
         widget.allowedBlossomOriginUrl ?? widget.facade?.activeBlossomOriginUrl;
-    final String? pinnedAvatarUrl =
-        AppRuntimeFacade.resolvePinnedBlossomImageUrl(
-      m.avatarUrl,
-      allowedBlossomOriginUrl: effectiveOrigin,
-    );
-    final bool hasDiscount =
-        m.activeDiscountBadge != null && m.activeDiscountBadge!.trim().isNotEmpty;
+    final String? pinnedAvatarUrl = isExternalOsm
+        ? null
+        : AppRuntimeFacade.resolvePinnedBlossomImageUrl(
+            m.avatarUrl,
+            allowedBlossomOriginUrl: effectiveOrigin,
+          );
+    final bool hasDiscount = !isExternalOsm &&
+        m.activeDiscountBadge != null &&
+        m.activeDiscountBadge!.trim().isNotEmpty;
+    final bool canOpenProfile = !isExternalOsm &&
+        m.merchantPubkey != null &&
+        m.merchantPubkey!.trim().isNotEmpty &&
+        widget.onOpenProfile != null;
+    final bool canPayMerchant = !isExternalOsm && widget.onPayMerchant != null;
 
     final Widget avatarFallback = Center(
-      child: Text(
-        _initialsFor(m.name),
-        style: const TextStyle(
-          fontSize: 13.5,
-          fontWeight: FontWeight.w800,
-          color: KijijiTokens.surfaceEspresso,
-        ),
-      ),
+      child: isExternalOsm
+          ? const KijijiStiftIcon(
+              StiftIconId.globe,
+              size: 20,
+              color: KijijiTokens.inkSecondary,
+            )
+          : Text(
+              _initialsFor(m.name),
+              style: const TextStyle(
+                fontSize: 13.5,
+                fontWeight: FontWeight.w800,
+                color: KijijiTokens.surfaceEspresso,
+              ),
+            ),
     );
 
     return Padding(
@@ -699,7 +832,7 @@ class _MarketTabBodyState extends State<MarketTabBody> {
         child: InkWell(
           key: Key('market_merchant_card_${m.id}'),
           borderRadius: BorderRadius.circular(KijijiTokens.cardRadius),
-          onTap: m.merchantPubkey != null && widget.onOpenProfile != null
+          onTap: canOpenProfile
               ? () => widget.onOpenProfile!(m.merchantPubkey!)
               : null,
           child: Padding(
@@ -710,8 +843,10 @@ class _MarketTabBodyState extends State<MarketTabBody> {
                 Container(
                   width: 44,
                   height: 44,
-                  decoration: const BoxDecoration(
-                    color: KijijiTokens.surfacePaper,
+                  decoration: BoxDecoration(
+                    color: isExternalOsm
+                        ? KijijiTokens.surfaceEditorialTint
+                        : KijijiTokens.surfacePaper,
                     shape: BoxShape.circle,
                   ),
                   clipBehavior: Clip.antiAlias,
@@ -746,7 +881,7 @@ class _MarketTabBodyState extends State<MarketTabBody> {
                               ),
                             ),
                           ),
-                          if (m.verified) ...<Widget>[
+                          if (!isExternalOsm && m.verified) ...<Widget>[
                             const SizedBox(width: 5),
                             const KijijiStiftIcon(
                               StiftIconId.verified,
@@ -756,30 +891,74 @@ class _MarketTabBodyState extends State<MarketTabBody> {
                           ],
                         ],
                       ),
-                      const SizedBox(height: 2),
-                      Text(
-                        m.specialty,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 12.5,
-                          color: KijijiTokens.inkSecondary,
-                        ),
-                      ),
                       const SizedBox(height: 4),
                       Wrap(
                         spacing: 6,
                         runSpacing: 4,
                         crossAxisAlignment: WrapCrossAlignment.center,
                         children: <Widget>[
-                          Text(
-                            m.neighborhood,
-                            style: const TextStyle(
-                              fontSize: 11.5,
-                              fontWeight: FontWeight.w700,
-                              color: KijijiTokens.inkMuted,
+                          Container(
+                            key: Key('market_merchant_badge_${m.id}'),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: isExternalOsm
+                                  ? KijijiTokens.surfacePaper
+                                  : KijijiTokens.surfaceSunGold,
+                              border: isExternalOsm
+                                  ? Border.all(
+                                      color: KijijiTokens.surfaceCappuccino,
+                                      width: 1,
+                                    )
+                                  : null,
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: <Widget>[
+                                KijijiStiftIcon(
+                                  isExternalOsm
+                                      ? StiftIconId.globe
+                                      : StiftIconId.verified,
+                                  size: 11,
+                                  color: isExternalOsm
+                                      ? KijijiTokens.inkSecondary
+                                      : KijijiTokens.surfaceEspresso,
+                                ),
+                                const SizedBox(width: 4),
+                                Flexible(
+                                  child: Text(
+                                    isExternalOsm
+                                        ? 'OpenStreetMap · No Kijiji account'
+                                        : 'Verified · On Kijiji',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 10.5,
+                                      fontWeight: FontWeight.w800,
+                                      color: isExternalOsm
+                                          ? KijijiTokens.inkSecondary
+                                          : KijijiTokens.inkPrimary,
+                                    ),
+                                  ),
+                                ),
+                              ],
                             ),
                           ),
+                          if (isExternalOsm && m.acceptsLightning)
+                            _buildMerchantPaymentPill(
+                              key: Key('market_merchant_lightning_${m.id}'),
+                              icon: StiftIconId.bolt,
+                              label: 'Lightning',
+                            ),
+                          if (isExternalOsm && m.acceptsOnchain)
+                            _buildMerchantPaymentPill(
+                              key: Key('market_merchant_onchain_${m.id}'),
+                              icon: StiftIconId.bitcoin,
+                              label: 'On-chain',
+                            ),
                           if (hasDiscount)
                             Container(
                               key: Key('market_merchant_discount_${m.id}'),
@@ -788,7 +967,7 @@ class _MarketTabBodyState extends State<MarketTabBody> {
                                 vertical: 2,
                               ),
                               decoration: BoxDecoration(
-                                color: KijijiTokens.surfaceSunGold,
+                                color: KijijiTokens.accentBitcoin.withAlpha(32),
                                 borderRadius: BorderRadius.circular(999),
                               ),
                               child: Text(
@@ -804,10 +983,80 @@ class _MarketTabBodyState extends State<MarketTabBody> {
                             ),
                         ],
                       ),
+                      const SizedBox(height: 4),
+                      Text(
+                        m.specialty,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 12.5,
+                          color: KijijiTokens.inkSecondary,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 3,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: <Widget>[
+                          Text(
+                            m.neighborhood,
+                            style: const TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w700,
+                              color: KijijiTokens.inkMuted,
+                            ),
+                          ),
+                          if (m.openingHours.trim().isNotEmpty)
+                            Row(
+                              key: Key('market_merchant_hours_${m.id}'),
+                              mainAxisSize: MainAxisSize.min,
+                              children: <Widget>[
+                                const KijijiStiftIcon(
+                                  StiftIconId.clock,
+                                  size: 11.5,
+                                  color: KijijiTokens.inkMuted,
+                                ),
+                                const SizedBox(width: 3),
+                                Text(
+                                  m.openingHours.trim(),
+                                  style: const TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w600,
+                                    color: KijijiTokens.inkMuted,
+                                  ),
+                                ),
+                              ],
+                            ),
+                        ],
+                      ),
                     ],
                   ),
                 ),
                 const SizedBox(width: 4),
+                if (canPayMerchant)
+                  IconButton(
+                    key: Key('market_merchant_pay_${m.id}'),
+                    tooltip: 'Pay ${m.name}',
+                    constraints: const BoxConstraints(
+                      minWidth: 44,
+                      minHeight: 44,
+                    ),
+                    onPressed: () => widget.onPayMerchant!(m),
+                    icon: Container(
+                      width: 36,
+                      height: 36,
+                      decoration: BoxDecoration(
+                        color: KijijiTokens.surfaceSunGold,
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: const KijijiStiftIcon(
+                        StiftIconId.bolt,
+                        size: 18,
+                        color: KijijiTokens.surfaceEspresso,
+                      ),
+                    ),
+                  ),
                 IconButton(
                   key: Key('market_merchant_pin_${m.id}'),
                   tooltip: 'View ${m.name} on map',

@@ -800,6 +800,28 @@ pub async fn revoke_invite_in_tx(
     now_unix: i64,
     trace_id: &str,
 ) -> Result<(), RevokeInviteError> {
+    revoke_invite_in_tx_with_reason(
+        tx,
+        caller_pubkey,
+        caller_roles,
+        code_sha256,
+        "STEWARD_INVITE_REVOKED",
+        now_unix,
+        trace_id,
+    )
+    .await
+}
+
+/// Atomically revokes an active invite inside an active write tx with an explicit audit `reason_code`.
+pub async fn revoke_invite_in_tx_with_reason(
+    tx: &mut RelayDbTx<'_>,
+    caller_pubkey: &str,
+    caller_roles: &[CommunityRole],
+    code_sha256: &str,
+    reason_code: &str,
+    now_unix: i64,
+    trace_id: &str,
+) -> Result<(), RevokeInviteError> {
     let Some(invite_row) = tx
         .fetch_optional(
             "SELECT issued_by_pubkey, revoked FROM admission_invites \
@@ -874,7 +896,7 @@ pub async fn revoke_invite_in_tx(
         caller_pubkey,
         "INVITE_REVOKED",
         &target_ref,
-        "STEWARD_INVITE_REVOKED",
+        reason_code,
         now_unix,
         trace_id,
     )

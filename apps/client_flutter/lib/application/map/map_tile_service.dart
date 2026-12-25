@@ -185,6 +185,10 @@ class MerchantMapPinModel {
     this.avatarUrl,
     this.productCount = 0,
     this.acceptsSpark = true,
+    this.openingHours = '',
+    this.acceptsLightning = false,
+    this.acceptsOnchain = false,
+    this.source = 'community_verified',
   });
 
   /// Converts a [MarketMerchantItem] into a [MerchantMapPinModel] when valid
@@ -197,6 +201,7 @@ class MerchantMapPinModel {
     if (!item.hasValidCoordinates) {
       return null;
     }
+    final bool isVerified = !item.isExternalOsmMerchant && item.verified;
     return MerchantMapPinModel(
       id: item.id,
       name: item.name,
@@ -204,15 +209,19 @@ class MerchantMapPinModel {
       neighborhood: item.neighborhood,
       lat: item.lat!,
       lon: item.lon!,
-      verifiedByCommunity: item.verifiedByCommunity && item.verified,
+      verifiedByCommunity: isVerified,
       activeDiscountBadge: item.activeDiscountBadge,
-      merchantPubkey: item.merchantPubkey,
+      merchantPubkey: isVerified ? item.merchantPubkey : null,
       avatarUrl: AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
         item.avatarUrl,
         allowedBlossomOriginUrl: allowedBlossomOriginUrl,
       ),
       productCount: item.productCount,
       acceptsSpark: item.acceptsSpark,
+      openingHours: item.openingHours,
+      acceptsLightning: item.acceptsLightning,
+      acceptsOnchain: item.acceptsOnchain,
+      source: isVerified ? 'community_verified' : 'osm_external',
     );
   }
 
@@ -228,6 +237,17 @@ class MerchantMapPinModel {
   final String? avatarUrl;
   final int productCount;
   final bool acceptsSpark;
+  final String openingHours;
+  final bool acceptsLightning;
+  final bool acceptsOnchain;
+  final String source;
+
+  bool get isExternalOsmMerchant =>
+      !verifiedByCommunity ||
+      source == 'osm_external' ||
+      source == 'btcmap_regional' ||
+      merchantPubkey == null ||
+      merchantPubkey!.trim().isEmpty;
 }
 
 /// Injectable tile byte fetcher seam for deterministic offline unit tests.

@@ -17,8 +17,14 @@ use super::{
     security::NS_APP_STATE, stamp_trace, AppRuntime, CommunityRegistryState, SyncRuntimeTracker,
     APP_STATE_KEY_SETTINGS_PREFS,
 };
+use adapter_relay_sync::http_client::{
+    build_admin_qr_approve_request_body, build_admin_qr_resolve_request_body,
+    is_valid_admin_qr_challenge_id, is_valid_admin_qr_sas_code, sha256_hex,
+    validate_relay_origin_for_https, AdminQrResolveWireResponse,
+};
 use core_protocol_engine::{
     classroom::reject_raw_html_or_script,
+    directory_and_gps::parse_and_validate_bare_https_origin,
     handles_and_profiles::{has_forbidden_control_or_bidi, is_canonical_hex64},
     nip42::canonicalize_wss_relay_url,
     workshop::{
@@ -35,6 +41,7 @@ use core_types::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{atomic::Ordering, Arc};
 use zeroize::Zeroize;
 
 const MAX_TOOL_TITLE_CHARS: usize = 64;
@@ -42,8 +49,225 @@ const MAX_TOOL_SUBTITLE_CHARS: usize = 120;
 const MAX_HOUSE_RULES_CHARS: usize = 2_000;
 const MAX_MARKET_SCHEDULE_CHARS: usize = 500;
 const MAX_STEWARDS_IN_INFO: usize = 24;
+const MAX_ADMIN_QR_INPUT_BYTES: usize = 512;
+const ADMIN_QR_DEFAULT_TTL_SECS: i64 = 90;
 const AI_HELPER_DISCLAIMER: &str =
     "Plain-text community helper · Zero wallet, key, or DM access.";
+
+/// Strict RBAC check for Same-Relay Admin Dashboard Login (`ADR-0006` §12):
+/// ONLY `Owner`, `BoardAdmin`, `Moderator`, and `Educator` are permitted.
+#[must_use]
+pub(crate) const fn is_admin_dashboard_eligible_role(role: CommunityRole) -> bool {
+    matches!(
+        role,
+        CommunityRole::Owner
+            | CommunityRole::BoardAdmin
+            | CommunityRole::Moderator
+            | CommunityRole::Educator
+    )
+}
+
+/// Strict RFC-3986 percent decoder rejecting malformed escapes, non-UTF-8 bytes, and control/BiDi chars.
+fn percent_decode_strict_utf8(raw: &str, trace_id: &str) -> Result<String, DomainError> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(DomainError::new(
+                    ErrorCode::AdmissionInviteMalformed,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail("incomplete percent-encoding in admin login URI"));
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            match (hi, lo) {
+                (Some(h), Some(l)) => {
+                    out.push(((h << 4) | l) as u8);
+                    i += 3;
+                }
+                _ => {
+                    return Err(DomainError::new(
+                        ErrorCode::AdmissionInviteMalformed,
+                        "app-runtime",
+                        trace_id,
+                    )
+                    .with_detail("invalid hex percent-encoding in admin login URI"));
+                }
+            }
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    let decoded = String::from_utf8(out).map_err(|_| {
+        DomainError::new(ErrorCode::AdmissionInviteMalformed, "app-runtime", trace_id)
+            .with_detail("non-UTF-8 sequence in admin login URI")
+    })?;
+    if has_forbidden_control_or_bidi(&decoded, false) {
+        return Err(DomainError::new(
+            ErrorCode::AdmissionInviteMalformed,
+            "app-runtime",
+            trace_id,
+        )
+        .with_detail("forbidden control or BiDi character in admin login URI"));
+    }
+    Ok(decoded)
+}
+
+/// Strictly parses `kijiji-admin-login://v1?relay=<encoded_url>&challenge=<id>&code=<sas>`
+/// and enforces fail-closed anti-phishing origin pinning against `active_relay_host` (`ADR-0006` §12).
+fn parse_and_pin_admin_qr_login_uri(
+    raw_uri: &str,
+    active_relay_host: &str,
+    now_unix: i64,
+    trace_id: &str,
+) -> Result<AdminQrResolveWireResponse, DomainError> {
+    if raw_uri.len() > MAX_ADMIN_QR_INPUT_BYTES
+        || raw_uri.bytes().any(|b| b <= 0x20 || b == 0x7F)
+        || raw_uri.contains('#')
+        || raw_uri.contains('\\')
+        || has_forbidden_control_or_bidi(raw_uri, false)
+    {
+        return Err(DomainError::new(
+            ErrorCode::AdmissionInviteMalformed,
+            "app-runtime",
+            trace_id,
+        )
+        .with_detail("admin login URI failed character hygiene checks"));
+    }
+    const PREFIX: &str = "kijiji-admin-login://v1?";
+    if raw_uri.len() <= PREFIX.len() || !raw_uri[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
+        return Err(DomainError::new(
+            ErrorCode::AdmissionInviteMalformed,
+            "app-runtime",
+            trace_id,
+        )
+        .with_detail("admin login URI must use kijiji-admin-login://v1? format"));
+    }
+    let query = &raw_uri[PREFIX.len()..];
+    let mut relay_opt: Option<String> = None;
+    let mut challenge_opt: Option<String> = None;
+    let mut code_opt: Option<String> = None;
+
+    for pair in query.split('&') {
+        let Some((key, val)) = pair.split_once('=') else {
+            return Err(DomainError::new(
+                ErrorCode::AdmissionInviteMalformed,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("malformed query parameter in admin login URI"));
+        };
+        if val.is_empty() {
+            return Err(DomainError::new(
+                ErrorCode::AdmissionInviteMalformed,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("empty query parameter in admin login URI"));
+        }
+        let decoded = percent_decode_strict_utf8(val, trace_id)?;
+        match key {
+            "relay" => {
+                if relay_opt.replace(decoded).is_some() {
+                    return Err(DomainError::new(
+                        ErrorCode::AdmissionInviteMalformed,
+                        "app-runtime",
+                        trace_id,
+                    )
+                    .with_detail("duplicate relay parameter in admin login URI"));
+                }
+            }
+            "challenge" => {
+                if challenge_opt.replace(decoded).is_some() {
+                    return Err(DomainError::new(
+                        ErrorCode::AdmissionInviteMalformed,
+                        "app-runtime",
+                        trace_id,
+                    )
+                    .with_detail("duplicate challenge parameter in admin login URI"));
+                }
+            }
+            "code" => {
+                if code_opt.replace(decoded).is_some() {
+                    return Err(DomainError::new(
+                        ErrorCode::AdmissionInviteMalformed,
+                        "app-runtime",
+                        trace_id,
+                    )
+                    .with_detail("duplicate code parameter in admin login URI"));
+                }
+            }
+            _ => {
+                return Err(DomainError::new(
+                    ErrorCode::AdmissionInviteMalformed,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail("unexpected parameter in admin login URI"));
+            }
+        }
+    }
+
+    let (Some(raw_relay), Some(challenge_id), Some(sas_code)) =
+        (relay_opt, challenge_opt, code_opt)
+    else {
+        return Err(DomainError::new(
+            ErrorCode::AdmissionInviteMalformed,
+            "app-runtime",
+            trace_id,
+        )
+        .with_detail("admin login URI missing required relay, challenge, or code parameter"));
+    };
+
+    let clean_relay = raw_relay.trim().trim_end_matches('/');
+    let qr_host = parse_and_validate_bare_https_origin(clean_relay, trace_id).map_err(|_| {
+        DomainError::new(ErrorCode::SignerRelayUrlMismatch, "app-runtime", trace_id)
+            .with_detail("admin login QR relay parameter is not a valid HTTPS public origin")
+    })?;
+    if !qr_host.eq_ignore_ascii_case(active_relay_host) {
+        return Err(DomainError::new(
+            ErrorCode::SignerRelayUrlMismatch,
+            "app-runtime",
+            trace_id,
+        )
+        .with_detail(
+            "relay origin mismatch: admin login QR targets a different server than active community",
+        ));
+    }
+
+    let clean_challenge = challenge_id.trim();
+    if !is_valid_admin_qr_challenge_id(clean_challenge) {
+        return Err(DomainError::new(
+            ErrorCode::AdmissionInviteMalformed,
+            "app-runtime",
+            trace_id,
+        )
+        .with_detail("admin login URI challenge parameter failed format validation"));
+    }
+    let clean_sas = sas_code.trim();
+    if !is_valid_admin_qr_sas_code(clean_sas) {
+        return Err(DomainError::new(
+            ErrorCode::AdmissionInviteMalformed,
+            "app-runtime",
+            trace_id,
+        )
+        .with_detail("admin login URI code parameter must be exactly 4 digits"));
+    }
+
+    Ok(AdminQrResolveWireResponse {
+        challenge_id: clean_challenge.to_string(),
+        short_code: None,
+        sas_code: clean_sas.to_string(),
+        relay_origin: format!("https://{}", active_relay_host.to_ascii_lowercase()),
+        expires_at_unix: now_unix.saturating_add(ADMIN_QR_DEFAULT_TTL_SECS),
+    })
+}
 
 /// Canonical icon IDs allowed for Board-authored Workshop external tool tiles (`ADR-0006` §11.1 #1).
 const ALLOWED_WORKSHOP_ICON_IDS: &[&str] = &[
@@ -819,6 +1043,27 @@ impl AppRuntime {
             ],
         });
 
+        // 3b. Built-in Admin Dashboard Login (`ADR-0006` §12) — STRICTLY Owner | BoardAdmin | Moderator | Educator!
+        if !active_comm.community_id.is_empty() && is_admin_dashboard_eligible_role(active_comm.role)
+        {
+            tools.push(WorkshopToolDto {
+                id: "builtin_admin_dashboard_login".to_string(),
+                title: "Admin Dashboard Login".to_string(),
+                subtitle: "Sign in to web admin with QR or code".to_string(),
+                icon_id: "shield".to_string(),
+                kind: "builtin_drawer".to_string(),
+                drawer_type: Some("admin_dashboard_login".to_string()),
+                url: None,
+                domain: None,
+                allowed_roles: vec![
+                    "owner".to_string(),
+                    "board_admin".to_string(),
+                    "moderator".to_string(),
+                    "educator".to_string(),
+                ],
+            });
+        }
+
         // 4. Board-signed external tools — fail-closed intersection + re-validated URL sandbox!
         for ext in &ws.external_tools {
             if !can_role_access_workshop_tool(&ext.allowed_roles, &caller_roles) {
@@ -944,6 +1189,224 @@ impl AppRuntime {
             "active_community_name": active_comm.name,
         }))
         .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))
+    }
+
+    /// Resolves either a `kijiji-admin-login://v1?relay=...&challenge=...&code=...` URI
+    /// (with fail-closed anti-phishing origin pinning against the active community's relay)
+    /// OR an 8-character pairing code via `POST https://<active_relay_host>/api/v1/admin/auth/qr-resolve`
+    /// (`ADR-0006` §12). Strictly restricted to `Owner | BoardAdmin | Moderator | Educator`.
+    pub(crate) fn resolve_admin_qr_login_inner(
+        &self,
+        raw_input: &str,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        let _caller_pk = self.security.loaded_vault_pubkey(trace_id)?;
+        let epoch = self.session_epoch.load(Ordering::SeqCst);
+        let active_comm = self
+            .communities
+            .lock()
+            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
+            .active();
+        if active_comm.community_id.is_empty() || active_comm.relay_url.is_empty() {
+            return Err(DomainError::new(
+                ErrorCode::RelayMembershipDenied,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("join a community before signing in to the Admin Dashboard"));
+        }
+        if !is_admin_dashboard_eligible_role(active_comm.role) {
+            return Err(DomainError::new(
+                ErrorCode::RelayChannelAclDenied,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail(
+                "Admin Dashboard login requires Owner, BoardAdmin, Moderator, or Educator role",
+            ));
+        }
+
+        let (canonical_wss, active_host) =
+            validate_relay_origin_for_https(&active_comm.relay_url, trace_id)?;
+        let trimmed = raw_input.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > MAX_ADMIN_QR_INPUT_BYTES
+            || has_forbidden_control_or_bidi(trimmed, false)
+        {
+            return Err(DomainError::new(
+                ErrorCode::AdmissionInviteMalformed,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("enter a valid 8-character pairing code or kijiji-admin-login:// link"));
+        }
+
+        // Case 1: Full `kijiji-admin-login://v1?relay=...&challenge=...&code=...` deep-link URI
+        if trimmed.len() >= 21 && trimmed[..21].eq_ignore_ascii_case("kijiji-admin-login://") {
+            let parsed = parse_and_pin_admin_qr_login_uri(
+                trimmed,
+                &active_host,
+                self.security.now_unix(),
+                trace_id,
+            )?;
+            return serde_json::to_string(&parsed).map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            });
+        }
+
+        // Case 2: Compact 8-character pairing code (e.g. `KJ48-AF1C` or `KJ48AF1C`) or `qch_*` challenge ID
+        let normalized_code: String = if trimmed.starts_with("qch_") {
+            if !is_valid_admin_qr_challenge_id(trimmed) {
+                return Err(DomainError::new(
+                    ErrorCode::AdmissionInviteMalformed,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail("invalid admin login challenge_id format"));
+            }
+            trimmed.to_string()
+        } else {
+            let sc: String = trimmed
+                .chars()
+                .filter(|c| !matches!(c, '-' | ' '))
+                .map(|c| c.to_ascii_uppercase())
+                .collect();
+            if sc.len() != 8 || !sc.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return Err(DomainError::new(
+                    ErrorCode::AdmissionInviteMalformed,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail(
+                    "pairing code must be 8 alphanumeric characters or a kijiji-admin-login:// link",
+                ));
+            }
+            sc
+        };
+
+        let body = build_admin_qr_resolve_request_body(&normalized_code);
+        let body_sha = sha256_hex(body.as_bytes());
+        let url = format!("https://{active_host}/api/v1/admin/auth/qr-resolve");
+        let auth_json =
+            self.sign_nip98_http_auth_json("POST", &url, Some(&body_sha), false, trace_id)?;
+
+        let cancel_rx = self.cancel_tx.subscribe();
+        let net = Arc::clone(&self.network);
+        let wss_owned = canonical_wss;
+        let code_owned = normalized_code;
+        let tid = trace_id.to_string();
+        let resolved = self.run_async(trace_id, async move {
+            net.resolve_admin_qr_login(&wss_owned, &code_owned, &auth_json, cancel_rx, &tid)
+                .await
+        })?;
+        self.ensure_epoch_unchanged(epoch, trace_id)?;
+
+        // Defense-in-depth origin pin on server response
+        let returned_host = parse_and_validate_bare_https_origin(
+            resolved.relay_origin.trim().trim_end_matches('/'),
+            trace_id,
+        )
+        .map_err(|_| {
+            DomainError::new(ErrorCode::SignerRelayUrlMismatch, "app-runtime", trace_id)
+                .with_detail("resolved admin login relay_origin is invalid")
+        })?;
+        if !returned_host.eq_ignore_ascii_case(&active_host) {
+            return Err(DomainError::new(
+                ErrorCode::SignerRelayUrlMismatch,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("resolved admin login relay_origin does not match active community"));
+        }
+
+        serde_json::to_string(&resolved).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+        })
+    }
+
+    /// Signs a fresh single-use NIP-98 approval for an admin dashboard login challenge via
+    /// `POST https://<active_relay_host>/api/v1/admin/auth/qr-approve` (`ADR-0006` §12).
+    pub(crate) fn approve_admin_qr_login_inner(
+        &self,
+        challenge_id: &str,
+        sas_code: &str,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        let _caller_pk = self.security.loaded_vault_pubkey(trace_id)?;
+        let epoch = self.session_epoch.load(Ordering::SeqCst);
+        let active_comm = self
+            .communities
+            .lock()
+            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
+            .active();
+        if active_comm.community_id.is_empty() || active_comm.relay_url.is_empty() {
+            return Err(DomainError::new(
+                ErrorCode::RelayMembershipDenied,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("join a community before approving Admin Dashboard sign-in"));
+        }
+        if !is_admin_dashboard_eligible_role(active_comm.role) {
+            return Err(DomainError::new(
+                ErrorCode::RelayChannelAclDenied,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail(
+                "Admin Dashboard login approval requires Owner, BoardAdmin, Moderator, or Educator role",
+            ));
+        }
+
+        let clean_challenge = challenge_id.trim();
+        let clean_sas = sas_code.trim();
+        if !is_valid_admin_qr_challenge_id(clean_challenge) {
+            return Err(DomainError::new(
+                ErrorCode::AdmissionInviteMalformed,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("invalid admin login challenge_id"));
+        }
+        if !is_valid_admin_qr_sas_code(clean_sas) {
+            return Err(DomainError::new(
+                ErrorCode::AdmissionInviteMalformed,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("admin login verification code must be exactly 4 digits"));
+        }
+
+        let (canonical_wss, active_host) =
+            validate_relay_origin_for_https(&active_comm.relay_url, trace_id)?;
+        let body = build_admin_qr_approve_request_body(clean_challenge, clean_sas);
+        let body_sha = sha256_hex(body.as_bytes());
+        let url = format!("https://{active_host}/api/v1/admin/auth/qr-approve");
+        let auth_json =
+            self.sign_nip98_http_auth_json("POST", &url, Some(&body_sha), false, trace_id)?;
+
+        let cancel_rx = self.cancel_tx.subscribe();
+        let net = Arc::clone(&self.network);
+        let wss_owned = canonical_wss;
+        let challenge_owned = clean_challenge.to_string();
+        let sas_owned = clean_sas.to_string();
+        let tid = trace_id.to_string();
+        let approved = self.run_async(trace_id, async move {
+            net.approve_admin_qr_login(
+                &wss_owned,
+                &challenge_owned,
+                &sas_owned,
+                &auth_json,
+                cancel_rx,
+                &tid,
+            )
+            .await
+        })?;
+        self.ensure_epoch_unchanged(epoch, trace_id)?;
+
+        serde_json::to_string(&approved).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+        })
     }
 
     /// Strictly `DAG-02` & `SEC-EXP-03` isolated Local AI Helper (`ADR-0006` §11.1 #2):
@@ -2715,6 +3178,496 @@ mod tests {
 
         // Keep `rt` alive past unlink to prove drop order didn't hide a leaked handle
         assert!(!rt.security.has_loaded_vault());
+        let _ = std::fs::remove_dir_all(&root_dir);
+    }
+
+    #[test]
+    fn sprint_e_workshop_admin_dashboard_tile_strict_rbac_and_qr_login_anti_phishing_and_osm_map_roundtrip() {
+        use crate::network::{
+            AdminQrApproveWireResponse, AdminQrResolveWireResponse, LiveNetworkTransport,
+            MapBoundingBoxWire, MapMerchantPinWire, MapMerchantSourceWire,
+            MapMerchantsWireResponse, Nip42SignerFn, RelayPublishResult, RelaySyncBatchResult,
+            TransportFuture,
+        };
+        use adapter_relay_sync::http_client::{
+            AdmissionRedeemWireResult, BlossomFetchWireResult, BlossomUploadWireResult,
+            Nip11FetchedDocument,
+        };
+        use core_custody::verify_nostr_event_signature;
+        use core_types::MediaClass;
+        use std::sync::Mutex;
+
+        let now = 1_799_000_000_i64;
+        let clock = Arc::new(VirtualClock::new(now));
+        let rng = Arc::new(SeededDeterministicRng::new(20_261_225));
+
+        struct MockSprintETransport {
+            captured_resolve_code: Mutex<Option<String>>,
+            captured_resolve_auth: Mutex<Option<String>>,
+            captured_approve_challenge: Mutex<Option<String>>,
+            captured_approve_sas: Mutex<Option<String>>,
+            captured_approve_auth: Mutex<Option<String>>,
+            map_response: MapMerchantsWireResponse,
+        }
+
+        impl LiveNetworkTransport for MockSprintETransport {
+            fn is_live_enabled(&self) -> bool {
+                true
+            }
+            fn fetch_nip11<'a>(
+                &'a self,
+                _r: &'a str,
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> TransportFuture<'a, Nip11FetchedDocument> {
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t)) })
+            }
+            fn redeem_admission_invite<'a>(
+                &'a self,
+                _r: &'a str,
+                _i: &'a str,
+                _a: &'a str,
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> TransportFuture<'a, AdmissionRedeemWireResult> {
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t)) })
+            }
+            fn sync_community_relay<'a>(
+                &'a self,
+                _r: &'a str,
+                _s: Option<i64>,
+                _sn: Nip42SignerFn,
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> TransportFuture<'a, RelaySyncBatchResult> {
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t)) })
+            }
+            fn publish_community_event<'a>(
+                &'a self,
+                _r: &'a str,
+                _e: &'a NostrEventEnvelope,
+                _sn: Nip42SignerFn,
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> TransportFuture<'a, RelayPublishResult> {
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t)) })
+            }
+            fn sync_public_relay<'a>(
+                &'a self,
+                _p: &'a str,
+                _s: Option<i64>,
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> TransportFuture<'a, Vec<NostrEventEnvelope>> {
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t)) })
+            }
+            fn publish_public_event<'a>(
+                &'a self,
+                _p: &'a str,
+                _e: &'a NostrEventEnvelope,
+                _kp: &'a [String],
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> TransportFuture<'a, (bool, String)> {
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t)) })
+            }
+            fn upload_blossom<'a>(
+                &'a self,
+                _o: &'a str,
+                _sc: MediaClass,
+                _m: &'a str,
+                _b: &'a [u8],
+                _sha: &'a str,
+                _a: &'a str,
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> TransportFuture<'a, BlossomUploadWireResult> {
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t)) })
+            }
+            fn fetch_blossom<'a>(
+                &'a self,
+                _o: &'a str,
+                _sha: &'a str,
+                _sc: MediaClass,
+                _a: Option<&'a str>,
+                _c: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> TransportFuture<'a, BlossomFetchWireResult> {
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t)) })
+            }
+            fn fetch_map_merchants<'a>(
+                &'a self,
+                _relay_wss_url: &'a str,
+                _nip98_auth_json: &'a str,
+                _cancel_rx: tokio::sync::watch::Receiver<u64>,
+                _trace_id: &'a str,
+            ) -> TransportFuture<'a, MapMerchantsWireResponse> {
+                let resp = self.map_response.clone();
+                Box::pin(async move { Ok(resp) })
+            }
+            fn resolve_admin_qr_login<'a>(
+                &'a self,
+                _relay_wss_url: &'a str,
+                code: &'a str,
+                nip98_auth_json: &'a str,
+                _cancel_rx: tokio::sync::watch::Receiver<u64>,
+                _trace_id: &'a str,
+            ) -> TransportFuture<'a, AdminQrResolveWireResponse> {
+                *self.captured_resolve_code.lock().unwrap() = Some(code.to_string());
+                *self.captured_resolve_auth.lock().unwrap() = Some(nip98_auth_json.to_string());
+                Box::pin(async move {
+                    Ok(AdminQrResolveWireResponse {
+                        challenge_id: "qch_sprint_e_short_001".to_string(),
+                        short_code: Some("KJ48AF1C".to_string()),
+                        sas_code: "7391".to_string(),
+                        relay_origin: "https://relay.kijiji.example".to_string(),
+                        expires_at_unix: 1_799_000_090,
+                    })
+                })
+            }
+            fn approve_admin_qr_login<'a>(
+                &'a self,
+                _relay_wss_url: &'a str,
+                challenge_id: &'a str,
+                sas_code: &'a str,
+                nip98_auth_json: &'a str,
+                _cancel_rx: tokio::sync::watch::Receiver<u64>,
+                _trace_id: &'a str,
+            ) -> TransportFuture<'a, AdminQrApproveWireResponse> {
+                *self.captured_approve_challenge.lock().unwrap() = Some(challenge_id.to_string());
+                *self.captured_approve_sas.lock().unwrap() = Some(sas_code.to_string());
+                *self.captured_approve_auth.lock().unwrap() = Some(nip98_auth_json.to_string());
+                let cid_owned = challenge_id.to_string();
+                Box::pin(async move {
+                    Ok(AdminQrApproveWireResponse {
+                        approved: true,
+                        challenge_id: Some(cid_owned),
+                        pubkey: None,
+                        roles: Some(vec![CommunityRole::BoardAdmin]),
+                        expires_at_unix: 1_799_000_900,
+                    })
+                })
+            }
+        }
+
+        let map_response = MapMerchantsWireResponse {
+            tile_proxy_enabled: true,
+            bbox: Some(MapBoundingBoxWire {
+                min_lat: -1.1912,
+                min_lon: 36.9155,
+                max_lat: -1.1012,
+                max_lon: 37.0055,
+                center_lat: -1.1462,
+                center_lon: 36.9605,
+                min_zoom: 12,
+                max_zoom: 17,
+                default_zoom: Some(13),
+                radius_meters: Some(5000),
+            }),
+            radius_meters: Some(5000),
+            default_zoom: Some(13),
+            last_osm_sync_unix: Some(now - 60),
+            merchants: vec![MapMerchantPinWire {
+                id: "osm:node-551122".to_string(),
+                name: "Kimbo Solar Roastery".to_string(),
+                category: "cafe".to_string(),
+                landmark_label: "Kimbo Stage".to_string(),
+                neighborhood: "Kimbo, Ruiru".to_string(),
+                opening_hours: "Mo-Sa 07:00-19:00".to_string(),
+                accepts_lightning: true,
+                accepts_onchain: true,
+                lat: -1.1471,
+                lon: 36.9612,
+                source: MapMerchantSourceWire::OsmExternal,
+                verified_by_community: false,
+                merchant_pubkey: None,
+                osm_node_id: Some(551_122),
+                updated_at_unix: now,
+            }],
+        };
+
+        let transport = Arc::new(MockSprintETransport {
+            captured_resolve_code: Mutex::new(None),
+            captured_resolve_auth: Mutex::new(None),
+            captured_approve_challenge: Mutex::new(None),
+            captured_approve_sas: Mutex::new(None),
+            captured_approve_auth: Mutex::new(None),
+            map_response,
+        });
+
+        let uniq = format!("pca_sprint_e_map_persist_{}", std::process::id());
+        let root_dir = std::env::temp_dir().join(uniq);
+        let _ = std::fs::remove_dir_all(&root_dir);
+        std::fs::create_dir_all(&root_dir).unwrap();
+        let db_path = root_dir.join("kijiji_vault.db");
+        let msk_hex = "a7".repeat(32);
+
+        let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+            .with_network_transport(transport.clone());
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::ConfigureNativeStorage {
+                    storage_root_dir: root_dir.to_string_lossy().to_string(),
+                    db_path: db_path.to_string_lossy().to_string(),
+                    master_storage_key_hex: RedactedMskHex::from(msk_hex.as_str()),
+                },
+                "t-e3-cfg",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let _pk = rt
+            .provision_native_account(rng.as_ref(), "246810", "t-e3-prov")
+            .unwrap();
+        {
+            let mut cg = rt.communities.lock().unwrap();
+            *cg = CommunityRegistryState::seeded();
+        }
+        rt.persist_communities_state_if_configured("t-e3-comm-save").unwrap();
+
+        let set_role = |runtime: &AppRuntime, role: CommunityRole| {
+            let mut cg = runtime.communities.lock().unwrap();
+            let aid = cg.active_community_id.clone();
+            for c in &mut cg.joined {
+                if c.community_id == aid {
+                    c.role = role;
+                }
+            }
+        };
+
+        // (a) Admin-eligible roles see `builtin_admin_dashboard_login`; ALL lower roles MUST NOT!
+        for admin_role in [
+            CommunityRole::Owner,
+            CommunityRole::BoardAdmin,
+            CommunityRole::Moderator,
+            CommunityRole::Educator,
+        ] {
+            set_role(&rt, admin_role);
+            let out = expect_ok_json(dispatch_json(
+                &rt,
+                serde_json::json!({ "command": "load_workshop_tools" }),
+            ));
+            let tools = out["tools"].as_array().unwrap();
+            assert!(
+                tools.iter().any(|t| t["id"] == "builtin_admin_dashboard_login"
+                    && t["drawer_type"] == "admin_dashboard_login"
+                    && t["icon_id"] == "shield"),
+                "expected builtin_admin_dashboard_login for role {admin_role:?}"
+            );
+        }
+
+        for non_admin_role in [
+            CommunityRole::VerifiedMerchant,
+            CommunityRole::ShopManager,
+            CommunityRole::CashierPos,
+            CommunityRole::ProgramMember,
+            CommunityRole::Neighbor,
+            CommunityRole::ProbationMember,
+            CommunityRole::Tourist,
+        ] {
+            set_role(&rt, non_admin_role);
+            let out = expect_ok_json(dispatch_json(
+                &rt,
+                serde_json::json!({ "command": "load_workshop_tools" }),
+            ));
+            let tools = out["tools"].as_array().unwrap();
+            assert!(
+                !tools.iter().any(|t| t["id"] == "builtin_admin_dashboard_login"),
+                "builtin_admin_dashboard_login MUST NOT appear for role {non_admin_role:?}"
+            );
+            // Lower roles MUST be rejected by ResolveAdminQrLogin & ApproveAdminQrLogin with RelayChannelAclDenied!
+            let res_err = dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "resolve_admin_qr_login",
+                    "input": "kijiji-admin-login://v1?relay=https%3A%2F%2Frelay.kijiji.example&challenge=chg_abc12345&code=4829"
+                }),
+            );
+            assert!(matches!(
+                res_err,
+                RuntimeCommandResponse::Err { error } if error.code == ErrorCode::RelayChannelAclDenied
+            ));
+            let app_err = dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "approve_admin_qr_login",
+                    "challenge_id": "chg_abc12345",
+                    "sas_code": "4829"
+                }),
+            );
+            assert!(matches!(
+                app_err,
+                RuntimeCommandResponse::Err { error } if error.code == ErrorCode::RelayChannelAclDenied
+            ));
+        }
+
+        // (b) Anti-phishing origin pinning & short-code resolution for Owner
+        set_role(&rt, CommunityRole::Owner);
+
+        // Phishing QR pointing to a different server MUST fail closed with SignerRelayUrlMismatch!
+        let phish = dispatch_json(
+            &rt,
+            serde_json::json!({
+                "command": "resolve_admin_qr_login",
+                "input": "kijiji-admin-login://v1?relay=https%3A%2F%2Fevil.phish.example&challenge=chg_abc12345&code=4829"
+            }),
+        );
+        assert!(matches!(
+            phish,
+            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::SignerRelayUrlMismatch
+        ));
+
+        // URI attempting to smuggle poll_secret MUST fail closed!
+        let smuggle = dispatch_json(
+            &rt,
+            serde_json::json!({
+                "command": "resolve_admin_qr_login",
+                "input": "kijiji-admin-login://v1?relay=https%3A%2F%2Frelay.kijiji.example&challenge=chg_abc12345&code=4829&poll_secret=leak"
+            }),
+        );
+        assert!(matches!(
+            smuggle,
+            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::AdmissionInviteMalformed
+        ));
+
+        // Matching origin QR resolves locally without contacting the server!
+        let uri_ok = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({
+                "command": "resolve_admin_qr_login",
+                "input": "kijiji-admin-login://v1?relay=https%3A%2F%2Frelay.kijiji.example&challenge=chg_local_9999&code=4829"
+            }),
+        ));
+        assert_eq!(uri_ok["challenge_id"], "chg_local_9999");
+        assert_eq!(uri_ok["sas_code"], "4829");
+        assert_eq!(uri_ok["relay_origin"], "https://relay.kijiji.example");
+        assert_eq!(uri_ok["expires_at_unix"], now + 90);
+        assert!(transport.captured_resolve_code.lock().unwrap().is_none());
+
+        // Compact 8-char code strips hyphens/spaces, uppercases, signs NIP-98 POST + payload hash, and resolves via transport!
+        let short_ok = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({
+                "command": "resolve_admin_qr_login",
+                "input": "kj48-af1c"
+            }),
+        ));
+        assert_eq!(short_ok["challenge_id"], "qch_sprint_e_short_001");
+        assert_eq!(short_ok["short_code"], "KJ48AF1C");
+        assert_eq!(short_ok["sas_code"], "7391");
+        assert_eq!(
+            transport.captured_resolve_code.lock().unwrap().as_deref(),
+            Some("KJ48AF1C")
+        );
+        let res_auth_ev: NostrEventEnvelope = serde_json::from_str(
+            transport.captured_resolve_auth.lock().unwrap().as_deref().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(res_auth_ev.kind, 27235);
+        assert_eq!(res_auth_ev.first_tag_value("method"), Some("POST"));
+        assert_eq!(
+            res_auth_ev.first_tag_value("u"),
+            Some("https://relay.kijiji.example/api/v1/admin/auth/qr-resolve")
+        );
+        let expected_res_sha =
+            sha256_hex(build_admin_qr_resolve_request_body("KJ48AF1C").as_bytes());
+        assert_eq!(
+            res_auth_ev.first_tag_value("payload"),
+            Some(expected_res_sha.as_str())
+        );
+        verify_nostr_event_signature(&res_auth_ev, "t-e3-res-sig").unwrap();
+
+        // (c) ApproveAdminQrLogin signs valid single-use NIP-98 bound to POST /api/v1/admin/auth/qr-approve + payload SHA-256!
+        let approve_ok = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({
+                "command": "approve_admin_qr_login",
+                "challenge_id": "qch_sprint_e_short_001",
+                "sas_code": "7391"
+            }),
+        ));
+        assert_eq!(approve_ok["approved"], true);
+        assert_eq!(approve_ok["challenge_id"], "qch_sprint_e_short_001");
+        assert_eq!(approve_ok["expires_at_unix"], 1_799_000_900);
+        assert_eq!(
+            transport.captured_approve_challenge.lock().unwrap().as_deref(),
+            Some("qch_sprint_e_short_001")
+        );
+        assert_eq!(
+            transport.captured_approve_sas.lock().unwrap().as_deref(),
+            Some("7391")
+        );
+        let app_auth_ev: NostrEventEnvelope = serde_json::from_str(
+            transport.captured_approve_auth.lock().unwrap().as_deref().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(app_auth_ev.kind, 27235);
+        assert_eq!(app_auth_ev.first_tag_value("method"), Some("POST"));
+        assert_eq!(
+            app_auth_ev.first_tag_value("u"),
+            Some("https://relay.kijiji.example/api/v1/admin/auth/qr-approve")
+        );
+        let expected_app_sha = sha256_hex(
+            build_admin_qr_approve_request_body("qch_sprint_e_short_001", "7391").as_bytes(),
+        );
+        assert_eq!(
+            app_auth_ev.first_tag_value("payload"),
+            Some(expected_app_sha.as_str())
+        );
+        verify_nostr_event_signature(&app_auth_ev, "t-e3-app-sig").unwrap();
+
+        // (d) OSM merchant fields (`neighborhood`, `opening_hours`, `accepts_lightning`, `accepts_onchain`,
+        // `radius_meters`, `default_zoom`, `osm_external`) round-trip through FetchMapMerchants,
+        // QueryCachedMapMerchants, AND encrypted SQLite cold restart!
+        let fetched = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({ "command": "fetch_map_merchants" }),
+        ));
+        assert_eq!(fetched["bbox"]["radius_meters"], 5000);
+        assert_eq!(fetched["bbox"]["default_zoom"], 13);
+        assert_eq!(fetched["merchants"][0]["source"], "osm_external");
+        assert_eq!(fetched["merchants"][0]["neighborhood"], "Kimbo, Ruiru");
+        assert_eq!(fetched["merchants"][0]["opening_hours"], "Mo-Sa 07:00-19:00");
+        assert_eq!(fetched["merchants"][0]["accepts_lightning"], true);
+        assert_eq!(fetched["merchants"][0]["accepts_onchain"], true);
+        drop(rt);
+
+        // Cold restart hydrates persisted `map_merchants_v1` with ALL OSM fields intact!
+        let rt2 = AppRuntime::new_with_entropy(false, clock, rng);
+        assert!(matches!(
+            rt2.execute_command(
+                RuntimeCommand::ConfigureNativeStorage {
+                    storage_root_dir: root_dir.to_string_lossy().to_string(),
+                    db_path: db_path.to_string_lossy().to_string(),
+                    master_storage_key_hex: RedactedMskHex::from(msk_hex.as_str()),
+                },
+                "t-e3-cfg2",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        assert!(matches!(
+            rt2.execute_command(
+                RuntimeCommand::UnlockSpendPin {
+                    pin: RedactedPin::from("246810"),
+                },
+                "t-e3-unlock2",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let cached_restarted = expect_ok_json(dispatch_json(
+            &rt2,
+            serde_json::json!({ "command": "query_cached_map_merchants" }),
+        ));
+        assert_eq!(cached_restarted["bbox"]["radius_meters"], 5000);
+        assert_eq!(cached_restarted["bbox"]["default_zoom"], 13);
+        assert_eq!(cached_restarted["merchants"][0]["source"], "osm_external");
+        assert_eq!(cached_restarted["merchants"][0]["neighborhood"], "Kimbo, Ruiru");
+        assert_eq!(
+            cached_restarted["merchants"][0]["opening_hours"],
+            "Mo-Sa 07:00-19:00"
+        );
+        assert_eq!(cached_restarted["merchants"][0]["accepts_lightning"], true);
+        assert_eq!(cached_restarted["merchants"][0]["accepts_onchain"], true);
+        drop(rt2);
         let _ = std::fs::remove_dir_all(&root_dir);
     }
 }

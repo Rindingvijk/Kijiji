@@ -13,18 +13,21 @@
 
 pub use crate::db::init_sqlite_pool;
 use crate::{
+    admin_api::{is_admin_dashboard_eligible, mount_admin_routes, AdminApiState},
     admission::{
         append_audit_log_in_tx, hash_validated_invite_code, issue_invite_in_tx,
         parse_grantable_role_str, redeem_invite_in_tx, revoke_invite_in_tx, steward_can_issue_role,
         AdmissionClaimRateLimiter, IssuedInviteOutput, RedeemInviteError, RevokeInviteError,
-        ADMISSION_MAX_AUTH_HEADER_BYTES, ADMISSION_MAX_BODY_BYTES,
-        DEFAULT_ADMISSION_INVITE_MAX_USES, DEFAULT_ADMISSION_INVITE_TTL_SECONDS,
-        MAX_ADMISSION_AUTH_REPLAY_ENTRIES, MAX_ADMISSION_INVITE_TTL_SECONDS,
-        MAX_ADMISSION_INVITE_USES, MIN_ADMISSION_INVITE_TTL_SECONDS,
+        ADMISSION_MAX_BODY_BYTES, DEFAULT_ADMISSION_INVITE_MAX_USES,
+        DEFAULT_ADMISSION_INVITE_TTL_SECONDS, MAX_ADMISSION_AUTH_REPLAY_ENTRIES,
+        MAX_ADMISSION_INVITE_TTL_SECONDS, MAX_ADMISSION_INVITE_USES,
+        MIN_ADMISSION_INVITE_TTL_SECONDS,
     },
+    auth_nip98::{verify_nip98_envelope_and_sig, Nip98ReplayCache},
     db::{BindParam, RelayDbPool, RelayRow},
     live_revocation::LiveSubscriptionRegistry,
-    map_tiles::{MapTileProxy, RelayMapConfig, UnavailableTileUpstream},
+    map_merchants::{OsmOverpassSyncPort, PinnedHttpsOsmOverpassSync},
+    map_tiles::{EffectiveMapConfig, MapTileProxy, RelayMapConfig, UnavailableTileUpstream},
     sovereign_export::parse_nip40_expiration,
     startup_preflight::{
         extract_strict_origin_host, run_startup_preflight, validate_trusted_proxy_ip,
@@ -87,12 +90,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::{Postgres, QueryBuilder, Sqlite};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{
     atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
-    Arc, Mutex,
+    Arc, Mutex, RwLock,
 };
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -106,8 +109,6 @@ const WS_OUTBOUND_CHANNEL_CAPACITY: usize = 64;
 const MAX_UNAUTH_SOCKETS: usize = 100;
 /// Maximum total frames allowed before completing `NIP-42` `AUTH` (`SEC-P4S2-05`).
 const MAX_PRE_AUTH_FRAMES: usize = 4;
-/// Single-use `NIP-98`/`BUD-11` auth event replay TTL (`120s`, covers `±60s` clock window).
-const BLOSSOM_AUTH_REPLAY_TTL_SECONDS: i64 = 120;
 /// Hard entry cap on `blossom_auth_replay` (fail-closed when saturated with unexpired tokens — `SEC-P4S2-08`).
 const MAX_BLOSSOM_AUTH_REPLAY_ENTRIES: usize = 10_000;
 /// Per-pubkey Blossom HTTP rate cap per 60s window (`SEC-P4S2-08`).
@@ -491,13 +492,6 @@ impl PublicIpRateLimiter {
     }
 }
 
-/// O(1)-amortized FIFO replay cache (`SEC-P4S2-08`). Never evicts unexpired single-use auth tokens.
-#[derive(Default)]
-struct BlossomReplayCache {
-    order: VecDeque<(i64, String)>,
-    seen: HashSet<String>,
-}
-
 /// Lock-free atomic runtime feature-flag & emergency kill-switch store (`PHASE_5_EXECUTION_PLAN.md` §2.3).
 /// Exposes all 9 canonical `FF_*` flags so internal circuit breakers or tests can latch kill switches
 /// instantaneously without restarting the relay.
@@ -756,8 +750,17 @@ pub struct RelayAppState {
     pub metrics: RelayMetrics,
     /// ADR-0007 map bounding-box & feature-flag configuration (defaults to `FF_MAP_TILE_PROXY_ENABLED = false`).
     pub map_config: RelayMapConfig,
+    /// Live dynamic map config hydrated from DB `community_map_config` on boot (falling back to `map_config`)
+    /// and updated atomically on `PUT /api/v1/admin/map/config` (`ADR-0007` §9.2).
+    pub effective_map_config: RwLock<EffectiveMapConfig>,
     /// ADR-0007 privacy-first bounding-box OSM raster tile proxy (`ClockPort` LRU + single-flight <= 64).
     pub map_tile_proxy: Arc<MapTileProxy>,
+    /// ADR-0007 §9.1 mockable pure OpenStreetMap Overpass API sync client (`0` `reqwest`).
+    pub osm_overpass_sync: Arc<dyn OsmOverpassSyncPort>,
+    /// Tier-1 Admin Dashboard volatile RAM sessions, QR login challenges & replay cache (`ADR-0006` §12).
+    pub admin_api: AdminApiState,
+    /// Emergency kill switch `FF_ADMIN_API_WRITES_ENABLED` (default `true`, `ADR-0006` §4.3 #4).
+    admin_api_writes_enabled: AtomicBool,
     /// Active `Tourist` read-only pubkeys permitted on `GET /api/v1/map/merchants` (`ADR-0007` §4.4 #3).
     active_tourists: Mutex<HashSet<String>>,
     /// Hydrated member-created NIP-29 `group-*` metadata (`kind:30078`, `d = kijiji/group/group-...`).
@@ -768,7 +771,7 @@ pub struct RelayAppState {
     group_meta_write_lock: tokio::sync::Mutex<()>,
     /// In-process write serialization lock held across DB commit + `subscriptions.apply_member_acl_update`
     /// on admission redeem, invite issue/revoke, `upsert_member_full`, and `revoke_member_access_live` (`SEC-M22B-SPEC-03`).
-    audit_log_write_lock: tokio::sync::Mutex<()>,
+    pub(crate) audit_log_write_lock: tokio::sync::Mutex<()>,
     next_conn_id: AtomicU64,
     unauth_socket_count: AtomicUsize,
     active_sockets_per_pubkey: Mutex<BTreeMap<String, usize>>,
@@ -776,10 +779,10 @@ pub struct RelayAppState {
     /// Per-pubkey Blossom/API HTTP 60s rate limiter (`SEC-P4S2-08`).
     blossom_rate_window_per_pubkey: Mutex<HashMap<String, Vec<i64>>>,
     /// Single-use `kind:27235` `event.id` replay guard for member endpoints (`SEC-P4S1-01`, `SEC-P4S2-08`).
-    blossom_auth_replay: Mutex<BlossomReplayCache>,
+    blossom_auth_replay: Mutex<Nip98ReplayCache>,
     /// Isolated single-use `kind:27235` replay cache strictly for non-member `POST /api/v1/admission/redeem`
     /// (`MAX_ADMISSION_AUTH_REPLAY_ENTRIES = 4_096`, `120 s` TTL, fail-closed on saturation — `ARCH-M2S2B-001` §2.1).
-    admission_auth_replay: Mutex<BlossomReplayCache>,
+    admission_auth_replay: Mutex<Nip98ReplayCache>,
     /// Dual bounded (`4_096` actors × `4_096` IPs, `5` failures / `900 s`) admission claim rate limiter (`SEC-M22B-SPEC-03`).
     admission_claim_limiter: Mutex<AdmissionClaimRateLimiter>,
     /// Bounded RAM-only IP rate limiter for `/.well-known/nostr.json` & Mode A `/.well-known/lnurlp/{handle}` (`SEC-P4S5-07`).
@@ -909,6 +912,44 @@ impl RelayAppState {
         tile_upstream: Arc<dyn TileUpstreamPort>,
         trace_id: &str,
     ) -> Result<Arc<Self>, DomainError> {
+        let osm_sync: Arc<dyn OsmOverpassSyncPort> =
+            Arc::new(PinnedHttpsOsmOverpassSync::new(&map_config.osm_overpass_url, trace_id)?);
+        Self::try_new_with_ops_map_and_admin(
+            pool,
+            config,
+            feature_flags,
+            trusted_proxy_ip,
+            redaction_gate,
+            clock,
+            entropy,
+            map_config,
+            tile_upstream,
+            osm_sync,
+            true,
+            Vec::new(),
+            trace_id,
+        )
+        .await
+    }
+
+    /// Complete Sprint E operational constructor injecting [`OsmOverpassSyncPort`],
+    /// `FF_ADMIN_API_WRITES_ENABLED`, and optional `PCA_ADMIN_EXTRA_ORIGINS` (`ADR-0006` §12, `ADR-0007` §9).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn try_new_with_ops_map_and_admin(
+        pool: impl Into<RelayDbPool>,
+        config: RelayServerConfig,
+        feature_flags: RelayFeatureFlagsConfig,
+        trusted_proxy_ip: Option<IpAddr>,
+        redaction_gate: Arc<RedactionGate>,
+        clock: Arc<dyn ClockPort>,
+        entropy: Arc<dyn EntropyPort>,
+        map_config: RelayMapConfig,
+        tile_upstream: Arc<dyn TileUpstreamPort>,
+        osm_overpass_sync: Arc<dyn OsmOverpassSyncPort>,
+        admin_api_writes_enabled: bool,
+        admin_extra_origins: Vec<String>,
+        trace_id: &str,
+    ) -> Result<Arc<Self>, DomainError> {
         let pool = pool.into();
         if let Some(ip) = trusted_proxy_ip {
             validate_trusted_proxy_ip(ip, trace_id)?;
@@ -920,6 +961,7 @@ impl RelayAppState {
             extract_strict_origin_host(&config.boot.canonical_wss_url, "wss://", trace_id)?;
         let relay_https_origin = format!("https://{wss_host}");
         let map_tile_proxy = Arc::new(MapTileProxy::new(&map_config, clock.clone(), tile_upstream));
+        let initial_effective_map = EffectiveMapConfig::from_env_fallback(&map_config);
         let state = Arc::new(Self {
             pool,
             config,
@@ -935,7 +977,11 @@ impl RelayAppState {
             trusted_proxy_ip,
             metrics: RelayMetrics::new(),
             map_config,
+            effective_map_config: RwLock::new(initial_effective_map),
             map_tile_proxy,
+            osm_overpass_sync,
+            admin_api: AdminApiState::new(admin_extra_origins),
+            admin_api_writes_enabled: AtomicBool::new(admin_api_writes_enabled),
             active_tourists: Mutex::new(HashSet::new()),
             community_nip29_groups: Mutex::new(BTreeMap::new()),
             group_meta_write_lock: tokio::sync::Mutex::new(()),
@@ -945,8 +991,10 @@ impl RelayAppState {
             active_sockets_per_pubkey: Mutex::new(BTreeMap::new()),
             event_window_per_pubkey: Mutex::new(BTreeMap::new()),
             blossom_rate_window_per_pubkey: Mutex::new(HashMap::new()),
-            blossom_auth_replay: Mutex::new(BlossomReplayCache::default()),
-            admission_auth_replay: Mutex::new(BlossomReplayCache::default()),
+            blossom_auth_replay: Mutex::new(Nip98ReplayCache::new(MAX_BLOSSOM_AUTH_REPLAY_ENTRIES)),
+            admission_auth_replay: Mutex::new(Nip98ReplayCache::new(
+                MAX_ADMISSION_AUTH_REPLAY_ENTRIES,
+            )),
             admission_claim_limiter: Mutex::new(AdmissionClaimRateLimiter::new()),
             public_discovery_ip_limiter: Mutex::new(PublicIpRateLimiter::default()),
             pos_display_sessions: Mutex::new(PosDisplaySessionStore::default()),
@@ -955,6 +1003,53 @@ impl RelayAppState {
             merchant_promo_broadcasts_24h: Mutex::new(HashMap::new()),
             member_group_creates_24h: Mutex::new(HashMap::new()),
         });
+
+        // Hydrate live dynamic `community_map_config` singleton from DB if present (`ADR-0007` §9.2)
+        if let Ok(Some(row)) = state
+            .pool
+            .fetch_optional(
+                "SELECT center_lat_e5, center_lon_e5, radius_meters, tile_proxy_enabled, \
+                        osm_sync_enabled, last_osm_sync_unix, updated_at_unix, updated_by_pubkey \
+                 FROM community_map_config WHERE id = 1 LIMIT 1",
+                &[],
+            )
+            .await
+        {
+            if let (
+                Ok(center_lat_e5),
+                Ok(center_lon_e5),
+                Ok(radius_i32),
+                Ok(tile_en),
+                Ok(osm_en),
+                Ok(updated_at_unix),
+                Ok(updated_by_pubkey),
+            ) = (
+                row.try_get_i32("center_lat_e5"),
+                row.try_get_i32("center_lon_e5"),
+                row.try_get_i32("radius_meters"),
+                row.try_get_i32("tile_proxy_enabled"),
+                row.try_get_i32("osm_sync_enabled"),
+                row.try_get_i64("updated_at_unix"),
+                row.try_get_string("updated_by_pubkey"),
+            ) {
+                let last_osm_sync_unix = row.try_get_opt_i64("last_osm_sync_unix").ok().flatten();
+                if let Ok(radius_u32) = u32::try_from(radius_i32) {
+                    if let Ok(hydrated) = EffectiveMapConfig::from_db_row(
+                        center_lat_e5,
+                        center_lon_e5,
+                        radius_u32,
+                        tile_en != 0,
+                        osm_en != 0,
+                        last_osm_sync_unix,
+                        updated_at_unix,
+                        updated_by_pubkey,
+                        trace_id,
+                    ) {
+                        state.set_effective_map_config(hydrated);
+                    }
+                }
+            }
+        }
 
         // Bootstrap configured OWNER_PUBKEY when starting on an empty community_members table (`CR-P4S1-09`)
         let member_count = state
@@ -980,6 +1075,49 @@ impl RelayAppState {
             .refresh_community_groups_and_member_acls(trace_id)
             .await?;
         Ok(state)
+    }
+
+    #[must_use]
+    pub fn effective_map_config_snapshot(&self) -> EffectiveMapConfig {
+        self.effective_map_config
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|e| e.into_inner().clone())
+    }
+
+    pub fn set_effective_map_config(&self, next: EffectiveMapConfig) {
+        if let Ok(mut guard) = self.effective_map_config.write() {
+            *guard = next;
+        }
+    }
+
+    pub fn set_effective_last_osm_sync_unix(&self, now_unix: i64) {
+        if let Ok(mut guard) = self.effective_map_config.write() {
+            guard.last_osm_sync_unix = Some(now_unix);
+        }
+    }
+
+    #[must_use]
+    pub fn admin_api_writes_enabled(&self) -> bool {
+        self.admin_api_writes_enabled.load(Ordering::SeqCst)
+    }
+
+    pub fn set_admin_api_writes_enabled(&self, enabled: bool) {
+        self.admin_api_writes_enabled
+            .store(enabled, Ordering::SeqCst);
+    }
+
+    pub(crate) fn is_configured_lnurl_service_pubkey_pub(&self, pubkey_hex64: &str) -> bool {
+        self.is_configured_lnurl_service_pubkey(pubkey_hex64)
+    }
+
+    pub(crate) fn build_member_channel_acl_policy_pub(
+        &self,
+        pubkey_hex64: &str,
+        roles: &[CommunityRole],
+        enrolled_cohorts: Vec<String>,
+    ) -> ChannelAclPolicy {
+        self.build_member_channel_acl_policy(pubkey_hex64, roles, enrolled_cohorts)
     }
 
     pub fn set_strict_quarantine(&self, enabled: bool) {
@@ -1335,32 +1473,12 @@ impl RelayAppState {
         true
     }
 
-    /// O(1)-amortized single-use `kind:27235` replay cache (`SEC-P4S1-01`, `SEC-P4S2-08`).
+    /// O(1)-amortized single-use `kind:27235` replay cache (`SEC-P4S1-01`, `SEC-P4S2-08`, shared Tier-1 `auth_nip98`).
     /// Prunes ONLY expired entries from the front and fails CLOSED if saturated with unexpired tokens.
     fn try_record_blossom_auth_id(&self, event_id: &str, now_unix: i64) -> bool {
-        let Ok(mut cache) = self.blossom_auth_replay.lock() else {
-            return false;
-        };
-        while let Some((seen_at, _)) = cache.order.front() {
-            if now_unix.saturating_sub(*seen_at) > BLOSSOM_AUTH_REPLAY_TTL_SECONDS {
-                if let Some((_, expired_id)) = cache.order.pop_front() {
-                    cache.seen.remove(&expired_id);
-                }
-            } else {
-                break;
-            }
-        }
-        if cache.seen.contains(event_id) {
-            return false;
-        }
-        // Fail closed instead of evicting unexpired single-use auth tokens!
-        if cache.seen.len() >= MAX_BLOSSOM_AUTH_REPLAY_ENTRIES {
-            return false;
-        }
-        let id_owned = event_id.to_string();
-        cache.seen.insert(id_owned.clone());
-        cache.order.push_back((now_unix, id_owned));
-        true
+        self.blossom_auth_replay
+            .lock()
+            .is_ok_and(|mut cache| cache.try_record(event_id, now_unix))
     }
 
     /// Exposes current replay-cache size for deterministic security-gate testing (`SEC-P4S1-FU2`).
@@ -1368,35 +1486,16 @@ impl RelayAppState {
     pub fn blossom_auth_replay_len(&self) -> usize {
         self.blossom_auth_replay
             .lock()
-            .map(|g| g.seen.len())
+            .map(|g| g.len())
             .unwrap_or(0)
     }
 
     /// Isolated non-member `kind:27235` replay cache strictly for `POST /api/v1/admission/redeem` (`ARCH-M2S2B-001` §2.1).
     /// Prunes ONLY expired (`> 120 s`) entries from the front and fails CLOSED at `4_096` entries.
     fn try_record_admission_auth_id(&self, event_id: &str, now_unix: i64) -> bool {
-        let Ok(mut cache) = self.admission_auth_replay.lock() else {
-            return false;
-        };
-        while let Some((seen_at, _)) = cache.order.front() {
-            if now_unix.saturating_sub(*seen_at) > BLOSSOM_AUTH_REPLAY_TTL_SECONDS {
-                if let Some((_, expired_id)) = cache.order.pop_front() {
-                    cache.seen.remove(&expired_id);
-                }
-            } else {
-                break;
-            }
-        }
-        if cache.seen.contains(event_id) {
-            return false;
-        }
-        if cache.seen.len() >= MAX_ADMISSION_AUTH_REPLAY_ENTRIES {
-            return false;
-        }
-        let id_owned = event_id.to_string();
-        cache.seen.insert(id_owned.clone());
-        cache.order.push_back((now_unix, id_owned));
-        true
+        self.admission_auth_replay
+            .lock()
+            .is_ok_and(|mut cache| cache.try_record(event_id, now_unix))
     }
 
     /// Exposes current isolated non-member `admission_auth_replay` size for deterministic `NEG-M22B-03` tests.
@@ -1404,7 +1503,7 @@ impl RelayAppState {
     pub fn admission_auth_replay_len(&self) -> usize {
         self.admission_auth_replay
             .lock()
-            .map(|g| g.seen.len())
+            .map(|g| g.len())
             .unwrap_or(0)
     }
 
@@ -1619,6 +1718,9 @@ impl RelayAppState {
         );
         // SEC-ADR07-S1-01 / CR-ADR07-02: Evict stale in-memory tourist standing on ban or member role update
         self.revoke_tourist(pubkey_hex64);
+        if is_banned || !is_admin_dashboard_eligible(roles) {
+            self.admin_api.evict_sessions_for_pubkey(pubkey_hex64);
+        }
         drop(_write_guard);
         Ok(())
     }
@@ -1708,6 +1810,9 @@ impl RelayAppState {
         );
         // SEC-ADR07-S1-01 / CR-ADR07-02: Evict stale in-memory tourist standing on live revocation/ban
         self.revoke_tourist(pubkey_hex64);
+        if is_banned || !is_admin_dashboard_eligible(new_roles) {
+            self.admin_api.evict_sessions_for_pubkey(pubkey_hex64);
+        }
         drop(_write_guard);
         Ok(closed)
     }
@@ -2903,7 +3008,7 @@ pub fn build_router(state: Arc<RelayAppState>) -> Router {
         .layer(DefaultBodyLimit::max(
             crate::map_merchants::MAP_STOREFRONT_MAX_BODY_BYTES,
         ));
-    Router::new()
+    let router = Router::new()
         .route("/", get(root_nip11_or_ws))
         .route("/ws", get(ws_upgrade_handler))
         .route("/health/live", get(health_live))
@@ -2945,8 +3050,8 @@ pub fn build_router(state: Arc<RelayAppState>) -> Router {
         .route(
             "/blossom/{sha256}",
             get(blossom_get_handler).delete(blossom_delete_handler),
-        )
-        .with_state(state)
+        );
+    mount_admin_routes(router).with_state(state)
 }
 
 /// Dedicated loopback/private-interface-only Axum router serving strictly `GET /metrics`
@@ -4834,179 +4939,6 @@ fn verify_blossom_host_header(
         ));
     }
     Ok(())
-}
-
-/// Strict RFC 4648 standard Base64 decoder (`0` external crates) for standard NIP-98
-/// `Authorization: Nostr <base64>` headers. Rejects non-canonical padding, whitespace, or invalid chars.
-fn decode_base64_standard_strict(input: &str, max_decoded_bytes: usize) -> Option<Vec<u8>> {
-    let bytes = input.as_bytes();
-    if bytes.is_empty() || bytes.len() % 4 != 0 {
-        return None;
-    }
-    let max_encoded = max_decoded_bytes.div_ceil(3).saturating_mul(4);
-    if bytes.len() > max_encoded {
-        return None;
-    }
-    let val = |b: u8| -> Option<u8> {
-        match b {
-            b'A'..=b'Z' => Some(b - b'A'),
-            b'a'..=b'z' => Some(b - b'a' + 26),
-            b'0'..=b'9' => Some(b - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    };
-    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-    let total_chunks = bytes.len() / 4;
-    for (idx, chunk) in bytes.chunks_exact(4).enumerate() {
-        let is_last = idx + 1 == total_chunks;
-        let a = val(chunk[0])?;
-        let b = val(chunk[1])?;
-        if chunk[2] == b'=' {
-            if !is_last || chunk[3] != b'=' || (b & 0x0F) != 0 {
-                return None;
-            }
-            out.push((a << 2) | (b >> 4));
-        } else if chunk[3] == b'=' {
-            if !is_last {
-                return None;
-            }
-            let c = val(chunk[2])?;
-            if (c & 0x03) != 0 {
-                return None;
-            }
-            out.push((a << 2) | (b >> 4));
-            out.push((b << 4) | (c >> 2));
-        } else {
-            let c = val(chunk[2])?;
-            let d = val(chunk[3])?;
-            out.push((a << 2) | (b >> 4));
-            out.push((b << 4) | (c >> 2));
-            out.push((c << 6) | d);
-        }
-        if out.len() > max_decoded_bytes {
-            return None;
-        }
-    }
-    Some(out)
-}
-
-/// Extracts bounded NIP-98 raw JSON from either `X-Nostr-Auth: <json>` or standard NIP-98
-/// `Authorization: Nostr <base64(json)>`, rejecting duplicate or conflicting auth headers
-/// fail-closed (`SEC-D-07`).
-fn extract_nip98_raw_json_header(headers: &HeaderMap) -> Option<String> {
-    let mut x_iter = headers.get_all("x-nostr-auth").iter();
-    let x_hdr = match (x_iter.next(), x_iter.next()) {
-        (Some(_), Some(_)) => return None,
-        (Some(v), None) => {
-            let s = v.to_str().ok()?;
-            if s.len() > ADMISSION_MAX_AUTH_HEADER_BYTES {
-                return None;
-            }
-            Some(s.to_string())
-        }
-        (None, _) => None,
-    };
-    let mut auth_iter = headers.get_all(header::AUTHORIZATION).iter();
-    let auth_hdr = match (auth_iter.next(), auth_iter.next()) {
-        (Some(_), Some(_)) => return None,
-        (Some(v), None) => {
-            let s = v.to_str().ok()?;
-            let b64 = s.strip_prefix("Nostr ")?;
-            let decoded = decode_base64_standard_strict(b64, ADMISSION_MAX_AUTH_HEADER_BYTES)?;
-            let utf8 = String::from_utf8(decoded).ok()?;
-            Some(utf8)
-        }
-        (None, _) => None,
-    };
-    match (x_hdr, auth_hdr) {
-        (Some(x), Some(a)) if x == a => Some(x),
-        (Some(_), Some(_)) => None,
-        (Some(x), None) => Some(x),
-        (None, Some(a)) => Some(a),
-        (None, None) => None,
-    }
-}
-
-/// Shared NIP-98 (`kind:27235`) / BUD-11 envelope & BIP-340 Schnorr signature verifier
-/// (`ARCH-M2S2B-001` §2.1, `SEC-M22B-SPEC-04`):
-/// 1. Pre-parse `raw_hdr.len() <= 4_096` cap before `serde_json::from_str`
-///    (accepts `X-Nostr-Auth: <json>` and/or standard NIP-98 `Authorization: Nostr <base64>`)
-/// 2. `kind == 27235` AND `content.is_empty()`
-/// 3. `±60 s` clock skew via injected `clock_now_unix`
-/// 4. Exact single `method` & single canonical `u` (`<expected_origin><expected_path>`)
-/// 5. Exact optional body SHA-256 binding (`payload` or `x` tag returning caller `payload_mismatch_code`)
-/// 6. Real BIP-340 Schnorr signature verification
-fn verify_nip98_envelope_and_sig(
-    headers: &HeaderMap,
-    clock_now_unix: i64,
-    expected_origin: &str,
-    expected_method: &str,
-    expected_path: &str,
-    expected_body_sha256: Option<&str>,
-    payload_mismatch_code: ErrorCode,
-) -> Result<NostrEventEnvelope, (StatusCode, Json<Value>)> {
-    let raw_hdr = extract_nip98_raw_json_header(headers)
-        .ok_or_else(|| auth_err(StatusCode::UNAUTHORIZED, ErrorCode::RelayAuthChallengeFailed))?;
-    let auth_ev: NostrEventEnvelope = serde_json::from_str(&raw_hdr)
-        .map_err(|_| auth_err(StatusCode::UNAUTHORIZED, ErrorCode::RelayAuthChallengeFailed))?;
-
-    if auth_ev.kind != 27235 || !auth_ev.content.is_empty() {
-        return Err(auth_err(
-            StatusCode::UNAUTHORIZED,
-            ErrorCode::RelayAuthChallengeFailed,
-        ));
-    }
-
-    if auth_ev.created_at.abs_diff(clock_now_unix) > 60 {
-        return Err(auth_err(
-            StatusCode::UNAUTHORIZED,
-            ErrorCode::RelayAuthChallengeFailed,
-        ));
-    }
-
-    let method_tags = auth_ev.tag_values("method");
-    if method_tags.len() != 1 || method_tags[0] != expected_method {
-        return Err(auth_err(
-            StatusCode::UNAUTHORIZED,
-            ErrorCode::RelayAuthChallengeFailed,
-        ));
-    }
-
-    // SEC-P4S1-01 & CR-P4S1-03: Exact canonical origin + path match (defeats cross-origin & `?` smuggling!)
-    let u_tags = auth_ev.tag_values("u");
-    let expected_full_url = format!(
-        "{}{}",
-        expected_origin.trim_end_matches('/').to_ascii_lowercase(),
-        expected_path
-    );
-    if u_tags.len() != 1 || u_tags[0].to_ascii_lowercase() != expected_full_url {
-        return Err(auth_err(
-            StatusCode::UNAUTHORIZED,
-            ErrorCode::RelayAuthChallengeFailed,
-        ));
-    }
-
-    // Bind body SHA-256 via `payload` (NIP-98) or `x` (BUD-11) tag (`SEC-P4S1-01`)
-    if let Some(expected_sha) = expected_body_sha256 {
-        let payload_tags = auth_ev.tag_values("payload");
-        let x_tags = auth_ev.tag_values("x");
-        let bound_sha = match (payload_tags.as_slice(), x_tags.as_slice()) {
-            ([p], []) => *p,
-            ([], [x]) => *x,
-            ([p], [x]) if p == x => *p,
-            _ => return Err(auth_err(StatusCode::UNAUTHORIZED, payload_mismatch_code)),
-        };
-        if bound_sha != expected_sha {
-            return Err(auth_err(StatusCode::UNAUTHORIZED, payload_mismatch_code));
-        }
-    }
-
-    verify_nostr_event_signature(&auth_ev, "nip98-auth-sig")
-        .map_err(|_| auth_err(StatusCode::UNAUTHORIZED, ErrorCode::RelayAuthChallengeFailed))?;
-
-    Ok(auth_ev)
 }
 
 /// Strictly authenticates `X-Nostr-Auth` (`kind:27235` `NIP-98` / `BUD-11`) for admitted members,

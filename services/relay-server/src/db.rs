@@ -30,6 +30,8 @@ const SQLITE_SLICE22B_MIGRATION_SQL: &str =
     include_str!("../../../migrations/relay_sqlite/0003_admission_invites.sql");
 const SQLITE_ADR07_STOREFRONTS_MIGRATION_SQL: &str =
     include_str!("../../../migrations/relay_sqlite/0004_merchant_storefronts.sql");
+const SQLITE_ADR07_A1_MAP_CONFIG_MIGRATION_SQL: &str =
+    include_str!("../../../migrations/relay_sqlite/0005_admin_map_config_and_osm_fields.sql");
 
 const PG_INITIAL_SCHEMA_SQL: &str =
     include_str!("../../../migrations/relay_postgres/0001_initial_schema.sql");
@@ -39,6 +41,8 @@ const PG_SLICE22B_MIGRATION_SQL: &str =
     include_str!("../../../migrations/relay_postgres/0003_admission_invites.sql");
 const PG_ADR07_STOREFRONTS_MIGRATION_SQL: &str =
     include_str!("../../../migrations/relay_postgres/0004_merchant_storefronts.sql");
+const PG_ADR07_A1_MAP_CONFIG_MIGRATION_SQL: &str =
+    include_str!("../../../migrations/relay_postgres/0005_admin_map_config_and_osm_fields.sql");
 
 const POSTGRES_MAX_CONNECTIONS: u32 = 16;
 const POSTGRES_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1549,10 +1553,98 @@ pub async fn init_sqlite_pool(database_url: &str) -> Result<SqlitePool, DomainEr
             .with_detail("failed applying relay_sqlite migration 0004")
         })?;
     }
+
+    let has_neighborhood_col = sqlite_table_has_column(
+        &pool,
+        "PRAGMA table_info(regional_btcmap_merchants)",
+        "neighborhood",
+    )
+    .await
+    .map_err(|_| {
+        DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            "relay-server::sqlite",
+            "init-schema-0005-pragma",
+        )
+        .with_detail("failed inspecting SQLite regional_btcmap_merchants columns")
+    })?;
+    let has_opening_hours_col = sqlite_table_has_column(
+        &pool,
+        "PRAGMA table_info(regional_btcmap_merchants)",
+        "opening_hours",
+    )
+    .await
+    .map_err(|_| {
+        DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            "relay-server::sqlite",
+            "init-schema-0005-pragma",
+        )
+        .with_detail("failed inspecting SQLite regional_btcmap_merchants columns")
+    })?;
+    let has_accepts_lightning_col = sqlite_table_has_column(
+        &pool,
+        "PRAGMA table_info(regional_btcmap_merchants)",
+        "accepts_lightning",
+    )
+    .await
+    .map_err(|_| {
+        DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            "relay-server::sqlite",
+            "init-schema-0005-pragma",
+        )
+        .with_detail("failed inspecting SQLite regional_btcmap_merchants columns")
+    })?;
+    let has_accepts_onchain_col = sqlite_table_has_column(
+        &pool,
+        "PRAGMA table_info(regional_btcmap_merchants)",
+        "accepts_onchain",
+    )
+    .await
+    .map_err(|_| {
+        DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            "relay-server::sqlite",
+            "init-schema-0005-pragma",
+        )
+        .with_detail("failed inspecting SQLite regional_btcmap_merchants columns")
+    })?;
+
+    for raw_stmt in SQLITE_ADR07_A1_MAP_CONFIG_MIGRATION_SQL.split(';') {
+        let stmt = strip_leading_sql_comments(raw_stmt);
+        if stmt.is_empty() || stmt.to_ascii_uppercase().starts_with("PRAGMA ") {
+            continue;
+        }
+        let upper = stmt.to_ascii_uppercase();
+        if (has_neighborhood_col
+            && upper.starts_with("ALTER TABLE REGIONAL_BTCMAP_MERCHANTS ADD COLUMN NEIGHBORHOOD"))
+            || (has_opening_hours_col
+                && upper.starts_with("ALTER TABLE REGIONAL_BTCMAP_MERCHANTS ADD COLUMN OPENING_HOURS"))
+            || (has_accepts_lightning_col
+                && upper.starts_with("ALTER TABLE REGIONAL_BTCMAP_MERCHANTS ADD COLUMN ACCEPTS_LIGHTNING"))
+            || (has_accepts_onchain_col
+                && upper.starts_with("ALTER TABLE REGIONAL_BTCMAP_MERCHANTS ADD COLUMN ACCEPTS_ONCHAIN"))
+        {
+            continue;
+        }
+        if let Err(err) = sqlx::query(stmt).execute(&pool).await {
+            let is_dup_col = upper.starts_with("ALTER TABLE ")
+                && err.to_string().to_ascii_lowercase().contains("duplicate column");
+            if !is_dup_col {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    "relay-server::sqlite",
+                    "init-schema-0005",
+                )
+                .with_detail("failed applying relay_sqlite migration 0005"));
+            }
+        }
+    }
     Ok(pool)
 }
 
-/// Idempotently applies PostgreSQL `0001`..`0004` forward migrations using `sqlx::raw_sql`
+/// Idempotently applies PostgreSQL `0001`..`0005` forward migrations using `sqlx::raw_sql`
 /// (PostgreSQL simple-query protocol). Never echoes SQL errors or DSN details.
 pub async fn apply_postgres_migrations(pool: &PgPool, trace_id: &str) -> Result<(), DomainError> {
     sqlx::raw_sql(PG_INITIAL_SCHEMA_SQL)
@@ -1601,6 +1693,18 @@ pub async fn apply_postgres_migrations(pool: &PgPool, trace_id: &str) -> Result<
                 trace_id,
             )
             .with_detail("failed applying relay_postgres migration 0004")
+        })?;
+
+    sqlx::raw_sql(PG_ADR07_A1_MAP_CONFIG_MIGRATION_SQL)
+        .execute(pool)
+        .await
+        .map_err(|_| {
+            DomainError::new(
+                ErrorCode::RelayFailClosedMisconfigured,
+                "relay-server::postgres",
+                trace_id,
+            )
+            .with_detail("failed applying relay_postgres migration 0005")
         })?;
 
     Ok(())
@@ -1926,5 +2030,88 @@ mod tests {
         assert_eq!(pool.fetch_live_directory_counts().await.unwrap(), (4, 2));
 
         pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn migration_0005_sqlite_idempotency_and_check_constraints() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "pca_m0005_idemp_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let db_file = tmp_dir.join("relay_0005.db");
+        let _ = std::fs::remove_file(&db_file);
+        let url = format!("sqlite://{}", db_file.to_string_lossy().replace('\\', "/"));
+
+        let p1 = init_sqlite_pool(&url).await.unwrap();
+        let owner_pk = "a".repeat(64);
+        let pool1 = RelayDbPool::Sqlite(p1);
+
+        // Valid singleton community_map_config row succeeds
+        pool1
+            .execute(
+                "INSERT INTO community_map_config \
+                 (id, center_lat_e5, center_lon_e5, radius_meters, tile_proxy_enabled, osm_sync_enabled, \
+                  last_osm_sync_unix, updated_at_unix, updated_by_pubkey) \
+                 VALUES (1, -115000, 3695000, 5000, 1, 1, NULL, 1700000000, ?1)",
+                &[BindParam::Text(&owner_pk)],
+            )
+            .await
+            .unwrap();
+
+        // Invalid radius_meters (2500) rejected by CHECK constraint
+        assert!(pool1
+            .execute(
+                "UPDATE community_map_config SET radius_meters = 2500 WHERE id = 1",
+                &[],
+            )
+            .await
+            .is_err());
+
+        // Invalid singleton id = 2 rejected by CHECK (id = 1)
+        assert!(pool1
+            .execute(
+                "INSERT INTO community_map_config \
+                 (id, center_lat_e5, center_lon_e5, radius_meters, tile_proxy_enabled, osm_sync_enabled, \
+                  last_osm_sync_unix, updated_at_unix, updated_by_pubkey) \
+                 VALUES (2, 0, 0, 1000, 1, 1, NULL, 1700000000, ?1)",
+                &[BindParam::Text(&owner_pk)],
+            )
+            .await
+            .is_err());
+
+        // 4 expanded OSM columns present on regional_btcmap_merchants
+        pool1
+            .execute(
+                "INSERT INTO regional_btcmap_merchants \
+                 (btcmap_id, name, category, lat_e5, lon_e5, osm_node_id, synced_at_unix, \
+                  neighborhood, opening_hours, accepts_lightning, accepts_onchain) \
+                 VALUES ('osm:node:99', 'Test Cafe', 'cafe', -115000, 3695000, 99, 1700000000, \
+                         'Kimbo', 'Mo-Fr 08:00-18:00', 1, 1)",
+                &[],
+            )
+            .await
+            .unwrap();
+        pool1.close().await;
+
+        // Re-opening existing DB MUST apply 0005 idempotently without duplicate-column errors
+        let p2 = init_sqlite_pool(&url).await.unwrap();
+        let pool2 = RelayDbPool::Sqlite(p2);
+        let row = pool2
+            .fetch_optional(
+                "SELECT neighborhood, opening_hours, accepts_lightning, accepts_onchain \
+                 FROM regional_btcmap_merchants WHERE btcmap_id = 'osm:node:99'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.try_get_string("neighborhood").unwrap(), "Kimbo");
+        assert_eq!(row.try_get_string("opening_hours").unwrap(), "Mo-Fr 08:00-18:00");
+        assert_eq!(row.try_get_i32("accepts_lightning").unwrap(), 1);
+        assert_eq!(row.try_get_i32("accepts_onchain").unwrap(), 1);
+        pool2.close().await;
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

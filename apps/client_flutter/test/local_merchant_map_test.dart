@@ -450,7 +450,7 @@ void main() {
       for (final Key targetKey in const <Key>[
         Key('map_pin_merch_1'),
         Key('map_pin_merch_2'),
-        Key('map_pin_btcmap_ruiru_1'),
+        Key('map_pin_osm_ruiru_1'),
         Key('map_zoom_in_btn'),
         Key('map_zoom_out_btn'),
         Key('map_recenter_btn'),
@@ -468,8 +468,8 @@ void main() {
       expect(find.byKey(const Key('map_selected_pay_btn')), findsOneWidget);
       expect(find.byKey(const Key('map_regional_unverified_notice')), findsNothing);
 
-      // 6. Tapping Regional BTCMap pin switches card to unverified BTCMap listing (NO View Shop / NO Pay Now!)
-      await tester.tap(find.byKey(const Key('map_pin_btcmap_ruiru_1')));
+      // 6. Tapping OpenStreetMap external pin switches card to unverified OSM listing (NO View Shop / NO Pay Now!)
+      await tester.tap(find.byKey(const Key('map_pin_osm_ruiru_1')));
       await tester.pumpAndSettle();
       expect(
         tester
@@ -477,7 +477,7 @@ void main() {
             .data,
         equals('Ruiru Bitcoin Roastery'),
       );
-      expect(find.text('Regional BTCMap · Unverified'), findsOneWidget);
+      expect(find.text('OpenStreetMap · No Kijiji account'), findsOneWidget);
       expect(find.byKey(const Key('map_regional_unverified_notice')), findsOneWidget);
       expect(find.byKey(const Key('map_selected_view_shop_btn')), findsNothing);
       expect(find.byKey(const Key('map_selected_pay_btn')), findsNothing);

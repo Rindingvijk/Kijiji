@@ -115,6 +115,9 @@ pub fn classify_forbidden_key(key: &str) -> Option<RedactionClass> {
             "blossom_auth",
             "x-nostr-auth",
             "x_nostr_auth",
+            "csrf_token",
+            "x_kijiji_csrf",
+            "x-kijiji-csrf",
             "kind_22242",
             "kind_27235",
             "kind_24242",
@@ -157,6 +160,10 @@ pub fn classify_forbidden_key(key: &str) -> Option<RedactionClass> {
             "delegation_token",
             "transfer_code",
             "address_transfer",
+            "poll_secret",
+            "qr_poll_secret",
+            "admin_session_token",
+            "admin_bearer_token",
         ],
     ) {
         return Some(RedactionClass::InviteOrPosPairingCode);
@@ -186,6 +193,8 @@ pub fn classify_forbidden_key(key: &str) -> Option<RedactionClass> {
             "public_shop_lon",
             "public_shop_lat_e5",
             "public_shop_lon_e5",
+            "center_lat_e5",
+            "center_lon_e5",
             "lat_e5",
             "lon_e5",
         ],
@@ -386,6 +395,9 @@ pub fn scrub_text_value(value: &str) -> ScrubOutcome {
         || lower.contains("authorization:nostr ")
         || contains_key_value_marker(&lower, "x-nostr-auth")
         || contains_key_value_marker(&lower, "x_nostr_auth")
+        || contains_key_value_marker(&lower, "csrf_token")
+        || contains_key_value_marker(&lower, "x_kijiji_csrf")
+        || contains_key_value_marker(&lower, "x-kijiji-csrf")
         || contains_key_value_marker(&lower, "blossom_auth")
         || contains_key_value_marker(&lower, "nip42_challenge")
         || contains_key_value_marker(&lower, "challenge")
@@ -394,15 +406,20 @@ pub fn scrub_text_value(value: &str) -> ScrubOutcome {
         non_uri_match = true;
     }
 
-    // Class 7: Invite / POS pairing URIs & raw pair_/del_/inv_/xfer_/pos_/pqr_/pop_/adm_ tokens
-    // (`SEC-P4S4-03`, `SEC-P4S5-06`, `SEC-P4S6-SPEC-10`, `SEC-M22-08`, `SEC-S11-03`)
+    // Class 7: Invite / POS pairing URIs & raw pair_/del_/inv_/xfer_/pos_/pqr_/pop_/adm_/qps_/qch_ tokens
+    // (`SEC-P4S4-03`, `SEC-P4S5-06`, `SEC-P4S6-SPEC-10`, `SEC-M22-08`, `SEC-S11-03`, `SEC-SE-07`)
     if (lower.contains("nostr+community://") && lower.contains("invite="))
         || lower.contains("kijiji://invite?")
+        || lower.contains("kijiji-admin-login://")
         || lower.contains("pos_pair:")
         || lower.contains("invite_code=")
         || contains_key_value_marker(&lower, "invite_code")
         || contains_key_value_marker(&lower, "pairing_code")
         || contains_key_value_marker(&lower, "delegation_token")
+        || contains_key_value_marker(&lower, "poll_secret")
+        || contains_key_value_marker(&lower, "qr_poll_secret")
+        || contains_key_value_marker(&lower, "admin_session_token")
+        || contains_key_value_marker(&lower, "admin_bearer_token")
         || contains_hex_prefixed_token(&lower, "pair_", 16)
         || contains_hex_prefixed_token(&lower, "del_", 16)
         || contains_hex_prefixed_token(&lower, "inv_", 16)
@@ -411,6 +428,8 @@ pub fn scrub_text_value(value: &str) -> ScrubOutcome {
         || contains_hex_prefixed_token(&lower, "pqr_", 16)
         || contains_hex_prefixed_token(&lower, "pop_", 16)
         || contains_hex_prefixed_token(&lower, "adm_", 16)
+        || contains_hex_prefixed_token(&lower, "qps_", 16)
+        || contains_hex_prefixed_token(&lower, "qch_", 16)
     {
         push_unique(&mut matched, RedactionClass::InviteOrPosPairingCode);
         non_uri_match = true;
@@ -434,6 +453,8 @@ pub fn scrub_text_value(value: &str) -> ScrubOutcome {
         || contains_key_value_marker(&lower, "public_shop_lon")
         || contains_key_value_marker(&lower, "public_shop_lat_e5")
         || contains_key_value_marker(&lower, "public_shop_lon_e5")
+        || contains_key_value_marker(&lower, "center_lat_e5")
+        || contains_key_value_marker(&lower, "center_lon_e5")
         || contains_key_value_marker(&lower, "lat_e5")
         || contains_key_value_marker(&lower, "lon_e5")
     {
@@ -1367,6 +1388,8 @@ mod tests {
             "public_shop_lon",
             "public_shop_lat_e5",
             "public_shop_lon_e5",
+            "center_lat_e5",
+            "center_lon_e5",
             "lat_e5",
             "lon_e5",
         ];
@@ -1462,6 +1485,68 @@ mod tests {
                 "expected InviteOrPosPairingCode for {sample}, got {:?}",
                 out.matched_classes
             );
+            assert_eq!(out.scrubbed, REDACTED_TOKEN);
+        }
+    }
+
+    #[test]
+    fn sprint_e_admin_and_map_center_r33_redaction_parity() {
+        let key_expectations = [
+            ("center_lat_e5", RedactionClass::GpsOrFineGeohash),
+            ("center_lon_e5", RedactionClass::GpsOrFineGeohash),
+            ("poll_secret", RedactionClass::InviteOrPosPairingCode),
+            ("qr_poll_secret", RedactionClass::InviteOrPosPairingCode),
+            ("admin_session_token", RedactionClass::InviteOrPosPairingCode),
+            ("admin_bearer_token", RedactionClass::InviteOrPosPairingCode),
+            ("csrf_token", RedactionClass::Nip42OrNip98Auth),
+            ("x_kijiji_csrf", RedactionClass::Nip42OrNip98Auth),
+            ("X-Kijiji-Csrf", RedactionClass::Nip42OrNip98Auth),
+        ];
+
+        for (key, expected_class) in key_expectations {
+            assert_eq!(
+                classify_forbidden_key(key),
+                Some(expected_class),
+                "expected {expected_class:?} for Sprint E key {key}"
+            );
+            let gate = RedactionGate::new();
+            let err = gate
+                .emit(sample_record(key, "synthetic-secret"))
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::TelemetryRedactionBreach);
+            assert!(gate.is_redaction_halt_tripped());
+            assert!(gate.assert_zero_deny_list_leaks().is_ok());
+
+            let kv = format!("{key}=synthetic-secret");
+            let kv_out = scrub_text_value(&kv);
+            assert!(kv_out.had_leak(), "expected free-text leak for {kv}");
+            assert!(kv_out.matched_classes.contains(&expected_class));
+            assert_eq!(kv_out.scrubbed, REDACTED_TOKEN);
+
+            let json_kv = format!(r#"{{"{key}":"synthetic-secret"}}"#);
+            let json_out = scrub_text_value(&json_kv);
+            assert!(json_out.had_leak(), "expected JSON leak for {json_kv}");
+            assert!(json_out.matched_classes.contains(&expected_class));
+            assert_eq!(json_out.scrubbed, REDACTED_TOKEN);
+        }
+
+        // Exact 32-hex adm_, qps_, 24-hex qch_ tokens & kijiji-admin-login:// URIs (`B11`/`SEC-SE-07`)
+        for secret_sample in [
+            "adm_0123456789abcdef0123456789abcdef",
+            "Authorization: Bearer adm_fedcba9876543210fedcba9876543210",
+            "ADM_0123456789ABCDEF0123456789ABCDEF",
+            "qps_0123456789abcdef0123456789abcdef",
+            "poll secret=QPS_FEDCBA9876543210FEDCBA9876543210",
+            "qch_0123456789abcdef01234567",
+            "challenge id qch_abcdef0123456789abcdef01",
+            "kijiji-admin-login://v1?relay=https%3A%2F%2Frelay.community.example&challenge=qch_0123456789abcdef01234567&code=4829",
+            "KIJIJI-ADMIN-LOGIN://v1?relay=https%3A%2F%2Frelay.example&challenge=abc&code=1234",
+        ] {
+            let out = scrub_text_value(secret_sample);
+            assert!(out.had_leak(), "expected leak for {secret_sample}");
+            assert!(out
+                .matched_classes
+                .contains(&RedactionClass::InviteOrPosPairingCode));
             assert_eq!(out.scrubbed, REDACTED_TOKEN);
         }
     }

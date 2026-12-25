@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' wss:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'">
+  <meta name="referrer" content="no-referrer">
+  <title>Kijiji Community Admin</title>
+  <link rel="icon" type="image/svg+xml" href="icons/kijiji-k.svg">
+  <link rel="stylesheet" href="styles/tokens.css" integrity="sha384-WB0eaLxxZYkqONdn1yZA8m1foZGtUp+r0Wv4bMGMgRHozy1flLZNBGypbAZP5W+i" crossorigin="anonymous">
+  <link rel="stylesheet" href="styles/admin.css" integrity="sha384-YEZp5nj46vw1kf6VV7RVjjkVdKmJbqCGv5h7JWfM+ETvnzRcU8BJ8et6s2Oh/euD" crossorigin="anonymous">
+  <script defer src="js/qr.js" integrity="sha384-ETq/4el1OWRi8Mmqz3FOXbFpKZ76Yz0a+PpUNL+QAZAQ5GuD8E2dvKMRJuU9gAFh" crossorigin="anonymous"></script>
+  <script defer src="js/map_picker.js" integrity="sha384-DZ5TN/ghASuNNOMqfzsIzzj63vSWABJKkyyIgkPP7b6Ub6yvGLmXpxTt77uZmJK2" crossorigin="anonymous"></script>
+  <script defer src="js/api.js" integrity="sha384-KCzEZoK6LE/fOvrKjbEv3nrgGEBIHgybKlGCQ1o+BxyDo/COLTdhlsgaHlzeTHGE" crossorigin="anonymous"></script>
+  <script defer src="js/app.js" integrity="sha384-KNNQGH+Iej69vQhDZJJudC/aK/edyT0w3gFtqqHZbKkipBG1+nnIwvBWNFfsX2A5" crossorigin="anonymous"></script>
+</head>
+<body>
+  <div id="app-root" class="app-root"></div>
+  <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
+  <noscript>
+    <main class="main-content">
+      <section class="card">
+        <h1 class="card-title">JavaScript Required</h1>
+        <p class="card-subtitle">Enable JavaScript to sign in with Kijiji Workshop QR or a browser Nostr extension (NIP-07).</p>
+      </section>
+    </main>
+  </noscript>
+</body>
+</html>

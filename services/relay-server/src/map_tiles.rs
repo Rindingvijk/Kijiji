@@ -92,8 +92,215 @@ pub const MAP_LON_E5_MIN: i32 = -18_000_000;
 pub const MAP_LON_E5_MAX: i32 = 18_000_000;
 /// Default pinned upstream raster tile server origin (`ADR-0007` §4.2).
 pub const DEFAULT_TILE_UPSTREAM_BASE_URL: &str = "https://tile.openstreetmap.org";
+/// Default pinned OpenStreetMap Overpass API endpoint (`ADR-0007` §9.1).
+pub const DEFAULT_OSM_OVERPASS_URL: &str = "https://overpass-api.de/api/interpreter";
 /// Canonical 8-byte PNG file signature (`\x89PNG\r\n\x1a\n`).
 pub const PNG_MAGIC_HEADER: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+/// Strict allowlisted community map radius presets (`ADR-0007` §9.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AllowedMapRadius {
+    Radius500m = 500,
+    Radius1km = 1_000,
+    Radius5km = 5_000,
+    Radius10km = 10_000,
+}
+
+impl AllowedMapRadius {
+    pub const ALL_METERS: [u32; 4] = [500, 1_000, 5_000, 10_000];
+
+    #[must_use]
+    pub const fn from_meters(meters: u32) -> Option<Self> {
+        match meters {
+            500 => Some(Self::Radius500m),
+            1_000 => Some(Self::Radius1km),
+            5_000 => Some(Self::Radius5km),
+            10_000 => Some(Self::Radius10km),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn meters(self) -> u32 {
+        self as u32
+    }
+
+    /// Returns `(min_zoom, default_zoom, max_zoom)` per `ADR-0007` §9.2.
+    #[must_use]
+    pub const fn zoom_bounds(self) -> (u8, u8, u8) {
+        match self {
+            Self::Radius500m => (15, 16, 17),
+            Self::Radius1km => (14, 15, 17),
+            Self::Radius5km => (12, 13, 17),
+            Self::Radius10km => (11, 13, 17),
+        }
+    }
+}
+
+/// Pure deterministic radius-to-bbox and zoom-lock calculator (`ADR-0007` §9.2).
+/// Strictly allowlists `radius_meters ∈ {500, 1000, 5000, 10000}`, computes WGS-84 deltas,
+/// and clamps to Web-Mercator bounds AND the `<= 1.0° × 1.0°` span cap (`MAP_BBOX_MAX_SPAN_DEGREES_E5`).
+pub fn bbox_and_zoom_for_radius(
+    center_lat_e5: i32,
+    center_lon_e5: i32,
+    radius_meters: u32,
+    trace_id: &str,
+) -> Result<(MapBoundingBox, u8, u8, u8), DomainError> {
+    if !(MAP_LAT_E5_MIN..=MAP_LAT_E5_MAX).contains(&center_lat_e5)
+        || !(MAP_LON_E5_MIN..=MAP_LON_E5_MAX).contains(&center_lon_e5)
+    {
+        return Err(DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("community map center coordinates out of valid WGS-84 Mercator range"));
+    }
+    let Some(allowed) = AllowedMapRadius::from_meters(radius_meters) else {
+        return Err(DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("radius_meters must be one of 500, 1000, 5000, 10000"));
+    };
+
+    let center_lat = f64::from(center_lat_e5) / 100_000.0;
+    let radius_m = f64::from(allowed.meters());
+    let lat_delta = radius_m / 111_320.0;
+    let cos_lat = center_lat.to_radians().cos().abs().max(0.1);
+    let lon_delta = radius_m / (111_320.0 * cos_lat);
+
+    let half_lat_e5 = ((lat_delta * 100_000.0).round() as i32)
+        .clamp(1, MAP_BBOX_MAX_SPAN_DEGREES_E5 / 2);
+    let half_lon_e5 = ((lon_delta * 100_000.0).round() as i32)
+        .clamp(1, MAP_BBOX_MAX_SPAN_DEGREES_E5 / 2);
+
+    let mut min_lat_e5 = center_lat_e5
+        .saturating_sub(half_lat_e5)
+        .clamp(MAP_LAT_E5_MIN, MAP_LAT_E5_MAX);
+    let mut max_lat_e5 = center_lat_e5
+        .saturating_add(half_lat_e5)
+        .clamp(MAP_LAT_E5_MIN, MAP_LAT_E5_MAX);
+    let mut min_lon_e5 = center_lon_e5
+        .saturating_sub(half_lon_e5)
+        .clamp(MAP_LON_E5_MIN, MAP_LON_E5_MAX);
+    let mut max_lon_e5 = center_lon_e5
+        .saturating_add(half_lon_e5)
+        .clamp(MAP_LON_E5_MIN, MAP_LON_E5_MAX);
+
+    if min_lat_e5 >= max_lat_e5 {
+        if max_lat_e5 < MAP_LAT_E5_MAX {
+            max_lat_e5 = min_lat_e5 + 1;
+        } else {
+            min_lat_e5 = max_lat_e5 - 1;
+        }
+    }
+    if min_lon_e5 >= max_lon_e5 {
+        if max_lon_e5 < MAP_LON_E5_MAX {
+            max_lon_e5 = min_lon_e5 + 1;
+        } else {
+            min_lon_e5 = max_lon_e5 - 1;
+        }
+    }
+
+    let bbox = MapBoundingBox::from_e5(min_lat_e5, min_lon_e5, max_lat_e5, max_lon_e5, trace_id)?;
+    let (min_zoom, default_zoom, max_zoom) = allowed.zoom_bounds();
+    Ok((bbox, min_zoom, default_zoom, max_zoom))
+}
+
+/// Live effective community map configuration hydrated from DB `community_map_config` on boot
+/// (falling back to env `RelayMapConfig` when unconfigured) and atomically updated via `/admin/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveMapConfig {
+    pub tile_proxy_enabled: bool,
+    pub osm_sync_enabled: bool,
+    pub bbox: Option<MapBoundingBox>,
+    pub center_lat_e5: Option<i32>,
+    pub center_lon_e5: Option<i32>,
+    pub radius_meters: Option<u32>,
+    pub min_zoom: u8,
+    pub default_zoom: Option<u8>,
+    pub max_zoom: u8,
+    pub last_osm_sync_unix: Option<i64>,
+    pub updated_at_unix: Option<i64>,
+    pub updated_by_pubkey: Option<String>,
+    pub configured_in_db: bool,
+}
+
+impl EffectiveMapConfig {
+    #[must_use]
+    pub fn from_env_fallback(cfg: &RelayMapConfig) -> Self {
+        let (center_lat_e5, center_lon_e5) = match cfg.bbox {
+            Some(b) => (
+                Some(b.min_lat_e5 + (b.max_lat_e5 - b.min_lat_e5) / 2),
+                Some(b.min_lon_e5 + (b.max_lon_e5 - b.min_lon_e5) / 2),
+            ),
+            None => (None, None),
+        };
+        Self {
+            tile_proxy_enabled: cfg.tile_proxy_enabled,
+            osm_sync_enabled: cfg.osm_sync_enabled || cfg.btcmap_sync_enabled,
+            bbox: cfg.bbox,
+            center_lat_e5,
+            center_lon_e5,
+            radius_meters: None,
+            min_zoom: MAP_TILE_MIN_ZOOM,
+            default_zoom: None,
+            max_zoom: MAP_TILE_MAX_ZOOM,
+            last_osm_sync_unix: None,
+            updated_at_unix: None,
+            updated_by_pubkey: None,
+            configured_in_db: false,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_db_row(
+        center_lat_e5: i32,
+        center_lon_e5: i32,
+        radius_meters: u32,
+        tile_proxy_enabled: bool,
+        osm_sync_enabled: bool,
+        last_osm_sync_unix: Option<i64>,
+        updated_at_unix: i64,
+        updated_by_pubkey: String,
+        trace_id: &str,
+    ) -> Result<Self, DomainError> {
+        let (bbox, min_zoom, default_zoom, max_zoom) =
+            bbox_and_zoom_for_radius(center_lat_e5, center_lon_e5, radius_meters, trace_id)?;
+        Ok(Self {
+            tile_proxy_enabled,
+            osm_sync_enabled,
+            bbox: Some(bbox),
+            center_lat_e5: Some(center_lat_e5),
+            center_lon_e5: Some(center_lon_e5),
+            radius_meters: Some(radius_meters),
+            min_zoom,
+            default_zoom: Some(default_zoom),
+            max_zoom,
+            last_osm_sync_unix,
+            updated_at_unix: Some(updated_at_unix),
+            updated_by_pubkey: Some(updated_by_pubkey),
+            configured_in_db: true,
+        })
+    }
+
+    #[must_use]
+    pub fn to_bbox_dto(&self) -> Option<MapBoundingBoxDto> {
+        let bbox = self.bbox?;
+        let mut dto = bbox.to_dto();
+        if let (Some(clat), Some(clon)) = (self.center_lat_e5, self.center_lon_e5) {
+            dto.center_lat = f64::from(clat) / 100_000.0;
+            dto.center_lon = f64::from(clon) / 100_000.0;
+        }
+        dto.min_zoom = self.min_zoom;
+        dto.max_zoom = self.max_zoom;
+        dto.radius_meters = self.radius_meters;
+        dto.default_zoom = self.default_zoom;
+        Some(dto)
+    }
+}
 
 const MODULE_BOUNDARY: &str = "relay-server::map_tiles";
 
@@ -120,6 +327,10 @@ pub struct MapBoundingBoxDto {
     pub center_lon: f64,
     pub min_zoom: u8,
     pub max_zoom: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius_meters: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_zoom: Option<u8>,
 }
 
 impl MapBoundingBox {
@@ -272,6 +483,8 @@ impl MapBoundingBox {
             center_lon,
             min_zoom: MAP_TILE_MIN_ZOOM,
             max_zoom: MAP_TILE_MAX_ZOOM,
+            radius_meters: None,
+            default_zoom: None,
         }
     }
 }
@@ -327,14 +540,18 @@ impl fmt::Debug for RedactedOsmEncryptionKey {
 pub struct RelayMapConfig {
     /// `FF_MAP_TILE_PROXY_ENABLED` (defaults strictly to `false` — `ADR-0007` §4.2, `SEC-ADR07-04`).
     pub tile_proxy_enabled: bool,
-    /// `FF_MAP_BTCMAP_SYNC_ENABLED` (defaults strictly to `false`).
+    /// Legacy `FF_MAP_BTCMAP_SYNC_ENABLED` env alias (defaults strictly to `false`).
     pub btcmap_sync_enabled: bool,
+    /// `FF_MAP_OSM_SYNC_ENABLED` (default `true`; pure OpenStreetMap Overpass sync per `ADR-0007` §9.1).
+    pub osm_sync_enabled: bool,
     /// `FF_MAP_OSM_PUBLISH_ENABLED` (defaults strictly to `false`).
     pub osm_publish_enabled: bool,
     /// `PCA_MAP_BBOX` (`"min_lat,min_lon,max_lat,max_lon"`). Mandatory when any map feature is enabled.
     pub bbox: Option<MapBoundingBox>,
     /// `PCA_TILE_UPSTREAM_BASE_URL` (default `https://tile.openstreetmap.org`; Tier-1 SSRF validated).
     pub tile_upstream_base_url: String,
+    /// `PCA_OSM_OVERPASS_URL` (default `https://overpass-api.de/api/interpreter`; Tier-1 SSRF validated).
+    pub osm_overpass_url: String,
     /// Optional disk directory for `{z}/{x}/{y}.png` cache (`None` uses bounded RAM-only cache).
     pub tile_cache_dir: Option<PathBuf>,
     /// Hard disk/RAM byte ceiling (`10 MiB..=256 MiB` in prod; default `50 MiB`).
@@ -354,9 +571,11 @@ impl Default for RelayMapConfig {
         Self {
             tile_proxy_enabled: false,
             btcmap_sync_enabled: false,
+            osm_sync_enabled: true,
             osm_publish_enabled: false,
             bbox: None,
             tile_upstream_base_url: DEFAULT_TILE_UPSTREAM_BASE_URL.to_string(),
+            osm_overpass_url: DEFAULT_OSM_OVERPASS_URL.to_string(),
             tile_cache_dir: None,
             tile_cache_max_bytes: MAP_TILE_CACHE_DEFAULT_BYTES,
             tile_cache_max_files: MAP_TILE_CACHE_MAX_FILES,
@@ -456,6 +675,14 @@ impl RelayMapConfig {
                 trace_id,
             )?,
         };
+        let osm_sync_enabled = match get_env("FF_MAP_OSM_SYNC_ENABLED") {
+            None => defaults.osm_sync_enabled,
+            Some(raw) => parse_strict_map_bool(
+                &raw,
+                "FF_MAP_OSM_SYNC_ENABLED must be strictly 'true' or 'false'",
+                trace_id,
+            )?,
+        };
         let osm_publish_enabled = match get_env("FF_MAP_OSM_PUBLISH_ENABLED") {
             None => defaults.osm_publish_enabled,
             Some(raw) => parse_strict_map_bool(
@@ -492,6 +719,21 @@ impl RelayMapConfig {
                     ));
                 }
                 format!("https://{}", validated.fqdn)
+            }
+        };
+
+        let osm_overpass_url = match get_env("PCA_OSM_OVERPASS_URL") {
+            None => defaults.osm_overpass_url,
+            Some(raw) => {
+                let validated = validate_lnurl_https_url(&raw, trace_id).map_err(|_| {
+                    DomainError::new(
+                        ErrorCode::RelayFailClosedMisconfigured,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail("PCA_OSM_OVERPASS_URL must be a valid HTTPS public FQDN endpoint")
+                })?;
+                format!("https://{}{}", validated.fqdn, validated.path_and_query)
             }
         };
 
@@ -569,9 +811,11 @@ impl RelayMapConfig {
         let cfg = Self {
             tile_proxy_enabled,
             btcmap_sync_enabled,
+            osm_sync_enabled,
             osm_publish_enabled,
             bbox,
             tile_upstream_base_url,
+            osm_overpass_url,
             tile_cache_dir,
             tile_cache_max_bytes,
             tile_cache_max_files: MAP_TILE_CACHE_MAX_FILES,
@@ -647,6 +891,14 @@ impl RelayMapConfig {
             )
             .with_detail("tile_upstream_base_url must be a bare https://<public_fqdn> origin"));
         }
+        validate_lnurl_https_url(&self.osm_overpass_url, trace_id).map_err(|_| {
+            DomainError::new(
+                ErrorCode::RelayFailClosedMisconfigured,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("osm_overpass_url failed Tier-1 SSRF HTTPS public-FQDN validation")
+        })?;
         if self.tile_cache_ttl_secs < MAP_TILE_CACHE_MIN_TTL_SECONDS {
             return Err(DomainError::new(
                 ErrorCode::RelayFailClosedMisconfigured,
@@ -2133,8 +2385,9 @@ async fn handle_tile_request(
         return error_tile_response(StatusCode::BAD_REQUEST);
     }
 
-    // 2. Fail closed when FF_MAP_TILE_PROXY_ENABLED is false (default)
-    if !state.map_config.tile_proxy_enabled {
+    // 2. Live dynamic map config gate (DB `community_map_config` overrides env fallback atomically!)
+    let effective = state.effective_map_config_snapshot();
+    if !effective.tile_proxy_enabled {
         return error_tile_response(StatusCode::NOT_FOUND);
     }
 
@@ -2143,8 +2396,12 @@ async fn handle_tile_request(
         return error_tile_response(StatusCode::NOT_FOUND);
     };
 
-    // 4. Geographic bounding-box gate (out-of-bbox -> 404, 0 upstream calls, 0 disk writes)
-    let Some(bbox) = state.map_config.bbox else {
+    // 4. Dynamic radius zoom-lock & geographic bounding-box gate (`ADR-0007` §9.2:
+    //    z outside effective_min_zoom..=effective_max_zoom OR out-of-bbox -> 404, 0 upstream calls!)
+    if z < effective.min_zoom || z > effective.max_zoom {
+        return error_tile_response(StatusCode::NOT_FOUND);
+    }
+    let Some(bbox) = effective.bbox else {
         return error_tile_response(StatusCode::NOT_FOUND);
     };
     if !bbox.contains_tile(z, x, y) {
@@ -2874,5 +3131,65 @@ mod tests {
         .unwrap_err();
         assert_eq!(err_timeout.code, ErrorCode::RelayUnreachable);
         slow_task.abort();
+    }
+
+    #[test]
+    fn sprint_e_bbox_and_zoom_for_radius_enforces_4_presets_and_mercat_bounds() {
+        let expected = [
+            (500u32, 15u8, 16u8, 17u8),
+            (1_000, 14, 15, 17),
+            (5_000, 12, 13, 17),
+            (10_000, 11, 13, 17),
+        ];
+        let mut prev_lat_span = 0i32;
+        for (radius_m, exp_min, exp_def, exp_max) in expected {
+            let (bbox, min_z, def_z, max_z) =
+                bbox_and_zoom_for_radius(-115_000, 3_695_000, radius_m, "t-rad").unwrap();
+            assert_eq!((min_z, def_z, max_z), (exp_min, exp_def, exp_max));
+            assert!(bbox.contains_e5(-115_000, 3_695_000));
+            let lat_span = bbox.max_lat_e5 - bbox.min_lat_e5;
+            assert!(lat_span > prev_lat_span, "larger radius must widen bbox");
+            assert!(lat_span <= MAP_BBOX_MAX_SPAN_DEGREES_E5);
+            assert!((bbox.max_lon_e5 - bbox.min_lon_e5) <= MAP_BBOX_MAX_SPAN_DEGREES_E5);
+            prev_lat_span = lat_span;
+
+            let eff = EffectiveMapConfig::from_db_row(
+                -115_000,
+                3_695_000,
+                radius_m,
+                true,
+                true,
+                Some(1_700_000_000),
+                1_700_000_100,
+                "a".repeat(64),
+                "t-eff",
+            )
+            .unwrap();
+            let dto = eff.to_bbox_dto().unwrap();
+            assert_eq!(dto.min_zoom, exp_min);
+            assert_eq!(dto.default_zoom, Some(exp_def));
+            assert_eq!(dto.max_zoom, exp_max);
+            assert_eq!(dto.radius_meters, Some(radius_m));
+        }
+
+        // Non-allowlisted radii MUST fail closed!
+        for bad_radius in [0u32, 250, 499, 2_500, 15_000, 50_000] {
+            assert!(
+                bbox_and_zoom_for_radius(-115_000, 3_695_000, bad_radius, "t-bad").is_err(),
+                "unexpected radius {bad_radius} must fail"
+            );
+        }
+
+        // Extreme polar / dateline coordinates clamp safely without exceeding 1.0 deg x 1.0 deg
+        let (polar_bbox, _, _, _) =
+            bbox_and_zoom_for_radius(8_500_000, 17_999_000, 10_000, "t-polar").unwrap();
+        assert!(polar_bbox.max_lat_e5 <= MAP_LAT_E5_MAX);
+        assert!(polar_bbox.max_lon_e5 <= MAP_LON_E5_MAX);
+        assert!((polar_bbox.max_lat_e5 - polar_bbox.min_lat_e5) <= MAP_BBOX_MAX_SPAN_DEGREES_E5);
+        assert!((polar_bbox.max_lon_e5 - polar_bbox.min_lon_e5) <= MAP_BBOX_MAX_SPAN_DEGREES_E5);
+
+        // Out-of-Mercator center rejected fail-closed
+        assert!(bbox_and_zoom_for_radius(8_600_000, 0, 1_000, "t-oom-lat").is_err());
+        assert!(bbox_and_zoom_for_radius(0, 18_100_000, 1_000, "t-oom-lon").is_err());
     }
 }

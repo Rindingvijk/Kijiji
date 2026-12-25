@@ -2562,8 +2562,20 @@ fn neg_m22_08_dual_stage_redaction_scrubs_auth_json_invite_json_kind24242_and_ch
         "Stage-2 otel-collector.yaml must scrub full JSON X-Nostr-Auth / blossom_auth objects without stopping at first quote!"
     );
     assert!(
-        otel_yaml.contains(r#"(?:invite_code|pos_pair|pairing_code|delegation_token)\\s*\"?\\s*[:=]\\s*\"?"#),
-        "Stage-2 otel-collector.yaml must scrub JSON-quoted invite_code payloads!"
+        otel_yaml.contains(r#"(?:invite_code|pos_pair|pairing_code|delegation_token|poll_secret|qr_poll_secret|admin_session_token|admin_bearer_token)\\s*\"?\\s*[:=]\\s*\"?"#),
+        "Stage-2 otel-collector.yaml must scrub JSON-quoted invite_code and Admin QR/session secret payloads!"
+    );
+    assert!(
+        otel_yaml.contains(r#"csrf_token|x[-_]kijiji[-_]csrf"#),
+        "Stage-2 otel-collector.yaml must scrub CSRF token headers and fields!"
+    );
+    assert!(
+        otel_yaml.contains(r#"adm_[0-9a-f]{32}"#),
+        "Stage-2 otel-collector.yaml must scrub adm_<32-hex> Admin QR tokens!"
+    );
+    assert!(
+        otel_yaml.contains("center_lat_e5"),
+        "Stage-2 otel-collector.yaml must scrub center_lat_e5 map coordinate fields!"
     );
     assert!(
         otel_yaml.contains("22242|27235|24242"),

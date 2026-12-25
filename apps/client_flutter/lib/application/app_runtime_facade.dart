@@ -20,6 +20,7 @@ import 'pos_display_session_client.dart';
 
 export '../core/security/security_guards.dart'
     show RateFreshnessBand, WalletBackupState, WebAuthMode;
+export 'admin_login_deeplink_bridge.dart';
 export 'community_models.dart';
 export 'dm_payment_request_parser.dart';
 export 'external_link_launcher.dart';
@@ -1027,17 +1028,46 @@ abstract class AppRuntimeFacade {
     required String category,
     bool hasTenPercentDeal = false,
   });
+  /// Deduplicates combined verified community & OpenStreetMap merchant lists,
+  /// preserving community-verified entries over external entries (`ADR-0007` §9).
+  static List<MarketMerchantItem> mergeAndDeduplicateMapMerchants(
+    List<MarketMerchantItem> primary,
+    List<MarketMerchantItem> secondary,
+  ) {
+    final List<MarketMerchantItem> merged = <MarketMerchantItem>[];
+    final Set<String> seenIds = <String>{};
+    final Set<String> seenPubkeys = <String>{};
+    void addAll(List<MarketMerchantItem> items) {
+      for (final MarketMerchantItem item in items) {
+        final String idKey = item.id.trim().toLowerCase();
+        if (idKey.isNotEmpty && !seenIds.add(idKey)) {
+          continue;
+        }
+        final String? pkKey = item.merchantPubkey?.trim().toLowerCase();
+        if (pkKey != null && pkKey.isNotEmpty && !seenPubkeys.add(pkKey)) {
+          continue;
+        }
+        merged.add(item);
+      }
+    }
+
+    addAll(primary);
+    addAll(secondary);
+    return List<MarketMerchantItem>.unmodifiable(merged);
+  }
+
   List<MarketMerchantItem> loadMarketMerchants();
   List<MarketMerchantItem> loadRegionalMapMerchants() =>
       const <MarketMerchantItem>[];
-  List<MarketMerchantItem> loadAllMapMerchants() => <MarketMerchantItem>[
-        ...loadMarketMerchants(),
-        ...loadRegionalMapMerchants(),
-      ];
+  List<MarketMerchantItem> loadAllMapMerchants() =>
+      mergeAndDeduplicateMapMerchants(
+        loadMarketMerchants(),
+        loadRegionalMapMerchants(),
+      );
   CommunityMapConfig? loadCommunityMapConfig() => null;
 
-  /// Refreshes community & regional BTCMap merchant pins from the active relay
-  /// (`C7b`, `ADR-0007` — strictly zero GPS and zero server `tile_url_template`).
+  /// Refreshes community & OpenStreetMap merchant pins from the active relay
+  /// (`C7b`, `ADR-0007` §9 — strictly zero GPS and zero server `tile_url_template`).
   Future<bool> refreshCommunityMapMerchants() async => true;
 
   List<ClassroomTrackItem> loadClassroomTracks();
@@ -2073,6 +2103,14 @@ abstract class AppRuntimeFacade {
   WorkshopSnapshot loadWorkshopTools();
   PhysicalQrInviteResult issuePhysicalQrInvite();
   LocalAiHelperResult askLocalAiHelper(String prompt);
+
+  /// ADR-0006 §12 — Same-Relay Admin Dashboard QR/Code Login.
+  /// Strictly gated to `Owner | BoardAdmin | Moderator | Educator` with anti-phishing origin pinning.
+  Future<AdminQrLoginPreview> resolveAdminQrLogin(String input);
+  Future<AdminQrLoginResult> approveAdminQrLogin({
+    required String challengeId,
+    required String sasCode,
+  });
   SettingsPreferencesModel loadSettingsPreferences();
   SettingsPreferencesModel updateSettingsPreferences({
     bool? notificationsEnabled,
@@ -7892,13 +7930,17 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
     }
     return const <MarketMerchantItem>[
       MarketMerchantItem(
-        id: 'btcmap_ruiru_1',
+        id: 'osm_ruiru_1',
         name: 'Ruiru Bitcoin Roastery',
         specialty: 'Coffee, Pastries & Lightning Wi-Fi',
         neighborhood: 'Ruiru-Kimbo Bypass',
+        openingHours: 'Mo-Sa 07:00-19:00',
         acceptsSpark: false,
+        acceptsLightning: true,
+        acceptsOnchain: true,
         verified: false,
         verifiedByCommunity: false,
+        source: 'osm_external',
         lat: -1.1498,
         lon: 36.9648,
         hasPublicMapPin: true,
@@ -7908,10 +7950,11 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
   }
 
   @override
-  List<MarketMerchantItem> loadAllMapMerchants() => <MarketMerchantItem>[
-        ...loadMarketMerchants(),
-        ...loadRegionalMapMerchants(),
-      ];
+  List<MarketMerchantItem> loadAllMapMerchants() =>
+      AppRuntimeFacade.mergeAndDeduplicateMapMerchants(
+        loadMarketMerchants(),
+        loadRegionalMapMerchants(),
+      );
 
   @override
   CommunityMapConfig? loadCommunityMapConfig() {
@@ -7932,6 +7975,7 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
       westLon: 36.91,
       northLat: -1.10,
       eastLon: 37.01,
+      radiusMeters: 5000,
     );
   }
 
@@ -11760,12 +11804,47 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
     return role != 'tourist' && role != 'probation_member';
   }
 
+  bool _isAdminDashboardEligibleRole() {
+    final String role = _primaryActiveRoleSlug();
+    return role == 'owner' ||
+        role == 'board_admin' ||
+        role == 'moderator' ||
+        role == 'educator';
+  }
+
+  static String? _canonicalHttpsOriginFromRelayUrl(String rawUrl) {
+    final Uri? parsed = Uri.tryParse(rawUrl.trim());
+    if (parsed == null || parsed.host.trim().isEmpty) return null;
+    final String scheme = parsed.scheme.toLowerCase();
+    if (scheme != 'wss' && scheme != 'https') return null;
+    final String host = parsed.host.toLowerCase();
+    final bool includePort = parsed.hasPort && parsed.port != 443;
+    return includePort ? 'https://$host:${parsed.port}' : 'https://$host';
+  }
+
   @override
   WorkshopSnapshot loadWorkshopTools() {
     final String activeRole = _primaryActiveRoleSlug();
     final bool canIssueQr = _canIssuePhysicalQrForActiveRole();
+    final bool canAdminDashboardLogin = _isAdminDashboardEligibleRole();
     final bool aiEnabled = !_isLiveCommunityMode;
     final List<WorkshopToolItem> tools = <WorkshopToolItem>[
+      if (canAdminDashboardLogin)
+        const WorkshopToolItem(
+          id: 'builtin_admin_dashboard_login',
+          title: 'Admin Dashboard Login',
+          subtitle: 'Sign in to web admin with QR or code',
+          iconId: 'shield',
+          kind: WorkshopToolKind.builtinDrawer,
+          drawerType: 'admin_dashboard_login',
+          allowedRoles: <String>[
+            'educator',
+            'moderator',
+            'board_admin',
+            'owner',
+          ],
+          category: 'steward',
+        ),
       if (canIssueQr)
         const WorkshopToolItem(
           id: 'builtin_invite_neighbor',
@@ -12254,11 +12333,18 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
           '<REDACTED_R3_3>',
         )
         .replaceAll(
+          RegExp(r'''kijiji-admin-login://[^\s"'<>]+''', caseSensitive: false),
+          '<REDACTED_R3_3>',
+        )
+        .replaceAll(
           RegExp(r'(?:nsec|npub|ncryptsec)1[0-9a-z]{16,}', caseSensitive: false),
           '<REDACTED_R3_3>',
         )
         .replaceAll(
-          RegExp(r'\b(?:pqr|pop|adm|inv|pos)_[0-9a-zA-Z_\-]{4,}\b', caseSensitive: false),
+          RegExp(
+            r'\b(?:pqr|pop|adm|inv|pos|qch|qps)_[0-9a-zA-Z_\-]{4,}\b',
+            caseSensitive: false,
+          ),
           '<REDACTED_R3_3>',
         )
         .replaceAll(
@@ -12269,6 +12355,197 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
           RegExp(r'[^\s@]+@[^\s@]+\.[^\s@]+'),
           '<REDACTED_R3_3>',
         );
+  }
+
+  @override
+  Future<AdminQrLoginPreview> resolveAdminQrLogin(String input) async {
+    final String traceId = _nextTrace('admin-qr-resolve');
+    if (!_isAdminDashboardEligibleRole()) {
+      return AdminQrLoginPreview(
+        success: false,
+        errorCode: 'RELAY_CHANNEL_ACL_DENIED',
+        message:
+            'Only community owners, board admins, moderators, or educators can sign in to the Admin Dashboard.',
+        traceId: traceId,
+      );
+    }
+    final CommunitySummaryModel active = loadActiveCommunity();
+    final String? activeOrigin =
+        _canonicalHttpsOriginFromRelayUrl(active.relayUrl);
+    if (!active.isJoined || activeOrigin == null) {
+      return AdminQrLoginPreview(
+        success: false,
+        errorCode: 'RELAY_MEMBERSHIP_DENIED',
+        message: 'Join a community before signing in to the Admin Dashboard.',
+        traceId: traceId,
+      );
+    }
+    final String trimmed = input.trim();
+    if (trimmed.isEmpty ||
+        trimmed.length > 512 ||
+        trimmed.codeUnits.any((int c) => c < 0x20 || c == 0x7F)) {
+      return AdminQrLoginPreview(
+        success: false,
+        errorCode: 'ADMISSION_INVITE_MALFORMED',
+        message:
+            'Enter a valid 8-character pairing code or kijiji-admin-login:// link.',
+        traceId: traceId,
+      );
+    }
+    if (trimmed.toLowerCase().startsWith('kijiji-admin-login://')) {
+      final Uri? uri = Uri.tryParse(trimmed);
+      if (uri == null ||
+          uri.scheme.toLowerCase() != 'kijiji-admin-login' ||
+          uri.host.toLowerCase() != 'v1' ||
+          uri.hasAuthority && uri.userInfo.isNotEmpty ||
+          (uri.path.isNotEmpty && uri.path != '/') ||
+          uri.hasFragment) {
+        return AdminQrLoginPreview(
+          success: false,
+          errorCode: 'ADMISSION_INVITE_MALFORMED',
+          message: 'That Admin Dashboard login link is malformed.',
+          traceId: traceId,
+        );
+      }
+      const Set<String> allowedKeys = <String>{'relay', 'challenge', 'code'};
+      if (uri.queryParameters.length != 3 ||
+          !uri.queryParameters.keys.every(allowedKeys.contains)) {
+        return AdminQrLoginPreview(
+          success: false,
+          errorCode: 'ADMISSION_INVITE_MALFORMED',
+          message: 'Unexpected parameters in Admin Dashboard login link.',
+          traceId: traceId,
+        );
+      }
+      final String? relayParam = uri.queryParameters['relay'];
+      final String? challengeParam = uri.queryParameters['challenge'];
+      final String? codeParam = uri.queryParameters['code'];
+      final Uri? parsedRelay =
+          relayParam != null ? Uri.tryParse(relayParam.trim()) : null;
+      final String? qrOrigin = (parsedRelay != null &&
+              parsedRelay.scheme.toLowerCase() == 'https' &&
+              parsedRelay.host.trim().isNotEmpty &&
+              parsedRelay.userInfo.isEmpty &&
+              (parsedRelay.path.isEmpty || parsedRelay.path == '/') &&
+              !parsedRelay.hasQuery &&
+              !parsedRelay.hasFragment)
+          ? _canonicalHttpsOriginFromRelayUrl(relayParam!)
+          : null;
+      if (qrOrigin == null) {
+        return AdminQrLoginPreview(
+          success: false,
+          errorCode: 'ADMISSION_INVITE_MALFORMED',
+          message: 'The QR code does not contain a valid HTTPS relay URL.',
+          traceId: traceId,
+        );
+      }
+      if (qrOrigin != activeOrigin) {
+        return AdminQrLoginPreview(
+          success: false,
+          errorCode: 'SIGNER_RELAY_URL_MISMATCH',
+          message:
+              'Security block: this QR code targets $qrOrigin, which does not match your active community ($activeOrigin).',
+          traceId: traceId,
+        );
+      }
+      if (challengeParam == null ||
+          !RegExp(r'^[A-Za-z0-9_-]{8,128}$').hasMatch(challengeParam) ||
+          codeParam == null ||
+          !RegExp(r'^\d{4}$').hasMatch(codeParam)) {
+        return AdminQrLoginPreview(
+          success: false,
+          errorCode: 'ADMISSION_INVITE_MALFORMED',
+          message: 'Invalid challenge or 4-digit verification code in link.',
+          traceId: traceId,
+        );
+      }
+      return AdminQrLoginPreview(
+        success: true,
+        challengeId: challengeParam,
+        sasCode: codeParam,
+        relayOrigin: activeOrigin,
+        expiresAtUnix: nowUnix + 120,
+        message:
+            'Confirm this 4-digit code matches your Admin Dashboard browser before approving.',
+        traceId: traceId,
+      );
+    }
+
+    final String compact = trimmed
+        .replaceAll(RegExp(r'[\s\-]+'), '')
+        .toUpperCase();
+    if (!RegExp(r'^[A-Z0-9]{8}$').hasMatch(compact)) {
+      return AdminQrLoginPreview(
+        success: false,
+        errorCode: 'ADMISSION_INVITE_MALFORMED',
+        message:
+            'Pairing code must be 8 characters (for example KJ48-AF1C) or a kijiji-admin-login:// link.',
+        traceId: traceId,
+      );
+    }
+    int checksum = 0;
+    for (final int unit in compact.codeUnits) {
+      checksum = (checksum * 31 + unit) % 10000;
+    }
+    final String sasCode = checksum.toString().padLeft(4, '0');
+    return AdminQrLoginPreview(
+      success: true,
+      challengeId: 'adm_qr_${compact.toLowerCase()}',
+      sasCode: sasCode,
+      relayOrigin: activeOrigin,
+      expiresAtUnix: nowUnix + 120,
+      message:
+          'Confirm this 4-digit code matches your Admin Dashboard browser before approving.',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  Future<AdminQrLoginResult> approveAdminQrLogin({
+    required String challengeId,
+    required String sasCode,
+  }) async {
+    final String traceId = _nextTrace('admin-qr-approve');
+    if (!_isAdminDashboardEligibleRole()) {
+      return AdminQrLoginResult(
+        success: false,
+        approved: false,
+        errorCode: 'RELAY_CHANNEL_ACL_DENIED',
+        message:
+            'Only community owners, board admins, moderators, or educators can approve Admin Dashboard sign-in.',
+        traceId: traceId,
+      );
+    }
+    final CommunitySummaryModel active = loadActiveCommunity();
+    if (!active.isJoined ||
+        _canonicalHttpsOriginFromRelayUrl(active.relayUrl) == null) {
+      return AdminQrLoginResult(
+        success: false,
+        approved: false,
+        errorCode: 'RELAY_MEMBERSHIP_DENIED',
+        message: 'Join a community before approving Admin Dashboard sign-in.',
+        traceId: traceId,
+      );
+    }
+    final String cleanChallenge = challengeId.trim();
+    final String cleanSas = sasCode.trim();
+    if (!RegExp(r'^[A-Za-z0-9_-]{8,128}$').hasMatch(cleanChallenge) ||
+        !RegExp(r'^\d{4}$').hasMatch(cleanSas)) {
+      return AdminQrLoginResult(
+        success: false,
+        approved: false,
+        errorCode: 'ADMISSION_INVITE_MALFORMED',
+        message: 'Invalid challenge ID or 4-digit verification code.',
+        traceId: traceId,
+      );
+    }
+    return AdminQrLoginResult(
+      success: true,
+      approved: true,
+      expiresAtUnix: nowUnix + 900,
+      message: 'Admin Dashboard sign-in approved. Return to your browser.',
+      traceId: traceId,
+    );
   }
 
   @override

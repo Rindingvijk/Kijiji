@@ -42,6 +42,18 @@ const REQUIRED_WEB_CSP_DIRECTIVES = new Map([
   ["frame-ancestors", ["'none'"]],
 ]);
 
+const REQUIRED_ADMIN_CSP_DIRECTIVES = new Map([
+  ["default-src", ["'self'"]],
+  ["script-src", ["'self'"]],
+  ["style-src", ["'self'"]],
+  ["img-src", ["'self'", "data:"]],
+  ["connect-src", ["'self'", "wss:"]],
+  ["object-src", ["'none'"]],
+  ["base-uri", ["'none'"]],
+  ["frame-ancestors", ["'none'"]],
+  ["form-action", ["'self'"]],
+]);
+
 const ALLOWED_YOUTUBE_NOCOOKIE_ORIGIN = "https://www.youtube-nocookie.com";
 
 const FORBIDDEN_UNSAFE_CSP_TOKENS = new Set([
@@ -121,8 +133,9 @@ function allowedTokensForDirective(
   directiveName,
   allowYoutubeNoCookieFrame = false,
   allowHttpsImages = allowYoutubeNoCookieFrame,
+  requiredMap = REQUIRED_WEB_CSP_DIRECTIVES,
 ) {
-  const required = REQUIRED_WEB_CSP_DIRECTIVES.get(directiveName);
+  const required = requiredMap.get(directiveName);
   if (required) {
     return new Set(required);
   }
@@ -138,18 +151,17 @@ function allowedTokensForDirective(
 }
 
 /**
- * Validates a Web Companion Content-Security-Policy string (`SEC-P4S6-CODE-04`, `ADR-0006` §9.2 & §10.6).
+ * Validates a Web Companion or Admin Dashboard Content-Security-Policy string
+ * (`SEC-P4S6-CODE-04`, `ADR-0006` §9.2, §10.6 & §12.2).
  * Enforces required exact directive sets AND rejects `*`, `http:`, `https:`, `ws:`, `blob:`,
  * `data:` (outside `img-src`), unsafe keywords, and ANY external URL/origin across ALL directives
  * including optional directives (`font-src`, `style-src`, `img-src`, `media-src`, `worker-src`,
  * `manifest-src`, `child-src`, `frame-src`, `form-action`, etc.).
  *
- * When `allowYoutubeNoCookieFrame === true` (strictly Web Companion `index.html` and Caddy
- * `handle_path /app/*`), exact `https://www.youtube-nocookie.com` is permitted STRICTLY inside
- * `frame-src`, and when `allowHttpsImages === true` (defaulting to `allowYoutubeNoCookieFrame`),
- * bare `https:` is permitted STRICTLY inside `img-src` (`ADR-0006` §10.6 #5) while continuing
- * to reject `https:` in every other directive, in root/`/admin/*`/media CSPs, wildcards, and
- * arbitrary `https://` origins everywhere.
+ * When `profile === "admin"` (strictly Caddy `handle_path /admin/*`), enforces strictly:
+ * `script-src 'self'` (ZERO `'wasm-unsafe-eval'`), `style-src 'self'`, `img-src 'self' data:`,
+ * `connect-src 'self' wss:`, `object-src 'none'`, `base-uri 'none'`, `frame-ancestors 'none'`,
+ * `form-action 'self'`, with ZERO `https:` or `frame-src` exceptions.
  */
 export function verifyStrictCspValue(
   cspContent,
@@ -157,8 +169,16 @@ export function verifyStrictCspValue(
     contextLabel = "CSP",
     allowYoutubeNoCookieFrame = false,
     allowHttpsImages = allowYoutubeNoCookieFrame,
+    profile = "web",
   } = {},
 ) {
+  const isAdminProfile = profile === "admin";
+  const requiredDirectives = isAdminProfile
+    ? REQUIRED_ADMIN_CSP_DIRECTIVES
+    : REQUIRED_WEB_CSP_DIRECTIVES;
+  const effectiveAllowYoutube = isAdminProfile ? false : allowYoutubeNoCookieFrame;
+  const effectiveAllowHttpsImages = isAdminProfile ? false : allowHttpsImages;
+
   const errors = [];
   if (typeof cspContent !== "string" || cspContent.trim() === "") {
     return { ok: false, errors: [`${contextLabel}: missing or empty Content-Security-Policy value`] };
@@ -173,7 +193,12 @@ export function verifyStrictCspValue(
       continue;
     }
 
-    const allowed = allowedTokensForDirective(name, allowYoutubeNoCookieFrame, allowHttpsImages);
+    const allowed = allowedTokensForDirective(
+      name,
+      effectiveAllowYoutube,
+      effectiveAllowHttpsImages,
+      requiredDirectives,
+    );
     const lowerVals = vals.map((t) => t.toLowerCase());
     if (lowerVals.includes("'none'") && lowerVals.length > 1) {
       errors.push(
@@ -189,6 +214,11 @@ export function verifyStrictCspValue(
         continue;
       }
 
+      if (isAdminProfile && lower === "'wasm-unsafe-eval'") {
+        errors.push(`${contextLabel}: forbidden 'wasm-unsafe-eval' in Admin Dashboard CSP directive "${name}"`);
+        continue;
+      }
+
       if (lower === "*" || lower.includes("*")) {
         errors.push(`${contextLabel}: forbidden wildcard token "${tok}" in directive "${name}"`);
         continue;
@@ -201,13 +231,13 @@ export function verifyStrictCspValue(
 
       if (lower === "https:" || lower.startsWith("https://")) {
         if (
-          allowYoutubeNoCookieFrame &&
+          effectiveAllowYoutube &&
           name === "frame-src" &&
           lower === ALLOWED_YOUTUBE_NOCOOKIE_ORIGIN
         ) {
           continue;
         }
-        if (allowHttpsImages && name === "img-src" && lower === "https:") {
+        if (effectiveAllowHttpsImages && name === "img-src" && lower === "https:") {
           continue;
         }
         errors.push(`${contextLabel}: forbidden https scheme/origin "${tok}" in directive "${name}"`);
@@ -267,7 +297,7 @@ export function verifyStrictCspValue(
     }
   }
 
-  for (const [directiveName, expectedTokens] of REQUIRED_WEB_CSP_DIRECTIVES.entries()) {
+  for (const [directiveName, expectedTokens] of requiredDirectives.entries()) {
     const actual = directives.get(directiveName);
     if (!actual) {
       errors.push(`${contextLabel}: missing required CSP directive "${directiveName}"`);
@@ -486,6 +516,7 @@ function extractCaddyHeaders(siteBody) {
   let activeHeaderBlock = null;
   let activeReverseProxyDepth = null;
   let activeHandlePathAppDepth = null;
+  let activeHandlePathAdminDepth = null;
 
   for (const rawLine of lines) {
     const trimmed = rawLine.trim();
@@ -538,6 +569,9 @@ function extractCaddyHeaders(siteBody) {
       if (activeHandlePathAppDepth !== null && braceDepth < activeHandlePathAppDepth) {
         activeHandlePathAppDepth = null;
       }
+      if (activeHandlePathAdminDepth !== null && braceDepth < activeHandlePathAdminDepth) {
+        activeHandlePathAdminDepth = null;
+      }
       continue;
     }
 
@@ -547,6 +581,8 @@ function extractCaddyHeaders(siteBody) {
     if (tokens[0] === "header") {
       const isDirectHandlePathApp =
         activeHandlePathAppDepth !== null && braceDepth === activeHandlePathAppDepth;
+      const isDirectHandlePathAdmin =
+        activeHandlePathAdminDepth !== null && braceDepth === activeHandlePathAdminDepth;
       if (tokens[tokens.length - 1] === "{") {
         const args = tokens.slice(1, -1);
         const matcher = args.length > 0 ? args.join(" ") : null;
@@ -557,9 +593,11 @@ function extractCaddyHeaders(siteBody) {
             ? `scoped(${matcher})`
             : isDirectHandlePathApp
               ? "handle_path(/app/*)"
-              : matcher
-                ? `scoped(${matcher})`
-                : `nested(depth=${braceDepth})`;
+              : isDirectHandlePathAdmin
+                ? "handle_path(/admin/*)"
+                : matcher
+                  ? `scoped(${matcher})`
+                  : `nested(depth=${braceDepth})`;
         braceDepth += 1;
         activeHeaderBlock = {
           isGlobal,
@@ -579,7 +617,9 @@ function extractCaddyHeaders(siteBody) {
           ? "global"
           : isDirectHandlePathApp && matcher === "*"
             ? "handle_path(/app/*)"
-            : `scoped(${matcher})`;
+            : isDirectHandlePathAdmin && matcher === "*"
+              ? "handle_path(/admin/*)"
+              : `scoped(${matcher})`;
         recordCaddyHeaderOp(args.slice(1), {
           isGlobal,
           scope,
@@ -594,7 +634,9 @@ function extractCaddyHeaders(siteBody) {
           ? "global"
           : isDirectHandlePathApp
             ? "handle_path(/app/*)"
-            : `nested(depth=${braceDepth})`;
+            : isDirectHandlePathAdmin
+              ? "handle_path(/admin/*)"
+              : `nested(depth=${braceDepth})`;
         recordCaddyHeaderOp(args, {
           isGlobal,
           scope,
@@ -634,6 +676,18 @@ function extractCaddyHeaders(siteBody) {
     ) {
       braceDepth += 1;
       activeHandlePathAppDepth = braceDepth;
+      continue;
+    }
+
+    if (
+      braceDepth === 0 &&
+      tokens.length === 3 &&
+      tokens[0] === "handle_path" &&
+      tokens[1] === "/admin/*" &&
+      tokens[2] === "{"
+    ) {
+      braceDepth += 1;
+      activeHandlePathAdminDepth = braceDepth;
       continue;
     }
 
@@ -964,16 +1018,22 @@ export function verifyCaddySecurityHeaders(
 
     // Validate EVERY Content-Security-Policy, Referrer-Policy & X-Content-Type-Options across global AND scoped blocks
     let hasAppScopedCsp = false;
+    let hasAdminScopedCsp = false;
     for (const entry of allHeaderSettings) {
       if (entry.name === "content-security-policy" && !entry.isGlobal) {
         const isAppScope = entry.scope === "handle_path(/app/*)";
+        const isAdminScope = entry.scope === "handle_path(/admin/*)";
         if (isAppScope) {
           hasAppScopedCsp = true;
+        }
+        if (isAdminScope) {
+          hasAdminScopedCsp = true;
         }
         const scopedCheck = verifyStrictCspValue(entry.value, {
           contextLabel: `${pLabel} [${entry.scope}] HTTP CSP`,
           allowYoutubeNoCookieFrame: isAppScope,
           allowHttpsImages: isAppScope,
+          profile: isAdminScope ? "admin" : "web",
         });
         errors.push(...scopedCheck.errors);
       } else if (entry.name === "referrer-policy" && !entry.isGlobal && entry.value.toLowerCase() !== "no-referrer") {
@@ -1034,6 +1094,11 @@ export function verifyCaddySecurityHeaders(
       errors.push(`${pLabel}: missing Web Companion static /app/* -> /srv/web handler`);
     } else if (!hasAppScopedCsp) {
       errors.push(`${pLabel}: handle_path /app/* missing required scoped Content-Security-Policy header`);
+    }
+    if (!/handle_path\s+\/admin\/\*/.test(primary.body) || !/root\s+\*\s+\/srv\/admin/.test(primary.body)) {
+      errors.push(`${pLabel}: missing Admin Dashboard static /admin/* -> /srv/admin handler`);
+    } else if (!hasAdminScopedCsp) {
+      errors.push(`${pLabel}: handle_path /admin/* missing required scoped Admin Content-Security-Policy header`);
     }
     if (!/reverse_proxy\s+relay-server:8080/.test(primary.body)) {
       errors.push(`${pLabel}: missing reverse_proxy relay-server:8080 upstream`);
@@ -1119,12 +1184,15 @@ export function verifyCaddySecurityHeaders(
     for (const probePath of [
       "/ws",
       "/api/v1/handles/alice",
+      "/tiles/15/1/2.png",
       "/health/live",
       "/health/ready",
       "/healthz",
       "/readyz",
       "/metrics",
       "/app/index.html",
+      "/admin",
+      "/admin/index.html",
     ]) {
       if (!isPathBlocked404(blocked404, probePath)) {
         errors.push(`${mLabel}: missing external 404 block for non-Blossom route "${probePath}"`);
@@ -1344,6 +1412,214 @@ function verifyOfflineCanvasKitAndRecursiveCdnScan(resolvedBuildDir, cspOk) {
   return { ok: errors.length === 0, scannedFiles: files.length, sdkDeadBranchNotes, errors };
 }
 
+function walkAllFiles(dirPath, out = []) {
+  for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+    const full = path.join(dirPath, entry.name);
+    if (entry.isDirectory()) {
+      walkAllFiles(full, out);
+    } else if (entry.isFile()) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+const ADMIN_FORBIDDEN_PATTERNS = [
+  { label: "DOM-XSS sink innerHTML", re: /\binnerHTML\b/ },
+  { label: "DOM-XSS sink outerHTML", re: /\bouterHTML\b/ },
+  { label: "DOM-XSS sink insertAdjacentHTML", re: /\binsertAdjacentHTML\b/ },
+  { label: "DOM-XSS sink document.write", re: /\bdocument\.write\b/ },
+  { label: "DOM-XSS sink eval(", re: /\beval\s*\(/ },
+  { label: "DOM-XSS sink new Function", re: /\bnew\s+Function\b/ },
+  { label: "DOM-XSS sink javascript:", re: /javascript:/i },
+  { label: "Browser storage API localStorage (OQ-008)", re: /\blocalStorage\b/ },
+  { label: "Browser storage API sessionStorage (OQ-008)", re: /\bsessionStorage\b/ },
+  { label: "Browser storage API indexedDB (OQ-008)", re: /\bindexedDB\b/ },
+  { label: "Browser cookie API document.cookie (OQ-008)", re: /\bdocument\.cookie\b/ },
+];
+
+function verifyAdminStylesheetLinksSri(cleanHtml, resolvedAdminDir) {
+  const errors = [];
+  const verifiedStylesheets = [];
+  const linkRe = /<link\b([^>]*)>/gi;
+
+  let m;
+  while ((m = linkRe.exec(cleanHtml)) !== null) {
+    const attrs = parseHtmlAttributes(m[1]);
+    const relTokens = (attrs.get("rel") || "")
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean);
+    if (!relTokens.includes("stylesheet")) {
+      continue;
+    }
+
+    const href = (attrs.get("href") || "").trim();
+    if (!isLocalRelativeAssetPath(href)) {
+      errors.push(
+        `apps/admin_web/index.html: <link rel="stylesheet"> has missing, external, or non-relative href="${href}"`,
+      );
+      continue;
+    }
+
+    const assetPath = path.resolve(resolvedAdminDir, href);
+    const adminPrefix = resolvedAdminDir.endsWith(path.sep)
+      ? resolvedAdminDir
+      : `${resolvedAdminDir}${path.sep}`;
+    if (!assetPath.toLowerCase().startsWith(adminPrefix.toLowerCase())) {
+      errors.push(`apps/admin_web/index.html: stylesheet href="${href}" escapes apps/admin_web root`);
+      continue;
+    }
+    if (!fs.existsSync(assetPath) || !fs.statSync(assetPath).isFile()) {
+      errors.push(`apps/admin_web/index.html: stylesheet asset not found on disk: ${href}`);
+      continue;
+    }
+
+    const crossorigin = (attrs.get("crossorigin") || "").trim().toLowerCase();
+    if (crossorigin !== "anonymous") {
+      errors.push(
+        `apps/admin_web/index.html: stylesheet "${href}" missing required crossorigin="anonymous" (found "${crossorigin}")`,
+      );
+    }
+
+    const integrity = (attrs.get("integrity") || "").trim();
+    if (!SHA384_SRI_RE.test(integrity)) {
+      errors.push(
+        `apps/admin_web/index.html: stylesheet "${href}" has missing or malformed SHA-384 integrity attribute ("${integrity}")`,
+      );
+      continue;
+    }
+
+    const actualSri = computeSha384Sri(fs.readFileSync(assetPath));
+    if (integrity !== actualSri) {
+      errors.push(
+        `apps/admin_web/index.html: stylesheet "${href}" SHA-384 SRI mismatch: index.html has ${integrity}, disk is ${actualSri}`,
+      );
+      continue;
+    }
+
+    verifiedStylesheets.push({ href, integrity });
+  }
+
+  return { ok: errors.length === 0, verifiedStylesheets, errors };
+}
+
+/**
+ * Verifies the self-hosted Admin Dashboard static bundle at `<repoRoot>/apps/admin_web`
+ * (`SEC-SE-04`, `ADR-0006` §12.2):
+ * - Every `<link rel="stylesheet">` and `<script>` uses a local relative path, `crossorigin="anonymous"`,
+ *   and exact matching SHA-384 `integrity` digest against on-disk bytes.
+ * - `<meta http-equiv="Content-Security-Policy">` strictly satisfies the `/admin/*` profile
+ *   (`script-src 'self'` with ZERO `'wasm-unsafe-eval'`, `img-src 'self' data:`, `form-action 'self'`,
+ *   `frame-ancestors 'none'`, `object-src 'none'`, `base-uri 'none'`).
+ * - `<meta name="referrer" content="no-referrer">` present.
+ * - Zero inline `<script>` / `<style>` / `on*=` attributes in `index.html`.
+ * - Zero DOM-XSS sinks (`innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`, `eval(`,
+ *   `new Function`, `javascript:`) and zero browser storage APIs (`localStorage`, `sessionStorage`,
+ *   `indexedDB`, `document.cookie`) across all files under `apps/admin_web/**`.
+ */
+export function verifyAdminWebBundle(repoRoot) {
+  const adminDir = path.resolve(repoRoot, "apps", "admin_web");
+  const indexPath = path.join(adminDir, "index.html");
+  const errors = [];
+
+  if (!fs.existsSync(adminDir) || !fs.statSync(adminDir).isDirectory()) {
+    return {
+      ok: false,
+      verifiedScripts: [],
+      verifiedStylesheets: [],
+      scannedFiles: 0,
+      errors: [`Missing apps/admin_web directory at ${adminDir}`],
+    };
+  }
+  if (!fs.existsSync(indexPath) || !fs.statSync(indexPath).isFile()) {
+    return {
+      ok: false,
+      verifiedScripts: [],
+      verifiedStylesheets: [],
+      scannedFiles: 0,
+      errors: [`Missing apps/admin_web/index.html at ${indexPath}`],
+    };
+  }
+
+  const html = fs.readFileSync(indexPath, "utf8");
+  if (html.includes(PLACEHOLDER_TOKEN)) {
+    errors.push(`Unresolved ${PLACEHOLDER_TOKEN} placeholder remains in apps/admin_web/index.html`);
+  }
+
+  const cleanHtml = html.replace(/<!--[\s\S]*?-->/g, "");
+
+  // 1. Strict `/admin/*` <meta http-equiv="Content-Security-Policy"> (ZERO 'wasm-unsafe-eval', ZERO https: img-src)
+  const metaRe = /<meta\b([^>]*)>/gi;
+  const cspValues = [];
+  let metaMatch;
+  while ((metaMatch = metaRe.exec(cleanHtml)) !== null) {
+    const attrs = parseHtmlAttributes(metaMatch[1]);
+    if ((attrs.get("http-equiv") || "").trim().toLowerCase() === "content-security-policy") {
+      cspValues.push((attrs.get("content") || "").trim());
+    }
+  }
+  if (cspValues.length !== 1) {
+    errors.push(
+      `apps/admin_web/index.html: expected strictly 1 <meta http-equiv="Content-Security-Policy">, found ${cspValues.length}`,
+    );
+  } else {
+    const cspRes = verifyStrictCspValue(cspValues[0], {
+      contextLabel: "apps/admin_web/index.html",
+      profile: "admin",
+    });
+    errors.push(...cspRes.errors);
+  }
+
+  // 2. Strict <meta name="referrer" content="no-referrer">
+  const refRes = verifyStrictReferrer(cleanHtml);
+  errors.push(...refRes.errors.map((e) => `apps/admin_web/index.html: ${e}`));
+
+  // 3. Zero inline <style> tags and zero inline `on*=` event handler attributes in index.html
+  if (/<style\b/i.test(cleanHtml)) {
+    errors.push("apps/admin_web/index.html: forbidden inline <style> tag detected");
+  }
+  const tagRe = /<[A-Za-z][A-Za-z0-9-]*\b([^>]*)>/g;
+  let tagMatch;
+  while ((tagMatch = tagRe.exec(cleanHtml)) !== null) {
+    const attrs = parseHtmlAttributes(tagMatch[1]);
+    for (const attrName of attrs.keys()) {
+      if (/^on[a-z]/i.test(attrName)) {
+        errors.push(`apps/admin_web/index.html: forbidden inline event handler attribute "${attrName}="`);
+      }
+    }
+  }
+
+  // 4. Local relative `<script>` SHA-384 SRI & zero inline scripts
+  const scriptRes = verifyAllScriptTagsSri(cleanHtml, adminDir);
+  errors.push(...scriptRes.errors.map((e) => `apps/admin_web/index.html: ${e}`));
+
+  // 5. Local relative `<link rel="stylesheet">` SHA-384 SRI
+  const styleRes = verifyAdminStylesheetLinksSri(cleanHtml, adminDir);
+  errors.push(...styleRes.errors);
+
+  // 6. Recursive DOM-XSS sink & browser storage API audit across ALL files in apps/admin_web/**
+  const files = walkAllFiles(adminDir);
+  for (const fullPath of files) {
+    const rel = path.relative(adminDir, fullPath).replace(/\\/g, "/");
+    const content = fs.readFileSync(fullPath, "utf8");
+    for (const pat of ADMIN_FORBIDDEN_PATTERNS) {
+      if (pat.re.test(content)) {
+        errors.push(`apps/admin_web/${rel}: forbidden ${pat.label}`);
+      }
+    }
+  }
+
+  return {
+    ok: errors.length === 0,
+    verifiedScripts: scriptRes.verifiedScripts,
+    verifiedStylesheets: styleRes.verifiedStylesheets,
+    scannedFiles: files.length,
+    errors,
+  };
+}
+
 export function stampAndVerifyWebBuild(buildDir, { verifyOnly = false, repoRoot = process.cwd() } = {}) {
   const resolvedBuildDir = path.resolve(buildDir);
   const trackedWebDir = path.resolve(repoRoot, "apps", "client_flutter", "web");
@@ -1461,8 +1737,12 @@ if (isMain) {
     const { dir, verifyOnly, skipCaddy } = parseCliArgs(process.argv.slice(2));
     const res = stampAndVerifyWebBuild(dir, { verifyOnly, repoRoot });
     const caddyRes = skipCaddy ? { ok: true, checked: [], errors: [] } : verifyRepoCaddyfiles(repoRoot);
+    const hasAdminBundle = fs.existsSync(path.join(repoRoot, "apps", "admin_web", "index.html"));
+    const adminRes = hasAdminBundle
+      ? verifyAdminWebBundle(repoRoot)
+      : { ok: true, verifiedScripts: [], verifiedStylesheets: [], scannedFiles: 0, errors: [] };
 
-    const allErrors = [...res.errors, ...caddyRes.errors];
+    const allErrors = [...res.errors, ...caddyRes.errors, ...adminRes.errors];
     if (allErrors.length > 0) {
       for (const err of allErrors) {
         console.error(`FATAL: ${err}`);
@@ -1489,6 +1769,11 @@ if (isMain) {
     if (!skipCaddy) {
       console.log(
         `PASS [Caddy Edge Headers & Isolation (OPS-P4S6-04 #1)]: verified ${caddyRes.checked.join(", ")} (HTTP CSP frame-ancestors 'none', Referrer-Policy no-referrer, nosniff, isolated media sandbox, external 404 probe/metrics blocks)`,
+      );
+    }
+    if (hasAdminBundle) {
+      console.log(
+        `PASS [Admin Web Bundle (SEC-SE-04, ADR-0006 §12.2)]: verified ${adminRes.verifiedStylesheets.length} stylesheet + ${adminRes.verifiedScripts.length} script SHA-384 SRI tags, strict /admin/* CSP, 0 inline scripts/styles/handlers, 0 DOM-XSS sinks, 0 browser storage APIs across ${adminRes.scannedFiles} files`,
       );
     }
     process.exit(0);

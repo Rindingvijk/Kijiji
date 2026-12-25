@@ -1,0 +1,64 @@
+/* Kijiji Admin Design Tokens — aligned with design/tokens.css (v2.2) */
+:root {
+  /* Canonical Surface, Brand, Status & Ink Colors */
+  --kijiji-color-surface-espresso: #1E1512;
+  --kijiji-color-surface-espresso-elevated: #33251F;
+  --kijiji-color-surface-warm-cream: #FBF9F5;
+  --kijiji-color-surface-paper: #F7F1E8;
+  --kijiji-color-surface-card-white: #FFFFFF;
+  --kijiji-color-brand-mustard: #E5B22D;
+  --kijiji-color-surface-sun-gold: #F9C53D;
+  --kijiji-color-surface-editorial-tint: #FDFBF7;
+  --kijiji-color-surface-cappuccino: #E2D2BE;
+  --kijiji-color-accent-bitcoin: #F7931A;
+  --kijiji-color-accent-bitcoin-tint: #FFF3E0;
+  --kijiji-color-status-positive: #1D7A4E;
+  --kijiji-color-status-positive-tint: #E9F6EF;
+  --kijiji-color-status-teal: #0F9F8F;
+  --kijiji-color-status-danger: #C62828;
+  --kijiji-color-status-danger-tint: #FDECEC;
+  --kijiji-color-status-caution: #B45309;
+  --kijiji-color-status-caution-tint: #FFF6E5;
+  --kijiji-color-status-paid-celebration: #15803D;
+  --kijiji-color-status-paid-celebration-sub: #DCFCE7;
+  --kijiji-color-hairline-warm: #EDE4D7;
+  --kijiji-color-ink-primary: #1E1512;
+  --kijiji-color-ink-secondary: #5D4B43;
+  --kijiji-color-ink-muted: #75635A;
+  --kijiji-color-ink-on-espresso: #F7F1E8;
+  --kijiji-color-ink-on-espresso-muted: #CBBBAE;
+  --kijiji-color-dock-icon-inactive: #261A16;
+  --kijiji-color-qr-quiet-zone-background: #FFFFFF;
+  --kijiji-color-qr-quiet-zone-modules: #1E1512;
+
+  /* Short Semantic Aliases */
+  --kijiji-espresso: var(--kijiji-color-surface-espresso);
+  --kijiji-cream: var(--kijiji-color-surface-warm-cream);
+  --kijiji-paper: var(--kijiji-color-surface-paper);
+  --kijiji-card: var(--kijiji-color-surface-card-white);
+  --kijiji-mustard: var(--kijiji-color-brand-mustard);
+  --kijiji-sun-gold: var(--kijiji-color-surface-sun-gold);
+  --kijiji-bitcoin: var(--kijiji-color-accent-bitcoin);
+  --kijiji-cappuccino: var(--kijiji-color-surface-cappuccino);
+  --kijiji-positive: var(--kijiji-color-status-positive);
+  --kijiji-danger: var(--kijiji-color-status-danger);
+  --kijiji-ink: var(--kijiji-color-ink-primary);
+
+  /* Border Radii */
+  --kijiji-radius-card: 22px;
+  --kijiji-radius-panel: 16px;
+  --kijiji-radius-input: 12px;
+  --kijiji-radius-pill: 999px;
+  --kijiji-radius-sticker: 16px;
+
+  /* Borderless Warm Elevation Shadows */
+  --kijiji-shadow-card: 0 2px 10px rgba(30, 21, 18, 0.05);
+  --kijiji-shadow-elevated: 0 8px 24px rgba(30, 21, 18, 0.12);
+  --kijiji-shadow-medallion: 0 4px 12px rgba(30, 21, 18, 0.21);
+
+  /* Typography & Accessibility Geometry */
+  --kijiji-font-family: 'Public Sans', system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+  --kijiji-font-mono: ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace;
+  --kijiji-font-feature-settings: 'tnum' 1;
+  --kijiji-min-touch: 44px;
+}

@@ -6021,10 +6021,11 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   }
 
   @override
-  List<MarketMerchantItem> loadAllMapMerchants() => <MarketMerchantItem>[
-        ...loadMarketMerchants(),
-        ...loadRegionalMapMerchants(),
-      ];
+  List<MarketMerchantItem> loadAllMapMerchants() =>
+      AppRuntimeFacade.mergeAndDeduplicateMapMerchants(
+        loadMarketMerchants(),
+        loadRegionalMapMerchants(),
+      );
 
   @override
   CommunityMapConfig? loadCommunityMapConfig() {
@@ -11949,6 +11950,108 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     final KeystoreVaultChannel vaultChannel =
         keystoreVaultChannelOverrideForTest ?? const KeystoreVaultChannel();
     return vaultChannel.wipeMasterStorageKey();
+  }
+
+  @override
+  Future<AdminQrLoginPreview> resolveAdminQrLogin(String input) async {
+    _ensureOpen();
+    _guardNoNul(input, 'input');
+    final String traceId = 'dart-ffi-admin-qr-resolve-${_cmdCounter++}';
+    try {
+      final Map<String, dynamic> resp = await _dispatchAsyncJsonCommand(
+        <String, dynamic>{
+          'command': 'resolve_admin_qr_login',
+          'input': input,
+        },
+        traceId,
+      );
+      final Map<String, dynamic> dto = _parseOkJsonPayload(resp, traceId);
+      final String? challengeId = _nonEmptyString(dto['challenge_id']);
+      final String? sasCode = _nonEmptyString(dto['sas_code']);
+      final String? relayOrigin = _nonEmptyString(dto['relay_origin']);
+      final int expiresAtUnix = (dto['expires_at_unix'] as num?)?.toInt() ?? 0;
+      if (challengeId == null || sasCode == null || relayOrigin == null) {
+        return AdminQrLoginPreview(
+          success: false,
+          errorCode: 'KEYSTORE_UNAVAILABLE',
+          message: 'Incomplete Admin Dashboard challenge response.',
+          traceId: traceId,
+        );
+      }
+      return AdminQrLoginPreview(
+        success: true,
+        challengeId: challengeId,
+        sasCode: sasCode,
+        relayOrigin: relayOrigin,
+        expiresAtUnix: expiresAtUnix,
+        message:
+            'Confirm this 4-digit code matches your Admin Dashboard browser before approving.',
+        traceId: traceId,
+      );
+    } on RuntimeCommandException catch (e) {
+      return AdminQrLoginPreview(
+        success: false,
+        errorCode: e.errorCode,
+        message: e.message,
+        traceId: e.traceId ?? traceId,
+      );
+    } on Object {
+      return AdminQrLoginPreview(
+        success: false,
+        errorCode: 'RELAY_UNREACHABLE',
+        message: 'Could not reach your community server to check that code.',
+        traceId: traceId,
+      );
+    }
+  }
+
+  @override
+  Future<AdminQrLoginResult> approveAdminQrLogin({
+    required String challengeId,
+    required String sasCode,
+  }) async {
+    _ensureOpen();
+    _guardNoNul(challengeId, 'challengeId');
+    _guardNoNul(sasCode, 'sasCode');
+    final String traceId = 'dart-ffi-admin-qr-approve-${_cmdCounter++}';
+    try {
+      final Map<String, dynamic> resp = await _dispatchAsyncJsonCommand(
+        <String, dynamic>{
+          'command': 'approve_admin_qr_login',
+          'challenge_id': challengeId,
+          'sas_code': sasCode,
+        },
+        traceId,
+      );
+      final Map<String, dynamic> dto = _parseOkJsonPayload(resp, traceId);
+      final bool approved = dto['approved'] == true;
+      final int expiresAtUnix = (dto['expires_at_unix'] as num?)?.toInt() ?? 0;
+      return AdminQrLoginResult(
+        success: approved,
+        approved: approved,
+        expiresAtUnix: expiresAtUnix,
+        message: approved
+            ? 'Admin Dashboard sign-in approved. Return to your browser.'
+            : 'Admin Dashboard sign-in could not be approved.',
+        traceId: traceId,
+      );
+    } on RuntimeCommandException catch (e) {
+      return AdminQrLoginResult(
+        success: false,
+        approved: false,
+        errorCode: e.errorCode,
+        message: e.message,
+        traceId: e.traceId ?? traceId,
+      );
+    } on Object {
+      return AdminQrLoginResult(
+        success: false,
+        approved: false,
+        errorCode: 'RELAY_UNREACHABLE',
+        message: 'Could not reach your community server to approve sign-in.',
+        traceId: traceId,
+      );
+    }
   }
 
   @override

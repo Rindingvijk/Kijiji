@@ -21,8 +21,9 @@ pub use workshop_settings::{
     WorkshopStewardDto, WorkshopToolDto,
 };
 pub use network::{
-    FetchBlossomImageResponseDto, FlushOutboxResponseDto, HandlePutWireResponse,
-    JoinCommunityLiveResponseDto, LiveNetworkTransport, MapBoundingBoxWire, MapMerchantPinWire,
+    AdminQrApproveWireResponse, AdminQrResolveWireResponse, FetchBlossomImageResponseDto,
+    FlushOutboxResponseDto, HandlePutWireResponse, JoinCommunityLiveResponseDto,
+    LiveNetworkTransport, MapBoundingBoxWire, MapMerchantPinWire, MapMerchantSourceWire,
     MapMerchantsWireResponse, MemberSelfProfileWireResult, Nip11PreviewResponseDto,
     PublicBtcFiatRateQuote, RedactedInviteCode, SyncActiveCommunityResponseDto, SyncConnectivity,
     SyncStatusDto, UploadBlossomImageResponseDto,
@@ -205,6 +206,14 @@ const APP_STATE_KEY_WALLET_CONTACTS: &str = "wallet_contacts_v1";
 const APP_STATE_KEY_SYNCED_LOCAL_EVENTS: &str = "synced_local_events_v1";
 const APP_STATE_KEY_PRIVATE_DMS: &str = "private_dms_v1";
 const APP_STATE_KEY_CLASSROOM_STATE: &str = "classroom_state_v1";
+const APP_STATE_KEY_MAP_MERCHANTS: &str = "map_merchants_v1";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedMapMerchants {
+    community_id: String,
+    snapshot: MapMerchantsWireResponse,
+}
 const RATE_HISTORY_MAX_POINTS: usize = 24;
 const RATE_HISTORY_MIN_CADENCE_SECS: i64 = 300;
 const MAX_PERSISTED_FIAT_RATES_ENTRIES: usize = 32;
@@ -1152,6 +1161,17 @@ pub enum RuntimeCommand {
         #[serde(default)]
         slot: ProfileSlot,
     },
+    /// Resolves a `kijiji-admin-login://v1?...` URI (strictly pinned to the active community relay)
+    /// or an 8-character pairing code via `/api/v1/admin/auth/qr-resolve` (`ADR-0006` §12, `0` new C-ABI exports!).
+    ResolveAdminQrLogin {
+        input: String,
+    },
+    /// Signs a fresh single-use NIP-98 approval for an admin dashboard login challenge via
+    /// `/api/v1/admin/auth/qr-approve` (`ADR-0006` §12, `0` new C-ABI exports!).
+    ApproveAdminQrLogin {
+        challenge_id: String,
+        sas_code: String,
+    },
     LockAndWipeSession,
 }
 
@@ -1745,6 +1765,15 @@ impl fmt::Debug for RuntimeCommand {
             Self::QueryOwnProfile { slot } => f
                 .debug_struct("QueryOwnProfile")
                 .field("slot", slot)
+                .finish(),
+            Self::ResolveAdminQrLogin { .. } => f
+                .debug_struct("ResolveAdminQrLogin")
+                .field("input", &"<REDACTED_ADMIN_QR_INPUT>")
+                .finish(),
+            Self::ApproveAdminQrLogin { .. } => f
+                .debug_struct("ApproveAdminQrLogin")
+                .field("challenge_id", &"<REDACTED_CHALLENGE_ID>")
+                .field("sas_code", &"<REDACTED_SAS_CODE>")
                 .finish(),
             Self::LockAndWipeSession => f.write_str("LockAndWipeSession"),
         }
@@ -3067,7 +3096,12 @@ impl AppRuntime {
                 pin.name.zeroize();
                 pin.category.zeroize();
                 pin.landmark_label.zeroize();
-                pin.source.zeroize();
+                pin.neighborhood.zeroize();
+                pin.opening_hours.zeroize();
+                pin.accepts_lightning = false;
+                pin.accepts_onchain = false;
+                pin.verified_by_community = false;
+                pin.source = MapMerchantSourceWire::OsmExternal;
                 if let Some(ref mut pk) = pin.merchant_pubkey {
                     pk.zeroize();
                 }
@@ -3150,6 +3184,48 @@ impl AppRuntime {
         let _ = port.delete(NS_APP_STATE, APP_STATE_KEY_PRIVATE_DMS);
         let _ = port.delete(NS_APP_STATE, APP_STATE_KEY_FOLLOWED_PUBKEYS);
         let _ = port.delete(NS_APP_STATE, APP_STATE_KEY_CLASSROOM_STATE);
+        let _ = port.delete(NS_APP_STATE, APP_STATE_KEY_MAP_MERCHANTS);
+    }
+
+    fn persist_map_merchants_if_configured(&self, trace_id: &str) -> Result<(), DomainError> {
+        if !self.is_native_storage_configured() {
+            return Ok(());
+        }
+        let active_comm_id = self
+            .communities
+            .lock()
+            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
+            .active()
+            .community_id;
+        if active_comm_id.is_empty() {
+            return Ok(());
+        }
+        let snapshot = self
+            .map_merchants_cache
+            .lock()
+            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
+            .clone();
+        match snapshot {
+            Some(snap) => {
+                let payload = PersistedMapMerchants {
+                    community_id: active_comm_id,
+                    snapshot: snap,
+                };
+                let bytes = serde_json::to_vec(&payload).map_err(|_| {
+                    DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                        .with_detail("failed to encode map_merchants_v1")
+                })?;
+                self.persistence_port()
+                    .put(NS_APP_STATE, APP_STATE_KEY_MAP_MERCHANTS, bytes)
+                    .map_err(|err| stamp_trace(err, trace_id))
+            }
+            None => {
+                let _ = self
+                    .persistence_port()
+                    .delete(NS_APP_STATE, APP_STATE_KEY_MAP_MERCHANTS);
+                Ok(())
+            }
+        }
     }
 
     /// Prunes locally deleted target events (and replaceable `30402` coordinates) from
@@ -4868,6 +4944,21 @@ impl AppRuntime {
             None => None,
         };
 
+        let hydrated_map_merchants = match store
+            .get(NS_APP_STATE, APP_STATE_KEY_MAP_MERCHANTS)
+            .map_err(|err| stamp_trace(err, trace_id))?
+        {
+            Some(bytes) => {
+                let parsed: PersistedMapMerchants =
+                    serde_json::from_slice(&bytes).map_err(|_| {
+                        DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                            .with_detail("corrupt persisted map_merchants_v1")
+                    })?;
+                Some(parsed)
+            }
+            None => None,
+        };
+
         let canon_root = std::fs::canonicalize(storage_root_dir).map_err(|_| {
             DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
                 .with_detail("failed to canonicalize storage root directory")
@@ -5267,6 +5358,18 @@ impl AppRuntime {
                 if cls_stored.drip_clock_floor_unix > 0 {
                     guard.drip_clock_floor = DripClockFloor::new(cls_stored.drip_clock_floor_unix);
                 }
+            }
+        }
+
+        if let Some(map_stored) = hydrated_map_merchants {
+            if !active_comm_id_for_cache.is_empty()
+                && !map_stored.community_id.is_empty()
+                && map_stored.community_id == active_comm_id_for_cache
+            {
+                let mut guard = self.map_merchants_cache.lock().map_err(|_| {
+                    DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                })?;
+                *guard = Some(map_stored.snapshot);
             }
         }
 
@@ -7940,6 +8043,21 @@ impl AppRuntime {
             RuntimeCommand::QueryOwnProfile { slot } => {
                 self.query_own_profile_inner(slot, trace_id)
             }
+            RuntimeCommand::ResolveAdminQrLogin { mut input } => {
+                let outcome = self.resolve_admin_qr_login_inner(&input, trace_id);
+                input.zeroize();
+                outcome
+            }
+            RuntimeCommand::ApproveAdminQrLogin {
+                mut challenge_id,
+                mut sas_code,
+            } => {
+                let outcome =
+                    self.approve_admin_qr_login_inner(&challenge_id, &sas_code, trace_id);
+                challenge_id.zeroize();
+                sas_code.zeroize();
+                outcome
+            }
             RuntimeCommand::LockAndWipeSession => {
                 self.wipe_all_volatile_state();
                 Ok("session-wiped".to_string())
@@ -10324,10 +10442,13 @@ impl AppRuntime {
             .map(|g| g.active().relay_url == active_comm.relay_url)
             .unwrap_or(false);
         if still_same_comm {
-            let mut cache = self.map_merchants_cache.lock().map_err(|_| {
-                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
-            })?;
-            *cache = Some(response.clone());
+            {
+                let mut cache = self.map_merchants_cache.lock().map_err(|_| {
+                    DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                })?;
+                *cache = Some(response.clone());
+            }
+            let _ = self.persist_map_merchants_if_configured(trace_id);
         }
         serde_json::to_string(&response).map_err(|_| {
             DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
@@ -10379,6 +10500,7 @@ impl AppRuntime {
                     if let Ok(mut cache) = self.map_merchants_cache.lock() {
                         *cache = Some(response);
                     }
+                    let _ = self.persist_map_merchants_if_configured(trace_id);
                 }
             }
         }
@@ -21470,15 +21592,24 @@ mod tests {
                 center_lon: 39.85,
                 min_zoom: 11,
                 max_zoom: 16,
+                default_zoom: Some(13),
+                radius_meters: Some(5000),
             }),
+            radius_meters: None,
+            default_zoom: None,
+            last_osm_sync_unix: None,
             merchants: vec![MapMerchantPinWire {
                 id: "pin-coffee-1".to_string(),
                 name: "Kilifi Coffee Co-op".to_string(),
                 category: "cafe".to_string(),
                 landmark_label: "Old Ferry Road".to_string(),
+                neighborhood: "Old Ferry".to_string(),
+                opening_hours: "Mo-Sa 07:00-18:00".to_string(),
+                accepts_lightning: true,
+                accepts_onchain: false,
                 lat: -3.631,
                 lon: 39.851,
-                source: "community_verified".to_string(),
+                source: MapMerchantSourceWire::CommunityVerified,
                 verified_by_community: true,
                 merchant_pubkey: Some(merchant_pk.clone()),
                 osm_node_id: None,
@@ -21790,14 +21921,21 @@ mod tests {
             *mc = Some(MapMerchantsWireResponse {
                 tile_proxy_enabled: true,
                 bbox: None,
+                radius_meters: None,
+                default_zoom: None,
+                last_osm_sync_unix: None,
                 merchants: vec![MapMerchantPinWire {
                     id: "pin-auth-1".to_string(),
                     name: "Verified Roastery".to_string(),
                     category: "cafe".to_string(),
                     landmark_label: "Market Square".to_string(),
+                    neighborhood: "Market Square".to_string(),
+                    opening_hours: String::new(),
+                    accepts_lightning: true,
+                    accepts_onchain: false,
                     lat: -3.63,
                     lon: 39.85,
-                    source: "community_verified".to_string(),
+                    source: MapMerchantSourceWire::CommunityVerified,
                     verified_by_community: true,
                     merchant_pubkey: Some(merchant_pk.clone()),
                     osm_node_id: None,

@@ -1,5 +1,5 @@
-//! Authenticated Merchant Map Directory, Verified-Merchant Storefront API & Regional BTCMap
-//! Ingestion (`services/relay-server/src/map_merchants.rs`, `ADR-0007` §§4.3, 4.4, 6.1, 7).
+//! Authenticated Merchant Map Directory, Verified-Merchant Storefront API & Pure OpenStreetMap
+//! Overpass Sync (`services/relay-server/src/map_merchants.rs`, `ADR-0007` §§4.3, 4.4, 6.1, 7, §9 Amendment 1).
 //!
 //! Enforces:
 //! - `NIP-98` authenticated `GET /api/v1/map/merchants` (active `NIP-43` members + active
@@ -11,15 +11,19 @@
 //! - Self-service `PUT`/`DELETE /api/v1/merchants/me/storefront` gated strictly to active
 //!   `VerifiedMerchant` (`403 MAP_STOREFRONT_ROLE_FORBIDDEN` for all other roles), defaulting
 //!   `publish_public_pin` & `osm_sync_consent` to `false`, and returning **strict HTTP `400`**
-//!   for any coordinate outside `PCA_MAP_BBOX` (`SEC-ADR07-03` — zero clamping!).
-//! - Regional BTCMap ingestion enforcing `<= 2 MiB` payload cap, `<= 500` row cap, HTML/BiDi
-//!   sanitization, `verified_by_community = false`, and **strict drop** of out-of-bbox records.
+//!   for any coordinate outside the active community bounding box (`SEC-ADR07-03` — zero clamping!).
+//! - Pure OpenStreetMap Overpass API client (`PinnedHttpsOsmOverpassSync` behind `OsmOverpassSyncPort`,
+//!   pinned `https://overpass-api.de/api/interpreter`, Tier-1 `ssrf.rs` post-DNS IP pinning,
+//!   port `443`, `max_redirects = 0`, `<= 15 s` timeout, `<= 2 MiB` response cap, `0` `reqwest`).
+//! - Overpass JSON sanitization enforcing `<= 2 MiB` payload cap, `<= 500` row cap, HTML/BiDi
+//!   sanitization, `verified_by_community = false`, `source = "osm_external"` (with backwards-compatible
+//!   `#[serde(alias = "btcmap_regional")]`), and **strict drop** of out-of-bbox records.
 
 use crate::{
     db::{BindParam, RelayDbPool},
     map_tiles::{
-        MapBoundingBox, MapBoundingBoxDto, MAP_LAT_E5_MAX, MAP_LAT_E5_MIN, MAP_LON_E5_MAX,
-        MAP_LON_E5_MIN,
+        MapBoundingBox, MapBoundingBoxDto, DEFAULT_OSM_OVERPASS_URL, MAP_LAT_E5_MAX,
+        MAP_LAT_E5_MIN, MAP_LON_E5_MAX, MAP_LON_E5_MIN,
     },
     ws_transport::{
         authenticate_nip98_for_map_reader, authenticate_nip98_for_origin_pub,
@@ -37,29 +41,52 @@ use core_protocol_engine::{
     classroom::reject_raw_html_or_script,
     handles_and_profiles::has_forbidden_control_or_bidi,
     moderation_and_blossom::sha256_hex,
+    ssrf::{
+        validate_lnurl_https_url, validate_resolved_dial_ips_with_code, REQUIRED_HTTPS_PORT,
+    },
 };
 use core_redaction::scrub_text_value;
-use core_types::{CommunityRole, DomainError, ErrorCode};
+use core_types::{CommunityRole, DomainError, ErrorCode, DEFAULT_FALLBACK_LNURL_DOMAIN};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
+use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 /// Maximum request body size for `PUT /api/v1/merchants/me/storefront` (`4 KiB`).
 pub const MAP_STOREFRONT_MAX_BODY_BYTES: usize = 4 * 1024;
-/// Maximum cached regional BTCMap rows per community (`ADR-0007` §4.4 #3).
+/// Maximum cached external OSM/regional merchant rows per community (`ADR-0007` §4.4 #3, §9.1).
 pub const MAX_BTCMAP_CACHED_MERCHANTS: usize = 500;
-/// Maximum raw upstream BTCMap JSON payload size (`2 MiB`, `ADR-0007` §4.4 #3).
+/// Maximum raw upstream JSON payload size (`2 MiB`, `ADR-0007` §4.4 #3, §9.1).
 pub const MAX_BTCMAP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+/// Hard timeout for a single outbound HTTPS Overpass API query (`15 s`, `ADR-0007` §9.1).
+pub const OSM_OVERPASS_TIMEOUT: Duration = Duration::from_secs(15);
 
+const OSM_OVERPASS_MAX_HEADER_BUF_BYTES: usize = 16 * 1024;
+const OSM_OVERPASS_MAX_RESPONSE_HEADERS: usize = 64;
+const OSM_OVERPASS_MAX_CHUNK_LINE_BYTES: usize = 64;
 const MODULE_BOUNDARY: &str = "relay-server::map_merchants";
 
-/// Trust-separation discriminator between community-verified storefronts and regional BTCMap pins.
+/// Trust-separation discriminator between community-verified storefronts and external OSM pins
+/// (`ADR-0007` §9.1: serializes `"osm_external"`, accepts legacy `"btcmap_regional"` on deserialize).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MapMerchantSource {
     CommunityVerified,
-    BtcmapRegional,
+    #[serde(alias = "btcmap_regional")]
+    OsmExternal,
+}
+
+impl MapMerchantSource {
+    /// Backwards-compatible alias for legacy unit/integration tests (`ADR-0007` §9.1).
+    #[allow(non_upper_case_globals)]
+    pub const BtcmapRegional: Self = Self::OsmExternal;
 }
 
 /// Canonical merchant pin DTO returned inside `GET /api/v1/map/merchants`.
@@ -70,6 +97,14 @@ pub struct MapMerchantPinDto {
     pub name: String,
     pub category: String,
     pub landmark_label: String,
+    #[serde(default)]
+    pub neighborhood: String,
+    #[serde(default)]
+    pub opening_hours: String,
+    #[serde(default)]
+    pub accepts_lightning: bool,
+    #[serde(default)]
+    pub accepts_onchain: bool,
     pub lat: f64,
     pub lon: f64,
     pub source: MapMerchantSource,
@@ -130,7 +165,7 @@ pub struct StorefrontPutResponse {
     pub updated_at_unix: i64,
 }
 
-/// Raw external BTCMap regional record before bbox filtering and plain-text sanitization.
+/// Raw external regional record before bbox filtering and plain-text sanitization (legacy helper).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RawBtcMapMerchantRecord {
     pub btcmap_id: String,
@@ -142,7 +177,7 @@ pub struct RawBtcMapMerchantRecord {
     pub osm_node_id: Option<i64>,
 }
 
-/// Validated, in-bbox, plain-text sanitized regional BTCMap cache entry.
+/// Validated, in-bbox, plain-text sanitized legacy regional cache entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SanitizedBtcMapMerchant {
     pub btcmap_id: String,
@@ -151,6 +186,630 @@ pub struct SanitizedBtcMapMerchant {
     pub lat_e5: i32,
     pub lon_e5: i32,
     pub osm_node_id: Option<i64>,
+}
+
+/// Validated, in-bbox, plain-text sanitized OpenStreetMap Overpass Bitcoin merchant entry (`ADR-0007` §9.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SanitizedOsmMerchant {
+    pub btcmap_id: String,
+    pub osm_node_id: i64,
+    pub name: String,
+    pub category: String,
+    pub neighborhood: String,
+    pub opening_hours: String,
+    pub accepts_lightning: bool,
+    pub accepts_onchain: bool,
+    pub lat_e5: i32,
+    pub lon_e5: i32,
+}
+
+/// Summary returned by [`sync_osm_merchants_for_active_bbox`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OsmSyncOutcome {
+    pub synced_count: usize,
+    pub dropped_count: usize,
+    pub last_osm_sync_unix: i64,
+}
+
+/// Mockable async port for pure OpenStreetMap Overpass API merchant queries (`ADR-0007` §9.1).
+pub trait OsmOverpassSyncPort: Send + Sync {
+    fn fetch_osm_bitcoin_merchants<'a>(
+        &'a self,
+        bbox: MapBoundingBox,
+        trace_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, DomainError>> + Send + 'a>>;
+}
+
+/// Builds the canonical Overpass QL query for Bitcoin/Lightning-accepting OSM nodes and ways
+/// strictly bounded by `bbox` (`ADR-0007` §9.1).
+#[must_use]
+pub fn build_osm_overpass_query(bbox: MapBoundingBox) -> String {
+    let s = f64::from(bbox.min_lat_e5) / 100_000.0;
+    let w = f64::from(bbox.min_lon_e5) / 100_000.0;
+    let n = f64::from(bbox.max_lat_e5) / 100_000.0;
+    let e = f64::from(bbox.max_lon_e5) / 100_000.0;
+    format!(
+        "[out:json][timeout:12];(\
+         node[\"currency:XBT\"=\"yes\"]({s:.5},{w:.5},{n:.5},{e:.5});\
+         way[\"currency:XBT\"=\"yes\"]({s:.5},{w:.5},{n:.5},{e:.5});\
+         node[\"payment:lightning\"=\"yes\"]({s:.5},{w:.5},{n:.5},{e:.5});\
+         way[\"payment:lightning\"=\"yes\"]({s:.5},{w:.5},{n:.5},{e:.5});\
+         node[\"payment:bitcoin\"=\"yes\"]({s:.5},{w:.5},{n:.5},{e:.5});\
+         way[\"payment:bitcoin\"=\"yes\"]({s:.5},{w:.5},{n:.5},{e:.5});\
+         node[\"payment:onchain\"=\"yes\"]({s:.5},{w:.5},{n:.5},{e:.5});\
+         way[\"payment:onchain\"=\"yes\"]({s:.5},{w:.5},{n:.5},{e:.5});\
+         );out center tags;"
+    )
+}
+
+/// Pure RFC 3986 percent-encoder for `application/x-www-form-urlencoded` values (`0` extra crates).
+#[must_use]
+pub fn percent_encode_form_value(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len() * 2);
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[usize::from(b >> 4)]));
+            out.push(char::from(HEX[usize::from(b & 0x0F)]));
+        }
+    }
+    out
+}
+
+/// Builds a pure-Rust HTTP/1.1 `POST` request for the pinned Overpass API endpoint with identifying
+/// `User-Agent` and zero client headers (`ADR-0007` §9.1).
+#[must_use]
+pub fn build_osm_overpass_http_request(
+    fqdn: &str,
+    path_and_query: &str,
+    bbox: MapBoundingBox,
+) -> String {
+    let ql = build_osm_overpass_query(bbox);
+    let form_body = format!("data={}", percent_encode_form_value(&ql));
+    let version = env!("CARGO_PKG_VERSION");
+    format!(
+        "POST {path_and_query} HTTP/1.1\r\n\
+         Host: {fqdn}\r\n\
+         User-Agent: KijijiCommunityRelay/{version} (+https://{DEFAULT_FALLBACK_LNURL_DOMAIN}/ops/osm-overpass; bounded-community-sync)\r\n\
+         Accept: application/json\r\n\
+         Content-Type: application/x-www-form-urlencoded\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\
+         \r\n\
+         {form_body}",
+        form_body.len()
+    )
+}
+
+/// Pure-Rust SSRF-pinned HTTPS/1.1 Overpass API client (`ADR-0007` §9.1, `0` `reqwest`):
+/// - Pinned origin `https://overpass-api.de/api/interpreter` (or SSRF-validated `PCA_OSM_OVERPASS_URL`)
+/// - Port `443`, post-DNS global-unicast IP pinning (rejecting mixed RRsets), `max_redirects = 0`
+/// - Hard `<= 15 s` timeout, `<= 2 MiB` streamed response cap, identifying `User-Agent`.
+#[derive(Clone)]
+pub struct PinnedHttpsOsmOverpassSync {
+    upstream_fqdn: String,
+    path_and_query: String,
+    tls_connector: tokio_rustls::TlsConnector,
+    request_timeout: Duration,
+}
+
+impl fmt::Debug for PinnedHttpsOsmOverpassSync {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PinnedHttpsOsmOverpassSync")
+            .field("upstream_fqdn", &self.upstream_fqdn)
+            .field("path_and_query", &self.path_and_query)
+            .field("request_timeout", &self.request_timeout)
+            .finish()
+    }
+}
+
+impl PinnedHttpsOsmOverpassSync {
+    pub fn new(endpoint_url: &str, trace_id: &str) -> Result<Self, DomainError> {
+        let validated = validate_lnurl_https_url(endpoint_url, trace_id).map_err(|_| {
+            DomainError::new(
+                ErrorCode::WalletLnurlSsrfBlocked,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("PCA_OSM_OVERPASS_URL failed Tier-1 SSRF HTTPS public-FQDN validation")
+        })?;
+        let roots = rustls::RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        };
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+            .map_err(|_| {
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("failed configuring TLS 1.3/1.2 rustls provider for Overpass API")
+            })?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Ok(Self {
+            upstream_fqdn: validated.fqdn,
+            path_and_query: validated.path_and_query,
+            tls_connector: tokio_rustls::TlsConnector::from(Arc::new(cfg)),
+            request_timeout: OSM_OVERPASS_TIMEOUT,
+        })
+    }
+
+    pub fn new_default(trace_id: &str) -> Result<Self, DomainError> {
+        Self::new(DEFAULT_OSM_OVERPASS_URL, trace_id)
+    }
+
+    async fn fetch_from_addr(
+        &self,
+        pinned_addr: SocketAddr,
+        bbox: MapBoundingBox,
+        trace_id: &str,
+    ) -> Result<Vec<u8>, DomainError> {
+        if self.upstream_fqdn.parse::<IpAddr>().is_ok() {
+            return Err(DomainError::new(
+                ErrorCode::WalletLnurlSsrfBlocked,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("Overpass TLS SNI hostname must be a public DNS FQDN"));
+        }
+        let dns_name =
+            rustls_pki_types::DnsName::try_from(self.upstream_fqdn.clone()).map_err(|_| {
+                DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("invalid TLS DNS ServerName for Overpass upstream")
+            })?;
+        let server_name = rustls_pki_types::ServerName::DnsName(dns_name);
+
+        let tcp = TcpStream::connect(pinned_addr).await.map_err(|_| {
+            DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                .with_detail("pinned Overpass upstream TCP connect failed")
+        })?;
+        let _ = tcp.set_nodelay(true);
+
+        let mut tls = self
+            .tls_connector
+            .connect(server_name, tcp)
+            .await
+            .map_err(|_| {
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("Overpass upstream TLS handshake failed")
+            })?;
+
+        let raw_req =
+            build_osm_overpass_http_request(&self.upstream_fqdn, &self.path_and_query, bbox);
+        execute_overpass_http11_over_stream(&mut tls, &raw_req, trace_id).await
+    }
+
+    async fn fetch_async(
+        &self,
+        bbox: MapBoundingBox,
+        trace_id: &str,
+    ) -> Result<Vec<u8>, DomainError> {
+        let fut = async {
+            let addrs = tokio::net::lookup_host((
+                self.upstream_fqdn.as_str(),
+                REQUIRED_HTTPS_PORT,
+            ))
+            .await
+            .map_err(|_| {
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("Overpass upstream DNS resolution failed")
+            })?;
+            let ips: Vec<IpAddr> = addrs.map(|sa| sa.ip()).collect();
+            let validated_ip = validate_resolved_dial_ips_with_code(
+                &ips,
+                ErrorCode::WalletLnurlSsrfBlocked,
+                MODULE_BOUNDARY,
+                trace_id,
+            )?;
+            let pinned_addr = SocketAddr::new(validated_ip, REQUIRED_HTTPS_PORT);
+            self.fetch_from_addr(pinned_addr, bbox, trace_id).await
+        };
+
+        tokio::time::timeout(self.request_timeout, fut)
+            .await
+            .map_err(|_| {
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("OSM Overpass upstream fetch exceeded 15s deadline")
+            })?
+    }
+}
+
+impl OsmOverpassSyncPort for PinnedHttpsOsmOverpassSync {
+    fn fetch_osm_bitcoin_merchants<'a>(
+        &'a self,
+        bbox: MapBoundingBox,
+        trace_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, DomainError>> + Send + 'a>> {
+        Box::pin(async move { self.fetch_async(bbox, trace_id).await })
+    }
+}
+
+fn find_crlf_crlf(buf: &[u8]) -> Option<usize> {
+    buf.windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|idx| idx + 4)
+}
+
+fn find_crlf(buf: &[u8]) -> Option<usize> {
+    buf.windows(2).position(|w| w == b"\r\n")
+}
+
+async fn execute_overpass_http11_over_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    raw_req: &str,
+    trace_id: &str,
+) -> Result<Vec<u8>, DomainError> {
+    stream.write_all(raw_req.as_bytes()).await.map_err(|_| {
+        DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+            .with_detail("failed writing HTTP/1.1 Overpass request")
+    })?;
+    stream.flush().await.map_err(|_| {
+        DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+            .with_detail("failed flushing HTTP/1.1 Overpass request")
+    })?;
+
+    let mut raw_buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = find_crlf_crlf(&raw_buf) {
+            if pos > OSM_OVERPASS_MAX_HEADER_BUF_BYTES {
+                return Err(DomainError::new(
+                    ErrorCode::RelayUnreachable,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("Overpass HTTP response headers exceeded 16 KiB cap"));
+            }
+            break pos;
+        }
+        if raw_buf.len() >= OSM_OVERPASS_MAX_HEADER_BUF_BYTES {
+            return Err(DomainError::new(
+                ErrorCode::RelayUnreachable,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("Overpass HTTP response headers exceeded 16 KiB cap"));
+        }
+        let n = stream.read(&mut tmp).await.map_err(|_| {
+            DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                .with_detail("failed reading Overpass HTTP headers")
+        })?;
+        if n == 0 {
+            return Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("Overpass closed connection before sending HTTP headers"),
+            );
+        }
+        raw_buf.extend_from_slice(&tmp[..n]);
+    };
+
+    let mut header_slots = [httparse::EMPTY_HEADER; OSM_OVERPASS_MAX_RESPONSE_HEADERS];
+    let mut parsed = httparse::Response::new(&mut header_slots);
+    let (http_minor, status) = match parsed.parse(&raw_buf[..header_end]) {
+        Ok(httparse::Status::Complete(n)) if n == header_end => {
+            let code = parsed.code.ok_or_else(|| {
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("Overpass HTTP response missing status code")
+            })?;
+            (parsed.version, code)
+        }
+        _ => {
+            return Err(DomainError::new(
+                ErrorCode::RelayUnreachable,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("Overpass HTTP response headers malformed or exceeded 64 headers"));
+        }
+    };
+
+    // Enforce max_redirects = 0 BEFORE reading any response body!
+    if (300..=399).contains(&status) {
+        return Err(
+            DomainError::new(ErrorCode::WalletLnurlSsrfBlocked, MODULE_BOUNDARY, trace_id)
+                .with_detail("Overpass HTTP 3xx redirect forbidden (max_redirects=0)"),
+        );
+    }
+    if status == 429 || status == 503 {
+        return Err(
+            DomainError::new(ErrorCode::RelayRateLimited, MODULE_BOUNDARY, trace_id)
+                .with_detail("Overpass upstream rate limited or busy"),
+        );
+    }
+    if status != 200 {
+        return Err(
+            DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                .with_detail("Overpass upstream returned non-200 status"),
+        );
+    }
+
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    for hdr in parsed.headers.iter() {
+        if hdr.name.eq_ignore_ascii_case("content-length") {
+            if content_length.is_some() {
+                return Err(DomainError::new(
+                    ErrorCode::BlossomMimeRejected,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("duplicate Content-Length header from Overpass rejected"));
+            }
+            let cl_str = std::str::from_utf8(hdr.value).unwrap_or("").trim();
+            if cl_str.is_empty() || !cl_str.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(DomainError::new(
+                    ErrorCode::BlossomMimeRejected,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("malformed Content-Length header from Overpass"));
+            }
+            let parsed_cl = cl_str.parse::<usize>().map_err(|_| {
+                DomainError::new(ErrorCode::BlossomQuotaExceeded, MODULE_BOUNDARY, trace_id)
+                    .with_detail("Overpass Content-Length overflow")
+            })?;
+            content_length = Some(parsed_cl);
+        } else if hdr.name.eq_ignore_ascii_case("transfer-encoding") {
+            if http_minor != Some(1) {
+                return Err(DomainError::new(
+                    ErrorCode::BlossomMimeRejected,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("Transfer-Encoding rejected on non-HTTP/1.1 Overpass response"));
+            }
+            let te_str = std::str::from_utf8(hdr.value).unwrap_or("").trim();
+            if is_chunked || !te_str.eq_ignore_ascii_case("chunked") {
+                return Err(DomainError::new(
+                    ErrorCode::BlossomMimeRejected,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("unsupported or duplicate Transfer-Encoding from Overpass"));
+            }
+            is_chunked = true;
+        }
+    }
+
+    if is_chunked && content_length.is_some() {
+        return Err(DomainError::new(
+            ErrorCode::BlossomMimeRejected,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("conflicting Transfer-Encoding and Content-Length headers rejected"));
+    }
+    if let Some(cl) = content_length {
+        if cl > MAX_BTCMAP_RESPONSE_BYTES {
+            return Err(DomainError::new(
+                ErrorCode::BlossomQuotaExceeded,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("Overpass response exceeded 2 MiB ceiling"));
+        }
+    }
+
+    let initial_body = &raw_buf[header_end..];
+    if is_chunked {
+        read_overpass_chunked_body_bounded(
+            stream,
+            initial_body,
+            MAX_BTCMAP_RESPONSE_BYTES,
+            trace_id,
+        )
+        .await
+    } else if let Some(expected_len) = content_length {
+        read_overpass_fixed_body_bounded(stream, initial_body, expected_len, trace_id).await
+    } else {
+        read_overpass_eof_body_bounded(stream, initial_body, MAX_BTCMAP_RESPONSE_BYTES, trace_id)
+            .await
+    }
+}
+
+async fn read_overpass_fixed_body_bounded<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    initial: &[u8],
+    expected_len: usize,
+    trace_id: &str,
+) -> Result<Vec<u8>, DomainError> {
+    if initial.len() > expected_len {
+        return Err(
+            DomainError::new(ErrorCode::BlossomQuotaExceeded, MODULE_BOUNDARY, trace_id)
+                .with_detail("Overpass sent bytes exceeding Content-Length"),
+        );
+    }
+    let mut out = Vec::with_capacity(expected_len.min(64 * 1024));
+    out.extend_from_slice(initial);
+    let mut tmp = [0u8; 8192];
+    while out.len() < expected_len {
+        let to_read = (expected_len - out.len()).min(tmp.len());
+        let n = stream.read(&mut tmp[..to_read]).await.map_err(|_| {
+            DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                .with_detail("failed reading Overpass response body")
+        })?;
+        if n == 0 {
+            return Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("Overpass response truncated before Content-Length"),
+            );
+        }
+        out.extend_from_slice(&tmp[..n]);
+    }
+    Ok(out)
+}
+
+async fn read_overpass_eof_body_bounded<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    initial: &[u8],
+    max_bytes: usize,
+    trace_id: &str,
+) -> Result<Vec<u8>, DomainError> {
+    if initial.len() > max_bytes {
+        return Err(
+            DomainError::new(ErrorCode::BlossomQuotaExceeded, MODULE_BOUNDARY, trace_id)
+                .with_detail("Overpass response exceeded 2 MiB ceiling"),
+        );
+    }
+    let mut out = Vec::with_capacity(initial.len().min(64 * 1024));
+    out.extend_from_slice(initial);
+    let mut tmp = [0u8; 8192];
+    loop {
+        let n = stream.read(&mut tmp).await.map_err(|_| {
+            DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                .with_detail("failed reading Overpass response body")
+        })?;
+        if n == 0 {
+            break;
+        }
+        if out.len().saturating_add(n) > max_bytes {
+            return Err(
+                DomainError::new(ErrorCode::BlossomQuotaExceeded, MODULE_BOUNDARY, trace_id)
+                    .with_detail("Overpass response exceeded 2 MiB ceiling"),
+            );
+        }
+        out.extend_from_slice(&tmp[..n]);
+    }
+    Ok(out)
+}
+
+async fn read_overpass_chunked_body_bounded<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    initial: &[u8],
+    max_bytes: usize,
+    trace_id: &str,
+) -> Result<Vec<u8>, DomainError> {
+    let mut pending = initial.to_vec();
+    let mut out = Vec::new();
+    let mut tmp = [0u8; 8192];
+
+    loop {
+        let line_end = loop {
+            if let Some(pos) = find_crlf(&pending) {
+                if pos > OSM_OVERPASS_MAX_CHUNK_LINE_BYTES {
+                    return Err(DomainError::new(
+                        ErrorCode::BlossomMimeRejected,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail("oversized HTTP chunk header line from Overpass"));
+                }
+                break pos;
+            }
+            if pending.len() > OSM_OVERPASS_MAX_CHUNK_LINE_BYTES {
+                return Err(DomainError::new(
+                    ErrorCode::BlossomMimeRejected,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("oversized HTTP chunk header line from Overpass"));
+            }
+            let n = stream.read(&mut tmp).await.map_err(|_| {
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("failed reading chunked Overpass response")
+            })?;
+            if n == 0 {
+                return Err(
+                    DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                        .with_detail("unexpected EOF inside chunked Overpass response"),
+                );
+            }
+            pending.extend_from_slice(&tmp[..n]);
+        };
+
+        let raw_line = std::str::from_utf8(&pending[..line_end]).map_err(|_| {
+            DomainError::new(ErrorCode::BlossomMimeRejected, MODULE_BOUNDARY, trace_id)
+                .with_detail("non-UTF8 HTTP chunk size line from Overpass")
+        })?;
+        let size_str = raw_line
+            .split_once(';')
+            .map_or(raw_line, |(sz, _)| sz)
+            .trim();
+        if size_str.is_empty()
+            || size_str.len() > 8
+            || !size_str.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(DomainError::new(
+                ErrorCode::BlossomMimeRejected,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("invalid HTTP chunk size line from Overpass"));
+        }
+        let chunk_len = usize::from_str_radix(size_str, 16).map_err(|_| {
+            DomainError::new(ErrorCode::BlossomMimeRejected, MODULE_BOUNDARY, trace_id)
+                .with_detail("invalid HTTP chunk size hex from Overpass")
+        })?;
+        pending.drain(..line_end + 2);
+
+        if chunk_len == 0 {
+            while pending.len() < 2 {
+                let n = stream.read(&mut tmp).await.map_err(|_| {
+                    DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                        .with_detail("failed reading final Overpass chunk terminator")
+                })?;
+                if n == 0 {
+                    break;
+                }
+                pending.extend_from_slice(&tmp[..n]);
+                if pending.len() > 1024 {
+                    return Err(DomainError::new(
+                        ErrorCode::BlossomMimeRejected,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail("oversized Overpass HTTP chunk trailer rejected"));
+                }
+            }
+            if pending.len() < 2 || &pending[..2] != b"\r\n" {
+                return Err(DomainError::new(
+                    ErrorCode::BlossomMimeRejected,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("malformed final Overpass chunk terminator"));
+            }
+            return Ok(out);
+        }
+        if out.len().saturating_add(chunk_len) > max_bytes {
+            return Err(
+                DomainError::new(ErrorCode::BlossomQuotaExceeded, MODULE_BOUNDARY, trace_id)
+                    .with_detail("chunked Overpass response exceeded 2 MiB cap"),
+            );
+        }
+        let needed = chunk_len + 2;
+        while pending.len() < needed {
+            let n = stream.read(&mut tmp).await.map_err(|_| {
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("failed reading chunked Overpass payload")
+            })?;
+            if n == 0 {
+                return Err(
+                    DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                        .with_detail("truncated chunked Overpass payload"),
+                );
+            }
+            pending.extend_from_slice(&tmp[..n]);
+        }
+        if &pending[chunk_len..chunk_len + 2] != b"\r\n" {
+            return Err(DomainError::new(
+                ErrorCode::BlossomMimeRejected,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("missing CRLF after chunked Overpass payload"));
+        }
+        out.extend_from_slice(&pending[..chunk_len]);
+        pending.drain(..needed);
+    }
 }
 
 fn json_err(status: StatusCode, code: &'static str) -> Response {
@@ -168,7 +827,7 @@ fn json_err(status: StatusCode, code: &'static str) -> Response {
         .into_response()
 }
 
-fn validate_plain_text_field(
+pub(crate) fn validate_plain_text_field(
     raw: &str,
     min_chars: usize,
     max_chars: usize,
@@ -194,7 +853,7 @@ fn validate_plain_text_field(
     Some(trimmed.to_string())
 }
 
-fn validate_shop_category(raw: Option<&str>) -> Option<String> {
+pub(crate) fn validate_shop_category(raw: Option<&str>) -> Option<String> {
     let Some(val) = raw else {
         return Some("merchant".to_string());
     };
@@ -210,7 +869,332 @@ fn validate_shop_category(raw: Option<&str>) -> Option<String> {
     Some(normalized)
 }
 
-/// Fail-closed bounded JSON parser for upstream BTCMap responses (`<= 2 MiB`).
+fn normalize_osm_category(tags: &BTreeMap<String, String>) -> String {
+    for key in ["shop", "amenity", "tourism", "craft", "office"] {
+        if let Some(raw_val) = tags.get(key) {
+            let mut norm = String::new();
+            for ch in raw_val.trim().to_ascii_lowercase().chars() {
+                if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
+                    norm.push(ch);
+                } else if matches!(ch, '_' | '-' | ' ') && !norm.ends_with('_') && !norm.is_empty()
+                {
+                    norm.push('_');
+                }
+                if norm.len() >= 32 {
+                    break;
+                }
+            }
+            let trimmed = norm.trim_matches('_');
+            if !trimmed.is_empty() {
+                if let Some(valid) = validate_shop_category(Some(trimmed)) {
+                    return valid;
+                }
+            }
+        }
+    }
+    "merchant".to_string()
+}
+
+fn extract_osm_neighborhood(tags: &BTreeMap<String, String>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(street) = tags.get("addr:street").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if let Some(num) = tags
+            .get("addr:housenumber")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && s.len() <= 16)
+        {
+            parts.push(format!("{street} {num}"));
+        } else {
+            parts.push(street.to_string());
+        }
+    }
+    for key in ["addr:suburb", "addr:neighbourhood", "addr:city"] {
+        if let Some(v) = tags.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            if !parts.iter().any(|p| p.eq_ignore_ascii_case(v)) {
+                parts.push(v.to_string());
+            }
+        }
+    }
+    if parts.is_empty() {
+        return String::new();
+    }
+    let joined = parts.join(", ");
+    let truncated: String = joined.chars().take(96).collect();
+    validate_plain_text_field(&truncated, 1, 96, false).unwrap_or_default()
+}
+
+fn extract_osm_opening_hours(tags: &BTreeMap<String, String>) -> String {
+    let Some(raw) = tags.get("opening_hours") else {
+        return String::new();
+    };
+    let truncated: String = raw.trim().chars().take(64).collect();
+    validate_plain_text_field(&truncated, 1, 64, false).unwrap_or_default()
+}
+
+fn osm_tag_is_yes(tags: &BTreeMap<String, String>, key: &str) -> bool {
+    tags.get(key)
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("yes"))
+}
+
+#[derive(Deserialize)]
+struct OverpassCenter {
+    lat: f64,
+    lon: f64,
+}
+
+#[derive(Deserialize)]
+struct OverpassElement {
+    #[serde(rename = "type")]
+    elem_type: String,
+    id: i64,
+    #[serde(default)]
+    lat: Option<f64>,
+    #[serde(default)]
+    lon: Option<f64>,
+    #[serde(default)]
+    center: Option<OverpassCenter>,
+    #[serde(default)]
+    tags: Option<BTreeMap<String, String>>,
+}
+
+#[derive(Deserialize)]
+struct OverpassResponse {
+    #[serde(default)]
+    elements: Vec<OverpassElement>,
+}
+
+/// Pure OpenStreetMap Overpass API JSON parser & sanitizer (`ADR-0007` §9.1):
+/// - Enforces `<= 2 MiB` ceiling before parsing.
+/// - Supports `node` (`lat`/`lon`) and `way` (`center.lat`/`center.lon`).
+/// - Skips unnamed elements, strictly drops out-of-bbox records (NEVER clamps!),
+///   sanitizes `name`, `category`, `neighborhood`, and `opening_hours`, extracts
+///   `accepts_lightning` and `accepts_onchain`, deduplicates by `osm_node_id`,
+///   and caps results at `MAX_BTCMAP_CACHED_MERCHANTS = 500`.
+/// - Returns `(sanitized_merchants, dropped_count)`.
+pub fn parse_and_sanitize_osm_overpass_json(
+    raw_bytes: &[u8],
+    bbox: MapBoundingBox,
+    trace_id: &str,
+) -> Result<(Vec<SanitizedOsmMerchant>, usize), DomainError> {
+    if raw_bytes.len() > MAX_BTCMAP_RESPONSE_BYTES {
+        return Err(
+            DomainError::new(ErrorCode::BlossomQuotaExceeded, MODULE_BOUNDARY, trace_id)
+                .with_detail("OSM Overpass upstream response exceeded 2 MiB ceiling"),
+        );
+    }
+    let parsed: OverpassResponse = serde_json::from_slice(raw_bytes).map_err(|_| {
+        DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+            .with_detail("malformed OSM Overpass JSON payload")
+    })?;
+
+    let mut seen_osm_ids: HashSet<i64> = HashSet::new();
+    let mut out = Vec::new();
+    let mut dropped = 0usize;
+
+    for elem in parsed.elements {
+        if out.len() >= MAX_BTCMAP_CACHED_MERCHANTS {
+            dropped = dropped.saturating_add(1);
+            continue;
+        }
+        let elem_type = match elem.elem_type.as_str() {
+            "node" => "node",
+            "way" => "way",
+            _ => {
+                dropped = dropped.saturating_add(1);
+                continue;
+            }
+        };
+        if elem.id <= 0 {
+            dropped = dropped.saturating_add(1);
+            continue;
+        }
+
+        let coords = match elem_type {
+            "node" => elem.lat.zip(elem.lon),
+            "way" => elem
+                .center
+                .map(|c| (c.lat, c.lon))
+                .or_else(|| elem.lat.zip(elem.lon)),
+            _ => None,
+        };
+        let Some((lat, lon)) = coords else {
+            dropped = dropped.saturating_add(1);
+            continue;
+        };
+        if !lat.is_finite()
+            || !lon.is_finite()
+            || !(-85.0511..=85.0511).contains(&lat)
+            || !(-180.0..=180.0).contains(&lon)
+        {
+            dropped = dropped.saturating_add(1);
+            continue;
+        }
+        let lat_e5 = (lat * 100_000.0).round() as i32;
+        let lon_e5 = (lon * 100_000.0).round() as i32;
+        if !(MAP_LAT_E5_MIN..=MAP_LAT_E5_MAX).contains(&lat_e5)
+            || !(MAP_LON_E5_MIN..=MAP_LON_E5_MAX).contains(&lon_e5)
+            || !bbox.contains_e5(lat_e5, lon_e5)
+        {
+            dropped = dropped.saturating_add(1);
+            continue;
+        }
+
+        let Some(tags) = elem.tags.as_ref() else {
+            dropped = dropped.saturating_add(1);
+            continue;
+        };
+        let Some(raw_name) = tags.get("name") else {
+            dropped = dropped.saturating_add(1);
+            continue;
+        };
+        let Some(name) = validate_plain_text_field(raw_name, 1, 96, false) else {
+            dropped = dropped.saturating_add(1);
+            continue;
+        };
+
+        let accepts_lightning = osm_tag_is_yes(tags, "payment:lightning");
+        let accepts_onchain = osm_tag_is_yes(tags, "payment:onchain")
+            || osm_tag_is_yes(tags, "payment:bitcoin")
+            || osm_tag_is_yes(tags, "currency:XBT");
+        if !accepts_lightning && !accepts_onchain {
+            dropped = dropped.saturating_add(1);
+            continue;
+        }
+
+        if !seen_osm_ids.insert(elem.id) {
+            dropped = dropped.saturating_add(1);
+            continue;
+        }
+
+        let category = normalize_osm_category(tags);
+        let neighborhood = extract_osm_neighborhood(tags);
+        let opening_hours = extract_osm_opening_hours(tags);
+        let btcmap_id = format!("osm:{elem_type}:{}", elem.id);
+
+        out.push(SanitizedOsmMerchant {
+            btcmap_id,
+            osm_node_id: elem.id,
+            name,
+            category,
+            neighborhood,
+            opening_hours,
+            accepts_lightning,
+            accepts_onchain,
+            lat_e5,
+            lon_e5,
+        });
+    }
+
+    Ok((out, dropped))
+}
+
+/// Atomically refreshes `regional_btcmap_merchants` with sanitized OSM Overpass records
+/// (`verified_by_community = 0` always; updates `community_map_config.last_osm_sync_unix` when present).
+pub async fn refresh_regional_osm_cache(
+    pool: &RelayDbPool,
+    records: &[SanitizedOsmMerchant],
+    now_unix: i64,
+    trace_id: &str,
+) -> Result<usize, DomainError> {
+    let mut tx = pool.begin_write_tx().await.map_err(|_| {
+        DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+            .with_detail("failed opening transaction for OSM merchant cache refresh")
+    })?;
+
+    if tx
+        .execute("DELETE FROM regional_btcmap_merchants", &[])
+        .await
+        .is_err()
+    {
+        let _ = tx.rollback().await;
+        return Err(
+            DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                .with_detail("failed clearing stale external OSM merchant rows"),
+        );
+    }
+
+    for rec in records.iter().take(MAX_BTCMAP_CACHED_MERCHANTS) {
+        if tx
+            .execute(
+                "INSERT INTO regional_btcmap_merchants \
+                 (btcmap_id, name, category, lat_e5, lon_e5, osm_node_id, verified_by_community, \
+                  synced_at_unix, neighborhood, opening_hours, accepts_lightning, accepts_onchain) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9, ?10, ?11)",
+                &[
+                    BindParam::Text(&rec.btcmap_id),
+                    BindParam::Text(&rec.name),
+                    BindParam::Text(&rec.category),
+                    BindParam::I32(rec.lat_e5),
+                    BindParam::I32(rec.lon_e5),
+                    BindParam::OptI64(Some(rec.osm_node_id)),
+                    BindParam::I64(now_unix),
+                    BindParam::Text(&rec.neighborhood),
+                    BindParam::Text(&rec.opening_hours),
+                    BindParam::I32(i32::from(rec.accepts_lightning)),
+                    BindParam::I32(i32::from(rec.accepts_onchain)),
+                ],
+            )
+            .await
+            .is_err()
+        {
+            let _ = tx.rollback().await;
+            return Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("failed inserting external OSM merchant row"),
+            );
+        }
+    }
+
+    // Update last_osm_sync_unix on singleton community_map_config row if configured
+    let _ = tx
+        .execute(
+            "UPDATE community_map_config SET last_osm_sync_unix = ?1 WHERE id = 1",
+            &[BindParam::I64(now_unix)],
+        )
+        .await;
+
+    tx.commit().await.map_err(|_| {
+        DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+            .with_detail("failed committing external OSM merchant cache refresh")
+    })?;
+
+    Ok(records.len().min(MAX_BTCMAP_CACHED_MERCHANTS))
+}
+
+/// Runs a live Overpass API sync strictly against the community's currently active bounding box
+/// (callable from `POST /api/v1/admin/map/osm-sync` or scheduled tasks; preserves last-good cache on failure).
+pub async fn sync_osm_merchants_for_active_bbox(
+    state: &RelayAppState,
+    trace_id: &str,
+) -> Result<OsmSyncOutcome, DomainError> {
+    let effective = state.effective_map_config_snapshot();
+    let Some(bbox) = effective.bbox else {
+        return Err(DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("community map bounding box is not configured"));
+    };
+
+    let raw_bytes = state
+        .osm_overpass_sync
+        .fetch_osm_bitcoin_merchants(bbox, trace_id)
+        .await?;
+    let (sanitized, dropped_count) =
+        parse_and_sanitize_osm_overpass_json(&raw_bytes, bbox, trace_id)?;
+    let now = state.clock.now_unix();
+    let synced_count = refresh_regional_osm_cache(&state.pool, &sanitized, now, trace_id).await?;
+    state.set_effective_last_osm_sync_unix(now);
+
+    Ok(OsmSyncOutcome {
+        synced_count,
+        dropped_count,
+        last_osm_sync_unix: now,
+    })
+}
+
+/// Fail-closed bounded JSON parser for legacy regional JSON arrays (`<= 2 MiB`).
 pub fn parse_btcmap_json_payload(
     raw_bytes: &[u8],
     trace_id: &str,
@@ -218,16 +1202,16 @@ pub fn parse_btcmap_json_payload(
     if raw_bytes.len() > MAX_BTCMAP_RESPONSE_BYTES {
         return Err(
             DomainError::new(ErrorCode::BlossomQuotaExceeded, MODULE_BOUNDARY, trace_id)
-                .with_detail("BTCMap upstream response exceeded 2 MiB ceiling"),
+                .with_detail("external merchant upstream response exceeded 2 MiB ceiling"),
         );
     }
     serde_json::from_slice::<Vec<RawBtcMapMerchantRecord>>(raw_bytes).map_err(|_| {
         DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
-            .with_detail("malformed BTCMap JSON payload")
+            .with_detail("malformed external merchant JSON payload")
     })
 }
 
-/// Sanitizes external BTCMap merchant records (`SEC-ADR07-03`):
+/// Sanitizes legacy regional merchant records (`SEC-ADR07-03`):
 /// - Rounds valid WGS-84 coordinates to 5-decimal fixed-point `lat_e5`/`lon_e5`.
 /// - **Strictly drops** any record falling outside `bbox` (NEVER clamping!).
 /// - Rejects HTML/script/control/BiDi names or malformed IDs.
@@ -308,7 +1292,7 @@ pub async fn refresh_regional_btcmap_cache(
     let sanitized = sanitize_and_filter_btcmap_records(records, bbox);
     let mut tx = pool.begin_write_tx().await.map_err(|_| {
         DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
-            .with_detail("failed opening transaction for BTCMap cache refresh")
+            .with_detail("failed opening transaction for regional merchant cache refresh")
     })?;
 
     if tx
@@ -358,7 +1342,7 @@ pub async fn refresh_regional_btcmap_cache(
     Ok(sanitized.len())
 }
 
-/// Authenticated `GET /api/v1/map/merchants` handler (`ADR-0007` §§4.4, 7 `NEG-24D`).
+/// Authenticated `GET /api/v1/map/merchants` handler (`ADR-0007` §§4.4, 7 `NEG-24D`, §9 Amendment 1).
 /// Permits active `NIP-43` members AND active `Tourist` visitors; unauthenticated -> `401`.
 /// Emits strictly `MapMerchantsResponseDto` with ZERO `tile_url_template` field (`SEC-ADR07-01`).
 pub async fn get_map_merchants_handler(
@@ -372,6 +1356,7 @@ pub async fn get_map_merchants_handler(
         return err.into_response();
     }
 
+    let effective = state.effective_map_config_snapshot();
     let mut merchants = Vec::new();
     let mut verified_osm_node_ids: HashSet<i64> = HashSet::new();
 
@@ -421,7 +1406,7 @@ pub async fn get_map_merchants_handler(
         let Ok(lon_e5) = row.try_get_i32("public_shop_lon_e5") else {
             continue;
         };
-        if let Some(bbox) = state.map_config.bbox {
+        if let Some(bbox) = effective.bbox {
             if !bbox.contains_e5(lat_e5, lon_e5) {
                 continue;
             }
@@ -450,7 +1435,11 @@ pub async fn get_map_merchants_handler(
             id: format!("verified:{merchant_pubkey}"),
             name: display_name,
             category,
-            landmark_label,
+            landmark_label: landmark_label.clone(),
+            neighborhood: landmark_label,
+            opening_hours: String::new(),
+            accepts_lightning: true,
+            accepts_onchain: true,
             lat: f64::from(lat_e5) / 100_000.0,
             lon: f64::from(lon_e5) / 100_000.0,
             source: MapMerchantSource::CommunityVerified,
@@ -461,11 +1450,12 @@ pub async fn get_map_merchants_handler(
         });
     }
 
-    // 2. Regional BTCMap cached entries (strictly in-bbox, deduplicated on osm_node_id, verified_by_community = false)
-    let btcmap_rows = match state
+    // 2. External OpenStreetMap cached entries (strictly in-bbox, deduplicated on osm_node_id, verified_by_community = false)
+    let osm_rows = match state
         .pool
         .fetch_all(
-            "SELECT btcmap_id, name, category, lat_e5, lon_e5, osm_node_id, synced_at_unix \
+            "SELECT btcmap_id, name, category, lat_e5, lon_e5, osm_node_id, synced_at_unix, \
+                    neighborhood, opening_hours, accepts_lightning, accepts_onchain \
              FROM regional_btcmap_merchants \
              ORDER BY btcmap_id ASC \
              LIMIT 500",
@@ -482,7 +1472,7 @@ pub async fn get_map_merchants_handler(
         }
     };
 
-    for row in btcmap_rows {
+    for row in osm_rows {
         let Ok(btcmap_id) = row.try_get_string("btcmap_id") else {
             continue;
         };
@@ -499,7 +1489,7 @@ pub async fn get_map_merchants_handler(
             continue;
         };
         // Defense-in-depth bbox gate: strictly drop out-of-bbox rows!
-        if let Some(bbox) = state.map_config.bbox {
+        if let Some(bbox) = effective.bbox {
             if !bbox.contains_e5(lat_e5, lon_e5) {
                 continue;
             }
@@ -509,15 +1499,34 @@ pub async fn get_map_merchants_handler(
             continue;
         }
         let synced_at_unix = row.try_get_i64("synced_at_unix").unwrap_or(0);
+        let neighborhood = row.try_get_string("neighborhood").unwrap_or_default();
+        let opening_hours = row.try_get_string("opening_hours").unwrap_or_default();
+        let accepts_lightning = row.try_get_i32("accepts_lightning").unwrap_or(0) != 0;
+        let accepts_onchain = row.try_get_i32("accepts_onchain").unwrap_or(0) != 0;
+
+        let landmark_label = if neighborhood.trim().is_empty() {
+            "OpenStreetMap · External Bitcoin merchant".to_string()
+        } else {
+            neighborhood.clone()
+        };
+        let pin_id = if btcmap_id.starts_with("osm:") {
+            btcmap_id
+        } else {
+            format!("osm:{btcmap_id}")
+        };
 
         merchants.push(MapMerchantPinDto {
-            id: format!("btcmap:{btcmap_id}"),
+            id: pin_id,
             name,
             category,
-            landmark_label: "BTCMap · External listing (not verified by this community)".to_string(),
+            landmark_label,
+            neighborhood,
+            opening_hours,
+            accepts_lightning,
+            accepts_onchain,
             lat: f64::from(lat_e5) / 100_000.0,
             lon: f64::from(lon_e5) / 100_000.0,
-            source: MapMerchantSource::BtcmapRegional,
+            source: MapMerchantSource::OsmExternal,
             verified_by_community: false,
             merchant_pubkey: None,
             osm_node_id,
@@ -526,8 +1535,8 @@ pub async fn get_map_merchants_handler(
     }
 
     let resp = MapMerchantsResponseDto {
-        tile_proxy_enabled: state.map_config.tile_proxy_enabled,
-        bbox: state.map_config.bbox.map(|b| b.to_dto()),
+        tile_proxy_enabled: effective.tile_proxy_enabled,
+        bbox: effective.to_bbox_dto(),
         merchants,
     };
 
@@ -588,7 +1597,8 @@ pub async fn put_my_storefront_handler(
     };
 
     // Strict bbox gate: NEVER clamp out-of-bbox coordinates!
-    let Some(bbox) = state.map_config.bbox else {
+    let effective = state.effective_map_config_snapshot();
+    let Some(bbox) = effective.bbox else {
         return json_err(StatusCode::BAD_REQUEST, "MAP_TILE_OUT_OF_BOUNDS");
     };
     if !bbox.contains_e5(req.public_shop_lat_e5, req.public_shop_lon_e5) {
@@ -758,6 +1768,252 @@ pub async fn delete_my_storefront_handler(
                 .metrics
                 .record_error(MODULE_BOUNDARY, ErrorCode::RelayUnreachable);
             json_err(StatusCode::INTERNAL_SERVER_ERROR, "RELAY_UNREACHABLE")
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::map_tiles::bbox_and_zoom_for_radius;
+
+    #[test]
+    fn osm_overpass_parser_sanitizes_ways_nodes_drops_oob_and_dedups() {
+        let (bbox, min_z, def_z, max_z) =
+            bbox_and_zoom_for_radius(-115_000, 3_695_000, 5_000, "t-osm-bbox").unwrap();
+        assert_eq!((min_z, def_z, max_z), (12, 13, 17));
+
+        let payload = serde_json::json!({
+            "elements": [
+                {
+                    "type": "node",
+                    "id": 42001,
+                    "lat": -1.15010,
+                    "lon": 36.95020,
+                    "tags": {
+                        "name": "Kimbo Fresh Roasters",
+                        "amenity": "cafe",
+                        "addr:street": "Kenyatta Rd",
+                        "addr:suburb": "Kimbo",
+                        "opening_hours": "Mo-Sa 07:00-19:00",
+                        "payment:lightning": "yes",
+                        "currency:XBT": "yes"
+                    }
+                },
+                {
+                    "type": "way",
+                    "id": 42002,
+                    "center": { "lat": -1.14950, "lon": 36.95100 },
+                    "tags": {
+                        "name": "Ruiru Bakery",
+                        "shop": "bakery",
+                        "payment:bitcoin": "yes"
+                    }
+                },
+                // Duplicate osm_node_id -> dropped
+                {
+                    "type": "node",
+                    "id": 42001,
+                    "lat": -1.15010,
+                    "lon": 36.95020,
+                    "tags": { "name": "Dup", "payment:lightning": "yes" }
+                },
+                // Unnamed node -> dropped
+                {
+                    "type": "node",
+                    "id": 42003,
+                    "lat": -1.15000,
+                    "lon": 36.95000,
+                    "tags": { "payment:lightning": "yes" }
+                },
+                // Out of bbox -> strictly dropped (never clamped!)
+                {
+                    "type": "node",
+                    "id": 42004,
+                    "lat": -4.04347,
+                    "lon": 39.66821,
+                    "tags": { "name": "Mombasa Shop", "payment:lightning": "yes" }
+                },
+                // XSS name -> dropped
+                {
+                    "type": "node",
+                    "id": 42005,
+                    "lat": -1.15000,
+                    "lon": 36.95000,
+                    "tags": { "name": "<script>alert(1)</script>", "payment:lightning": "yes" }
+                }
+            ]
+        });
+
+        let bytes = serde_json::to_vec(&payload).unwrap();
+        let (rows, dropped) = parse_and_sanitize_osm_overpass_json(&bytes, bbox, "t-parse").unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(dropped, 4);
+
+        assert_eq!(rows[0].btcmap_id, "osm:node:42001");
+        assert_eq!(rows[0].osm_node_id, 42001);
+        assert_eq!(rows[0].name, "Kimbo Fresh Roasters");
+        assert_eq!(rows[0].category, "cafe");
+        assert_eq!(rows[0].neighborhood, "Kenyatta Rd, Kimbo");
+        assert_eq!(rows[0].opening_hours, "Mo-Sa 07:00-19:00");
+        assert!(rows[0].accepts_lightning);
+        assert!(rows[0].accepts_onchain);
+
+        assert_eq!(rows[1].btcmap_id, "osm:way:42002");
+        assert_eq!(rows[1].osm_node_id, 42002);
+        assert_eq!(rows[1].name, "Ruiru Bakery");
+        assert_eq!(rows[1].category, "bakery");
+        assert!(!rows[1].accepts_lightning);
+        assert!(rows[1].accepts_onchain);
+    }
+
+    #[test]
+    fn map_merchant_source_serializes_osm_external_and_aliases_btcmap_regional() {
+        let ser = serde_json::to_string(&MapMerchantSource::OsmExternal).unwrap();
+        assert_eq!(ser, "\"osm_external\"");
+        let de_new: MapMerchantSource = serde_json::from_str("\"osm_external\"").unwrap();
+        let de_old: MapMerchantSource = serde_json::from_str("\"btcmap_regional\"").unwrap();
+        assert_eq!(de_new, MapMerchantSource::OsmExternal);
+        assert_eq!(de_old, MapMerchantSource::OsmExternal);
+        assert_eq!(de_old, MapMerchantSource::BtcmapRegional);
+    }
+
+    #[test]
+    fn overpass_query_and_ssrf_url_validation() {
+        let (bbox, _, _, _) =
+            bbox_and_zoom_for_radius(-115_000, 3_695_000, 1_000, "t-q").unwrap();
+        let ql = build_osm_overpass_query(bbox);
+        assert!(ql.contains("currency:XBT"));
+        assert!(ql.contains("payment:lightning"));
+        assert!(ql.contains("payment:bitcoin"));
+        assert!(ql.contains("payment:onchain"));
+        assert!(ql.contains("out center tags;"));
+
+        // Reject non-HTTPS / private IP Overpass endpoints fail-closed
+        assert!(PinnedHttpsOsmOverpassSync::new("http://overpass-api.de/api/interpreter", "t1").is_err());
+        assert!(PinnedHttpsOsmOverpassSync::new("https://127.0.0.1/api/interpreter", "t2").is_err());
+        assert!(PinnedHttpsOsmOverpassSync::new("https://169.254.169.254/latest", "t3").is_err());
+        assert!(PinnedHttpsOsmOverpassSync::new_default("t4").is_ok());
+    }
+
+    #[tokio::test]
+    async fn overpass_http11_stream_enforces_chunked_redirects_429_and_2mib_cap() {
+        let (bbox, _, _, _) =
+            bbox_and_zoom_for_radius(-115_000, 3_695_000, 1_000, "t-http").unwrap();
+        let raw_req = build_osm_overpass_http_request("overpass-api.de", "/api/interpreter", bbox);
+
+        // 1. Valid Content-Length JSON response
+        {
+            let (mut client, mut server) = tokio::io::duplex(8192);
+            let srv = tokio::spawn(async move {
+                let mut req_buf = vec![0u8; 4096];
+                let n = server.read(&mut req_buf).await.unwrap();
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                assert!(req_str.starts_with("POST /api/interpreter HTTP/1.1\r\n"));
+                assert!(req_str.contains("Content-Type: application/x-www-form-urlencoded\r\n"));
+                let body = r#"{"elements":[]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                server.write_all(resp.as_bytes()).await.unwrap();
+                server.shutdown().await.unwrap();
+            });
+            let got = execute_overpass_http11_over_stream(&mut client, &raw_req, "t-ok")
+                .await
+                .unwrap();
+            assert_eq!(got, br#"{"elements":[]}"#);
+            srv.await.unwrap();
+        }
+
+        // 2. Valid chunked transfer-encoding JSON response
+        {
+            let (mut client, mut server) = tokio::io::duplex(8192);
+            let srv = tokio::spawn(async move {
+                let mut req_buf = vec![0u8; 4096];
+                let _ = server.read(&mut req_buf).await.unwrap();
+                let resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n8\r\n{\"elemen\r\n7\r\nts\":[]}\r\n0\r\n\r\n";
+                server.write_all(resp.as_bytes()).await.unwrap();
+                server.shutdown().await.unwrap();
+            });
+            let got = execute_overpass_http11_over_stream(&mut client, &raw_req, "t-chunk")
+                .await
+                .unwrap();
+            assert_eq!(got, br#"{"elements":[]}"#);
+            srv.await.unwrap();
+        }
+
+        // 3. HTTP 302 redirect -> hard SSRF block (max_redirects = 0!)
+        {
+            let (mut client, mut server) = tokio::io::duplex(8192);
+            let srv = tokio::spawn(async move {
+                let mut req_buf = vec![0u8; 4096];
+                let _ = server.read(&mut req_buf).await.unwrap();
+                let resp = "HTTP/1.1 302 Found\r\nLocation: https://169.254.169.254/meta\r\nContent-Length: 0\r\n\r\n";
+                server.write_all(resp.as_bytes()).await.unwrap();
+                server.shutdown().await.unwrap();
+            });
+            let err = execute_overpass_http11_over_stream(&mut client, &raw_req, "t-302")
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::WalletLnurlSsrfBlocked);
+            srv.await.unwrap();
+        }
+
+        // 4. HTTP 429 rate-limited -> RelayRateLimited
+        {
+            let (mut client, mut server) = tokio::io::duplex(8192);
+            let srv = tokio::spawn(async move {
+                let mut req_buf = vec![0u8; 4096];
+                let _ = server.read(&mut req_buf).await.unwrap();
+                let resp = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\nContent-Length: 0\r\n\r\n";
+                server.write_all(resp.as_bytes()).await.unwrap();
+                server.shutdown().await.unwrap();
+            });
+            let err = execute_overpass_http11_over_stream(&mut client, &raw_req, "t-429")
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::RelayRateLimited);
+            srv.await.unwrap();
+        }
+
+        // 5. Oversized Content-Length > 2 MiB -> BlossomQuotaExceeded
+        {
+            let (mut client, mut server) = tokio::io::duplex(8192);
+            let srv = tokio::spawn(async move {
+                let mut req_buf = vec![0u8; 4096];
+                let _ = server.read(&mut req_buf).await.unwrap();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                    MAX_BTCMAP_RESPONSE_BYTES + 1
+                );
+                server.write_all(resp.as_bytes()).await.unwrap();
+                server.shutdown().await.unwrap();
+            });
+            let err = execute_overpass_http11_over_stream(&mut client, &raw_req, "t-big")
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::BlossomQuotaExceeded);
+            srv.await.unwrap();
+        }
+
+        // 6. Truncated chunked response missing final CRLF after `0\r\n` -> BlossomMimeRejected (`SEC-SE-09`)
+        {
+            let (mut client, mut server) = tokio::io::duplex(8192);
+            let srv = tokio::spawn(async move {
+                let mut req_buf = vec![0u8; 4096];
+                let _ = server.read(&mut req_buf).await.unwrap();
+                let resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n8\r\n{\"elemen\r\n7\r\nts\":[]}\r\n0\r\n";
+                server.write_all(resp.as_bytes()).await.unwrap();
+                server.shutdown().await.unwrap();
+            });
+            let err = execute_overpass_http11_over_stream(&mut client, &raw_req, "t-trunc-chunk")
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::BlossomMimeRejected);
+            srv.await.unwrap();
         }
     }
 }

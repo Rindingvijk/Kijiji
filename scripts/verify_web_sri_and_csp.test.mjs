@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  verifyAdminWebBundle,
   verifyCaddySecurityHeaders,
   verifyRepoCaddyfiles,
   verifyStrictCsp,
@@ -481,4 +484,112 @@ test("ADR-0006 §10.6 #5: allows img-src 'self' data: https: ONLY in Web Compani
   assert.notEqual(mediaHttpsImgCaddy, prodCaddy);
   const mediaRes = verifyCaddySecurityHeaders(mediaHttpsImgCaddy, { requireTlsAndHsts: true });
   assert.equal(mediaRes.ok, false, "Isolated media host CSP must remain default-src 'none'; sandbox");
+});
+
+test("SEC-SE-04: verifyAdminWebBundle enforces SHA-384 SRI, strict /admin/* CSP, 0 inline scripts/styles/handlers, 0 DOM-XSS sinks, and 0 browser storage APIs", () => {
+  const VALID_ADMIN_CSP =
+    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' wss:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
+
+  const sha384 = (text) =>
+    `sha384-${crypto.createHash("sha384").update(Buffer.from(text, "utf8")).digest("base64")}`;
+
+  function createAdminFixture({
+    cssBody = "body { margin: 0; }\n",
+    jsBody = "export function init() { return true; }\n",
+    csp = VALID_ADMIN_CSP,
+    cssSriOverride = null,
+    jsSriOverride = null,
+    extraHeadHtml = "",
+    extraBodyHtml = "",
+  } = {}) {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pca-admin-sri-"));
+    const adminDir = path.join(tmpRoot, "apps", "admin_web");
+    fs.mkdirSync(path.join(adminDir, "styles"), { recursive: true });
+    fs.mkdirSync(path.join(adminDir, "js"), { recursive: true });
+    fs.writeFileSync(path.join(adminDir, "styles", "admin.css"), cssBody, "utf8");
+    fs.writeFileSync(path.join(adminDir, "js", "app.js"), jsBody, "utf8");
+
+    const cssSri = cssSriOverride ?? sha384(cssBody);
+    const jsSri = jsSriOverride ?? sha384(jsBody);
+
+    const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="${csp}">
+  <meta name="referrer" content="no-referrer">
+  <link rel="stylesheet" href="styles/admin.css" integrity="${cssSri}" crossorigin="anonymous">
+  <script defer src="js/app.js" integrity="${jsSri}" crossorigin="anonymous"></script>
+  ${extraHeadHtml}
+</head>
+<body>
+  <div id="app-root"></div>
+  ${extraBodyHtml}
+</body>
+</html>`;
+    fs.writeFileSync(path.join(adminDir, "index.html"), html, "utf8");
+    return tmpRoot;
+  }
+
+  const cleanupDirs = [];
+  try {
+    // 1. Clean valid bundle passes
+    const goodRoot = createAdminFixture();
+    cleanupDirs.push(goodRoot);
+    const goodRes = verifyAdminWebBundle(goodRoot);
+    assert.equal(goodRes.ok, true, `Expected clean admin fixture to pass, got: ${goodRes.errors.join(" | ")}`);
+    assert.equal(goodRes.verifiedStylesheets.length, 1);
+    assert.equal(goodRes.verifiedScripts.length, 1);
+
+    // 2. Negative: mutated script SHA-384 SRI digest fails closed
+    const badJsSriRoot = createAdminFixture({ jsSriOverride: sha384("tampered") });
+    cleanupDirs.push(badJsSriRoot);
+    const badJsSriRes = verifyAdminWebBundle(badJsSriRoot);
+    assert.equal(badJsSriRes.ok, false, "Mutated script SRI digest MUST fail closed");
+    assert.ok(badJsSriRes.errors.some((e) => e.includes("SHA-384 SRI mismatch")));
+
+    // 3. Negative: mutated stylesheet SHA-384 SRI digest fails closed
+    const badCssSriRoot = createAdminFixture({ cssSriOverride: sha384("tampered") });
+    cleanupDirs.push(badCssSriRoot);
+    const badCssSriRes = verifyAdminWebBundle(badCssSriRoot);
+    assert.equal(badCssSriRes.ok, false, "Mutated stylesheet SRI digest MUST fail closed");
+    assert.ok(badCssSriRes.errors.some((e) => e.includes("SHA-384 SRI mismatch")));
+
+    // 4. Negative: DOM-XSS sink `innerHTML` in JS fails closed
+    const xssRoot = createAdminFixture({ jsBody: "document.body.innerHTML = '<b>x</b>';\n" });
+    cleanupDirs.push(xssRoot);
+    const xssRes = verifyAdminWebBundle(xssRoot);
+    assert.equal(xssRes.ok, false, "DOM-XSS innerHTML sink MUST fail closed");
+    assert.ok(xssRes.errors.some((e) => e.includes("innerHTML")));
+
+    // 5. Negative: browser storage `localStorage` in JS fails closed
+    const storageRoot = createAdminFixture({ jsBody: "window.localStorage.setItem('tok', 'adm_1');\n" });
+    cleanupDirs.push(storageRoot);
+    const storageRes = verifyAdminWebBundle(storageRoot);
+    assert.equal(storageRes.ok, false, "localStorage usage MUST fail closed");
+    assert.ok(storageRes.errors.some((e) => e.includes("localStorage")));
+
+    // 6. Negative: `'wasm-unsafe-eval'` in Admin CSP fails closed
+    const wasmCspRoot = createAdminFixture({
+      csp: VALID_ADMIN_CSP.replace("script-src 'self'", "script-src 'self' 'wasm-unsafe-eval'"),
+    });
+    cleanupDirs.push(wasmCspRoot);
+    const wasmCspRes = verifyAdminWebBundle(wasmCspRoot);
+    assert.equal(wasmCspRes.ok, false, "'wasm-unsafe-eval' in Admin CSP MUST fail closed");
+
+    // 7. Negative: inline `<style>` and inline `onclick=` fail closed
+    const inlineRoot = createAdminFixture({
+      extraHeadHtml: "<style>body{color:red}</style>",
+      extraBodyHtml: '<button onclick="init()">Go</button>',
+    });
+    cleanupDirs.push(inlineRoot);
+    const inlineRes = verifyAdminWebBundle(inlineRoot);
+    assert.equal(inlineRes.ok, false, "Inline <style> and onclick= MUST fail closed");
+    assert.ok(inlineRes.errors.some((e) => e.includes("<style>")));
+    assert.ok(inlineRes.errors.some((e) => e.includes("onclick=")));
+  } finally {
+    for (const dir of cleanupDirs) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
 });

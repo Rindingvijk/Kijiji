@@ -1,11 +1,14 @@
-/// Embedded Privacy-First Interactive Community Merchant Map Sheet (`ADR-0007`).
+/// Embedded Privacy-First Interactive Community Merchant Map Sheet (`ADR-0007` §9).
 ///
-/// Replaces the legacy link-copy stub with a real interactive `FlutterMap`
-/// (`flutter_map` BSD-3-Clause + `latlong2` Apache-2.0) running 100% inside Kijiji:
+/// Runs a real interactive `FlutterMap` (`flutter_map` BSD-3-Clause + `latlong2`
+/// Apache-2.0) 100% inside Kijiji:
 /// - **Zero GPS / Zero Location Permissions:** Never requests GPS, never renders
 ///   a "Locate Me" button or user-location blue dot.
-/// - **Zero External Redirects:** Zero `url_launcher`, zero `btcmap.org` /
-///   `openstreetmap.org` external links, zero "Copy Map Link" buttons.
+/// - **Zero External Redirects:** Zero `url_launcher`, zero external map website
+///   redirects, zero "Copy Map Link" buttons.
+/// - **Always-Visible Map & Radius Pan/Zoom Lock:** When tile proxy is enabled,
+///   renders the interactive street map centered on the community even at `0` pins,
+///   and locks panning & zooming strictly inside the community radius (`CameraConstraint.contain`).
 /// - **Strictly Local Tile URL Construction (`SEC-ADR07-01`):** Tiles are loaded
 ///   solely via `MapTileService` (same-origin `/tiles/{z}/{x}/{y}.png` on Web;
 ///   pinned community relay or native-only platform fallback on mobile).
@@ -155,7 +158,76 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
   String? _selectedMerchantId;
   double _sheetExtent = _initialExtent;
   double _currentZoom = 14.5;
+  double _effectiveMinZoom = 10.0;
   bool _mapReady = false;
+
+  static double _latToMercatorNormY(double latDeg) {
+    final double clamped = latDeg.clamp(-85.05112878, 85.05112878);
+    final double rad = clamped * math.pi / 180.0;
+    return (1.0 - math.log(math.tan(rad) + 1.0 / math.cos(rad)) / math.pi) /
+        2.0;
+  }
+
+  static double _mercatorNormYToLat(double normY) {
+    final double n = math.pi * (1.0 - 2.0 * normY.clamp(0.0, 1.0));
+    final double sinhN = (math.exp(n) - math.exp(-n)) / 2.0;
+    return math.atan(sinhN) * 180.0 / math.pi;
+  }
+
+  ({double minZoom, bool canContain}) _computeViewportMinZoom(
+    LatLngBounds? bounds,
+    double viewportW,
+    double viewportH,
+  ) {
+    final double baseMin = _minZoom;
+    if (bounds == null || viewportW <= 0 || viewportH <= 0) {
+      return (minZoom: baseMin, canContain: false);
+    }
+    final double lonFrac = (bounds.east - bounds.west).abs() / 360.0;
+    final double latFrac =
+        (_latToMercatorNormY(bounds.south) - _latToMercatorNormY(bounds.north))
+            .abs();
+    if (lonFrac <= 1e-9 || latFrac <= 1e-9) {
+      return (minZoom: baseMin, canContain: false);
+    }
+    final double zoomW = math.log(viewportW / (256.0 * lonFrac)) / math.ln2;
+    final double zoomH = math.log(viewportH / (256.0 * latFrac)) / math.ln2;
+    final double requiredZoom = math.max(zoomW, zoomH) + 0.08;
+    if (requiredZoom > _maxZoom) {
+      return (minZoom: baseMin, canContain: false);
+    }
+    return (
+      minZoom: math.max(baseMin, requiredZoom).clamp(baseMin, _maxZoom),
+      canContain: true,
+    );
+  }
+
+  LatLng _clampCenterForContain({
+    required LatLng target,
+    required LatLngBounds bounds,
+    required double viewportW,
+    required double viewportH,
+    required double zoom,
+  }) {
+    final double worldPx = 256.0 * math.pow(2.0, zoom);
+    final double halfLon = ((viewportW / 2.0) / worldPx) * 360.0;
+    final double minLon = bounds.west + halfLon;
+    final double maxLon = bounds.east - halfLon;
+    final double clampedLon = minLon <= maxLon
+        ? target.longitude.clamp(minLon, maxLon)
+        : (bounds.west + bounds.east) / 2.0;
+
+    final double halfMercY = (viewportH / 2.0) / worldPx;
+    final double northY = _latToMercatorNormY(bounds.north);
+    final double southY = _latToMercatorNormY(bounds.south);
+    final double minY = northY + halfMercY;
+    final double maxY = southY - halfMercY;
+    final double targetY = _latToMercatorNormY(target.latitude);
+    final double clampedY = minY <= maxY
+        ? targetY.clamp(minY, maxY)
+        : (northY + southY) / 2.0;
+    return LatLng(_mercatorNormYToLat(clampedY), clampedLon);
+  }
 
   bool get _effectiveIsWeb => widget.isWebOverride ?? kIsWeb;
 
@@ -184,17 +256,17 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
   double get _minZoom {
     final CommunityMapConfig? cfg = _mapConfig;
     if (cfg != null && cfg.hasValidBounds) {
-      return cfg.minZoom.clamp(10.0, 17.0);
+      return cfg.minZoom.clamp(kMapMinZoom.toDouble(), kMapMaxZoom.toDouble());
     }
-    return 10.0;
+    return kMapMinZoom.toDouble();
   }
 
   double get _maxZoom {
     final CommunityMapConfig? cfg = _mapConfig;
     if (cfg != null && cfg.hasValidBounds) {
-      return cfg.maxZoom.clamp(_minZoom, 17.0);
+      return cfg.maxZoom.clamp(_minZoom, kMapMaxZoom.toDouble());
     }
-    return 17.0;
+    return kMapMaxZoom.toDouble();
   }
 
   double get _defaultZoom {
@@ -367,6 +439,7 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
     }
     if (oldWidget.mapConfig != widget.mapConfig) {
       _mapConfig = widget.mapConfig;
+      _currentZoom = _currentZoom.clamp(_minZoom, _maxZoom);
     }
     if (oldWidget.mapConfig != widget.mapConfig ||
         oldWidget.activeRelayHost != widget.activeRelayHost ||
@@ -422,7 +495,8 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
 
   void _zoomBy(double delta) {
     if (!_mapReady) return;
-    final double nextZoom = (_currentZoom + delta).clamp(_minZoom, _maxZoom);
+    final double floorZoom = math.max(_minZoom, _effectiveMinZoom);
+    final double nextZoom = (_currentZoom + delta).clamp(floorZoom, _maxZoom);
     final LatLng center = _mapController.camera.center;
     setState(() => _currentZoom = nextZoom);
     _mapController.move(center, nextZoom);
@@ -430,7 +504,8 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
 
   void _recenter(List<MerchantMapPinModel> pins) {
     final LatLng center = _communityCenter(pins);
-    final double zoom = _defaultZoom;
+    final double floorZoom = math.max(_minZoom, _effectiveMinZoom);
+    final double zoom = _defaultZoom.clamp(floorZoom, _maxZoom);
     setState(() => _currentZoom = zoom);
     if (_mapReady) {
       _mapController.move(center, zoom);
@@ -451,6 +526,7 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
   }
 
   void _handleOpenShop(MerchantMapPinModel pin) {
+    if (pin.isExternalOsmMerchant || !pin.verifiedByCommunity) return;
     final String? pubkey = pin.merchantPubkey;
     if (pubkey == null || widget.onOpenMerchantProfile == null) return;
     final NavigatorState nav = Navigator.of(context);
@@ -459,7 +535,11 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
   }
 
   void _handlePayShop(MerchantMapPinModel pin) {
-    if (!pin.verifiedByCommunity || widget.onPayMerchant == null) return;
+    if (pin.isExternalOsmMerchant ||
+        !pin.verifiedByCommunity ||
+        widget.onPayMerchant == null) {
+      return;
+    }
     final MarketMerchantItem? item = _findMerchantById(pin.id);
     if (item == null) return;
     final NavigatorState nav = Navigator.of(context);
@@ -605,7 +685,10 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
                         ),
                       ),
                       Text(
-                        widget.communityShortName,
+                        _mapConfig?.formattedRadius != null
+                            ? '${widget.communityShortName} · ${_mapConfig!.formattedRadius}'
+                            : widget.communityShortName,
+                        key: const Key('map_header_subtitle'),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
@@ -779,10 +862,8 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
       );
     }
 
-    if (pins.isEmpty) {
-      return _buildEmptyState(bottomSafe: bottomSafe);
-    }
-
+    // ADR-0007 §9 Amendment 1: When tiles are enabled, ALWAYS render the live
+    // OpenStreetMap street map centered on the community even when `pins.isEmpty`!
     return _buildInteractiveMapBody(
       pins: pins,
       tileTemplate: tileTemplate,
@@ -936,7 +1017,8 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
             )
           else
             ...directoryItems.map((MarketMerchantItem m) {
-              final bool isVerified = m.verifiedByCommunity && m.verified;
+              final bool isVerified =
+                  !m.isExternalOsmMerchant && m.verifiedByCommunity && m.verified;
               return Container(
                 key: Key('map_directory_merchant_${m.id}'),
                 margin: const EdgeInsets.only(bottom: 10),
@@ -1039,10 +1121,12 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
     required String tileTemplate,
     required double bottomSafe,
   }) {
-    final MerchantMapPinModel selectedPin = pins.firstWhere(
-      (MerchantMapPinModel p) => p.id == _selectedMerchantId,
-      orElse: () => pins.first,
-    );
+    final MerchantMapPinModel? selectedPin = pins.isEmpty
+        ? null
+        : pins.firstWhere(
+            (MerchantMapPinModel p) => p.id == _selectedMerchantId,
+            orElse: () => pins.first,
+          );
     final LatLngBounds? bounds = _communityBounds();
     final LatLng initialCenter = widget.focusedMerchant != null &&
             widget.focusedMerchant!.hasValidCoordinates
@@ -1050,268 +1134,365 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
         : _communityCenter(pins);
 
     // Render selected pin last so it stays cleanly above overlapping neighbors.
-    final List<MerchantMapPinModel> orderedPins = <MerchantMapPinModel>[
-      ...pins.where((MerchantMapPinModel p) => p.id != selectedPin.id),
-      selectedPin,
-    ];
+    final List<MerchantMapPinModel> orderedPins = selectedPin == null
+        ? const <MerchantMapPinModel>[]
+        : <MerchantMapPinModel>[
+            ...pins.where((MerchantMapPinModel p) => p.id != selectedPin.id),
+            selectedPin,
+          ];
+    final Size screenSize = MediaQuery.sizeOf(context);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
         Expanded(
-          child: Stack(
-            children: <Widget>[
-              FlutterMap(
-                key: const Key('local_merchant_flutter_map'),
-                mapController: _mapController,
-                options: MapOptions(
-                  initialCenter: initialCenter,
-                  initialZoom: _defaultZoom,
-                  minZoom: _minZoom,
-                  maxZoom: _maxZoom,
-                  backgroundColor: KijijiTokens.surfacePaper,
-                  cameraConstraint: bounds != null
-                      ? CameraConstraint.containCenter(bounds: bounds)
-                      : const CameraConstraint.unconstrained(),
-                  interactionOptions: const InteractionOptions(
-                    flags: InteractiveFlag.all & ~InteractiveFlag.rotate,
-                  ),
-                  onMapReady: () {
-                    if (!mounted) return;
-                    setState(() {
-                      _mapReady = true;
-                      _currentZoom = _mapController.camera.zoom;
-                    });
-                  },
-                  onPositionChanged: (MapCamera camera, bool hasGesture) {
-                    if (!mounted) return;
-                    if ((camera.zoom - _currentZoom).abs() > 0.05) {
-                      setState(() => _currentZoom = camera.zoom);
-                    }
-                  },
-                ),
-                children: <Widget>[
-                  TileLayer(
-                    urlTemplate: tileTemplate,
-                    tileProvider: _effectiveTileProvider,
-                    minZoom: _minZoom,
-                    maxZoom: _maxZoom,
-                    minNativeZoom: kMapMinZoom,
-                    maxNativeZoom: kMapMaxZoom,
-                    tileBounds: bounds,
-                    tileDisplay: _usesOfflineTransparentTiles
-                        ? const TileDisplay.instantaneous()
-                        : const TileDisplay.fadeIn(
-                            duration: Duration(milliseconds: 180),
-                          ),
-                    userAgentPackageName: 'org.kijiji.community',
-                  ),
-                  MarkerLayer(
-                    markers: orderedPins
-                        .map(
-                          (MerchantMapPinModel pin) => _buildMarker(
-                            pin: pin,
-                            isSelected: pin.id == selectedPin.id,
-                          ),
+          child: LayoutBuilder(
+            builder: (BuildContext mapCtx, BoxConstraints constraints) {
+              final double viewportW = constraints.maxWidth.isFinite &&
+                      constraints.maxWidth > 0
+                  ? constraints.maxWidth
+                  : screenSize.width;
+              final double viewportH = math.max(
+                constraints.maxHeight.isFinite && constraints.maxHeight > 0
+                    ? constraints.maxHeight
+                    : screenSize.height,
+                screenSize.height,
+              );
+              final ({double minZoom, bool canContain}) zoomSpec =
+                  _computeViewportMinZoom(bounds, viewportW, viewportH);
+              final double effectiveMinZoom = zoomSpec.minZoom;
+              _effectiveMinZoom = effectiveMinZoom;
+              final double effectiveInitialZoom =
+                  _defaultZoom.clamp(effectiveMinZoom, _maxZoom);
+              final double effectiveCurrentZoom =
+                  _currentZoom.clamp(effectiveMinZoom, _maxZoom);
+              final LatLng effectiveInitialCenter =
+                  (bounds != null && zoomSpec.canContain)
+                      ? _clampCenterForContain(
+                          target: initialCenter,
+                          bounds: bounds,
+                          viewportW: viewportW,
+                          viewportH: viewportH,
+                          zoom: effectiveInitialZoom,
                         )
-                        .toList(),
-                  ),
-                ],
-              ),
+                      : initialCenter;
+              final bool canZoomIn = effectiveCurrentZoom < _maxZoom - 0.05;
+              final bool canZoomOut =
+                  effectiveCurrentZoom > effectiveMinZoom + 0.05;
 
-              // Subtle top-start Zero-GPS reassurance chip
-              PositionedDirectional(
-                top: 12,
-                start: 12,
-                child: IgnorePointer(
-                  child: Container(
-                    key: const Key('map_zero_gps_badge'),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 6,
+              return Stack(
+                children: <Widget>[
+                  FlutterMap(
+                    key: const Key('local_merchant_flutter_map'),
+                    mapController: _mapController,
+                    options: MapOptions(
+                      initialCenter: effectiveInitialCenter,
+                      initialZoom: effectiveInitialZoom,
+                      minZoom: effectiveMinZoom,
+                      maxZoom: _maxZoom,
+                      backgroundColor: KijijiTokens.surfacePaper,
+                      cameraConstraint: bounds != null
+                          ? (zoomSpec.canContain
+                              ? CameraConstraint.contain(bounds: bounds)
+                              : CameraConstraint.containCenter(bounds: bounds))
+                          : const CameraConstraint.unconstrained(),
+                      interactionOptions: const InteractionOptions(
+                        flags: InteractiveFlag.all & ~InteractiveFlag.rotate,
+                      ),
+                      onMapReady: () {
+                        if (!mounted) return;
+                        setState(() {
+                          _mapReady = true;
+                          _currentZoom = _mapController.camera.zoom
+                              .clamp(effectiveMinZoom, _maxZoom);
+                        });
+                      },
+                      onPositionChanged: (MapCamera camera, bool hasGesture) {
+                        if (!mounted) return;
+                        final double clampedZoom =
+                            camera.zoom.clamp(effectiveMinZoom, _maxZoom);
+                        if ((clampedZoom - _currentZoom).abs() > 0.02) {
+                          setState(() => _currentZoom = clampedZoom);
+                        }
+                      },
                     ),
-                    decoration: BoxDecoration(
-                      color: KijijiTokens.surfaceCardWhite.withAlpha(238),
-                      borderRadius: BorderRadius.circular(999),
-                      boxShadow: KijijiTokens.cardShadow,
+                    children: <Widget>[
+                      TileLayer(
+                        urlTemplate: tileTemplate,
+                        tileProvider: _effectiveTileProvider,
+                        minZoom: effectiveMinZoom,
+                        maxZoom: _maxZoom,
+                        minNativeZoom: kMapMinZoom,
+                        maxNativeZoom: kMapMaxZoom,
+                        tileBounds: bounds,
+                        tileDisplay: _usesOfflineTransparentTiles
+                            ? const TileDisplay.instantaneous()
+                            : const TileDisplay.fadeIn(
+                                duration: Duration(milliseconds: 180),
+                              ),
+                        userAgentPackageName: 'org.kijiji.community',
+                      ),
+                      if (orderedPins.isNotEmpty)
+                        MarkerLayer(
+                          markers: orderedPins
+                              .map(
+                                (MerchantMapPinModel pin) => _buildMarker(
+                                  pin: pin,
+                                  isSelected: pin.id == selectedPin?.id,
+                                ),
+                              )
+                              .toList(),
+                        ),
+                    ],
+                  ),
+
+                  // Subtle top-start Zero-GPS reassurance chip
+                  PositionedDirectional(
+                    top: 12,
+                    start: 12,
+                    child: IgnorePointer(
+                      child: Container(
+                        key: const Key('map_zero_gps_badge'),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 6,
+                        ),
+                        decoration: BoxDecoration(
+                          color: KijijiTokens.surfaceCardWhite.withAlpha(238),
+                          borderRadius: BorderRadius.circular(999),
+                          boxShadow: KijijiTokens.cardShadow,
+                        ),
+                        child: const Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            KijijiStiftIcon(
+                              StiftIconId.shield,
+                              size: 13,
+                              color: KijijiTokens.statusPositive,
+                            ),
+                            SizedBox(width: 5),
+                            Text(
+                              'Zero-GPS · Public shops only',
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w700,
+                                color: KijijiTokens.inkPrimary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
                     ),
-                    child: const Row(
+                  ),
+
+                  // Floating Zoom + / - & Recenter controls (strictly ZERO GPS / Locate Me button!)
+                  PositionedDirectional(
+                    top: 12,
+                    end: 12,
+                    child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: <Widget>[
-                        KijijiStiftIcon(
-                          StiftIconId.shield,
-                          size: 13,
-                          color: KijijiTokens.statusPositive,
+                        _buildMapControlButton(
+                          key: const Key('map_zoom_in_btn'),
+                          tooltip: 'Zoom in',
+                          onPressed: canZoomIn ? () => _zoomBy(1.0) : null,
+                          child: KijijiStiftIcon(
+                            StiftIconId.plus,
+                            size: 18,
+                            color: canZoomIn
+                                ? KijijiTokens.surfaceEspresso
+                                : KijijiTokens.inkMuted,
+                          ),
                         ),
-                        SizedBox(width: 5),
-                        Text(
-                          'Zero-GPS · Public shops only',
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w700,
-                            color: KijijiTokens.inkPrimary,
+                        const SizedBox(height: 8),
+                        _buildMapControlButton(
+                          key: const Key('map_zoom_out_btn'),
+                          tooltip: 'Zoom out',
+                          onPressed: canZoomOut ? () => _zoomBy(-1.0) : null,
+                          child: Container(
+                            width: 14,
+                            height: 2.2,
+                            decoration: BoxDecoration(
+                              color: canZoomOut
+                                  ? KijijiTokens.surfaceEspresso
+                                  : KijijiTokens.inkMuted,
+                              borderRadius: BorderRadius.circular(2),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        _buildMapControlButton(
+                          key: const Key('map_recenter_btn'),
+                          tooltip: 'Center on community',
+                          onPressed: () => _recenter(pins),
+                          child: const KijijiStiftIcon(
+                            StiftIconId.compass,
+                            size: 18,
+                            color: KijijiTokens.surfaceEspresso,
                           ),
                         ),
                       ],
                     ),
                   ),
-                ),
-              ),
 
-              // Floating Zoom + / - & Recenter controls (strictly ZERO GPS / Locate Me button!)
-              PositionedDirectional(
-                top: 12,
-                end: 12,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    _buildMapControlButton(
-                      key: const Key('map_zoom_in_btn'),
-                      tooltip: 'Zoom in',
-                      onPressed: () => _zoomBy(1.0),
-                      child: const KijijiStiftIcon(
-                        StiftIconId.plus,
-                        size: 18,
-                        color: KijijiTokens.surfaceEspresso,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    _buildMapControlButton(
-                      key: const Key('map_zoom_out_btn'),
-                      tooltip: 'Zoom out',
-                      onPressed: () => _zoomBy(-1.0),
-                      child: Container(
-                        width: 14,
-                        height: 2.2,
-                        decoration: BoxDecoration(
-                          color: KijijiTokens.surfaceEspresso,
-                          borderRadius: BorderRadius.circular(2),
+                  // Non-blocking compact overlay pill when 0 pins are mapped yet (`ADR-0007` §9)
+                  if (selectedPin == null)
+                    PositionedDirectional(
+                      bottom: bottomSafe + 40,
+                      start: 14,
+                      end: 14,
+                      child: IgnorePointer(
+                        child: Container(
+                          key: const Key('map_empty_overlay_pill'),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 11,
+                          ),
+                          decoration: BoxDecoration(
+                            color: KijijiTokens.surfaceCardWhite.withAlpha(244),
+                            borderRadius: BorderRadius.circular(18),
+                            border: Border.all(
+                              color: KijijiTokens.hairlineWarm,
+                              width: 1,
+                            ),
+                            boxShadow: KijijiTokens.cardShadow,
+                          ),
+                          child: const Row(
+                            children: <Widget>[
+                              KijijiStiftIcon(
+                                StiftIconId.location,
+                                size: 16,
+                                color: KijijiTokens.accentBitcoin,
+                              ),
+                              SizedBox(width: 9),
+                              Expanded(
+                                child: Text(
+                                  'No Bitcoin shops mapped yet · Sync OpenStreetMap in Admin Dashboard or verify local shops',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w700,
+                                    height: 1.3,
+                                    color: KijijiTokens.inkPrimary,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
                     ),
-                    const SizedBox(height: 8),
-                    _buildMapControlButton(
-                      key: const Key('map_recenter_btn'),
-                      tooltip: 'Center on community',
-                      onPressed: () => _recenter(pins),
-                      child: const KijijiStiftIcon(
-                        StiftIconId.compass,
-                        size: 18,
-                        color: KijijiTokens.surfaceEspresso,
+
+                  // Mandatory plain-text OpenStreetMap ODbL attribution pill (ZERO external link!)
+                  PositionedDirectional(
+                    bottom: selectedPin == null ? bottomSafe + 10 : 10,
+                    end: 10,
+                    child: Container(
+                      key: const Key('map_osm_attribution'),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 4,
+                      ),
+                      decoration: BoxDecoration(
+                        color: KijijiTokens.surfaceCardWhite.withAlpha(232),
+                        borderRadius: BorderRadius.circular(8),
+                        boxShadow: KijijiTokens.cardShadow,
+                      ),
+                      child: const Text(
+                        '© OpenStreetMap contributors',
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w700,
+                          color: KijijiTokens.inkSecondary,
+                        ),
                       ),
                     ),
-                  ],
-                ),
-              ),
-
-              // Mandatory plain-text OpenStreetMap ODbL attribution pill (ZERO external link!)
-              PositionedDirectional(
-                bottom: 10,
-                end: 10,
-                child: Container(
-                  key: const Key('map_osm_attribution'),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 4,
                   ),
-                  decoration: BoxDecoration(
-                    color: KijijiTokens.surfaceCardWhite.withAlpha(232),
-                    borderRadius: BorderRadius.circular(8),
-                    boxShadow: KijijiTokens.cardShadow,
-                  ),
-                  child: const Text(
-                    '© OpenStreetMap contributors',
-                    style: TextStyle(
-                      fontSize: 10.5,
-                      fontWeight: FontWeight.w700,
-                      color: KijijiTokens.inkSecondary,
-                    ),
-                  ),
-                ),
-              ),
-            ],
+                ],
+              );
+            },
           ),
         ),
 
         // Floating-style Bottom Merchant Switcher + Selected Merchant Card Dock
-        Container(
-          decoration: const BoxDecoration(
-            color: KijijiTokens.surfacePaper,
-            border: Border(
-              top: BorderSide(color: KijijiTokens.hairlineWarm, width: 1),
+        if (selectedPin != null)
+          Container(
+            decoration: const BoxDecoration(
+              color: KijijiTokens.surfacePaper,
+              border: Border(
+                top: BorderSide(color: KijijiTokens.hairlineWarm, width: 1),
+              ),
             ),
-          ),
-          padding: EdgeInsets.fromLTRB(14, 10, 14, bottomSafe + 12),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: <Widget>[
-              if (pins.length > 1) ...<Widget>[
-                SizedBox(
-                  height: 36,
-                  child: ListView.separated(
-                    key: const Key('map_merchant_switcher_strip'),
-                    scrollDirection: Axis.horizontal,
-                    itemCount: pins.length,
-                    separatorBuilder: (_, __) => const SizedBox(width: 8),
-                    itemBuilder: (BuildContext ctx, int idx) {
-                      final MerchantMapPinModel pin = pins[idx];
-                      final bool active = pin.id == selectedPin.id;
-                      return Material(
-                        color: active
-                            ? KijijiTokens.surfaceEspresso
-                            : (pin.verifiedByCommunity
-                                ? KijijiTokens.surfaceCardWhite
-                                : KijijiTokens.surfaceEditorialTint),
-                        borderRadius: BorderRadius.circular(999),
-                        child: InkWell(
-                          key: Key('map_merchant_chip_${pin.id}'),
+            padding: EdgeInsets.fromLTRB(14, 10, 14, bottomSafe + 12),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                if (pins.length > 1) ...<Widget>[
+                  SizedBox(
+                    height: 36,
+                    child: ListView.separated(
+                      key: const Key('map_merchant_switcher_strip'),
+                      scrollDirection: Axis.horizontal,
+                      itemCount: pins.length,
+                      separatorBuilder: (_, __) => const SizedBox(width: 8),
+                      itemBuilder: (BuildContext ctx, int idx) {
+                        final MerchantMapPinModel pin = pins[idx];
+                        final bool active = pin.id == selectedPin.id;
+                        return Material(
+                          color: active
+                              ? KijijiTokens.surfaceEspresso
+                              : (pin.verifiedByCommunity
+                                  ? KijijiTokens.surfaceCardWhite
+                                  : KijijiTokens.surfaceEditorialTint),
                           borderRadius: BorderRadius.circular(999),
-                          onTap: () => _selectPin(pin),
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 11,
-                              vertical: 7,
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: <Widget>[
-                                KijijiStiftIcon(
-                                  StiftIconId.location,
-                                  size: 13,
-                                  color: active
-                                      ? KijijiTokens.surfaceSunGold
-                                      : (pin.verifiedByCommunity
-                                          ? KijijiTokens.accentBitcoin
-                                          : KijijiTokens.inkMuted),
-                                ),
-                                const SizedBox(width: 5),
-                                Text(
-                                  pin.name,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w800,
+                          child: InkWell(
+                            key: Key('map_merchant_chip_${pin.id}'),
+                            borderRadius: BorderRadius.circular(999),
+                            onTap: () => _selectPin(pin),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 11,
+                                vertical: 7,
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: <Widget>[
+                                  KijijiStiftIcon(
+                                    StiftIconId.location,
+                                    size: 13,
                                     color: active
-                                        ? const Color(0xFFFFFFFF)
-                                        : KijijiTokens.inkPrimary,
+                                        ? KijijiTokens.surfaceSunGold
+                                        : (pin.verifiedByCommunity
+                                            ? KijijiTokens.accentBitcoin
+                                            : KijijiTokens.inkMuted),
                                   ),
-                                ),
-                              ],
+                                  const SizedBox(width: 5),
+                                  Text(
+                                    pin.name,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w800,
+                                      color: active
+                                          ? const Color(0xFFFFFFFF)
+                                          : KijijiTokens.inkPrimary,
+                                    ),
+                                  ),
+                                ],
+                              ),
                             ),
                           ),
-                        ),
-                      );
-                    },
+                        );
+                      },
+                    ),
                   ),
-                ),
-                const SizedBox(height: 10),
+                  const SizedBox(height: 10),
+                ],
+                _buildSelectedMerchantCard(selectedPin),
               ],
-              _buildSelectedMerchantCard(selectedPin),
-            ],
+            ),
           ),
-        ),
       ],
     );
   }
@@ -1354,7 +1535,7 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
         selected: isSelected,
         label: pin.verifiedByCommunity
             ? '${pin.name}, Verified Community Shop'
-            : '${pin.name}, Regional BTCMap unverified listing',
+            : '${pin.name}, OpenStreetMap listing',
         child: GestureDetector(
           key: Key('map_pin_${pin.id}'),
           behavior: HitTestBehavior.opaque,
@@ -1412,11 +1593,14 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
   Widget _buildMapControlButton({
     required Key key,
     required String tooltip,
-    required VoidCallback onPressed,
+    required VoidCallback? onPressed,
     required Widget child,
   }) {
+    final bool enabled = onPressed != null;
     return Material(
-      color: KijijiTokens.surfaceCardWhite,
+      color: enabled
+          ? KijijiTokens.surfaceCardWhite
+          : KijijiTokens.surfacePaper.withAlpha(230),
       shape: const CircleBorder(),
       elevation: 0,
       child: Container(
@@ -1496,7 +1680,7 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
           SizedBox(width: 4),
           Flexible(
             child: Text(
-              'Regional BTCMap · Unverified',
+              'OpenStreetMap · No Kijiji account',
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: TextStyle(
@@ -1512,13 +1696,17 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
   }
 
   Widget _buildSelectedMerchantCard(MerchantMapPinModel pin) {
-    final bool hasDiscount = pin.activeDiscountBadge != null &&
+    final bool isExternal = pin.isExternalOsmMerchant;
+    final bool hasDiscount = !isExternal &&
+        pin.activeDiscountBadge != null &&
         pin.activeDiscountBadge!.trim().isNotEmpty;
-    final bool canViewShop = pin.verifiedByCommunity &&
+    final bool canViewShop = !isExternal &&
+        pin.verifiedByCommunity &&
         pin.merchantPubkey != null &&
         widget.onOpenMerchantProfile != null;
-    final bool canPayShop =
-        pin.verifiedByCommunity && widget.onPayMerchant != null;
+    final bool canPayShop = !isExternal &&
+        pin.verifiedByCommunity &&
+        widget.onPayMerchant != null;
 
     final Widget avatarFallback = Center(
       child: Text(
@@ -1595,8 +1783,20 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
                       children: <Widget>[
                         _buildTrustBadge(
                           key: const Key('map_selected_merchant_trust_badge'),
-                          verifiedByCommunity: pin.verifiedByCommunity,
+                          verifiedByCommunity: !isExternal && pin.verifiedByCommunity,
                         ),
+                        if (pin.acceptsLightning)
+                          _buildPaymentMethodPill(
+                            key: const Key('map_selected_lightning_pill'),
+                            icon: StiftIconId.bolt,
+                            label: 'Lightning',
+                          ),
+                        if (pin.acceptsOnchain)
+                          _buildPaymentMethodPill(
+                            key: const Key('map_selected_onchain_pill'),
+                            icon: StiftIconId.bitcoin,
+                            label: 'On-chain',
+                          ),
                         if (hasDiscount)
                           Container(
                             key: const Key('map_selected_merchant_discount'),
@@ -1654,6 +1854,32 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
                         ),
                       ],
                     ),
+                    if (pin.openingHours.trim().isNotEmpty) ...<Widget>[
+                      const SizedBox(height: 3),
+                      Row(
+                        key: const Key('map_selected_opening_hours'),
+                        children: <Widget>[
+                          const KijijiStiftIcon(
+                            StiftIconId.clock,
+                            size: 13,
+                            color: KijijiTokens.inkMuted,
+                          ),
+                          const SizedBox(width: 4),
+                          Expanded(
+                            child: Text(
+                              pin.openingHours.trim(),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                                color: KijijiTokens.inkMuted,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
                   ],
                 ),
               ),
@@ -1704,7 +1930,7 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
                   ),
               ],
             ),
-          ] else if (!pin.verifiedByCommunity) ...<Widget>[
+          ] else if (isExternal || !pin.verifiedByCommunity) ...<Widget>[
             const SizedBox(height: 10),
             Container(
               key: const Key('map_regional_unverified_notice'),
@@ -1714,7 +1940,7 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
                 borderRadius: BorderRadius.circular(12),
               ),
               child: const Text(
-                'External BTCMap listing · Not verified by this community.',
+                'Listed on OpenStreetMap · No Kijiji account yet.',
                 style: TextStyle(
                   fontSize: 11.5,
                   fontWeight: FontWeight.w600,
@@ -1723,6 +1949,40 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
               ),
             ),
           ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildPaymentMethodPill({
+    required Key key,
+    required StiftIconId icon,
+    required String label,
+  }) {
+    return Container(
+      key: key,
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+      decoration: BoxDecoration(
+        color: KijijiTokens.surfaceEditorialTint,
+        borderRadius: BorderRadius.circular(999),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          KijijiStiftIcon(
+            icon,
+            size: 11,
+            color: KijijiTokens.surfaceEspresso,
+          ),
+          const SizedBox(width: 3),
+          Text(
+            label,
+            style: const TextStyle(
+              fontSize: 10.5,
+              fontWeight: FontWeight.w700,
+              color: KijijiTokens.inkPrimary,
+            ),
+          ),
         ],
       ),
     );
