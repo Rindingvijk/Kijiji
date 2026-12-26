@@ -112,9 +112,10 @@ use k256::schnorr::SigningKey;
 #[cfg(feature = "live-network")]
 use network::RustlsLiveNetworkTransport;
 use network::{
-    build_profile_hydration_relay_list, purge_private_media_b1_and_staging,
-    read_bounded_staged_file, validate_staged_file_path, write_cached_media_atomic,
-    DisabledLiveNetworkTransport, Nip42SignerFn, StagingFileCleanupGuard,
+    build_nip50_search_relay_list, build_profile_hydration_relay_list,
+    purge_private_media_b1_and_staging, read_bounded_staged_file, validate_staged_file_path,
+    write_cached_media_atomic, DisabledLiveNetworkTransport, Nip42SignerFn,
+    StagingFileCleanupGuard, NIP50_SEARCH_MAX_RESULTS, PUBLIC_TRENDING_MAX_NOTES,
 };
 use outbox::{
     compute_clamped_next_cursor, is_readable_public_international_note,
@@ -205,6 +206,11 @@ const APP_STATE_KEY_FIAT_RATES_CACHE: &str = "fiat_rates_cache_v1";
 pub(crate) const APP_STATE_KEY_TOWNSQUARE_CHAT: &str = "townsquare_chat_v1";
 pub(crate) const APP_STATE_KEY_SETTINGS_PREFS: &str = "settings_prefs_v1";
 const APP_STATE_KEY_FOLLOWED_PUBKEYS: &str = "followed_pubkeys_v1";
+const APP_STATE_KEY_INTERNATIONAL_FOLLOWED_PUBKEYS: &str = "international_followed_pubkeys_v1";
+/// Volatile RAM cache TTL for lazy on-demand 48h International `Trending` (`ADR-0006` §14.3).
+const INTERNATIONAL_TRENDING_CACHE_TTL_SECS: i64 = 120;
+/// 48-hour lookback window for lazy on-demand International `Trending` (`ADR-0006` §14.3).
+const INTERNATIONAL_TRENDING_WINDOW_SECS: i64 = 48 * 3600;
 const APP_STATE_KEY_WALLET_CONTACTS: &str = "wallet_contacts_v1";
 const APP_STATE_KEY_SYNCED_LOCAL_EVENTS: &str = "synced_local_events_v1";
 const APP_STATE_KEY_PRIVATE_DMS: &str = "private_dms_v1";
@@ -1023,7 +1029,14 @@ pub enum RuntimeCommand {
     },
     SendGroupChatMessage {
         group_id: String,
+        #[serde(default)]
         content: String,
+        #[serde(default)]
+        image_url: Option<String>,
+        #[serde(default)]
+        image_sha256: Option<String>,
+        #[serde(default)]
+        image_mime: Option<String>,
     },
     LoadGroupChatMessages {
         group_id: String,
@@ -1207,6 +1220,26 @@ pub enum RuntimeCommand {
         kind: u16,
         tags: Vec<Vec<String>>,
         content: String,
+    },
+    /// Toggles following a public Nostr pubkey inside isolated `international_followed_pubkeys_v1`
+    /// and signs/enqueues a `PublicInternational` `kind:3` (ZERO `["-"]`, ZERO local community neighbors —
+    /// `ADR-0006` §14.3, `NEG-01`, `0` new C-ABI exports!).
+    TogglePublicFollowPubkey {
+        pubkey: String,
+    },
+    /// Returns persisted isolated `international_followed_pubkeys_v1` (`{ "pubkeys": [...] }`, `ADR-0006` §14.3).
+    LoadPublicFollowedPubkeys,
+    /// Lazily loads 48-hour decentralized `Trending` public Nostr notes ranked by unique-pubkey `kind:7` likes
+    /// with a `120 s` volatile RAM cache and ZERO work on the Community relay (`ADR-0006` §14.3).
+    LoadInternationalTrending48h {
+        #[serde(default)]
+        force_refresh: bool,
+    },
+    /// Searches public International Nostr profiles by `npub1...`/64-hex (direct `kind:0` on public relays +
+    /// `wss://purplepag.es`) or sanitized text (`2..=64` chars via NIP-50 on pinned public search relays),
+    /// rejecting `nsec1`/`ncryptsec1` fail-closed (`ADR-0006` §14.3).
+    SearchInternationalProfiles {
+        query: String,
     },
     LockAndWipeSession,
 }
@@ -1680,10 +1713,11 @@ impl fmt::Debug for RuntimeCommand {
                 .field("group_id", &"<REDACTED_GROUP_ID>")
                 .field("join", join)
                 .finish(),
-            Self::SendGroupChatMessage { .. } => f
+            Self::SendGroupChatMessage { image_url, .. } => f
                 .debug_struct("SendGroupChatMessage")
                 .field("group_id", &"<REDACTED_GROUP_ID>")
                 .field("content", &"<REDACTED_CONTENT>")
+                .field("has_image", &image_url.is_some())
                 .finish(),
             Self::LoadGroupChatMessages { .. } => f
                 .debug_struct("LoadGroupChatMessages")
@@ -1835,6 +1869,19 @@ impl fmt::Debug for RuntimeCommand {
                 .field("tags_len", &tags.len())
                 .field("content", &"<REDACTED_CONTENT>")
                 .finish(),
+            Self::TogglePublicFollowPubkey { .. } => f
+                .debug_struct("TogglePublicFollowPubkey")
+                .field("pubkey", &"<REDACTED_PUBKEY>")
+                .finish(),
+            Self::LoadPublicFollowedPubkeys => f.write_str("LoadPublicFollowedPubkeys"),
+            Self::LoadInternationalTrending48h { force_refresh } => f
+                .debug_struct("LoadInternationalTrending48h")
+                .field("force_refresh", force_refresh)
+                .finish(),
+            Self::SearchInternationalProfiles { .. } => f
+                .debug_struct("SearchInternationalProfiles")
+                .field("query", &"<REDACTED_QUERY>")
+                .finish(),
             Self::LockAndWipeSession => f.write_str("LockAndWipeSession"),
         }
     }
@@ -1890,6 +1937,8 @@ struct CommunityRegistryState {
     active_community_id: String,
     joined: Vec<CommunityStateDto>,
     catalog_by_relay: BTreeMap<String, CommunityStateDto>,
+    /// All authoritative server-synced member roles per `community_id` (from `GET /api/v1/member/me`, `ADR-0006` §14.5).
+    member_roles_by_community: BTreeMap<String, Vec<CommunityRole>>,
 }
 
 impl CommunityRegistryState {
@@ -1898,6 +1947,7 @@ impl CommunityRegistryState {
             active_community_id: String::new(),
             joined: Vec::new(),
             catalog_by_relay: BTreeMap::new(),
+            member_roles_by_community: BTreeMap::new(),
         }
     }
 
@@ -1960,6 +2010,7 @@ impl CommunityRegistryState {
             active_community_id: DEFAULT_COMMUNITY_ID.to_string(),
             joined: vec![default_community],
             catalog_by_relay,
+            member_roles_by_community: BTreeMap::new(),
         }
     }
 
@@ -1972,6 +2023,13 @@ impl CommunityRegistryState {
         self.catalog_by_relay.retain(|relay, c| {
             !is_example_demo_relay(relay) && !is_example_demo_relay(&c.relay_url)
         });
+        let joined_ids: BTreeSet<String> = self
+            .joined
+            .iter()
+            .map(|c| c.community_id.clone())
+            .collect();
+        self.member_roles_by_community
+            .retain(|cid, _| joined_ids.contains(cid));
 
         let active_still_exists = !self.active_community_id.is_empty()
             && self
@@ -1998,6 +2056,24 @@ impl CommunityRegistryState {
             .cloned()
             .or_else(|| self.joined.first().cloned())
             .unwrap_or_else(Self::unjoined_placeholder)
+    }
+
+    /// Returns all authoritative roles for the active community (primary role + every additional
+    /// server-synced role such as `verified_merchant`, `educator`, `board_admin`, `owner` — `ADR-0006` §14.5).
+    pub(crate) fn active_roles(&self) -> Vec<CommunityRole> {
+        let active = self.active();
+        if active.community_id.is_empty() {
+            return vec![active.role];
+        }
+        let mut roles = self
+            .member_roles_by_community
+            .get(&active.community_id)
+            .cloned()
+            .unwrap_or_default();
+        if !roles.contains(&active.role) {
+            roles.insert(0, active.role);
+        }
+        roles
     }
 
     /// Collects deduplicated union of BOTH `relay_url` AND `blossom_url` across `joined ∪ catalog_by_relay`
@@ -2329,6 +2405,128 @@ fn preferred_profile_name(display_name: &str, name: &str) -> Option<String> {
     }
 }
 
+/// Pure-Rust zero-dependency BIP-173 Bech32 `npub1...` decoder (`ADR-0006` §14.3):
+/// enforces uniform ASCII case, exact `"npub"` HRP, valid BIP-173 polymod checksum,
+/// strict zero-padded 5->8 bit conversion, and exact 32-byte x-only public key payload.
+fn decode_npub_bech32_to_hex64(raw: &str, trace_id: &str) -> Result<String, DomainError> {
+    const CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+    const GEN: [u32; 5] = [0x3b6a_57b2, 0x2650_8e6d, 0x1ea1_19fa, 0x3d42_33dd, 0x2a14_62b3];
+    let invalid = || {
+        DomainError::new(ErrorCode::ProfileMetadataInvalid, "app-runtime", trace_id)
+            .with_detail("invalid NIP-19 Bech32 npub1 public key")
+    };
+
+    let trimmed = raw.trim();
+    if trimmed.len() != 63 {
+        return Err(invalid());
+    }
+    let has_lower = trimmed.bytes().any(|b| b.is_ascii_lowercase());
+    let has_upper = trimmed.bytes().any(|b| b.is_ascii_uppercase());
+    if has_lower && has_upper {
+        return Err(invalid());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let Some(data_part) = lower.strip_prefix("npub1") else {
+        return Err(invalid());
+    };
+    if data_part.len() != 58 {
+        return Err(invalid());
+    }
+
+    let mut data_fe5 = Vec::with_capacity(58);
+    for b in data_part.bytes() {
+        let Some(pos) = CHARSET.iter().position(|&c| c == b) else {
+            return Err(invalid());
+        };
+        data_fe5.push(pos as u8);
+    }
+
+    // BIP-173 polymod checksum verification (hrp = "npub")
+    let mut chk: u32 = 1;
+    let polymod_step = |chk: &mut u32, v: u8| {
+        let b = *chk >> 25;
+        *chk = ((*chk & 0x01ff_ffff) << 5) ^ u32::from(v);
+        for (i, &g) in GEN.iter().enumerate() {
+            if ((b >> i) & 1) != 0 {
+                *chk ^= g;
+            }
+        }
+    };
+    for &c in b"npub" {
+        polymod_step(&mut chk, c >> 5);
+    }
+    polymod_step(&mut chk, 0);
+    for &c in b"npub" {
+        polymod_step(&mut chk, c & 31);
+    }
+    for &v in &data_fe5 {
+        polymod_step(&mut chk, v);
+    }
+    if chk != 1 {
+        return Err(invalid());
+    }
+
+    // Strip 6-char checksum -> 52 5-bit values -> 32 bytes (pad=false)
+    let payload_fe5 = &data_fe5[..52];
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    let mut out = Vec::with_capacity(32);
+    for &v in payload_fe5 {
+        acc = (acc << 5) | u32::from(v);
+        bits += 5;
+        while bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xff) as u8);
+        }
+    }
+    if bits >= 5 || ((acc << (8 - bits)) & 0xff) != 0 || out.len() != 32 {
+        return Err(invalid());
+    }
+    let hex_pk = hex::encode(out);
+    if !is_canonical_hex64(&hex_pk) {
+        return Err(invalid());
+    }
+    Ok(hex_pk)
+}
+
+fn build_international_search_item_from_record(
+    pubkey: &str,
+    npub: String,
+    rec: &SyncedProfileRecord,
+    private_hosts: &[String],
+    known_private_origins: &[String],
+    is_following: bool,
+    trace_id: &str,
+) -> InternationalProfileSearchItemDto {
+    let short = pubkey.get(..8).unwrap_or(pubkey);
+    let display_name = preferred_profile_name(&rec.display_name, &rec.name)
+        .unwrap_or_else(|| format!("Nostr {short}…"));
+    let picture_url = rec
+        .picture
+        .as_deref()
+        .and_then(|u| validate_international_profile_media_url(u, private_hosts, trace_id));
+    let nip05 = rec
+        .nip05
+        .as_deref()
+        .filter(|addr| !lud16_collides_with_private(addr, private_hosts, known_private_origins))
+        .map(ToString::to_string);
+    let lud16 = rec
+        .lud16
+        .as_deref()
+        .filter(|addr| !lud16_collides_with_private(addr, private_hosts, known_private_origins))
+        .map(ToString::to_string);
+    InternationalProfileSearchItemDto {
+        pubkey: pubkey.to_string(),
+        npub,
+        display_name,
+        about: rec.about.clone(),
+        picture_url,
+        nip05,
+        lud16,
+        is_following,
+    }
+}
+
 /// Strict Townsquare feed kind allowlist: ONLY real feed kinds may enter `townsquare_feed`
 /// (`kind:0` metadata, `kind:1059` gift wraps, plain `30402` listings without `["t","discount"]`,
 /// reactions, zaps, governance, and draft kinds MUST NEVER pollute Townsquare).
@@ -2448,6 +2646,8 @@ fn sanitize_inbound_profile_text(
 struct PersistedCommunitiesState {
     active_community_id: String,
     joined: Vec<CommunityStateDto>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    member_roles_by_community: BTreeMap<String, Vec<CommunityRole>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -2475,6 +2675,68 @@ struct PersistedFollowedPubkeys {
     pubkeys: Vec<String>,
     #[serde(default)]
     updated_at_unix: i64,
+}
+
+/// Strictly isolated public Nostr follow graph (`international_followed_pubkeys_v1`, `ADR-0006` §14.3, `NEG-01`).
+/// Never contains local community-only neighbors and is never merged with `followed_pubkeys_v1`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedInternationalFollowedPubkeys {
+    #[serde(default)]
+    pub owner_pubkey: Option<String>,
+    #[serde(default)]
+    pubkeys: Vec<String>,
+    #[serde(default)]
+    updated_at_unix: i64,
+}
+
+/// Single ranked entry returned by `RuntimeCommand::LoadInternationalTrending48h` (`ADR-0006` §14.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InternationalTrendingItemDto {
+    pub event: NostrEventEnvelope,
+    pub like_count: u64,
+    #[serde(default)]
+    pub author_name: Option<String>,
+    #[serde(default)]
+    pub author_picture_url: Option<String>,
+    #[serde(default)]
+    pub author_banner_url: Option<String>,
+}
+
+/// Canonical response envelope for `RuntimeCommand::LoadInternationalTrending48h` (`ADR-0006` §14.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InternationalTrendingResponseDto {
+    pub fetched_at_unix: i64,
+    pub cached: bool,
+    pub items: Vec<InternationalTrendingItemDto>,
+}
+
+/// Volatile RAM cache for lazy on-demand 48h International `Trending` (`120 s` TTL, wiped on `LockAndWipeSession`).
+#[derive(Debug, Clone, Default)]
+struct InternationalTrendingCache {
+    fetched_at_unix: i64,
+    items: Vec<InternationalTrendingItemDto>,
+}
+
+/// Single profile result returned by `RuntimeCommand::SearchInternationalProfiles` (`ADR-0006` §14.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InternationalProfileSearchItemDto {
+    pub pubkey: String,
+    pub npub: String,
+    pub display_name: String,
+    pub about: String,
+    pub picture_url: Option<String>,
+    pub nip05: Option<String>,
+    pub lud16: Option<String>,
+    pub is_following: bool,
+}
+
+/// Canonical response envelope for `RuntimeCommand::SearchInternationalProfiles` (`ADR-0006` §14.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SearchInternationalProfilesResponseDto {
+    pub profiles: Vec<InternationalProfileSearchItemDto>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -2699,6 +2961,8 @@ pub struct AppRuntime {
     received_confidential_reports: Mutex<Vec<ReceivedConfidentialReportDto>>,
     map_merchants_cache: Mutex<Option<MapMerchantsWireResponse>>,
     followed_pubkeys: Mutex<PersistedFollowedPubkeys>,
+    international_followed_pubkeys: Mutex<PersistedInternationalFollowedPubkeys>,
+    international_trending_cache: Mutex<Option<InternationalTrendingCache>>,
     wallet_contacts: Mutex<Vec<WalletContactDto>>,
     cached_local_events: Mutex<Vec<NostrEventEnvelope>>,
     wallet_prefs: Mutex<PersistedWalletPrefsDto>,
@@ -2854,6 +3118,10 @@ impl AppRuntime {
             received_confidential_reports: Mutex::new(Vec::new()),
             map_merchants_cache: Mutex::new(None),
             followed_pubkeys: Mutex::new(PersistedFollowedPubkeys::default()),
+            international_followed_pubkeys: Mutex::new(
+                PersistedInternationalFollowedPubkeys::default(),
+            ),
+            international_trending_cache: Mutex::new(None),
             wallet_contacts: Mutex::new(Vec::new()),
             cached_local_events: Mutex::new(Vec::new()),
             wallet_prefs: Mutex::new(PersistedWalletPrefsDto::default()),
@@ -3211,6 +3479,45 @@ impl AppRuntime {
         guard.updated_at_unix = 0;
     }
 
+    fn wipe_international_followed_pubkeys(&self) {
+        let mut guard = self
+            .international_followed_pubkeys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(ref mut owner) = guard.owner_pubkey {
+            owner.zeroize();
+        }
+        guard.owner_pubkey = None;
+        for pk in &mut guard.pubkeys {
+            pk.zeroize();
+        }
+        guard.pubkeys.clear();
+        guard.updated_at_unix = 0;
+    }
+
+    fn wipe_international_trending_cache(&self) {
+        let mut guard = self
+            .international_trending_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(mut cache) = guard.take() {
+            for item in &mut cache.items {
+                zeroize_envelope(&mut item.event);
+                if let Some(ref mut v) = item.author_name {
+                    v.zeroize();
+                }
+                if let Some(ref mut v) = item.author_picture_url {
+                    v.zeroize();
+                }
+                if let Some(ref mut v) = item.author_banner_url {
+                    v.zeroize();
+                }
+            }
+            cache.items.clear();
+            cache.fetched_at_unix = 0;
+        }
+    }
+
     fn wipe_wallet_contacts(&self) {
         let mut guard = self
             .wallet_contacts
@@ -3445,6 +3752,35 @@ impl AppRuntime {
         })?;
         self.persistence_port()
             .put(NS_APP_STATE, APP_STATE_KEY_FOLLOWED_PUBKEYS, bytes)
+            .map_err(|err| stamp_trace(err, trace_id))
+    }
+
+    fn persist_international_followed_pubkeys_if_configured(
+        &self,
+        trace_id: &str,
+    ) -> Result<(), DomainError> {
+        if !self.is_native_storage_configured() {
+            return Ok(());
+        }
+        let mut payload = {
+            let guard = self.international_followed_pubkeys.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            guard.clone()
+        };
+        if let Ok(own_pk) = self.security.loaded_vault_pubkey(trace_id) {
+            payload.owner_pubkey = Some(own_pk);
+        }
+        let bytes = serde_json::to_vec(&payload).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode international_followed_pubkeys_v1")
+        })?;
+        self.persistence_port()
+            .put(
+                NS_APP_STATE,
+                APP_STATE_KEY_INTERNATIONAL_FOLLOWED_PUBKEYS,
+                bytes,
+            )
             .map_err(|err| stamp_trace(err, trace_id))
     }
 
@@ -4054,18 +4390,18 @@ impl AppRuntime {
         removed
     }
 
-    /// Hydrates own `LocalCommunity` `kind:3` NIP-02 follow list when authored by `self_pk` with newer timestamp (`H5`).
+    /// Hydrates own `kind:3` NIP-02 follow list when authored by `self_pk` with newer timestamp (`H5`, `ADR-0006` §14.3):
+    /// - `LocalCommunity` (requires `["-"]`) updates strictly `followed_pubkeys_v1`.
+    /// - `PublicInternational` (forbids `["-"]`) updates strictly `international_followed_pubkeys_v1`.
+    ///
+    /// Zero cross-contamination between local and public social graphs (`NEG-01`).
     fn ingest_synced_follow_list_kind3(
         &self,
         scope: RelayScope,
         ev: &NostrEventEnvelope,
         trace_id: &str,
     ) -> Result<bool, DomainError> {
-        if scope != RelayScope::LocalCommunity
-            || ev.kind != KIND_FOLLOW_LIST
-            || !ev.has_nip70_protected_tag()
-            || !is_canonical_hex64(&ev.pubkey)
-        {
+        if ev.kind != KIND_FOLLOW_LIST || !is_canonical_hex64(&ev.pubkey) {
             return Ok(false);
         }
         let Ok(own_pk) = self.security.loaded_vault_pubkey(trace_id) else {
@@ -4074,42 +4410,85 @@ impl AppRuntime {
         if ev.pubkey != own_pk {
             return Ok(false);
         }
-        let active_comm_id = self
-            .communities
-            .lock()
-            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
-            .active()
-            .community_id;
-        if active_comm_id.is_empty() {
-            return Ok(false);
-        }
-        let mut unique = BTreeSet::new();
-        for p in ev.tag_values("p") {
-            let clean = p.trim();
-            if is_canonical_hex64(clean) && clean != own_pk {
-                unique.insert(clean.to_string());
-                if unique.len() >= MAX_FOLLOWED_PUBKEYS {
-                    break;
+        match scope {
+            RelayScope::LocalCommunity => {
+                if !ev.has_nip70_protected_tag() {
+                    return Ok(false);
                 }
+                let active_comm_id = self
+                    .communities
+                    .lock()
+                    .map_err(|_| {
+                        DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                    })?
+                    .active()
+                    .community_id;
+                if active_comm_id.is_empty() {
+                    return Ok(false);
+                }
+                let mut unique = BTreeSet::new();
+                for p in ev.tag_values("p") {
+                    let clean = p.trim();
+                    if is_canonical_hex64(clean) && clean != own_pk {
+                        unique.insert(clean.to_string());
+                        if unique.len() >= MAX_FOLLOWED_PUBKEYS {
+                            break;
+                        }
+                    }
+                }
+                let updated = {
+                    let mut guard = self.followed_pubkeys.lock().map_err(|_| {
+                        DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                    })?;
+                    if guard.community_id == active_comm_id
+                        && ev.created_at <= guard.updated_at_unix
+                    {
+                        false
+                    } else {
+                        guard.community_id = active_comm_id;
+                        guard.pubkeys = unique.into_iter().collect();
+                        guard.updated_at_unix = ev.created_at;
+                        true
+                    }
+                };
+                if updated {
+                    self.persist_followed_pubkeys_if_configured(trace_id)?;
+                }
+                Ok(updated)
+            }
+            RelayScope::PublicInternational => {
+                if ev.has_nip70_protected_tag() {
+                    return Ok(false);
+                }
+                let mut unique = BTreeSet::new();
+                for p in ev.tag_values("p") {
+                    let clean = p.trim().to_ascii_lowercase();
+                    if is_canonical_hex64(&clean) && clean != own_pk {
+                        unique.insert(clean);
+                        if unique.len() >= MAX_FOLLOWED_PUBKEYS {
+                            break;
+                        }
+                    }
+                }
+                let updated = {
+                    let mut guard = self.international_followed_pubkeys.lock().map_err(|_| {
+                        DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                    })?;
+                    if ev.created_at <= guard.updated_at_unix {
+                        false
+                    } else {
+                        guard.owner_pubkey = Some(own_pk.clone());
+                        guard.pubkeys = unique.into_iter().collect();
+                        guard.updated_at_unix = ev.created_at;
+                        true
+                    }
+                };
+                if updated {
+                    self.persist_international_followed_pubkeys_if_configured(trace_id)?;
+                }
+                Ok(updated)
             }
         }
-        let updated = {
-            let mut guard = self.followed_pubkeys.lock().map_err(|_| {
-                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
-            })?;
-            if guard.community_id == active_comm_id && ev.created_at <= guard.updated_at_unix {
-                false
-            } else {
-                guard.community_id = active_comm_id;
-                guard.pubkeys = unique.into_iter().collect();
-                guard.updated_at_unix = ev.created_at;
-                true
-            }
-        };
-        if updated {
-            self.persist_followed_pubkeys_if_configured(trace_id)?;
-        }
-        Ok(updated)
     }
 
     /// Unwraps and dispatches an authenticated `LocalCommunity` `kind:1059` NIP-59 Gift Wrap (`CRIT-02`):
@@ -4610,6 +4989,7 @@ impl AppRuntime {
             PersistedCommunitiesState {
                 active_community_id: guard.active_community_id.clone(),
                 joined: guard.joined.clone(),
+                member_roles_by_community: guard.member_roles_by_community.clone(),
             }
         };
         let bytes = serde_json::to_vec(&persisted).map_err(|_| {
@@ -4944,6 +5324,21 @@ impl AppRuntime {
             None => None,
         };
 
+        let hydrated_international_followed_pubkeys = match store
+            .get(NS_APP_STATE, APP_STATE_KEY_INTERNATIONAL_FOLLOWED_PUBKEYS)
+            .map_err(|err| stamp_trace(err, trace_id))?
+        {
+            Some(bytes) => {
+                let parsed: PersistedInternationalFollowedPubkeys =
+                    serde_json::from_slice(&bytes).map_err(|_| {
+                        DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                            .with_detail("corrupt persisted international_followed_pubkeys_v1")
+                    })?;
+                Some(parsed)
+            }
+            None => None,
+        };
+
         let hydrated_wallet_contacts = match store
             .get(NS_APP_STATE, APP_STATE_KEY_WALLET_CONTACTS)
             .map_err(|err| stamp_trace(err, trace_id))?
@@ -5055,6 +5450,7 @@ impl AppRuntime {
                     let mut state = CommunityRegistryState::empty();
                     state.active_community_id = comm_state.active_community_id;
                     state.joined = comm_state.joined;
+                    state.member_roles_by_community = comm_state.member_roles_by_community;
                     for comm in state.joined.clone() {
                         state
                             .catalog_by_relay
@@ -5064,6 +5460,7 @@ impl AppRuntime {
                         let cleaned = PersistedCommunitiesState {
                             active_community_id: state.active_community_id.clone(),
                             joined: state.joined.clone(),
+                            member_roles_by_community: state.member_roles_by_community.clone(),
                         };
                         let bytes = serde_json::to_vec(&cleaned).map_err(|_| {
                             DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
@@ -5082,6 +5479,7 @@ impl AppRuntime {
                 let mut state = CommunityRegistryState::seeded();
                 state.active_community_id = comm_state.active_community_id;
                 state.joined = comm_state.joined;
+                state.member_roles_by_community = comm_state.member_roles_by_community;
                 for comm in state.joined.clone() {
                     state
                         .catalog_by_relay
@@ -5252,6 +5650,35 @@ impl AppRuntime {
                 guard.community_id = followed.community_id;
                 guard.pubkeys = clean_pks;
                 guard.updated_at_unix = followed.updated_at_unix;
+            }
+        }
+
+        // ADR-0006 §14.3 / SEC-SG-03: Hydrate isolated public International follows (`international_followed_pubkeys_v1`)
+        // independently of `active_community_id`, strictly ignoring entries whose `owner_pubkey` mismatches the loaded personal vault!
+        if let Some(intl_followed) = hydrated_international_followed_pubkeys {
+            let active_personal_pk = self.security.loaded_vault_pubkey(trace_id).ok();
+            let owner_matches = match (&intl_followed.owner_pubkey, &active_personal_pk) {
+                (Some(saved_owner), Some(active_pk)) => saved_owner == active_pk,
+                (Some(_), None) => false,
+                (None, _) => true,
+            };
+            if owner_matches {
+                let mut clean_pks = Vec::new();
+                for pk in intl_followed.pubkeys {
+                    let norm = pk.trim().to_ascii_lowercase();
+                    if is_canonical_hex64(&norm) && !clean_pks.contains(&norm) {
+                        clean_pks.push(norm);
+                        if clean_pks.len() >= MAX_FOLLOWED_PUBKEYS {
+                            break;
+                        }
+                    }
+                }
+                let mut guard = self.international_followed_pubkeys.lock().map_err(|_| {
+                    DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                })?;
+                guard.owner_pubkey = active_personal_pk.or(intl_followed.owner_pubkey);
+                guard.pubkeys = clean_pks;
+                guard.updated_at_unix = intl_followed.updated_at_unix;
             }
         }
 
@@ -5558,6 +5985,8 @@ impl AppRuntime {
         self.wipe_received_confidential_reports();
         self.wipe_cached_local_events();
         self.wipe_followed_pubkeys();
+        self.wipe_international_followed_pubkeys();
+        self.wipe_international_trending_cache();
         self.wipe_wallet_contacts();
 
         {
@@ -7910,10 +8339,29 @@ impl AppRuntime {
             RuntimeCommand::SendGroupChatMessage {
                 mut group_id,
                 mut content,
+                mut image_url,
+                mut image_sha256,
+                mut image_mime,
             } => {
-                let outcome = self.send_group_chat_message_inner(&group_id, &content, trace_id);
+                let outcome = self.send_group_chat_message_inner(
+                    &group_id,
+                    &content,
+                    image_url.as_deref(),
+                    image_sha256.as_deref(),
+                    image_mime.as_deref(),
+                    trace_id,
+                );
                 group_id.zeroize();
                 content.zeroize();
+                if let Some(ref mut v) = image_url {
+                    v.zeroize();
+                }
+                if let Some(ref mut v) = image_sha256 {
+                    v.zeroize();
+                }
+                if let Some(ref mut v) = image_mime {
+                    v.zeroize();
+                }
                 outcome
             }
             RuntimeCommand::LoadGroupChatMessages { mut group_id } => {
@@ -8159,6 +8607,22 @@ impl AppRuntime {
                 let outcome =
                     self.approve_and_sign_admin_request_inner(&req_id, kind, tags, content, trace_id);
                 req_id.zeroize();
+                outcome
+            }
+            RuntimeCommand::TogglePublicFollowPubkey { mut pubkey } => {
+                let outcome = self.toggle_public_follow_pubkey_inner(&pubkey, trace_id);
+                pubkey.zeroize();
+                outcome
+            }
+            RuntimeCommand::LoadPublicFollowedPubkeys => {
+                self.load_public_followed_pubkeys_inner(trace_id)
+            }
+            RuntimeCommand::LoadInternationalTrending48h { force_refresh } => {
+                self.load_international_trending_48h_inner(force_refresh, trace_id)
+            }
+            RuntimeCommand::SearchInternationalProfiles { mut query } => {
+                let outcome = self.search_international_profiles_inner(&query, trace_id);
+                query.zeroize();
                 outcome
             }
             RuntimeCommand::LockAndWipeSession => {
@@ -9765,11 +10229,29 @@ impl AppRuntime {
         let net = Arc::clone(&self.network);
         let pk_owned = caller_pk.clone();
         let tid = trace_id.to_string();
+        let target_relays_k0 = target_relays.clone();
+        let known_priv_k0 = known_priv.clone();
         let fetch_res = self.run_async(trace_id, async move {
-            net.fetch_public_profile_kind0(&target_relays, &pk_owned, cancel_rx, &tid)
-                .await
+            net.fetch_public_profile_kind0(
+                &target_relays_k0,
+                &known_priv_k0,
+                &pk_owned,
+                cancel_rx,
+                &tid,
+            )
+            .await
         });
         self.ensure_epoch_unchanged(epoch, trace_id)?;
+
+        // ADR-0006 §14.3: Also best-effort hydrate caller's public `kind:3` contact list strictly
+        // into isolated `international_followed_pubkeys_v1` (NEVER touches `followed_pubkeys_v1`!).
+        self.hydrate_public_follow_list_kind3_best_effort(
+            &target_relays,
+            &known_priv,
+            &caller_pk,
+            epoch,
+            trace_id,
+        )?;
 
         let ev = match fetch_res {
             Ok(Some(ev)) => ev,
@@ -10001,11 +10483,17 @@ impl AppRuntime {
         trace_id: &str,
     ) -> Result<String, DomainError> {
         self.ensure_authenticated_session(trace_id)?;
-        let active_comm = self
-            .communities
-            .lock()
-            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
-            .active();
+        let (active_comm, active_member_roles) = {
+            let guard = self.communities.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            let roles: Vec<String> = guard
+                .active_roles()
+                .into_iter()
+                .map(|r| r.as_tag_str().to_string())
+                .collect();
+            (guard.active(), roles)
+        };
         let now = self.security.now_unix();
         let snap = self.build_profile_slot_snapshot(slot, &active_comm, now);
         let payload = serde_json::json!({
@@ -10030,6 +10518,7 @@ impl AppRuntime {
             "state": snap.state,
             "address_state": snap.address_state,
             "sync_profile_to_public_nostr": snap.sync_profile_to_public_nostr,
+            "active_member_roles": active_member_roles,
         });
         serde_json::to_string(&payload).map_err(|_| {
             DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
@@ -10085,6 +10574,9 @@ impl AppRuntime {
                     }
                 });
             dto.role = admission_res.role;
+            c_guard
+                .member_roles_by_community
+                .insert(dto.community_id.clone(), vec![admission_res.role]);
 
             if let Some(existing) = c_guard
                 .joined
@@ -10638,6 +11130,19 @@ impl AppRuntime {
         else {
             return Ok(());
         };
+        let expected_active_id = self
+            .communities
+            .lock()
+            .ok()
+            .and_then(|g| {
+                let act = g.active();
+                (!act.community_id.is_empty() && act.relay_url == active_relay_url)
+                    .then_some(act.community_id)
+            })
+            .unwrap_or_default();
+        if expected_active_id.is_empty() {
+            return Ok(());
+        }
         let cancel_rx = self.cancel_tx.subscribe();
         let net = Arc::clone(&self.network);
         let wss_owned = canonical_wss;
@@ -10651,9 +11156,31 @@ impl AppRuntime {
                     return Ok(());
                 }
                 if me.is_banned {
+                    // CR-SG-B2 / SEC-SG-01: Verify active community STILL matches before purging/disconnecting!
+                    let still_same_comm = self
+                        .communities
+                        .lock()
+                        .ok()
+                        .is_some_and(|mut c_guard| {
+                            let act = c_guard.active();
+                            if act.community_id == expected_active_id
+                                && act.relay_url == active_relay_url
+                            {
+                                c_guard
+                                    .member_roles_by_community
+                                    .remove(&expected_active_id);
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                    if !still_same_comm {
+                        return Ok(());
+                    }
                     // SEC-D-09 / NEG-13: Immediate purge + disconnect latch when /api/v1/member/me reports ban!
                     self.purge_private_media_if_configured();
                     self.purge_persisted_community_caches_if_configured();
+                    let _ = self.persist_communities_state_if_configured(trace_id);
                     let _ = self.persist_townsquare_chat_state_if_configured(trace_id);
                     if let Ok(mut tr) = self.sync_tracker.lock() {
                         tr.revoked_or_closed = true;
@@ -10670,25 +11197,53 @@ impl AppRuntime {
                         "member banned per /api/v1/member/me; community caches purged and session disconnected",
                     ));
                 }
+                // ADR-0006 §14.5: Persist ALL authoritative server-synced roles (including `verified_merchant`,
+                // `educator`, `board_admin`, `owner`) alongside `primary_role`!
+                let mut normalized_roles: Vec<CommunityRole> = Vec::new();
+                for r in me.roles {
+                    if !normalized_roles.contains(&r) {
+                        normalized_roles.push(r);
+                    }
+                }
+                if !normalized_roles.contains(&me.primary_role) {
+                    normalized_roles.insert(0, me.primary_role);
+                }
                 let role_updated = {
                     if let Ok(mut c_guard) = self.communities.lock() {
-                        let active_id = c_guard.active_community_id.clone();
-                        let mut changed = false;
-                        for comm in &mut c_guard.joined {
-                            if comm.community_id == active_id
-                                && comm.relay_url == active_relay_url
-                                && comm.role != me.primary_role
+                        let act = c_guard.active();
+                        // CR-SG-B2 / SEC-SG-01: Guard against cross-community race after switch/leave!
+                        if act.community_id != expected_active_id
+                            || act.relay_url != active_relay_url
+                        {
+                            false
+                        } else {
+                            let mut changed = false;
+                            for comm in &mut c_guard.joined {
+                                if comm.community_id == expected_active_id
+                                    && comm.relay_url == active_relay_url
+                                    && comm.role != me.primary_role
+                                {
+                                    comm.role = me.primary_role;
+                                    changed = true;
+                                }
+                            }
+                            if c_guard.member_roles_by_community.get(&expected_active_id)
+                                != Some(&normalized_roles)
                             {
-                                comm.role = me.primary_role;
+                                c_guard
+                                    .member_roles_by_community
+                                    .insert(expected_active_id.clone(), normalized_roles);
                                 changed = true;
                             }
-                        }
-                        if changed {
-                            if let Some(cat) = c_guard.catalog_by_relay.get_mut(active_relay_url) {
-                                cat.role = me.primary_role;
+                            if changed {
+                                if let Some(cat) =
+                                    c_guard.catalog_by_relay.get_mut(active_relay_url)
+                                {
+                                    cat.role = me.primary_role;
+                                }
                             }
+                            changed
                         }
-                        changed
                     } else {
                         false
                     }
@@ -10703,9 +11258,31 @@ impl AppRuntime {
                     return Ok(());
                 }
                 if err.code == ErrorCode::RelayMembershipDenied {
+                    // CR-SG-B2 / SEC-SG-01: Verify active community STILL matches before purging/disconnecting!
+                    let still_same_comm = self
+                        .communities
+                        .lock()
+                        .ok()
+                        .is_some_and(|mut c_guard| {
+                            let act = c_guard.active();
+                            if act.community_id == expected_active_id
+                                && act.relay_url == active_relay_url
+                            {
+                                c_guard
+                                    .member_roles_by_community
+                                    .remove(&expected_active_id);
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                    if !still_same_comm {
+                        return Ok(());
+                    }
                     // SEC-D-09 / NEG-13: Immediate purge + disconnect latch on 403 RelayMembershipDenied!
                     self.purge_private_media_if_configured();
                     self.purge_persisted_community_caches_if_configured();
+                    let _ = self.persist_communities_state_if_configured(trace_id);
                     let _ = self.persist_townsquare_chat_state_if_configured(trace_id);
                     if let Ok(mut tr) = self.sync_tracker.lock() {
                         tr.revoked_or_closed = true;
@@ -10828,6 +11405,628 @@ impl AppRuntime {
         serde_json::to_string(&serde_json::json!({ "pubkeys": pubkeys })).map_err(|_| {
             DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
         })
+    }
+
+    /// Best-effort hydrates the caller's newest BIP-340-verified public `kind:3` follow list from
+    /// validated public relays strictly into isolated `international_followed_pubkeys_v1` (`ADR-0006` §14.3).
+    fn hydrate_public_follow_list_kind3_best_effort(
+        &self,
+        target_relays: &[String],
+        known_private_origins: &[String],
+        caller_pk: &str,
+        epoch: u64,
+        trace_id: &str,
+    ) -> Result<(), DomainError> {
+        if target_relays.is_empty() || !is_canonical_hex64(caller_pk) {
+            return Ok(());
+        }
+        let cancel_rx = self.cancel_tx.subscribe();
+        let net = Arc::clone(&self.network);
+        let relays_owned = target_relays.to_vec();
+        let priv_owned = known_private_origins.to_vec();
+        let pk_owned = caller_pk.to_string();
+        let tid = trace_id.to_string();
+        let fetch_res = self.run_async(trace_id, async move {
+            net.fetch_public_follow_list_kind3(
+                &relays_owned,
+                &priv_owned,
+                &pk_owned,
+                cancel_rx,
+                &tid,
+            )
+            .await
+        });
+        self.ensure_epoch_unchanged(epoch, trace_id)?;
+        if let Ok(Some(ev)) = fetch_res {
+            if ev.kind == KIND_FOLLOW_LIST
+                && ev.pubkey == caller_pk
+                && !ev.has_nip70_protected_tag()
+                && verify_nostr_event_signature(&ev, trace_id).is_ok()
+            {
+                let _ = self.ingest_synced_follow_list_kind3(
+                    RelayScope::PublicInternational,
+                    &ev,
+                    trace_id,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Toggles a public Nostr pubkey inside isolated `international_followed_pubkeys_v1` and signs/enqueues
+    /// a `PublicInternational` `kind:3` event with ZERO `["-"]`, ZERO `h`-tags, and ZERO local community
+    /// neighbors (`ADR-0006` §14.3, `NEG-01`).
+    fn toggle_public_follow_pubkey_inner(
+        &self,
+        pubkey_raw: &str,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        let own_pk = self.security.loaded_vault_pubkey(trace_id)?;
+        let clean_pk = pubkey_raw.trim().to_ascii_lowercase();
+        if !is_canonical_hex64(&clean_pk) {
+            return Err(DomainError::new(
+                ErrorCode::ProfileMetadataInvalid,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("public followed pubkey must be canonical 64-char lowercase hex"));
+        }
+        if clean_pk == own_pk {
+            return Err(DomainError::new(
+                ErrorCode::ProfileMetadataInvalid,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("cannot follow own pubkey"));
+        }
+
+        let now = self.security.now_unix();
+        let (following, pubkeys) = {
+            let mut guard = self.international_followed_pubkeys.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            let following = if let Some(pos) = guard.pubkeys.iter().position(|pk| pk == &clean_pk) {
+                guard.pubkeys.remove(pos);
+                false
+            } else {
+                if guard.pubkeys.len() >= MAX_FOLLOWED_PUBKEYS {
+                    return Err(DomainError::new(
+                        ErrorCode::RelayRateLimited,
+                        "app-runtime",
+                        trace_id,
+                    )
+                    .with_detail("maximum of 500 public followed pubkeys reached"));
+                }
+                guard.pubkeys.push(clean_pk.clone());
+                guard.pubkeys.sort();
+                guard.pubkeys.dedup();
+                true
+            };
+            guard.owner_pubkey = Some(own_pk.clone());
+            guard.updated_at_unix = now;
+            (following, guard.pubkeys.clone())
+        };
+        self.persist_international_followed_pubkeys_if_configured(trace_id)?;
+
+        // Sign & enqueue NIP-02 kind:3 STRICTLY into durable PublicInternational outbox (`CR-SG-B3`,
+        // ZERO blocking network I/O on the UI thread, ZERO ["-"], ZERO h-tags, ZERO local neighbors!).
+        let known_priv = self.known_private_origins_snapshot();
+        let priv_refs: Vec<&str> = known_priv.iter().map(String::as_str).collect();
+        let pub_relays =
+            validate_public_relay_list(&self.query_public_relays(), &priv_refs, trace_id)?;
+        let tags: Vec<Vec<String>> = pubkeys
+            .iter()
+            .map(|pk| vec!["p".to_string(), pk.clone()])
+            .collect();
+        let kind3_ev = self.security.sign_and_validate_egress_event(
+            RelayScope::PublicInternational,
+            RelayScope::PublicInternational,
+            &priv_refs,
+            KIND_FOLLOW_LIST,
+            tags,
+            String::new(),
+            self.entropy.as_ref(),
+            trace_id,
+        )?;
+        for pub_url in &pub_relays {
+            adapter_relay_sync::PublicRelayGuard::validate_before_public_publish(
+                &kind3_ev,
+                RelayScope::PublicInternational,
+                &priv_refs,
+                pub_url,
+                trace_id,
+            )?;
+            let _ = self.enqueue_signed_event_to_outbox(
+                RelayScope::PublicInternational,
+                pub_url,
+                kind3_ev.clone(),
+                trace_id,
+            )?;
+        }
+
+        serde_json::to_string(&serde_json::json!({
+            "pubkey": clean_pk,
+            "following": following,
+            "pubkeys": pubkeys,
+        }))
+        .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))
+    }
+
+    fn load_public_followed_pubkeys_inner(&self, trace_id: &str) -> Result<String, DomainError> {
+        self.ensure_authenticated_session(trace_id)?;
+        let pubkeys = self
+            .international_followed_pubkeys
+            .lock()
+            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
+            .pubkeys
+            .clone();
+        serde_json::to_string(&serde_json::json!({ "pubkeys": pubkeys })).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+        })
+    }
+
+    /// Lazily loads 48-hour decentralized `Trending` public Nostr notes (`ADR-0006` §14.3):
+    /// - Strictly on-demand with a `120 s` volatile RAM cache (`ClockPort`, wiped on `LockAndWipeSession`).
+    /// - ZERO work on the Community VPS relay.
+    /// - Takes up to `60` readable `kind:1` notes within `48 h` (`172_800 s`), executes ONE bounded batch
+    ///   `kind:7` reaction `REQ` across public relays, deduplicates strictly by `(target_event_id, liker_pubkey)`,
+    ///   hydrates missing author `kind:0` profiles, and sorts `like_count DESC, created_at DESC, id ASC`.
+    fn load_international_trending_48h_inner(
+        &self,
+        force_refresh: bool,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        self.ensure_authenticated_session(trace_id)?;
+        let epoch = self.session_epoch.load(Ordering::SeqCst);
+        let now_unix = self.security.now_unix();
+
+        if !force_refresh {
+            if let Ok(guard) = self.international_trending_cache.lock() {
+                if let Some(ref cached) = *guard {
+                    let age = now_unix.saturating_sub(cached.fetched_at_unix);
+                    if (0..INTERNATIONAL_TRENDING_CACHE_TTL_SECS).contains(&age) {
+                        let resp = InternationalTrendingResponseDto {
+                            fetched_at_unix: cached.fetched_at_unix,
+                            cached: true,
+                            items: cached.items.clone(),
+                        };
+                        return serde_json::to_string(&resp).map_err(|_| {
+                            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                        });
+                    }
+                }
+            }
+        }
+
+        let cutoff_unix = now_unix.saturating_sub(INTERNATIONAL_TRENDING_WINDOW_SECS);
+        let muted_pubkeys: BTreeSet<String> = self
+            .townsquare_chat
+            .lock()
+            .map(|st| st.muted_pubkeys.clone())
+            .unwrap_or_default();
+
+        // Seed up to 60 candidate readable public kind:1 notes already synced in RAM within 48h.
+        let mut notes_by_id: BTreeMap<String, NostrEventEnvelope> = BTreeMap::new();
+        {
+            let mut local_pub: Vec<NostrEventEnvelope> = self
+                .query_townsquare_feed(RelayScope::PublicInternational)
+                .into_iter()
+                .filter(|ev| {
+                    ev.kind == 1
+                        && ev.created_at >= cutoff_unix
+                        && !ev.has_nip70_protected_tag()
+                        && is_canonical_hex64(&ev.id)
+                        && is_canonical_hex64(&ev.pubkey)
+                        && !muted_pubkeys.contains(&ev.pubkey)
+                        && is_readable_public_international_note(ev)
+                })
+                .collect();
+            local_pub.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.id.cmp(&b.id)));
+            for ev in local_pub.into_iter().take(PUBLIC_TRENDING_MAX_NOTES) {
+                notes_by_id.insert(ev.id.clone(), ev);
+            }
+        }
+
+        let known_priv = self.known_private_origins_snapshot();
+        let priv_refs: Vec<&str> = known_priv.iter().map(String::as_str).collect();
+        let pub_relays =
+            validate_public_relay_list(&self.query_public_relays(), &priv_refs, trace_id)?;
+        let seed_ids: Vec<String> = notes_by_id.keys().cloned().collect();
+
+        let batch = if !pub_relays.is_empty() {
+            let cancel_rx = self.cancel_tx.subscribe();
+            let net = Arc::clone(&self.network);
+            let relays_owned = pub_relays.clone();
+            let seed_ids_owned = seed_ids;
+            let tid = trace_id.to_string();
+            let fetched = self.run_async(trace_id, async move {
+                net.fetch_public_trending_48h_batch(
+                    &relays_owned,
+                    cutoff_unix,
+                    &seed_ids_owned,
+                    cancel_rx,
+                    &tid,
+                )
+                .await
+            });
+            self.ensure_epoch_unchanged(epoch, trace_id)?;
+            match fetched {
+                Ok(b) => b,
+                Err(err) if err.code == ErrorCode::KeystoreUnavailable => return Err(err),
+                Err(_) => network::PublicTrendingWireBatch::default(),
+            }
+        } else {
+            network::PublicTrendingWireBatch::default()
+        };
+
+        // Ingest fetched public kind:0 author profiles into strictly isolated `international_profiles`.
+        for prof_ev in &batch.profiles {
+            if prof_ev.kind == KIND_METADATA
+                && !prof_ev.has_nip70_protected_tag()
+                && verify_nostr_event_signature(prof_ev, trace_id).is_ok()
+            {
+                let _ = self.ingest_synced_profile_metadata_kind0(
+                    RelayScope::PublicInternational,
+                    prof_ev,
+                    trace_id,
+                );
+            }
+        }
+
+        // Merge fetched 48h public notes (verified + readable + unmuted) up to cap of 60.
+        for note_ev in batch.notes {
+            if notes_by_id.len() >= PUBLIC_TRENDING_MAX_NOTES {
+                break;
+            }
+            if note_ev.kind == 1
+                && note_ev.created_at >= cutoff_unix
+                && !note_ev.has_nip70_protected_tag()
+                && is_canonical_hex64(&note_ev.id)
+                && is_canonical_hex64(&note_ev.pubkey)
+                && !muted_pubkeys.contains(&note_ev.pubkey)
+                && is_readable_public_international_note(&note_ev)
+                && verify_nostr_event_signature(&note_ev, trace_id).is_ok()
+            {
+                notes_by_id.entry(note_ev.id.clone()).or_insert(note_ev);
+            }
+        }
+
+        // Deduplicate kind:7 likes strictly by unique `(target_event_id, liker_pubkey)` (max 1 vote per pubkey!).
+        let mut unique_likers_by_note: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for react_ev in &batch.reactions {
+            if react_ev.kind != 7
+                || react_ev.has_nip70_protected_tag()
+                || !is_canonical_hex64(&react_ev.pubkey)
+                || muted_pubkeys.contains(&react_ev.pubkey)
+                || react_ev.content.trim() == "-"
+            {
+                continue;
+            }
+            if verify_nostr_event_signature(react_ev, trace_id).is_err() {
+                continue;
+            }
+            // NIP-25: last `e` tag is the reacted event (match against our <= 60 candidate note IDs).
+            let target_id = react_ev
+                .tag_values("e")
+                .into_iter()
+                .rev()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .find(|id| notes_by_id.contains_key(id));
+            if let Some(tid) = target_id {
+                unique_likers_by_note
+                    .entry(tid)
+                    .or_default()
+                    .insert(react_ev.pubkey.clone());
+            }
+        }
+
+        let private_hosts = self.known_private_hosts_snapshot();
+        let mut items: Vec<InternationalTrendingItemDto> = {
+            let p_guard = self.profiles.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            notes_by_id
+                .into_values()
+                .map(|event| {
+                    let like_count = unique_likers_by_note
+                        .get(&event.id)
+                        .map_or(0, BTreeSet::len) as u64;
+                    let rec = p_guard.international_profiles.get(&event.pubkey);
+                    let author_name =
+                        rec.and_then(|r| preferred_profile_name(&r.display_name, &r.name));
+                    let author_picture_url = rec
+                        .and_then(|r| r.picture.as_deref())
+                        .and_then(|u| {
+                            validate_international_profile_media_url(u, &private_hosts, trace_id)
+                        });
+                    let author_banner_url = rec
+                        .and_then(|r| r.banner.as_deref())
+                        .and_then(|u| {
+                            validate_international_profile_media_url(u, &private_hosts, trace_id)
+                        });
+                    InternationalTrendingItemDto {
+                        event,
+                        like_count,
+                        author_name,
+                        author_picture_url,
+                        author_banner_url,
+                    }
+                })
+                .collect()
+        };
+
+        // Canonical ranking: `like_count` DESC, `created_at` DESC, `id` ASC.
+        items.sort_by(|a, b| {
+            b.like_count
+                .cmp(&a.like_count)
+                .then_with(|| b.event.created_at.cmp(&a.event.created_at))
+                .then_with(|| a.event.id.cmp(&b.event.id))
+        });
+
+        self.ensure_epoch_unchanged(epoch, trace_id)?;
+        if let Ok(mut cache_guard) = self.international_trending_cache.lock() {
+            *cache_guard = Some(InternationalTrendingCache {
+                fetched_at_unix: now_unix,
+                items: items.clone(),
+            });
+        }
+
+        let resp = InternationalTrendingResponseDto {
+            fetched_at_unix: now_unix,
+            cached: false,
+            items,
+        };
+        serde_json::to_string(&resp).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+        })
+    }
+
+    /// Searches public International Nostr profiles (`ADR-0006` §14.3):
+    /// - Rejects `nsec1...` / `ncryptsec1...` fail-closed (`RelayScopeLeakBlocked`) with ZERO network I/O!
+    /// - Valid `npub1...` or canonical 64-hex -> direct `kind:0` lookup on configured public relays + `wss://purplepag.es`.
+    /// - Sanitized plain text (`2..=64` chars) -> bounded NIP-50 query (`limit: 20`) on pinned search relays
+    ///   (`wss://relay.nostr.band`, `wss://search.nos.today`), computing `is_following` strictly from
+    ///   `international_followed_pubkeys_v1`.
+    fn search_international_profiles_inner(
+        &self,
+        query_raw: &str,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        self.ensure_authenticated_session(trace_id)?;
+        let epoch = self.session_epoch.load(Ordering::SeqCst);
+        let trimmed = query_raw.trim();
+        let lower = trimmed.to_ascii_lowercase();
+
+        // Fail-closed secret-key egress firewall: NEVER send nsec/ncryptsec to any relay!
+        if lower.starts_with("nsec1")
+            || lower.starts_with("ncryptsec1")
+            || lower.contains("nsec1")
+            || lower.contains("ncryptsec1")
+        {
+            return Err(DomainError::new(
+                ErrorCode::RelayScopeLeakBlocked,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("private Nostr keys (nsec/ncryptsec) are strictly forbidden in profile search"));
+        }
+
+        let known_priv = self.known_private_origins_snapshot();
+        let private_hosts = self.known_private_hosts_snapshot();
+        let followed_public: BTreeSet<String> = self
+            .international_followed_pubkeys
+            .lock()
+            .map(|g| g.pubkeys.iter().cloned().collect())
+            .unwrap_or_default();
+
+        // Path A: Direct `npub1...` or canonical 64-hex lookup
+        let exact_target_pk: Option<String> = if is_canonical_hex64(&lower) {
+            Some(lower.clone())
+        } else if lower.starts_with("npub1") {
+            let decoded = decode_npub_bech32_to_hex64(trimmed, trace_id)?;
+            Some(decoded)
+        } else {
+            None
+        };
+
+        if let Some(target_pk) = exact_target_pk {
+            let configured_pub = self.query_public_relays();
+            let target_relays =
+                build_profile_hydration_relay_list(&configured_pub, &known_priv, trace_id);
+            if !target_relays.is_empty() {
+                let cancel_rx = self.cancel_tx.subscribe();
+                let net = Arc::clone(&self.network);
+                let pk_owned = target_pk.clone();
+                let known_priv_owned = known_priv.clone();
+                let tid = trace_id.to_string();
+                let fetch_res = self.run_async(trace_id, async move {
+                    net.fetch_public_profile_kind0(
+                        &target_relays,
+                        &known_priv_owned,
+                        &pk_owned,
+                        cancel_rx,
+                        &tid,
+                    )
+                    .await
+                });
+                self.ensure_epoch_unchanged(epoch, trace_id)?;
+                if let Ok(Some(ev)) = fetch_res {
+                    if ev.kind == KIND_METADATA
+                        && ev.pubkey == target_pk
+                        && !ev.has_nip70_protected_tag()
+                        && verify_nostr_event_signature(&ev, trace_id).is_ok()
+                    {
+                        let _ = self.ingest_synced_profile_metadata_kind0(
+                            RelayScope::PublicInternational,
+                            &ev,
+                            trace_id,
+                        );
+                    }
+                }
+            }
+            let npub = encode_nostr_npub_bech32(&target_pk, trace_id)
+                .unwrap_or_else(|_| target_pk.clone());
+            let item = {
+                let p_guard = self.profiles.lock().map_err(|_| {
+                    DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                })?;
+                if let Some(rec) = p_guard.international_profiles.get(&target_pk) {
+                    build_international_search_item_from_record(
+                        &target_pk,
+                        npub,
+                        rec,
+                        &private_hosts,
+                        &known_priv,
+                        followed_public.contains(&target_pk),
+                        trace_id,
+                    )
+                } else {
+                    let short = target_pk.get(..8).unwrap_or(&target_pk);
+                    InternationalProfileSearchItemDto {
+                        pubkey: target_pk.clone(),
+                        npub,
+                        display_name: format!("Nostr {short}…"),
+                        about: String::new(),
+                        picture_url: None,
+                        nip05: None,
+                        lud16: None,
+                        is_following: followed_public.contains(&target_pk),
+                    }
+                }
+            };
+            return serde_json::to_string(&SearchInternationalProfilesResponseDto {
+                profiles: vec![item],
+            })
+            .map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            });
+        }
+
+        // Path B: Plain-text NIP-50 search (`2..=64` clean printable UTF-8 chars)
+        let char_count = trimmed.chars().count();
+        if !(2..=64).contains(&char_count) || has_forbidden_control_or_bidi(trimmed, false) {
+            return Err(DomainError::new(
+                ErrorCode::ProfileMetadataInvalid,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("search query must be 2..=64 clean printable UTF-8 characters"));
+        }
+        reject_raw_html_or_script(trimmed, trace_id)?;
+
+        let search_relays = build_nip50_search_relay_list(&known_priv, trace_id);
+        let fetched_events = if !search_relays.is_empty() {
+            let cancel_rx = self.cancel_tx.subscribe();
+            let net = Arc::clone(&self.network);
+            let q_owned = trimmed.to_string();
+            let tid = trace_id.to_string();
+            let res = self.run_async(trace_id, async move {
+                net.search_public_profiles_nip50(
+                    &search_relays,
+                    &q_owned,
+                    NIP50_SEARCH_MAX_RESULTS,
+                    cancel_rx,
+                    &tid,
+                )
+                .await
+            });
+            self.ensure_epoch_unchanged(epoch, trace_id)?;
+            match res {
+                Ok(evs) => evs,
+                Err(err) if err.code == ErrorCode::KeystoreUnavailable => return Err(err),
+                Err(_) => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+
+        // Deduplicate newest BIP-340-verified kind:0 per pubkey and ingest into `international_profiles`.
+        let mut newest_by_pk: BTreeMap<String, NostrEventEnvelope> = BTreeMap::new();
+        for ev in fetched_events {
+            if ev.kind != KIND_METADATA
+                || ev.has_nip70_protected_tag()
+                || !is_canonical_hex64(&ev.pubkey)
+                || verify_nostr_event_signature(&ev, trace_id).is_err()
+            {
+                continue;
+            }
+            let replace = match newest_by_pk.get(&ev.pubkey) {
+                None => true,
+                Some(prev) => {
+                    ev.created_at > prev.created_at
+                        || (ev.created_at == prev.created_at && ev.id < prev.id)
+                }
+            };
+            if replace {
+                newest_by_pk.insert(ev.pubkey.clone(), ev);
+            }
+        }
+        for ev in newest_by_pk.values() {
+            let _ = self.ingest_synced_profile_metadata_kind0(
+                RelayScope::PublicInternational,
+                ev,
+                trace_id,
+            );
+        }
+
+        let mut results: Vec<InternationalProfileSearchItemDto> = Vec::new();
+        {
+            let p_guard = self.profiles.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            if !newest_by_pk.is_empty() {
+                for pk in newest_by_pk.keys().take(NIP50_SEARCH_MAX_RESULTS) {
+                    if let Some(rec) = p_guard.international_profiles.get(pk) {
+                        let npub = encode_nostr_npub_bech32(pk, trace_id)
+                            .unwrap_or_else(|_| pk.clone());
+                        results.push(build_international_search_item_from_record(
+                            pk,
+                            npub,
+                            rec,
+                            &private_hosts,
+                            &known_priv,
+                            followed_public.contains(pk),
+                            trace_id,
+                        ));
+                    }
+                }
+            } else {
+                // Offline/fallback match strictly within isolated `international_profiles` (NEVER local neighbors!)
+                for (pk, rec) in &p_guard.international_profiles {
+                    let hay_name = rec.display_name.to_ascii_lowercase();
+                    let hay_handle = rec.name.to_ascii_lowercase();
+                    let hay_about = rec.about.to_ascii_lowercase();
+                    let hay_nip05 = rec
+                        .nip05
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if hay_name.contains(&lower)
+                        || hay_handle.contains(&lower)
+                        || hay_about.contains(&lower)
+                        || hay_nip05.contains(&lower)
+                    {
+                        let npub = encode_nostr_npub_bech32(pk, trace_id)
+                            .unwrap_or_else(|_| pk.clone());
+                        results.push(build_international_search_item_from_record(
+                            pk,
+                            npub,
+                            rec,
+                            &private_hosts,
+                            &known_priv,
+                            followed_public.contains(pk),
+                            trace_id,
+                        ));
+                        if results.len() >= NIP50_SEARCH_MAX_RESULTS {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        serde_json::to_string(&SearchInternationalProfilesResponseDto { profiles: results })
+            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))
     }
 
     fn add_wallet_contact_inner(
@@ -11253,6 +12452,9 @@ impl AppRuntime {
                     }
                 }
                 comm.role = role;
+                c_guard
+                    .member_roles_by_community
+                    .insert(comm.community_id.clone(), vec![role]);
                 if let Some(existing) = c_guard
                     .joined
                     .iter_mut()
@@ -11478,6 +12680,9 @@ impl AppRuntime {
             } else {
                 c_guard.joined.push(comm_dto.clone());
             }
+            c_guard
+                .member_roles_by_community
+                .insert(comm_dto.community_id.clone(), vec![admitted_role]);
             c_guard.active_community_id = comm_dto.community_id.clone();
         }
 
@@ -12047,6 +13252,23 @@ impl AppRuntime {
             let pub_relays =
                 validate_public_relay_list(&self.query_public_relays(), &priv_refs, trace_id)?;
             attempted_public_relays = !pub_relays.is_empty();
+            // ADR-0006 §14.3: Best-effort hydrate caller's public `kind:3` contact list on International sync.
+            if let Ok(own_pk) = self.security.loaded_vault_pubkey(trace_id) {
+                let k3_targets =
+                    build_profile_hydration_relay_list(&pub_relays, &known_priv, trace_id);
+                self.hydrate_public_follow_list_kind3_best_effort(
+                    &k3_targets,
+                    &known_priv,
+                    &own_pk,
+                    epoch,
+                    trace_id,
+                )?;
+            }
+            let intl_followed_authors: Vec<String> = self
+                .international_followed_pubkeys
+                .lock()
+                .map(|g| g.pubkeys.clone())
+                .unwrap_or_default();
             for pub_url in pub_relays {
                 self.ensure_epoch_unchanged(epoch, trace_id)?;
                 let pub_hydrated = self
@@ -12066,13 +13288,41 @@ impl AppRuntime {
                 let n = Arc::clone(&self.network);
                 let p_url = pub_url.clone();
                 let p_tid = trace_id.to_string();
+                let mut combined_raw_pub: Vec<NostrEventEnvelope> = Vec::new();
                 if let Ok(raw_pub_events) = self.run_async(trace_id, async move {
                     n.sync_public_relay(&p_url, pub_since, c_rx, &p_tid).await
                 }) {
                     public_relay_succeeded = true;
+                    combined_raw_pub.extend(raw_pub_events);
+                }
+                // ADR-0006 §14.3: Pull `kinds:[1]` filtered by followed public authors (<= 200) so `Following` tab shows real posts!
+                if !intl_followed_authors.is_empty() {
+                    self.ensure_epoch_unchanged(epoch, trace_id)?;
+                    let c_rx_f = self.cancel_tx.subscribe();
+                    let n_f = Arc::clone(&self.network);
+                    let p_url_f = pub_url.clone();
+                    let authors_owned = intl_followed_authors.clone();
+                    let p_tid_f = trace_id.to_string();
+                    if let Ok(follow_events) = self.run_async(trace_id, async move {
+                        n_f.fetch_public_following_notes(
+                            &p_url_f,
+                            &authors_owned,
+                            pub_since,
+                            c_rx_f,
+                            &p_tid_f,
+                        )
+                        .await
+                    }) {
+                        if !follow_events.is_empty() {
+                            public_relay_succeeded = true;
+                        }
+                        combined_raw_pub.extend(follow_events);
+                    }
+                }
+                if !combined_raw_pub.is_empty() {
                     let mut p_valid = Vec::new();
                     let mut p_ts = Vec::new();
-                    for ev in raw_pub_events {
+                    for ev in combined_raw_pub {
                         if validate_inbound_synced_event(
                             RelayScope::PublicInternational,
                             &ev,
@@ -12977,11 +14227,14 @@ impl AppRuntime {
 
     fn query_home_tiles_inner(&self, trace_id: &str) -> Result<String, DomainError> {
         let now_unix = self.security.now_unix();
-        let active_comm = self
+        let (active_comm, active_roles) = self
             .communities
             .lock()
-            .map(|g| g.active())
-            .unwrap_or_else(|_| self.default_communities_state().active());
+            .map(|g| (g.active(), g.active_roles()))
+            .unwrap_or_else(|_| {
+                let d = self.default_communities_state();
+                (d.active(), d.active_roles())
+            });
         let is_live_community_mode =
             self.network.is_live_enabled() || !is_example_demo_relay(&active_comm.relay_url);
 
@@ -13245,7 +14498,7 @@ impl AppRuntime {
                     self.project_classroom_courses_for_community(
                         g,
                         &active_comm,
-                        Some(&[active_comm.role]),
+                        Some(&active_roles),
                         now_unix,
                         trace_id,
                     )
@@ -15230,11 +16483,14 @@ impl AppRuntime {
         caller_roles: Option<Vec<CommunityRole>>,
         trace_id: &str,
     ) -> Result<String, DomainError> {
-        let active_comm = self
+        let (active_comm, authoritative_roles) = self
             .communities
             .lock()
-            .map(|g| g.active())
-            .unwrap_or_else(|_| self.default_communities_state().active());
+            .map(|g| (g.active(), g.active_roles()))
+            .unwrap_or_else(|_| {
+                let fallback = self.default_communities_state();
+                (fallback.active(), fallback.active_roles())
+            });
         if active_comm.community_id.is_empty() {
             let empty = ClassroomOverviewDto {
                 courses: Vec::new(),
@@ -15246,9 +16502,8 @@ impl AppRuntime {
             });
         }
         let now_unix = self.security.now_unix();
-        let authoritative_roles = [active_comm.role];
         let effective_roles: Vec<CommunityRole> = match caller_roles {
-            None => authoritative_roles.to_vec(),
+            None => authoritative_roles,
             Some(requested) => requested
                 .into_iter()
                 .filter(|r| authoritative_roles.contains(r))
@@ -15313,11 +16568,14 @@ impl AppRuntime {
     ) -> Result<String, DomainError> {
         let clean_course_id = validate_classroom_id(course_id, trace_id)?;
         let clean_lesson_id = validate_classroom_id(lesson_id, trace_id)?;
-        let active_comm = self
+        let (active_comm, active_roles) = self
             .communities
             .lock()
-            .map(|g| g.active())
-            .unwrap_or_else(|_| self.default_communities_state().active());
+            .map(|g| (g.active(), g.active_roles()))
+            .unwrap_or_else(|_| {
+                let d = self.default_communities_state();
+                (d.active(), d.active_roles())
+            });
         if active_comm.community_id.is_empty() || active_comm.relay_url.is_empty() {
             return Err(DomainError::new(
                 ErrorCode::RelayMembershipDenied,
@@ -15352,7 +16610,7 @@ impl AppRuntime {
             )
             .with_detail("course_id not found in active community classroom cache"));
         };
-        if !can_learner_access_course(&course.allowed_roles, &[active_comm.role]) {
+        if !can_learner_access_course(&course.allowed_roles, &active_roles) {
             return Err(DomainError::new(
                 ErrorCode::RelayChannelAclDenied,
                 "app-runtime",
@@ -15644,11 +16902,14 @@ impl AppRuntime {
         }
 
         let learner_pk = self.security.loaded_vault_pubkey(trace_id)?;
-        let active_comm = self
+        let (active_comm, active_roles) = self
             .communities
             .lock()
-            .map(|g| g.active())
-            .unwrap_or_else(|_| self.default_communities_state().active());
+            .map(|g| (g.active(), g.active_roles()))
+            .unwrap_or_else(|_| {
+                let d = self.default_communities_state();
+                (d.active(), d.active_roles())
+            });
         if active_comm.community_id.is_empty() || active_comm.relay_url.is_empty() {
             return Err(DomainError::new(
                 ErrorCode::RelayMembershipDenied,
@@ -15689,7 +16950,7 @@ impl AppRuntime {
             (allowed, educators)
         };
 
-        if !can_learner_access_course(&allowed_roles, &[active_comm.role]) {
+        if !can_learner_access_course(&allowed_roles, &active_roles) {
             return Err(DomainError::new(
                 ErrorCode::RelayChannelAclDenied,
                 "app-runtime",
@@ -15771,11 +17032,14 @@ impl AppRuntime {
         trace_id: &str,
     ) -> Result<String, DomainError> {
         let clean_course_id = validate_classroom_id(course_id, trace_id)?;
-        let active_comm = self
+        let (active_comm, active_roles) = self
             .communities
             .lock()
-            .map(|g| g.active())
-            .unwrap_or_else(|_| self.default_communities_state().active());
+            .map(|g| (g.active(), g.active_roles()))
+            .unwrap_or_else(|_| {
+                let d = self.default_communities_state();
+                (d.active(), d.active_roles())
+            });
         let comm_id = active_comm.community_id;
         if comm_id.is_empty() {
             return Err(DomainError::new(
@@ -15802,7 +17066,7 @@ impl AppRuntime {
                 .with_detail("course_id not found in active community classroom cache"));
             };
             let allowed_roles = parse_course_allowed_roles(syl);
-            if !can_learner_access_course(&allowed_roles, &[active_comm.role]) {
+            if !can_learner_access_course(&allowed_roles, &active_roles) {
                 return Err(DomainError::new(
                     ErrorCode::RelayChannelAclDenied,
                     "app-runtime",
@@ -16741,6 +18005,7 @@ mod tests {
                         market_categories: default_market_listing_categories(),
                     },
                 ],
+                member_roles_by_community: BTreeMap::new(),
             };
             store
                 .put(
@@ -16841,6 +18106,7 @@ mod tests {
             let legacy = PersistedCommunitiesState {
                 active_community_id: seeded.active_community_id,
                 joined: seeded.joined,
+                member_roles_by_community: BTreeMap::new(),
             };
             store
                 .put(
@@ -25452,6 +26718,7 @@ mod tests {
             fn fetch_public_profile_kind0<'a>(
                 &'a self,
                 relay_urls: &'a [String],
+                _known_private_origins: &'a [String],
                 _pubkey_hex64: &'a str,
                 _c: tokio::sync::watch::Receiver<u64>,
                 _t: &'a str,
@@ -26523,5 +27790,804 @@ mod tests {
                 .is_none(),
             "SEC-D-09 MUST delete persisted community caches on HTTP 403 RelayMembershipDenied"
         );
+    }
+
+    #[test]
+    fn sprint_g_international_kind3_isolation_trending_48h_search_and_multirole_projection() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct MockSprintGTransport {
+            kind3_event: Mutex<Option<NostrEventEnvelope>>,
+            kind0_by_pk: Mutex<BTreeMap<String, NostrEventEnvelope>>,
+            nip50_results: Mutex<Vec<NostrEventEnvelope>>,
+            nip50_call_count: AtomicUsize,
+            kind0_call_count: AtomicUsize,
+            trending_batch: Mutex<network::PublicTrendingWireBatch>,
+            trending_call_count: AtomicUsize,
+            following_notes: Mutex<Vec<NostrEventEnvelope>>,
+            member_me: Mutex<Option<MemberSelfProfileWireResult>>,
+            community_sync_calls: AtomicUsize,
+            published_public_events: Mutex<Vec<(String, NostrEventEnvelope)>>,
+        }
+
+        impl LiveNetworkTransport for MockSprintGTransport {
+            fn is_live_enabled(&self) -> bool {
+                true
+            }
+            fn fetch_nip11<'a>(
+                &'a self,
+                _: &'a str,
+                _: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<'a, adapter_relay_sync::http_client::Nip11FetchedDocument>
+            {
+                Box::pin(async move {
+                    Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t))
+                })
+            }
+            fn redeem_admission_invite<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: &'a str,
+                _: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<
+                'a,
+                adapter_relay_sync::http_client::AdmissionRedeemWireResult,
+            > {
+                Box::pin(async move {
+                    Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t))
+                })
+            }
+            fn sync_community_relay<'a>(
+                &'a self,
+                _: &'a str,
+                _: Option<i64>,
+                _: Nip42SignerFn,
+                _: tokio::sync::watch::Receiver<u64>,
+                _: &'a str,
+            ) -> network::TransportFuture<'a, network::RelaySyncBatchResult> {
+                self.community_sync_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    Ok(network::RelaySyncBatchResult {
+                        events: Vec::new(),
+                        revoked_or_closed: false,
+                    })
+                })
+            }
+            fn publish_community_event<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a NostrEventEnvelope,
+                _: Nip42SignerFn,
+                _: tokio::sync::watch::Receiver<u64>,
+                _: &'a str,
+            ) -> network::TransportFuture<'a, network::RelayPublishResult> {
+                Box::pin(async move {
+                    Ok(network::RelayPublishResult {
+                        accepted: true,
+                        message: "ok".to_string(),
+                        revoked_or_closed: false,
+                    })
+                })
+            }
+            fn sync_public_relay<'a>(
+                &'a self,
+                _: &'a str,
+                _: Option<i64>,
+                _: tokio::sync::watch::Receiver<u64>,
+                _: &'a str,
+            ) -> network::TransportFuture<'a, Vec<NostrEventEnvelope>> {
+                Box::pin(async move { Ok(Vec::new()) })
+            }
+            fn publish_public_event<'a>(
+                &'a self,
+                relay_url: &'a str,
+                ev: &'a NostrEventEnvelope,
+                _: &'a [String],
+                _: tokio::sync::watch::Receiver<u64>,
+                _: &'a str,
+            ) -> network::TransportFuture<'a, (bool, String)> {
+                if let Ok(mut list) = self.published_public_events.lock() {
+                    list.push((relay_url.to_string(), ev.clone()));
+                }
+                Box::pin(async move { Ok((true, "ok".to_string())) })
+            }
+            fn upload_blossom<'a>(
+                &'a self,
+                _: &'a str,
+                _: MediaClass,
+                _: &'a str,
+                _: &'a [u8],
+                _: &'a str,
+                _: &'a str,
+                _: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<
+                'a,
+                adapter_relay_sync::http_client::BlossomUploadWireResult,
+            > {
+                Box::pin(async move {
+                    Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t))
+                })
+            }
+            fn fetch_blossom<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: MediaClass,
+                _: Option<&'a str>,
+                _: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<
+                'a,
+                adapter_relay_sync::http_client::BlossomFetchWireResult,
+            > {
+                Box::pin(async move {
+                    Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t))
+                })
+            }
+            fn fetch_member_self_profile<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<'a, MemberSelfProfileWireResult> {
+                let res = self.member_me.lock().unwrap().clone();
+                Box::pin(async move {
+                    res.ok_or_else(|| DomainError::new(ErrorCode::RelayUnreachable, "mock", t))
+                })
+            }
+            fn fetch_public_profile_kind0<'a>(
+                &'a self,
+                _: &'a [String],
+                _: &'a [String],
+                pubkey_hex64: &'a str,
+                _: tokio::sync::watch::Receiver<u64>,
+                _: &'a str,
+            ) -> network::TransportFuture<'a, Option<NostrEventEnvelope>> {
+                self.kind0_call_count.fetch_add(1, Ordering::SeqCst);
+                let found = self
+                    .kind0_by_pk
+                    .lock()
+                    .unwrap()
+                    .get(&pubkey_hex64.to_ascii_lowercase())
+                    .cloned();
+                Box::pin(async move { Ok(found) })
+            }
+            fn fetch_public_follow_list_kind3<'a>(
+                &'a self,
+                _: &'a [String],
+                _: &'a [String],
+                _: &'a str,
+                _: tokio::sync::watch::Receiver<u64>,
+                _: &'a str,
+            ) -> network::TransportFuture<'a, Option<NostrEventEnvelope>> {
+                let found = self.kind3_event.lock().unwrap().clone();
+                Box::pin(async move { Ok(found) })
+            }
+            fn fetch_public_following_notes<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a [String],
+                _: Option<i64>,
+                _: tokio::sync::watch::Receiver<u64>,
+                _: &'a str,
+            ) -> network::TransportFuture<'a, Vec<NostrEventEnvelope>> {
+                let notes = self.following_notes.lock().unwrap().clone();
+                Box::pin(async move { Ok(notes) })
+            }
+            fn fetch_public_trending_48h_batch<'a>(
+                &'a self,
+                _: &'a [String],
+                _: i64,
+                _: &'a [String],
+                _: tokio::sync::watch::Receiver<u64>,
+                _: &'a str,
+            ) -> network::TransportFuture<'a, network::PublicTrendingWireBatch> {
+                self.trending_call_count.fetch_add(1, Ordering::SeqCst);
+                let batch = self.trending_batch.lock().unwrap().clone();
+                Box::pin(async move { Ok(batch) })
+            }
+            fn search_public_profiles_nip50<'a>(
+                &'a self,
+                _: &'a [String],
+                _: &'a str,
+                _: usize,
+                _: tokio::sync::watch::Receiver<u64>,
+                _: &'a str,
+            ) -> network::TransportFuture<'a, Vec<NostrEventEnvelope>> {
+                self.nip50_call_count.fetch_add(1, Ordering::SeqCst);
+                let res = self.nip50_results.lock().unwrap().clone();
+                Box::pin(async move { Ok(res) })
+            }
+        }
+
+        let clock = Arc::new(VirtualClock::new(1_710_000_000));
+        let rng = Arc::new(SeededDeterministicRng::new(0x56_00_07));
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "pca_sprint_g_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db_path = tmp_dir.join("vault.db");
+        let msk_hex = "77".repeat(32);
+
+        // Helper signing valid BIP-340 events for distinct test authors
+        let sign_with_vault = |seed: u64, kind: u16, tags: Vec<Vec<String>>, content: &str, ts: i64| {
+            let v_rng = SeededDeterministicRng::new(seed);
+            let v = SeparatedKeyVault::generate_new(&v_rng, "1234", "t-sg-v").unwrap();
+            let ev = v
+                .sign_nostr_event(ts, kind, tags, content.to_string(), "t-sg-sign")
+                .unwrap();
+            (v.nostr_pubkey_hex64().to_string(), ev)
+        };
+
+        let (author_a_pk, note_a) = sign_with_vault(
+            0xA1,
+            1,
+            vec![],
+            "Open source Bitcoin circular economy guide in Kilifi!",
+            clock.now_unix() - 3600,
+        );
+        let (_author_b_pk, note_b) = sign_with_vault(
+            0xB2,
+            1,
+            vec![],
+            "Building resilient neighborhood lightning hubs worldwide.",
+            clock.now_unix() - 1800,
+        );
+        let (_, author_a_k0) = sign_with_vault(
+            0xA1,
+            0,
+            vec![],
+            &serde_json::json!({
+                "display_name": "Satoshi Builder",
+                "about": "Lightning educator",
+                "picture": "https://blossom.primal.net/avatar-a.png",
+                "nip05": "builder@example.org",
+                "lud16": "builder@example.org"
+            })
+            .to_string(),
+            clock.now_unix() - 4000,
+        );
+        // 3 duplicate likes on note_b from SAME bot pubkey -> MUST count as 1!
+        let (_, bot_like_1) = sign_with_vault(0xC1, 7, vec![vec!["e".into(), note_b.id.clone()]], "+", clock.now_unix() - 900);
+        let (_, bot_like_2) = sign_with_vault(0xC1, 7, vec![vec!["e".into(), note_b.id.clone()]], "+", clock.now_unix() - 800);
+        let (_, bot_like_3) = sign_with_vault(0xC1, 7, vec![vec!["e".into(), note_b.id.clone()]], "+", clock.now_unix() - 700);
+        // Negative "-" reaction on note_b -> MUST be ignored!
+        let (_, neg_like) = sign_with_vault(0xC2, 7, vec![vec!["e".into(), note_b.id.clone()]], "-", clock.now_unix() - 600);
+        // 2 unique likes on note_a -> note_a (2 likes) MUST rank above note_b (1 unique like)!
+        let (_, like_a_1) = sign_with_vault(0xD1, 7, vec![vec!["e".into(), note_a.id.clone()]], "+", clock.now_unix() - 500);
+        let (_, like_a_2) = sign_with_vault(0xD2, 7, vec![vec!["e".into(), note_a.id.clone()]], "❤️", clock.now_unix() - 400);
+
+        let transport = Arc::new(MockSprintGTransport {
+            kind3_event: Mutex::new(None),
+            kind0_by_pk: Mutex::new(BTreeMap::from([(author_a_pk.clone(), author_a_k0.clone())])),
+            nip50_results: Mutex::new(vec![author_a_k0.clone()]),
+            nip50_call_count: AtomicUsize::new(0),
+            kind0_call_count: AtomicUsize::new(0),
+            trending_batch: Mutex::new(network::PublicTrendingWireBatch {
+                notes: vec![note_a.clone(), note_b.clone()],
+                reactions: vec![bot_like_1, bot_like_2, bot_like_3, neg_like, like_a_1, like_a_2],
+                profiles: vec![author_a_k0.clone()],
+            }),
+            trending_call_count: AtomicUsize::new(0),
+            following_notes: Mutex::new(vec![note_a.clone()]),
+            member_me: Mutex::new(None),
+            community_sync_calls: AtomicUsize::new(0),
+            published_public_events: Mutex::new(Vec::new()),
+        });
+
+        let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+            .with_network_transport(transport.clone());
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::ConfigureNativeStorage {
+                    storage_root_dir: tmp_dir.to_string_lossy().to_string(),
+                    db_path: db_path.to_string_lossy().to_string(),
+                    master_storage_key_hex: RedactedMskHex::new(msk_hex.clone()),
+                },
+                "t-sg-storage",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let own_pk = rt
+            .provision_native_account(rng.as_ref(), "1234", "t-sg-prov")
+            .unwrap();
+        // Join a live community & configure public relay
+        {
+            let mut cg = rt.communities.lock().unwrap();
+            let comm = CommunityStateDto {
+                community_id: "hub-sprint-g".to_string(),
+                name: "Sprint G Hub".to_string(),
+                relay_url: "wss://relay.sprintg.org".to_string(),
+                blossom_url: "https://media.sprintg.org".to_string(),
+                lnurl_domain: "sprintg.org".to_string(),
+                address_rail_mode: CommunityLnurlMode::SelfHostedCommunityLnurl,
+                relay_pubkey: None,
+                authoritative_lnurl_nostr_pubkey: None,
+                fiat_currency: "KES".to_string(),
+                city_weather_code: CityWeatherCode::Sunny,
+                role: CommunityRole::Neighbor,
+                p2p_listing_expiry_days: DEFAULT_MARKET_P2P_EXPIRY_DAYS,
+                market_categories: default_market_listing_categories(),
+            };
+            cg.active_community_id = comm.community_id.clone();
+            cg.joined = vec![comm];
+        }
+        rt.configure_public_relays(vec!["wss://relay.damus.io".to_string()], "t-sg-pubr")
+            .unwrap();
+
+        // 1. Strict Social-Graph Isolation (`NEG-01`): local follow vs public follow!
+        let local_neighbor_pk = "11".repeat(32);
+        let public_creator_pk = author_a_pk.clone();
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::ToggleFollowPubkey {
+                    pubkey: local_neighbor_pk.clone(),
+                },
+                "t-sg-local-fol",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let pub_fol_resp = match rt.execute_command(
+            RuntimeCommand::TogglePublicFollowPubkey {
+                pubkey: public_creator_pk.clone(),
+            },
+            "t-sg-pub-fol",
+        ) {
+            RuntimeCommandResponse::Ok { message } => {
+                serde_json::from_str::<serde_json::Value>(&message).unwrap()
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        };
+        assert_eq!(pub_fol_resp["pubkey"], public_creator_pk);
+        assert_eq!(pub_fol_resp["following"], true);
+        assert_eq!(pub_fol_resp["pubkeys"], serde_json::json!([public_creator_pk]));
+
+        // Verify local followed_pubkeys_v1 contains ONLY local_neighbor_pk and NOT public_creator_pk!
+        let local_list = match rt.execute_command(RuntimeCommand::QueryFollowedPubkeys, "t-sg-qloc")
+        {
+            RuntimeCommandResponse::Ok { message } => {
+                serde_json::from_str::<serde_json::Value>(&message).unwrap()
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        };
+        assert_eq!(local_list["pubkeys"], serde_json::json!([local_neighbor_pk]));
+
+        // CR-SG-B3: Public kind:3 MUST be enqueued into durable outbox (ZERO blocking UI network I/O),
+        // with ZERO ["-"] tag, ZERO h-tag, and ZERO local_neighbor_pk!
+        assert!(
+            transport.published_public_events.lock().unwrap().is_empty(),
+            "toggle_public_follow_pubkey must NOT perform blocking network I/O on the UI thread"
+        );
+        let outbox_snap = rt.query_outbox_snapshot();
+        let pub_k3 = outbox_snap
+            .entries
+            .iter()
+            .find(|e| e.origin_scope == RelayScope::PublicInternational && e.event.kind == 3)
+            .expect("PublicInternational kind:3 must be enqueued in durable outbox");
+        assert_eq!(pub_k3.origin_relay_url, "wss://relay.damus.io");
+        assert!(!pub_k3.event.has_nip70_protected_tag());
+        assert!(pub_k3.event.first_tag_value("h").is_none());
+        assert_eq!(pub_k3.event.tag_values("p"), vec![public_creator_pk.as_str()]);
+        assert!(!pub_k3.event.tag_values("p").contains(&local_neighbor_pk.as_str()));
+
+        // 2. Trending (48h): unique-pubkey dedup, 120s RAM cache, ZERO community relay work!
+        let comm_calls_before = transport.community_sync_calls.load(Ordering::SeqCst);
+        let trend1 = match rt.execute_command(
+            RuntimeCommand::LoadInternationalTrending48h {
+                force_refresh: false,
+            },
+            "t-sg-trend-1",
+        ) {
+            RuntimeCommandResponse::Ok { message } => {
+                serde_json::from_str::<InternationalTrendingResponseDto>(&message).unwrap()
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        };
+        assert!(!trend1.cached);
+        assert_eq!(trend1.items.len(), 2);
+        assert_eq!(trend1.items[0].event.id, note_a.id);
+        assert_eq!(trend1.items[0].like_count, 2);
+        assert_eq!(
+            trend1.items[0].author_name.as_deref(),
+            Some("Satoshi Builder")
+        );
+        assert_eq!(trend1.items[1].event.id, note_b.id);
+        assert_eq!(trend1.items[1].like_count, 1, "like-bot duplicates & '-' MUST dedup to 1");
+        assert_eq!(transport.trending_call_count.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            transport.community_sync_calls.load(Ordering::SeqCst),
+            comm_calls_before,
+            "Trending 48h MUST do zero work on community relay"
+        );
+
+        // Within 120s -> serves from RAM cache without touching network!
+        clock.advance_seconds(60);
+        let trend2 = match rt.execute_command(
+            RuntimeCommand::LoadInternationalTrending48h {
+                force_refresh: false,
+            },
+            "t-sg-trend-2",
+        ) {
+            RuntimeCommandResponse::Ok { message } => {
+                serde_json::from_str::<InternationalTrendingResponseDto>(&message).unwrap()
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        };
+        assert!(trend2.cached);
+        assert_eq!(transport.trending_call_count.load(Ordering::SeqCst), 1);
+
+        // After 120s -> cache expires and refreshes!
+        clock.advance_seconds(61);
+        let trend3 = match rt.execute_command(
+            RuntimeCommand::LoadInternationalTrending48h {
+                force_refresh: false,
+            },
+            "t-sg-trend-3",
+        ) {
+            RuntimeCommandResponse::Ok { message } => {
+                serde_json::from_str::<InternationalTrendingResponseDto>(&message).unwrap()
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        };
+        assert!(!trend3.cached);
+        assert_eq!(transport.trending_call_count.load(Ordering::SeqCst), 2);
+
+        // 3. search_international_profiles: nsec1/ncryptsec1 rejected fail-closed with ZERO relay calls!
+        let k0_before = transport.kind0_call_count.load(Ordering::SeqCst);
+        let nip50_before = transport.nip50_call_count.load(Ordering::SeqCst);
+        for secret_query in [
+            "nsec1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq963x8a",
+            "ncryptsec1qgg9947rlpvqu76pj5ecreduf9jxhselq2nae2kghhvd5g7dgjtcxfqtd67p9m0w57lspw8gsq6yphnm8623nsl8xn9j4jdzz84zm3frztj3z7s35vpzmqf6ksu8r89qk5z2zxfmu5gv8s8w",
+        ] {
+            assert!(matches!(
+                rt.execute_command(
+                    RuntimeCommand::SearchInternationalProfiles {
+                        query: secret_query.to_string(),
+                    },
+                    "t-sg-sec-search",
+                ),
+                RuntimeCommandResponse::Err { error } if error.code == ErrorCode::RelayScopeLeakBlocked
+            ));
+        }
+        assert_eq!(transport.kind0_call_count.load(Ordering::SeqCst), k0_before);
+        assert_eq!(transport.nip50_call_count.load(Ordering::SeqCst), nip50_before);
+
+        // Valid npub1... decodes & resolves via kind:0 lookup with accurate `is_following`!
+        let author_a_npub = encode_nostr_npub_bech32(&author_a_pk, "t-sg-npub").unwrap();
+        let npub_search = match rt.execute_command(
+            RuntimeCommand::SearchInternationalProfiles {
+                query: author_a_npub.clone(),
+            },
+            "t-sg-npub-search",
+        ) {
+            RuntimeCommandResponse::Ok { message } => {
+                serde_json::from_str::<SearchInternationalProfilesResponseDto>(&message).unwrap()
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        };
+        assert_eq!(npub_search.profiles.len(), 1);
+        assert_eq!(npub_search.profiles[0].pubkey, author_a_pk);
+        assert_eq!(npub_search.profiles[0].npub, author_a_npub);
+        assert_eq!(npub_search.profiles[0].display_name, "Satoshi Builder");
+        assert!(npub_search.profiles[0].is_following);
+
+        // Plain-text NIP-50 query searches pinned search relays!
+        let txt_search = match rt.execute_command(
+            RuntimeCommand::SearchInternationalProfiles {
+                query: "Satoshi".to_string(),
+            },
+            "t-sg-txt-search",
+        ) {
+            RuntimeCommandResponse::Ok { message } => {
+                serde_json::from_str::<SearchInternationalProfilesResponseDto>(&message).unwrap()
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        };
+        assert_eq!(transport.nip50_call_count.load(Ordering::SeqCst), nip50_before + 1);
+        assert_eq!(txt_search.profiles.len(), 1);
+        assert_eq!(txt_search.profiles[0].pubkey, author_a_pk);
+        assert!(txt_search.profiles[0].is_following);
+
+        // 4. Multi-role `GET /api/v1/member/me` persistence & projection (`Owner + VerifiedMerchant + Educator`)!
+        *transport.member_me.lock().unwrap() = Some(MemberSelfProfileWireResult {
+            pubkey: own_pk.clone(),
+            roles: vec![
+                CommunityRole::Owner,
+                CommunityRole::VerifiedMerchant,
+                CommunityRole::Educator,
+            ],
+            primary_role: CommunityRole::Owner,
+            enrolled_cohorts: vec![],
+            is_banned: false,
+        });
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::SyncActiveCommunity {
+                    include_public_international: true,
+                    flush_outbox_first: false,
+                },
+                "t-sg-sync-roles",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let own_prof_json = match rt.execute_command(
+            RuntimeCommand::QueryOwnProfile {
+                slot: ProfileSlot::Personal,
+            },
+            "t-sg-qown-roles",
+        ) {
+            RuntimeCommandResponse::Ok { message } => {
+                serde_json::from_str::<serde_json::Value>(&message).unwrap()
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        };
+        let projected_roles: Vec<String> = own_prof_json["active_member_roles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        assert!(projected_roles.contains(&"owner".to_string()));
+        assert!(projected_roles.contains(&"verified_merchant".to_string()));
+        assert!(projected_roles.contains(&"educator".to_string()));
+
+        // LockAndWipeSession wipes volatile RAM caches while encrypted SQLite preserves roles & public follows!
+        assert!(matches!(
+            rt.execute_command(RuntimeCommand::LockAndWipeSession, "t-sg-lock"),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        assert!(rt.international_trending_cache.lock().unwrap().is_none());
+        assert!(rt.international_followed_pubkeys.lock().unwrap().pubkeys.is_empty());
+        drop(rt);
+
+        // Cold restart hydrates both `international_followed_pubkeys_v1` and multi-role `member_roles_by_community`!
+        let rt2 = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+            .with_network_transport(transport.clone());
+        assert!(matches!(
+            rt2.execute_command(
+                RuntimeCommand::ConfigureNativeStorage {
+                    storage_root_dir: tmp_dir.to_string_lossy().to_string(),
+                    db_path: db_path.to_string_lossy().to_string(),
+                    master_storage_key_hex: RedactedMskHex::new(msk_hex),
+                },
+                "t-sg-reopen",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let reopened_pub_follows =
+            match rt2.execute_command(RuntimeCommand::LoadPublicFollowedPubkeys, "t-sg-reopen-pf") {
+                RuntimeCommandResponse::Ok { message } => {
+                    serde_json::from_str::<serde_json::Value>(&message).unwrap()
+                }
+                other => panic!("expected Ok, got {other:?}"),
+            };
+        assert_eq!(
+            reopened_pub_follows["pubkeys"],
+            serde_json::json!([public_creator_pk])
+        );
+        let reopened_roles = rt2.communities.lock().unwrap().active_roles();
+        assert!(reopened_roles.contains(&CommunityRole::Owner));
+        assert!(reopened_roles.contains(&CommunityRole::VerifiedMerchant));
+        assert!(reopened_roles.contains(&CommunityRole::Educator));
+
+        drop(rt2);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn sprint_g_r2_remediation_cross_comm_race_outbox_k3_multirole_and_owner_pk() {
+        let clock = Arc::new(VirtualClock::new(1_736_000_000));
+        let rng = Arc::new(SeededDeterministicRng::new(0x5A17_6002));
+        let tmp_dir = std::env::temp_dir().join("pca_sprint_g_r2_remediation");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db_path = tmp_dir.join("vault.db");
+        let msk_hex = "77".repeat(32);
+
+        let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone());
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::ConfigureNativeStorage {
+                    storage_root_dir: tmp_dir.to_string_lossy().to_string(),
+                    db_path: db_path.to_string_lossy().to_string(),
+                    master_storage_key_hex: RedactedMskHex::new(msk_hex.clone()),
+                },
+                "t-r2-storage",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let own_pk = rt
+            .provision_native_account(rng.as_ref(), "1234", "t-r2-prov")
+            .unwrap();
+
+        // 1. CR-SG-B2 / SEC-SG-01: Cross-community `member/me` race MUST NOT overwrite or revoke switched community!
+        let comm_a = CommunityStateDto {
+            community_id: "hub-alpha".to_string(),
+            name: "Alpha Hub".to_string(),
+            relay_url: "wss://relay.alpha.org".to_string(),
+            blossom_url: "https://media.alpha.org".to_string(),
+            lnurl_domain: "alpha.org".to_string(),
+            address_rail_mode: CommunityLnurlMode::SelfHostedCommunityLnurl,
+            relay_pubkey: None,
+            authoritative_lnurl_nostr_pubkey: None,
+            fiat_currency: "KES".to_string(),
+            city_weather_code: CityWeatherCode::Sunny,
+            role: CommunityRole::Neighbor,
+            p2p_listing_expiry_days: DEFAULT_MARKET_P2P_EXPIRY_DAYS,
+            market_categories: default_market_listing_categories(),
+        };
+        let comm_b = CommunityStateDto {
+            community_id: "hub-beta".to_string(),
+            name: "Beta Hub".to_string(),
+            relay_url: "wss://relay.beta.org".to_string(),
+            blossom_url: "https://media.beta.org".to_string(),
+            lnurl_domain: "beta.org".to_string(),
+            address_rail_mode: CommunityLnurlMode::SelfHostedCommunityLnurl,
+            relay_pubkey: None,
+            authoritative_lnurl_nostr_pubkey: None,
+            fiat_currency: "KES".to_string(),
+            city_weather_code: CityWeatherCode::Sunny,
+            role: CommunityRole::Educator,
+            p2p_listing_expiry_days: DEFAULT_MARKET_P2P_EXPIRY_DAYS,
+            market_categories: default_market_listing_categories(),
+        };
+        {
+            let mut cg = rt.communities.lock().unwrap();
+            cg.joined = vec![comm_a.clone(), comm_b.clone()];
+            cg.active_community_id = "hub-beta".to_string();
+            cg.member_roles_by_community.insert(
+                "hub-beta".to_string(),
+                vec![CommunityRole::Educator, CommunityRole::VerifiedMerchant],
+            );
+        }
+
+        // Calling `refresh_member_self_profile_best_effort` for stale `relay.alpha.org` while `hub-beta` is active
+        // MUST return Ok(()) immediately without touching `hub-beta` roles or latching revoked_or_closed!
+        let ep = rt.session_epoch.load(Ordering::SeqCst);
+        rt.refresh_member_self_profile_best_effort("wss://relay.alpha.org", ep, "t-r2-race")
+            .unwrap();
+        assert!(!rt.sync_tracker.lock().unwrap().revoked_or_closed);
+        assert_eq!(
+            rt.communities.lock().unwrap().active_roles(),
+            vec![CommunityRole::Educator, CommunityRole::VerifiedMerchant]
+        );
+
+        // 2. CR-SG-B4: Multi-role `[Educator, VerifiedMerchant]` (primary `Educator`) MUST:
+        //    (a) fail-closed `submit_merchant_claim_inner` with `MerchantShopAlreadyClaimed`, AND
+        //    (b) allow `complete_classroom_lesson_inner` on a `verified_merchant`-only course!
+        let claim_err = rt
+            .submit_merchant_claim_inner(
+                None,
+                "Duplicate Shop",
+                Some("cafe"),
+                "Near Market",
+                None,
+                "t-r2-claim",
+            )
+            .unwrap_err();
+        assert_eq!(
+            claim_err.code,
+            ErrorCode::MerchantShopAlreadyClaimed,
+            "multi-role [Educator, VerifiedMerchant] MUST block duplicate merchant claim"
+        );
+
+        let board_vault = SeparatedKeyVault::generate_new(
+            &SeededDeterministicRng::new(0xBEEF_1234),
+            "1234",
+            "t-r2-bv",
+        )
+        .unwrap();
+        let board_pk = board_vault.nostr_pubkey_hex64().to_string();
+        let lesson_ev = board_vault
+            .sign_nostr_event(
+                clock.now_unix() - 600,
+                30023,
+                vec![
+                    vec!["-".into()],
+                    vec!["d".into(), "merch-pos-1".into()],
+                    vec!["title".into(), "POS Setup".into()],
+                ],
+                "Accept sats cleanly at your counter.".to_string(),
+                "t-r2-les",
+            )
+            .unwrap();
+        let syllabus_ev = board_vault
+            .sign_nostr_event(
+                clock.now_unix() - 500,
+                30004,
+                vec![
+                    vec!["-".into()],
+                    vec!["d".into(), "merch-bootcamp".into()],
+                    vec!["title".into(), "Merchant Bootcamp".into()],
+                    vec!["role".into(), "verified_merchant".into()],
+                    vec!["a".into(), format!("30023:{board_pk}:merch-pos-1")],
+                ],
+                "Verified merchant training.".to_string(),
+                "t-r2-syl",
+            )
+            .unwrap();
+        {
+            let mut cls = rt.classroom.lock().unwrap();
+            cls.syllabi_by_community
+                .entry("hub-beta".to_string())
+                .or_default()
+                .insert("merch-bootcamp".to_string(), syllabus_ev);
+            cls.lessons_by_community
+                .entry("hub-beta".to_string())
+                .or_default()
+                .insert("merch-pos-1".to_string(), lesson_ev);
+        }
+        let complete_ok = rt
+            .complete_classroom_lesson_inner(
+                "merch-bootcamp",
+                "merch-pos-1",
+                &BTreeMap::new(),
+                &[],
+                "t-r2-comp",
+            )
+            .expect("multi-role [Educator, VerifiedMerchant] MUST pass verified_merchant course ACL");
+        let complete_json: serde_json::Value = serde_json::from_str(&complete_ok).unwrap();
+        assert_eq!(complete_json["completed"], true);
+
+        // 3. CR-SG-B2: Leaving `hub-beta` MUST remove its `member_roles_by_community` entry!
+        assert!(matches!(
+            rt.execute_command(RuntimeCommand::LeaveActiveCommunity, "t-r2-leave"),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        assert!(
+            !rt.communities
+                .lock()
+                .unwrap()
+                .member_roles_by_community
+                .contains_key("hub-beta"),
+            "leave_active_community_inner must purge stale roles for left community"
+        );
+
+        // 4. SEC-SG-03: Persisted `international_followed_pubkeys_v1` with mismatched `owner_pubkey`
+        //    MUST be ignored on cold-restart hydration!
+        let stale_intl = PersistedInternationalFollowedPubkeys {
+            owner_pubkey: Some("ee".repeat(32)),
+            pubkeys: vec!["aa".repeat(32)],
+            updated_at_unix: clock.now_unix(),
+        };
+        assert_ne!(stale_intl.owner_pubkey.as_deref(), Some(own_pk.as_str()));
+        rt.persistence_port()
+            .put(
+                NS_APP_STATE,
+                APP_STATE_KEY_INTERNATIONAL_FOLLOWED_PUBKEYS,
+                serde_json::to_vec(&stale_intl).unwrap(),
+            )
+            .unwrap();
+        drop(rt);
+
+        let rt2 = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone());
+        assert!(matches!(
+            rt2.execute_command(
+                RuntimeCommand::ConfigureNativeStorage {
+                    storage_root_dir: tmp_dir.to_string_lossy().to_string(),
+                    db_path: db_path.to_string_lossy().to_string(),
+                    master_storage_key_hex: RedactedMskHex::new(msk_hex),
+                },
+                "t-r2-reopen",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        assert!(
+            rt2.international_followed_pubkeys
+                .lock()
+                .unwrap()
+                .pubkeys
+                .is_empty(),
+            "mismatched owner_pubkey in international_followed_pubkeys_v1 MUST be ignored on hydrate"
+        );
+        drop(rt2);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

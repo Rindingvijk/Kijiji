@@ -18,6 +18,7 @@ import '../../l10n/app_strings.dart';
 import '../theme.dart';
 import '../widgets/blossom_image.dart';
 import '../widgets/empty_state_sticker.dart';
+import '../widgets/photo_lightbox.dart';
 import '../widgets/stift_icon.dart';
 
 enum _PostOverflowAction {
@@ -266,47 +267,11 @@ class TownsquareTabBody extends StatelessWidget {
   }
 
   void _openLightbox(BuildContext context, Widget imageWidget) {
-    showDialog<void>(
+    showKijijiPhotoLightbox(
       context: context,
-      builder: (BuildContext dialogCtx) {
-        return Dialog(
-          key: const Key('townsquare_photo_lightbox'),
-          backgroundColor: KijijiTokens.surfaceEspresso,
-          insetPadding: const EdgeInsets.all(16),
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(20),
-          ),
-          child: Stack(
-            children: <Widget>[
-              Padding(
-                padding: const EdgeInsets.all(12),
-                child: InteractiveViewer(
-                  minScale: 1.0,
-                  maxScale: 4.0,
-                  child: Center(child: imageWidget),
-                ),
-              ),
-              PositionedDirectional(
-                top: 8,
-                end: 8,
-                child: IconButton(
-                  key: const Key('townsquare_lightbox_close_btn'),
-                  tooltip: 'Close',
-                  style: IconButton.styleFrom(
-                    backgroundColor: KijijiTokens.surfaceCardWhite,
-                  ),
-                  onPressed: () => Navigator.of(dialogCtx).pop(),
-                  icon: const KijijiStiftIcon(
-                    StiftIconId.close,
-                    size: 18,
-                    color: KijijiTokens.surfaceEspresso,
-                  ),
-                ),
-              ),
-            ],
-          ),
-        );
-      },
+      customImage: imageWidget,
+      dialogKey: const Key('townsquare_photo_lightbox'),
+      closeButtonKey: const Key('townsquare_lightbox_close_btn'),
     ).ignore();
   }
 

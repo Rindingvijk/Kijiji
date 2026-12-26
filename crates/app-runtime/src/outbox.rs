@@ -71,7 +71,7 @@ pub const fn is_allowed_sync_or_outbox_kind(scope: RelayScope, kind: u16) -> boo
                 | 31923
                 | 31925
         ),
-        RelayScope::PublicInternational => matches!(kind, 0 | 1 | 5 | 6 | 7 | 9735),
+        RelayScope::PublicInternational => matches!(kind, 0 | 1 | 3 | 5 | 6 | 7 | 9735),
     }
 }
 
@@ -748,7 +748,9 @@ mod tests {
             30078
         ));
         assert!(is_allowed_sync_or_outbox_kind(RelayScope::LocalCommunity, 3));
-        assert!(!is_allowed_sync_or_outbox_kind(
+        // CR-SG-B3 / ADR-0006 §14.3: PublicInternational `kind:3` contact list is permitted in durable
+        // outbox (still strictly gated by `PublicRelayGuard` rejecting `["-"]` / `h` / private origins!).
+        assert!(is_allowed_sync_or_outbox_kind(
             RelayScope::PublicInternational,
             3
         ));

@@ -175,22 +175,27 @@ const LIVE_WS_PUBLISH_TIMEOUT: Duration = Duration::from_secs(10);
 
 const PUBLIC_SYNC_NOTES_LIMIT: usize = 80;
 const PUBLIC_SYNC_MAX_META_AUTHORS: usize = 60;
+/// Maximum followed authors requested in a single `PublicInternational` `Following` `REQ` (`ADR-0006` §14.3).
+pub const PUBLIC_FOLLOWING_MAX_AUTHORS: usize = 200;
+/// Maximum readable `kind:1` notes ranked by lazy 48h `Trending` (`ADR-0006` §14.3).
+pub const PUBLIC_TRENDING_MAX_NOTES: usize = 60;
+/// Maximum `kind:7` reactions requested in the single bounded batch `REQ` for 48h `Trending` (`ADR-0006` §14.3).
+pub const PUBLIC_TRENDING_REACTIONS_LIMIT: usize = 500;
+/// Maximum NIP-50 `kind:0` search results returned (`ADR-0006` §14.3).
+pub const NIP50_SEARCH_MAX_RESULTS: usize = 20;
 
-/// Fallback public profile indexer relay appended to targeted `kind:0` profile hydration queries
-/// (`A1`: auto-hydrates imported Nostr `nsec` profiles even before custom relays are configured).
+/// Fallback public profile indexer relay appended to targeted `kind:0`/`kind:3` hydration queries
+/// (`A1`, `ADR-0006` §14.3).
 pub const PURPLEPAGES_FALLBACK_RELAY_URL: &str = "wss://purplepag.es";
+/// SSRF/TLS-pinned public NIP-50 search relays for International plain-text profile search (`ADR-0006` §14.3).
+pub const PINNED_NIP50_SEARCH_RELAYS: &[&str] = &[
+    "wss://relay.nostr.band",
+    "wss://search.nos.today",
+];
 const MAX_PROFILE_HYDRATION_RELAYS: usize = 8;
 
-/// Builds a strictly bounded (`<= 8`), deduplicated list of validated public `wss://` relays for
-/// targeted `kind:0` profile hydration, always appending `wss://purplepag.es` as fallback while
-/// strictly excluding any host colliding with `known_private_origins` (`NEG-01`).
-#[must_use]
-pub fn build_profile_hydration_relay_list(
-    configured_relays: &[String],
-    known_private_origins: &[String],
-    trace_id: &str,
-) -> Vec<String> {
-    let private_hosts: Vec<String> = known_private_origins
+fn extract_private_hosts_lower(known_private_origins: &[String]) -> Vec<String> {
+    known_private_origins
         .iter()
         .filter_map(|raw| {
             let trimmed = raw.trim();
@@ -208,9 +213,26 @@ pub fn build_profile_hydration_relay_list(
             let lower = host.trim_end_matches('.').to_ascii_lowercase();
             (!lower.is_empty()).then_some(lower)
         })
-        .collect();
+        .collect()
+}
 
-    let mut out = Vec::with_capacity(configured_relays.len().saturating_add(1).min(MAX_PROFILE_HYDRATION_RELAYS));
+/// Builds a strictly bounded (`<= 8`), deduplicated list of validated public `wss://` relays for
+/// targeted `kind:0` / `kind:3` hydration, always appending `wss://purplepag.es` as fallback while
+/// strictly excluding any host colliding with `known_private_origins` (`NEG-01`).
+#[must_use]
+pub fn build_profile_hydration_relay_list(
+    configured_relays: &[String],
+    known_private_origins: &[String],
+    trace_id: &str,
+) -> Vec<String> {
+    let private_hosts = extract_private_hosts_lower(known_private_origins);
+
+    let mut out = Vec::with_capacity(
+        configured_relays
+            .len()
+            .saturating_add(1)
+            .min(MAX_PROFILE_HYDRATION_RELAYS),
+    );
     for raw in configured_relays
         .iter()
         .map(String::as_str)
@@ -226,7 +248,38 @@ pub fn build_profile_hydration_relay_list(
         if private_hosts.iter().any(|ph| ph == &host) {
             continue;
         }
-        if !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&canonical)) {
+        if !out
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(&canonical))
+        {
+            out.push(canonical);
+        }
+    }
+    out
+}
+
+/// Builds the strictly pinned, SSRF/TLS-validated NIP-50 public search relay list (`ADR-0006` §14.3),
+/// unconditionally excluding any host colliding with `known_private_origins` (`NEG-01`).
+#[must_use]
+pub fn build_nip50_search_relay_list(
+    known_private_origins: &[String],
+    trace_id: &str,
+) -> Vec<String> {
+    let private_hosts = extract_private_hosts_lower(known_private_origins);
+    let mut out = Vec::with_capacity(PINNED_NIP50_SEARCH_RELAYS.len());
+    for raw in PINNED_NIP50_SEARCH_RELAYS {
+        let Ok((canonical, host, _port)) =
+            adapter_relay_sync::validate_public_wss_url(raw, trace_id)
+        else {
+            continue;
+        };
+        if private_hosts.iter().any(|ph| ph == &host) {
+            continue;
+        }
+        if !out
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(&canonical))
+        {
             out.push(canonical);
         }
     }
@@ -301,6 +354,95 @@ pub async fn fetch_public_relay_two_stage(
     combined.extend(meta_events);
     combined.extend(note_events);
     Ok(combined)
+}
+
+/// Executes a bounded two-stage `PublicInternational` `Following` pull over a single already-open
+/// [`PublicInternationalRelayClient`] WebSocket connection (`ADR-0006` §14.3):
+/// - **Stage 1 (`sub-m22-pub-follow`):** fetches `{"kinds": [1], "authors": [...<=200], "limit": 80}` (+ optional `since`).
+/// - **Stage 2 (`sub-m22-pub-follow-meta`):** best-effort fetches `kind:0` author profiles on the same open socket.
+pub async fn fetch_public_following_two_stage(
+    client: &mut PublicInternationalRelayClient,
+    followed_authors: &[String],
+    since_unix: Option<i64>,
+    notes_timeout: Duration,
+    meta_timeout: Duration,
+    trace_id: &str,
+) -> Result<Vec<NostrEventEnvelope>, DomainError> {
+    let mut clean_authors: Vec<String> = Vec::new();
+    for raw in followed_authors {
+        let norm = raw.trim().to_ascii_lowercase();
+        if is_canonical_hex64(&norm) && !clean_authors.contains(&norm) {
+            clean_authors.push(norm);
+            if clean_authors.len() >= PUBLIC_FOLLOWING_MAX_AUTHORS {
+                break;
+            }
+        }
+    }
+    if clean_authors.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut notes_filter = serde_json::Map::new();
+    notes_filter.insert("kinds".to_string(), serde_json::json!([1]));
+    notes_filter.insert("authors".to_string(), serde_json::json!(clean_authors));
+    notes_filter.insert("limit".to_string(), serde_json::json!(PUBLIC_SYNC_NOTES_LIMIT));
+    if let Some(since) = since_unix {
+        notes_filter.insert("since".to_string(), serde_json::json!(since));
+    }
+    let note_events = client
+        .fetch_events_until_eose(
+            "sub-m22-pub-follow",
+            serde_json::Value::Object(notes_filter),
+            notes_timeout,
+            trace_id,
+        )
+        .await?;
+
+    let mut unique_authors: Vec<String> = Vec::new();
+    for ev in &note_events {
+        if ev.kind == 1
+            && crate::outbox::is_readable_public_international_note(ev)
+            && is_canonical_hex64(&ev.pubkey)
+            && !unique_authors.iter().any(|pk| pk == &ev.pubkey)
+        {
+            unique_authors.push(ev.pubkey.clone());
+            if unique_authors.len() >= PUBLIC_SYNC_MAX_META_AUTHORS {
+                break;
+            }
+        }
+    }
+
+    let mut meta_events = Vec::new();
+    if !unique_authors.is_empty() {
+        let mut meta_filter = serde_json::Map::new();
+        meta_filter.insert("kinds".to_string(), serde_json::json!([0]));
+        meta_filter.insert("authors".to_string(), serde_json::json!(unique_authors));
+        meta_filter.insert("limit".to_string(), serde_json::json!(unique_authors.len()));
+        if let Ok(fetched_meta) = client
+            .fetch_events_until_eose(
+                "sub-m22-pub-follow-meta",
+                serde_json::Value::Object(meta_filter),
+                meta_timeout,
+                trace_id,
+            )
+            .await
+        {
+            meta_events = fetched_meta;
+        }
+    }
+
+    let mut combined = Vec::with_capacity(meta_events.len().saturating_add(note_events.len()));
+    combined.extend(meta_events);
+    combined.extend(note_events);
+    Ok(combined)
+}
+
+/// Bounded wire batch returned by [`LiveNetworkTransport::fetch_public_trending_48h_batch`] (`ADR-0006` §14.3).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PublicTrendingWireBatch {
+    pub notes: Vec<NostrEventEnvelope>,
+    pub reactions: Vec<NostrEventEnvelope>,
+    pub profiles: Vec<NostrEventEnvelope>,
 }
 
 /// Zeroizing, NON-`Clone` admission invite code wrapper (`SEC-M22-03`).
@@ -661,11 +803,12 @@ pub trait LiveNetworkTransport: Send + Sync {
     fn fetch_public_profile_kind0<'a>(
         &'a self,
         relay_urls: &'a [String],
+        known_private_origins: &'a [String],
         pubkey_hex64: &'a str,
         cancel_rx: tokio::sync::watch::Receiver<u64>,
         trace_id: &'a str,
     ) -> TransportFuture<'a, Option<NostrEventEnvelope>> {
-        let _ = (relay_urls, pubkey_hex64, cancel_rx);
+        let _ = (relay_urls, known_private_origins, pubkey_hex64, cancel_rx);
         Box::pin(async move {
             Err(
                 DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
@@ -836,6 +979,65 @@ pub trait LiveNetworkTransport: Send + Sync {
                     .with_detail("live-network feature not enabled"),
             )
         })
+    }
+
+    /// Fetches the caller's newest BIP-340-verified public `kind:3` contact list across configured
+    /// public relays + `wss://purplepag.es` (`ADR-0006` §14.3; strictly zero private relays).
+    fn fetch_public_follow_list_kind3<'a>(
+        &'a self,
+        relay_urls: &'a [String],
+        known_private_origins: &'a [String],
+        pubkey_hex64: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, Option<NostrEventEnvelope>> {
+        let _ = (relay_urls, known_private_origins, pubkey_hex64, cancel_rx, trace_id);
+        Box::pin(async move { Ok(None) })
+    }
+
+    /// Fetches recent `kind:1` notes (plus best-effort `kind:0` author metadata) filtered by up to
+    /// `200` followed public Nostr pubkeys on a validated public `wss://` relay (`ADR-0006` §14.3).
+    fn fetch_public_following_notes<'a>(
+        &'a self,
+        public_relay_url: &'a str,
+        followed_authors: &'a [String],
+        since_unix: Option<i64>,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, Vec<NostrEventEnvelope>> {
+        let _ = (followed_authors, since_unix, cancel_rx);
+        Box::pin(async move {
+            let _ = adapter_relay_sync::validate_public_wss_url(public_relay_url, trace_id)?;
+            Ok(Vec::new())
+        })
+    }
+
+    /// Lazily fetches up to `60` readable 48h `kind:1` notes + ONE bounded batch `kind:7` reactions
+    /// `REQ` + missing author `kind:0` profiles strictly across configured public relays (`ADR-0006` §14.3).
+    fn fetch_public_trending_48h_batch<'a>(
+        &'a self,
+        relay_urls: &'a [String],
+        since_unix: i64,
+        candidate_note_ids: &'a [String],
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, PublicTrendingWireBatch> {
+        let _ = (relay_urls, since_unix, candidate_note_ids, cancel_rx, trace_id);
+        Box::pin(async move { Ok(PublicTrendingWireBatch::default()) })
+    }
+
+    /// Executes a bounded NIP-50 `kind:0` plain-text search (`limit <= 20`) strictly against
+    /// SSRF/TLS-pinned public search relays (`ADR-0006` §14.3; zero community metadata).
+    fn search_public_profiles_nip50<'a>(
+        &'a self,
+        search_relay_urls: &'a [String],
+        query: &'a str,
+        limit: usize,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, Vec<NostrEventEnvelope>> {
+        let _ = (search_relay_urls, query, limit, cancel_rx, trace_id);
+        Box::pin(async move { Ok(Vec::new()) })
     }
 }
 
@@ -1403,6 +1605,7 @@ impl LiveNetworkTransport for RustlsLiveNetworkTransport {
     fn fetch_public_profile_kind0<'a>(
         &'a self,
         relay_urls: &'a [String],
+        known_private_origins: &'a [String],
         pubkey_hex64: &'a str,
         cancel_rx: tokio::sync::watch::Receiver<u64>,
         trace_id: &'a str,
@@ -1417,7 +1620,8 @@ impl LiveNetworkTransport for RustlsLiveNetworkTransport {
                 )
                 .with_detail("pubkey must be canonical 64-char lowercase hex"));
             }
-            let targets = build_profile_hydration_relay_list(relay_urls, &[], trace_id);
+            let targets =
+                build_profile_hydration_relay_list(relay_urls, known_private_origins, trace_id);
             race_with_cancel(cancel_rx, trace_id, async move {
                 let mut newest: Option<NostrEventEnvelope> = None;
                 for relay_url in targets {
@@ -1607,6 +1811,304 @@ impl LiveNetworkTransport for RustlsLiveNetworkTransport {
                     trace_id,
                 ),
             )
+            .await
+        })
+    }
+
+    fn fetch_public_follow_list_kind3<'a>(
+        &'a self,
+        relay_urls: &'a [String],
+        known_private_origins: &'a [String],
+        pubkey_hex64: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, Option<NostrEventEnvelope>> {
+        Box::pin(async move {
+            let clean_pk = pubkey_hex64.trim().to_ascii_lowercase();
+            if !is_canonical_hex64(&clean_pk) {
+                return Err(DomainError::new(
+                    ErrorCode::ProfileMetadataInvalid,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("pubkey must be canonical 64-char lowercase hex"));
+            }
+            let targets =
+                build_profile_hydration_relay_list(relay_urls, known_private_origins, trace_id);
+            race_with_cancel(cancel_rx, trace_id, async move {
+                let mut newest: Option<NostrEventEnvelope> = None;
+                for relay_url in targets {
+                    let Ok(mut client) = PublicInternationalRelayClient::connect(
+                        &relay_url,
+                        LIVE_WS_META_SYNC_TIMEOUT,
+                        trace_id,
+                    )
+                    .await
+                    else {
+                        continue;
+                    };
+                    let filter = serde_json::json!({
+                        "authors": [clean_pk],
+                        "kinds": [3],
+                        "limit": 1,
+                    });
+                    let fetched = client
+                        .fetch_events_until_eose(
+                            "sub-k3-hydrate",
+                            filter,
+                            LIVE_WS_META_SYNC_TIMEOUT,
+                            trace_id,
+                        )
+                        .await;
+                    client.close().await;
+                    if let Ok(events) = fetched {
+                        for ev in events {
+                            if ev.kind == 3
+                                && ev.pubkey == clean_pk
+                                && !ev.has_nip70_protected_tag()
+                                && core_custody::verify_nostr_event_signature(&ev, trace_id).is_ok()
+                            {
+                                let replace = match &newest {
+                                    None => true,
+                                    Some(prev) => {
+                                        ev.created_at > prev.created_at
+                                            || (ev.created_at == prev.created_at && ev.id < prev.id)
+                                    }
+                                };
+                                if replace {
+                                    newest = Some(ev);
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(newest)
+            })
+            .await
+        })
+    }
+
+    fn fetch_public_following_notes<'a>(
+        &'a self,
+        public_relay_url: &'a str,
+        followed_authors: &'a [String],
+        since_unix: Option<i64>,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, Vec<NostrEventEnvelope>> {
+        Box::pin(async move {
+            race_with_cancel(cancel_rx, trace_id, async {
+                let mut client = PublicInternationalRelayClient::connect(
+                    public_relay_url,
+                    LIVE_WS_SYNC_TIMEOUT,
+                    trace_id,
+                )
+                .await?;
+                let res = fetch_public_following_two_stage(
+                    &mut client,
+                    followed_authors,
+                    since_unix,
+                    LIVE_WS_SYNC_TIMEOUT,
+                    LIVE_WS_META_SYNC_TIMEOUT,
+                    trace_id,
+                )
+                .await;
+                client.close().await;
+                res
+            })
+            .await
+        })
+    }
+
+    fn fetch_public_trending_48h_batch<'a>(
+        &'a self,
+        relay_urls: &'a [String],
+        since_unix: i64,
+        candidate_note_ids: &'a [String],
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, PublicTrendingWireBatch> {
+        Box::pin(async move {
+            race_with_cancel(cancel_rx, trace_id, async move {
+                let mut batch = PublicTrendingWireBatch::default();
+                let mut seen_note_ids: Vec<String> = candidate_note_ids
+                    .iter()
+                    .map(|id| id.trim().to_ascii_lowercase())
+                    .filter(|id| is_canonical_hex64(id))
+                    .take(PUBLIC_TRENDING_MAX_NOTES)
+                    .collect();
+                let mut seen_reaction_ids: Vec<String> = Vec::new();
+                let mut missing_authors: Vec<String> = Vec::new();
+
+                for relay_url in relay_urls {
+                    let Ok(mut client) = PublicInternationalRelayClient::connect(
+                        relay_url,
+                        LIVE_WS_META_SYNC_TIMEOUT,
+                        trace_id,
+                    )
+                    .await
+                    else {
+                        continue;
+                    };
+
+                    if batch.notes.len() < PUBLIC_TRENDING_MAX_NOTES {
+                        let notes_filter = serde_json::json!({
+                            "kinds": [1],
+                            "since": since_unix.max(1),
+                            "limit": PUBLIC_TRENDING_MAX_NOTES,
+                        });
+                        if let Ok(notes) = client
+                            .fetch_events_until_eose(
+                                "sub-trend-notes",
+                                notes_filter,
+                                LIVE_WS_META_SYNC_TIMEOUT,
+                                trace_id,
+                            )
+                            .await
+                        {
+                            for ev in notes {
+                                if ev.kind == 1
+                                    && ev.created_at >= since_unix
+                                    && !ev.has_nip70_protected_tag()
+                                    && crate::outbox::is_readable_public_international_note(&ev)
+                                    && is_canonical_hex64(&ev.id)
+                                    && is_canonical_hex64(&ev.pubkey)
+                                    && !batch.notes.iter().any(|n| n.id == ev.id)
+                                {
+                                    if !seen_note_ids.contains(&ev.id)
+                                        && seen_note_ids.len() < PUBLIC_TRENDING_MAX_NOTES
+                                    {
+                                        seen_note_ids.push(ev.id.clone());
+                                    }
+                                    if !missing_authors.contains(&ev.pubkey)
+                                        && missing_authors.len() < PUBLIC_TRENDING_MAX_NOTES
+                                    {
+                                        missing_authors.push(ev.pubkey.clone());
+                                    }
+                                    batch.notes.push(ev);
+                                    if batch.notes.len() >= PUBLIC_TRENDING_MAX_NOTES {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // ONE bounded batch REQ for kind:7 reactions across target note IDs!
+                    if !seen_note_ids.is_empty()
+                        && batch.reactions.len() < PUBLIC_TRENDING_REACTIONS_LIMIT
+                    {
+                        let react_filter = serde_json::json!({
+                            "kinds": [7],
+                            "#e": seen_note_ids,
+                            "limit": PUBLIC_TRENDING_REACTIONS_LIMIT,
+                        });
+                        if let Ok(reacts) = client
+                            .fetch_events_until_eose(
+                                "sub-trend-react",
+                                react_filter,
+                                LIVE_WS_META_SYNC_TIMEOUT,
+                                trace_id,
+                            )
+                            .await
+                        {
+                            for ev in reacts {
+                                if ev.kind == 7
+                                    && !ev.has_nip70_protected_tag()
+                                    && !seen_reaction_ids.contains(&ev.id)
+                                {
+                                    seen_reaction_ids.push(ev.id.clone());
+                                    batch.reactions.push(ev);
+                                    if batch.reactions.len() >= PUBLIC_TRENDING_REACTIONS_LIMIT {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Best-effort author kind:0 hydration for ranked notes on the same open socket.
+                    if !missing_authors.is_empty() {
+                        let meta_filter = serde_json::json!({
+                            "kinds": [0],
+                            "authors": missing_authors,
+                            "limit": missing_authors.len(),
+                        });
+                        if let Ok(metas) = client
+                            .fetch_events_until_eose(
+                                "sub-trend-meta",
+                                meta_filter,
+                                LIVE_WS_META_SYNC_TIMEOUT,
+                                trace_id,
+                            )
+                            .await
+                        {
+                            for ev in metas {
+                                if ev.kind == 0 && !ev.has_nip70_protected_tag() {
+                                    batch.profiles.push(ev);
+                                }
+                            }
+                        }
+                    }
+
+                    client.close().await;
+                }
+
+                Ok(batch)
+            })
+            .await
+        })
+    }
+
+    fn search_public_profiles_nip50<'a>(
+        &'a self,
+        search_relay_urls: &'a [String],
+        query: &'a str,
+        limit: usize,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, Vec<NostrEventEnvelope>> {
+        Box::pin(async move {
+            let capped_limit = limit.clamp(1, NIP50_SEARCH_MAX_RESULTS);
+            race_with_cancel(cancel_rx, trace_id, async move {
+                let mut found: Vec<NostrEventEnvelope> = Vec::new();
+                for relay_url in search_relay_urls {
+                    let Ok(mut client) = PublicInternationalRelayClient::connect(
+                        relay_url,
+                        LIVE_WS_META_SYNC_TIMEOUT,
+                        trace_id,
+                    )
+                    .await
+                    else {
+                        continue;
+                    };
+                    let filter = serde_json::json!({
+                        "kinds": [0],
+                        "search": query,
+                        "limit": capped_limit,
+                    });
+                    let fetched = client
+                        .fetch_events_until_eose(
+                            "sub-nip50-search",
+                            filter,
+                            LIVE_WS_META_SYNC_TIMEOUT,
+                            trace_id,
+                        )
+                        .await;
+                    client.close().await;
+                    if let Ok(events) = fetched {
+                        for ev in events {
+                            if ev.kind == 0
+                                && !ev.has_nip70_protected_tag()
+                                && is_canonical_hex64(&ev.pubkey)
+                            {
+                                found.push(ev);
+                            }
+                        }
+                    }
+                }
+                Ok(found)
+            })
             .await
         })
     }

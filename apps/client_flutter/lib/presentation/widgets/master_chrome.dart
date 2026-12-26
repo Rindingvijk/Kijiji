@@ -383,20 +383,42 @@ class EspressoMasterHeader extends StatelessWidget {
                             ),
                             if (unreadNotificationsCount > 0)
                               PositionedDirectional(
-                                top: -1,
-                                end: -1,
+                                top: -5,
+                                end: -6,
                                 child: Container(
                                   key: const Key(
                                     'header_notifications_unread_dot',
                                   ),
-                                  width: 9,
-                                  height: 9,
+                                  constraints: const BoxConstraints(
+                                    minWidth: 16,
+                                    minHeight: 16,
+                                  ),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 4,
+                                    vertical: 1,
+                                  ),
                                   decoration: BoxDecoration(
                                     color: KijijiTokens.accentBitcoin,
-                                    shape: BoxShape.circle,
+                                    borderRadius: BorderRadius.circular(999),
                                     border: Border.all(
                                       color: headerBg,
                                       width: 1.5,
+                                    ),
+                                  ),
+                                  alignment: Alignment.center,
+                                  child: Text(
+                                    unreadNotificationsCount > 99
+                                        ? '99+'
+                                        : '$unreadNotificationsCount',
+                                    key: const Key(
+                                      'header_notifications_unread_count',
+                                    ),
+                                    style: const TextStyle(
+                                      fontSize: 9.5,
+                                      height: 1.0,
+                                      fontWeight: FontWeight.w900,
+                                      color: KijijiTokens.surfaceEspresso,
+                                      fontFeatures: KijijiTokens.tabularFigures,
                                     ),
                                   ),
                                 ),

@@ -19,6 +19,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../application/app_runtime_facade.dart';
 import '../theme.dart';
 import '../widgets/blossom_image.dart';
+import '../widgets/photo_lightbox.dart';
 import '../widgets/rounded_sheet.dart';
 import '../widgets/stift_icon.dart';
 
@@ -541,20 +542,31 @@ class _MarketProductDetailSheetState extends State<MarketProductDetailSheet> {
                     setState(() => _activePhotoIndex = index),
                 itemBuilder: (BuildContext ctx, int idx) {
                   final _GallerySlide slide = slides[idx];
-                  if (slide.bytes != null) {
-                    return Image.memory(
-                      slide.bytes!,
-                      fit: BoxFit.cover,
-                      gaplessPlayback: true,
-                      errorBuilder: (_, __, ___) => placeholder,
-                    );
-                  }
-                  return KijijiBlossomImage(
-                    facade: widget.facade,
-                    imageUrl: slide.networkUrl,
-                    allowedBlossomOriginUrl: _effectiveBlossomOrigin,
-                    fit: BoxFit.cover,
-                    fallbackBuilder: (_) => placeholder,
+                  final Widget photo = slide.bytes != null
+                      ? Image.memory(
+                          slide.bytes!,
+                          fit: BoxFit.cover,
+                          gaplessPlayback: true,
+                          errorBuilder: (_, __, ___) => placeholder,
+                        )
+                      : KijijiBlossomImage(
+                          facade: widget.facade,
+                          imageUrl: slide.networkUrl,
+                          allowedBlossomOriginUrl: _effectiveBlossomOrigin,
+                          fit: BoxFit.cover,
+                          fallbackBuilder: (_) => placeholder,
+                        );
+                  return GestureDetector(
+                    key: Key('market_detail_photo_$idx'),
+                    onTap: () => showKijijiPhotoLightbox(
+                      context: ctx,
+                      facade: widget.facade,
+                      imageUrl: slide.networkUrl,
+                      localBytes: slide.bytes,
+                      allowedBlossomOriginUrl: _effectiveBlossomOrigin,
+                      caption: _currentItem.name,
+                    ),
+                    child: photo,
                   );
                 },
               ),

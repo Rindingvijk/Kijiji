@@ -42,8 +42,14 @@ class NotificationsScreen extends StatelessWidget {
         return StiftIconId.chatBubble;
       case AppNotificationKind.groupMessage:
         return StiftIconId.people;
+      case AppNotificationKind.townsquarePost:
+        return StiftIconId.megaphone;
       case AppNotificationKind.eventRsvp:
         return StiftIconId.calendarCheck;
+      case AppNotificationKind.merchantClaim:
+        return StiftIconId.marketStall;
+      case AppNotificationKind.classroom:
+        return StiftIconId.graduationCap;
       case AppNotificationKind.walletPayment:
         return StiftIconId.bitcoin;
       case AppNotificationKind.moderationReport:
@@ -55,9 +61,12 @@ class NotificationsScreen extends StatelessWidget {
     switch (kind) {
       case AppNotificationKind.dm:
       case AppNotificationKind.groupMessage:
+      case AppNotificationKind.townsquarePost:
         return KijijiTokens.surfacePaper;
       case AppNotificationKind.eventRsvp:
+      case AppNotificationKind.classroom:
         return KijijiTokens.surfaceSunGold;
+      case AppNotificationKind.merchantClaim:
       case AppNotificationKind.walletPayment:
         return KijijiTokens.statusPositiveTint;
       case AppNotificationKind.moderationReport:
@@ -69,9 +78,12 @@ class NotificationsScreen extends StatelessWidget {
     switch (kind) {
       case AppNotificationKind.dm:
       case AppNotificationKind.groupMessage:
+      case AppNotificationKind.townsquarePost:
         return KijijiTokens.surfaceEspresso;
       case AppNotificationKind.eventRsvp:
+      case AppNotificationKind.classroom:
         return KijijiTokens.surfaceEspresso;
+      case AppNotificationKind.merchantClaim:
       case AppNotificationKind.walletPayment:
         return KijijiTokens.statusPositiveInk;
       case AppNotificationKind.moderationReport:

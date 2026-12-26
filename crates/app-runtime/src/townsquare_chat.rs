@@ -74,9 +74,53 @@ pub(crate) const TOWNSQUARE_MODERATION_D_TAG: &str = "kijiji/townsquare-moderati
 
 /// Default user-configurable `BUD-03` Public Blossom Server for `PublicInternational` media uploads (`ADR-0006` §10.6 #5).
 pub const DEFAULT_PUBLIC_BLOSSOM_SERVER_URL: &str = "https://blossom.primal.net";
+/// Canonical ordered fallback `BUD-02` Public Blossom servers (`ADR-0006` §14.2).
+pub const PUBLIC_BLOSSOM_FALLBACK_URLS: &[&str] = &[
+    "https://blossom.primal.net",
+    "https://blossom.band",
+    "https://cdn.satellite.earth",
+];
+/// Maximum sequential Public Blossom upload attempts per image (`ADR-0006` §14.2).
+pub const PUBLIC_BLOSSOM_MAX_ATTEMPTS: usize = 3;
 
 fn default_public_blossom_server_url() -> String {
     DEFAULT_PUBLIC_BLOSSOM_SERVER_URL.to_string()
+}
+
+/// Builds the ordered, deduplicated, SSRF-validated Public Blossom candidate chain (`1..=3` servers):
+/// user-configured primary first, followed by [`PUBLIC_BLOSSOM_FALLBACK_URLS`], strictly excluding
+/// every host colliding with `known_private_origins` or `active_blossom_url` (`ADR-0006` §14.2, `NEG-01`).
+pub(crate) fn build_public_blossom_candidate_chain(
+    configured_primary: &str,
+    known_private_origins: &[String],
+    active_blossom_url: &str,
+    trace_id: &str,
+) -> Result<Vec<String>, DomainError> {
+    let primary = validate_public_blossom_server_url(
+        configured_primary,
+        known_private_origins,
+        active_blossom_url,
+        trace_id,
+    )?;
+    let mut chain = Vec::with_capacity(PUBLIC_BLOSSOM_MAX_ATTEMPTS);
+    chain.push(primary);
+    for &fallback in PUBLIC_BLOSSOM_FALLBACK_URLS {
+        if chain.len() >= PUBLIC_BLOSSOM_MAX_ATTEMPTS {
+            break;
+        }
+        let Ok(canon) = validate_public_blossom_server_url(
+            fallback,
+            known_private_origins,
+            active_blossom_url,
+            trace_id,
+        ) else {
+            continue;
+        };
+        if !chain.iter().any(|existing| existing.eq_ignore_ascii_case(&canon)) {
+            chain.push(canon);
+        }
+    }
+    Ok(chain)
 }
 
 const fn default_show_international_images() -> bool {
@@ -179,6 +223,8 @@ pub struct TownsquareStateDto {
     pub tourist_can_post_general: bool,
     pub public_blossom_server_url: String,
     pub show_international_images: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_member_roles: Vec<String>,
 }
 
 /// Canonical DTO for an Official Role Channel, `NIP-29` Community Group, or `NIP-17` Private E2EE Group.
@@ -232,6 +278,12 @@ pub struct GroupChatMessageDto {
     pub event: NostrEventEnvelope,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gift_wraps: Vec<NostrEventEnvelope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_mime: Option<String>,
 }
 
 impl GroupChatMessageDto {
@@ -248,6 +300,18 @@ impl GroupChatMessageDto {
             zeroize_envelope(w);
         }
         self.gift_wraps.clear();
+        if let Some(ref mut v) = self.image_url {
+            v.zeroize();
+        }
+        self.image_url = None;
+        if let Some(ref mut v) = self.image_sha256 {
+            v.zeroize();
+        }
+        self.image_sha256 = None;
+        if let Some(ref mut v) = self.image_mime {
+            v.zeroize();
+        }
+        self.image_mime = None;
     }
 }
 
@@ -564,6 +628,111 @@ fn format_message_preview(raw: &str) -> Option<String> {
         out.push('…');
         Some(out)
     }
+}
+
+fn format_group_message_preview(msg: &GroupChatMessageDto) -> Option<String> {
+    format_message_preview(&msg.content).or_else(|| {
+        msg.image_url
+            .as_ref()
+            .filter(|u| !u.trim().is_empty())
+            .map(|_| "Photo".to_string())
+    })
+}
+
+/// Atomically validates a Community Group Chat (`kind:9`) Blossom photo attachment (`ADR-0006` §14.4):
+/// requires canonical 64-lower-hex `sha256`, `image/jpeg|image/png|image/webp`, and exact
+/// `https://<active_blossom_host>/blossom/<sha256>` pin.
+fn validate_group_chat_image_attachment(
+    image_url: Option<&str>,
+    image_sha256: Option<&str>,
+    image_mime: Option<&str>,
+    active_blossom_url: &str,
+    trace_id: &str,
+) -> Result<(String, String, String), DomainError> {
+    let (Some(raw_url), Some(raw_sha), Some(raw_mime)) = (image_url, image_sha256, image_mime)
+    else {
+        return Err(DomainError::new(
+            ErrorCode::BlossomOriginInsecure,
+            "app-runtime",
+            trace_id,
+        )
+        .with_detail("group chat photo attachment requires image_url, image_sha256, and image_mime"));
+    };
+    let clean_sha = raw_sha.trim().to_ascii_lowercase();
+    if !is_canonical_hex64(&clean_sha) {
+        return Err(DomainError::new(
+            ErrorCode::BlossomOriginInsecure,
+            "app-runtime",
+            trace_id,
+        )
+        .with_detail("group chat photo image_sha256 must be canonical 64-char lowercase hex"));
+    }
+    let clean_mime = raw_mime.trim().to_ascii_lowercase();
+    if !matches!(clean_mime.as_str(), "image/jpeg" | "image/png" | "image/webp") {
+        return Err(DomainError::new(
+            ErrorCode::BlossomMimeRejected,
+            "app-runtime",
+            trace_id,
+        )
+        .with_detail("group chat photo image_mime must be image/jpeg, image/png, or image/webp"));
+    }
+    let Some(canonical_url) =
+        validate_pinned_community_blossom_url(raw_url, active_blossom_url, trace_id)
+    else {
+        return Err(DomainError::new(
+            ErrorCode::BlossomOriginInsecure,
+            "app-runtime",
+            trace_id,
+        )
+        .with_detail("group chat photo image_url must be strictly pinned to active community Blossom"));
+    };
+    let expected_suffix = format!("/blossom/{clean_sha}");
+    if !canonical_url.ends_with(&expected_suffix) {
+        return Err(DomainError::new(
+            ErrorCode::BlossomOriginInsecure,
+            "app-runtime",
+            trace_id,
+        )
+        .with_detail("group chat photo image_url digest does not match image_sha256"));
+    }
+    Ok((canonical_url, clean_sha, clean_mime))
+}
+
+/// Parses and strictly re-validates a canonical NIP-92 `imeta` tag on an inbound `kind:9` message
+/// (`ADR-0006` §14.4). Returns `Some((url, sha256, mime))` strictly when pinned to `active_blossom_url`.
+fn extract_validated_group_chat_imeta(
+    ev: &NostrEventEnvelope,
+    active_blossom_url: &str,
+    trace_id: &str,
+) -> Option<(String, String, String)> {
+    for tag in &ev.tags {
+        if tag.first().map(String::as_str) != Some("imeta") {
+            continue;
+        }
+        let mut raw_url: Option<&str> = None;
+        let mut raw_mime: Option<&str> = None;
+        let mut raw_sha: Option<&str> = None;
+        for entry in tag.iter().skip(1) {
+            let trimmed = entry.trim();
+            if let Some(v) = trimmed.strip_prefix("url ") {
+                raw_url = Some(v.trim());
+            } else if let Some(v) = trimmed.strip_prefix("m ") {
+                raw_mime = Some(v.trim());
+            } else if let Some(v) = trimmed.strip_prefix("x ") {
+                raw_sha = Some(v.trim());
+            }
+        }
+        if let Ok(validated) = validate_group_chat_image_attachment(
+            raw_url,
+            raw_sha,
+            raw_mime,
+            active_blossom_url,
+            trace_id,
+        ) {
+            return Some(validated);
+        }
+    }
+    None
 }
 
 fn contains_any_private_origin(haystack: &str, origins: &[String]) -> bool {
@@ -1456,7 +1625,7 @@ impl AppRuntime {
                     .find(|m| !state.muted_pubkeys.contains(&m.sender_pubkey))
             });
             let last_message_at_unix = last_msg.map(|m| m.created_at_unix);
-            let last_message_preview = last_msg.and_then(|m| format_message_preview(&m.content));
+            let last_message_preview = last_msg.and_then(format_group_message_preview);
             let member_pubkeys = own_pk.map(|pk| vec![pk.to_string()]).unwrap_or_default();
             out.push(ChatGroupDto {
                 id: slug.clone(),
@@ -1525,8 +1694,7 @@ impl AppRuntime {
                             .find(|m| !state.muted_pubkeys.contains(&m.sender_pubkey))
                     });
                     let last_message_at_unix = last_msg.map(|m| m.created_at_unix);
-                    let last_message_preview =
-                        last_msg.and_then(|m| format_message_preview(&m.content));
+                    let last_message_preview = last_msg.and_then(format_group_message_preview);
                     out.push(ChatGroupDto {
                         id: g.group_id.clone(),
                         group_id: g.group_id.clone(),
@@ -1583,8 +1751,7 @@ impl AppRuntime {
                             .find(|m| !state.muted_pubkeys.contains(&m.sender_pubkey))
                     });
                     let last_message_at_unix = last_msg.map(|m| m.created_at_unix);
-                    let last_message_preview =
-                        last_msg.and_then(|m| format_message_preview(&m.content));
+                    let last_message_preview = last_msg.and_then(format_group_message_preview);
                     out.push(ChatGroupDto {
                         id: g.group_id.clone(),
                         group_id: g.group_id.clone(),
@@ -1668,7 +1835,7 @@ impl AppRuntime {
                 .find(|m| !state.muted_pubkeys.contains(&m.sender_pubkey))
         });
         let last_message_at_unix = last_msg.map(|m| m.created_at_unix);
-        let last_message_preview = last_msg.and_then(|m| format_message_preview(&m.content));
+        let last_message_preview = last_msg.and_then(format_group_message_preview);
         ChatGroupDto {
             id: g.group_id.clone(),
             group_id: g.group_id.clone(),
@@ -1711,11 +1878,13 @@ impl AppRuntime {
             return false;
         }
         let trimmed = ev.content.trim();
-        if trimmed.is_empty()
-            || trimmed.len() > MAX_PRIVATE_DM_BYTES
-            || reject_raw_html_or_script(trimmed, trace_id).is_err()
-            || has_forbidden_body_control_or_bidi(trimmed)
-            || contains_gps_pattern(&trimmed.to_ascii_lowercase())
+        if trimmed.len() > MAX_PRIVATE_DM_BYTES {
+            return false;
+        }
+        if !trimmed.is_empty()
+            && (reject_raw_html_or_script(trimmed, trace_id).is_err()
+                || has_forbidden_body_control_or_bidi(trimmed)
+                || contains_gps_pattern(&trimmed.to_ascii_lowercase()))
         {
             return false;
         }
@@ -1736,6 +1905,15 @@ impl AppRuntime {
         if active_comm.community_id.is_empty() || active_comm.role == CommunityRole::Tourist {
             return false;
         }
+        let validated_image =
+            extract_validated_group_chat_imeta(ev, &active_comm.blossom_url, trace_id);
+        if trimmed.is_empty() && validated_image.is_none() {
+            return false;
+        }
+        let (image_url, image_sha256, image_mime) = match validated_image {
+            Some((u, s, m)) => (Some(u), Some(s), Some(m)),
+            None => (None, None, None),
+        };
         let own_pk = self.security.loaded_vault_pubkey(trace_id).ok();
         let Ok(mut st) = self.townsquare_chat.lock() else {
             return false;
@@ -1788,6 +1966,9 @@ impl AppRuntime {
             protocol_label,
             event: ev.clone(),
             gift_wraps: Vec::new(),
+            image_url,
+            image_sha256,
+            image_mime,
         });
         while list.len() > MAX_GROUP_MESSAGES_PER_GROUP {
             let mut evicted = list.remove(0);
@@ -2315,6 +2496,9 @@ impl AppRuntime {
                 protocol_label: "Private Group · E2EE".to_string(),
                 event: gift_wrap.clone(),
                 gift_wraps: vec![gift_wrap.clone()],
+                image_url: None,
+                image_sha256: None,
+                image_mime: None,
             });
             while list.len() > MAX_GROUP_MESSAGES_PER_GROUP {
                 let mut evicted = list.remove(0);
@@ -3979,7 +4163,9 @@ impl AppRuntime {
             })?;
             st.public_blossom_server_url.clone()
         };
-        let canonical_public_origin = validate_public_blossom_server_url(
+        // ADR-0006 §14.2: Ordered deduplicated candidate chain (primary + canonical defaults, <= 3 attempts),
+        // strictly SSRF/HTTPS-443 validated and firewalling out every known private community host!
+        let candidate_origins = build_public_blossom_candidate_chain(
             &configured_server_url,
             &known_private_origins,
             &active_comm.blossom_url,
@@ -4026,64 +4212,97 @@ impl AppRuntime {
         }
         let sha256 = hex::encode(Sha256::digest(&stripped.bytes));
 
-        // Sign real BIP-340 BUD-01 kind:24242 auth event with Personal key (ZERO ["-"] or private community tags!)
         let priv_refs: Vec<&str> = known_private_origins.iter().map(String::as_str).collect();
-        let expiration_unix = self.security.now_unix().saturating_add(300);
-        let auth_tags = vec![
-            vec!["t".to_string(), "upload".to_string()],
-            vec!["x".to_string(), sha256.clone()],
-            vec!["expiration".to_string(), expiration_unix.to_string()],
-        ];
-        let auth_ev = self.security.sign_and_validate_egress_event(
-            RelayScope::PublicInternational,
-            RelayScope::PublicInternational,
-            &priv_refs,
-            24242,
-            auth_tags,
-            "Upload image".to_string(),
-            self.entropy.as_ref(),
-            trace_id,
-        )?;
-        let mut auth_json = serde_json::to_string(&auth_ev).map_err(|_| {
-            DomainError::new(ErrorCode::RelayAuthChallengeFailed, "app-runtime", trace_id)
-                .with_detail("failed serializing BUD-01 kind:24242 auth JSON")
-        })?;
-        let mut auth_header = format!("Nostr {}", base64_encode_standard(auth_json.as_bytes()));
-        auth_json.zeroize();
-        validate_http_header_value_strict(
-            &auth_header,
-            ErrorCode::RelayAuthChallengeFailed,
-            trace_id,
-        )?;
+        let mut last_err: Option<DomainError> = None;
+        let mut succeeded: Option<(String, adapter_relay_sync::http_client::PublicBlossomUploadWireResult)> = None;
 
-        let cancel_rx = self.cancel_tx.subscribe();
-        let net = Arc::clone(&self.network);
-        let origin_owned = canonical_public_origin;
-        let mime_owned = norm_mime.clone();
-        let bytes_owned = std::mem::take(&mut stripped.bytes);
-        let sha_owned = sha256.clone();
-        let auth_hdr_owned = std::mem::take(&mut auth_header);
-        let tid = trace_id.to_string();
+        for candidate_origin in candidate_origins {
+            self.ensure_epoch_unchanged(epoch, trace_id)?;
+            // Sign a fresh BIP-340 BUD-02 kind:24242 auth event per server bound to identical post-strip sha256
+            // (ZERO ["-"] or private community tags!).
+            let expiration_unix = self.security.now_unix().saturating_add(300);
+            let auth_tags = vec![
+                vec!["t".to_string(), "upload".to_string()],
+                vec!["x".to_string(), sha256.clone()],
+                vec!["expiration".to_string(), expiration_unix.to_string()],
+            ];
+            let auth_ev = self.security.sign_and_validate_egress_event(
+                RelayScope::PublicInternational,
+                RelayScope::PublicInternational,
+                &priv_refs,
+                24242,
+                auth_tags,
+                "Upload image".to_string(),
+                self.entropy.as_ref(),
+                trace_id,
+            )?;
+            let mut auth_json = serde_json::to_string(&auth_ev).map_err(|_| {
+                DomainError::new(ErrorCode::RelayAuthChallengeFailed, "app-runtime", trace_id)
+                    .with_detail("failed serializing BUD-01 kind:24242 auth JSON")
+            })?;
+            let mut auth_header =
+                format!("Nostr {}", base64_encode_standard(auth_json.as_bytes()));
+            auth_json.zeroize();
+            validate_http_header_value_strict(
+                &auth_header,
+                ErrorCode::RelayAuthChallengeFailed,
+                trace_id,
+            )?;
 
-        let wire = self.run_async(trace_id, async move {
-            let mut bytes_buf = bytes_owned;
-            let mut auth_buf = auth_hdr_owned;
-            let res = net
-                .upload_public_blossom(
-                    &origin_owned,
-                    &mime_owned,
-                    &bytes_buf,
-                    &sha_owned,
-                    &auth_buf,
-                    cancel_rx,
-                    &tid,
-                )
-                .await;
-            bytes_buf.zeroize();
-            auth_buf.zeroize();
-            res
-        })?;
-        self.ensure_epoch_unchanged(epoch, trace_id)?;
+            let cancel_rx = self.cancel_tx.subscribe();
+            let net = Arc::clone(&self.network);
+            let origin_owned = candidate_origin.clone();
+            let mime_owned = norm_mime.clone();
+            let bytes_owned = stripped.bytes.clone();
+            let sha_owned = sha256.clone();
+            let auth_hdr_owned = std::mem::take(&mut auth_header);
+            let tid = trace_id.to_string();
+
+            let attempt_res = self.run_async(trace_id, async move {
+                let mut bytes_buf = bytes_owned;
+                let mut auth_buf = auth_hdr_owned;
+                let res = net
+                    .upload_public_blossom(
+                        &origin_owned,
+                        &mime_owned,
+                        &bytes_buf,
+                        &sha_owned,
+                        &auth_buf,
+                        cancel_rx,
+                        &tid,
+                    )
+                    .await;
+                bytes_buf.zeroize();
+                auth_buf.zeroize();
+                res
+            });
+            self.ensure_epoch_unchanged(epoch, trace_id)?;
+
+            match attempt_res {
+                Ok(wire) => {
+                    succeeded = Some((candidate_origin, wire));
+                    break;
+                }
+                Err(err) if err.code == ErrorCode::KeystoreUnavailable => {
+                    stripped.bytes.zeroize();
+                    return Err(err);
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+        }
+        stripped.bytes.zeroize();
+
+        let (succeeded_origin, wire) = match succeeded {
+            Some(pair) => pair,
+            None => {
+                return Err(last_err.unwrap_or_else(|| {
+                    DomainError::new(ErrorCode::RelayUnreachable, "app-runtime", trace_id)
+                        .with_detail("all public Blossom upload attempts failed")
+                }));
+            }
+        };
 
         if !wire.sha256.trim().eq_ignore_ascii_case(&sha256) {
             return Err(DomainError::new(
@@ -4101,8 +4320,10 @@ impl AppRuntime {
         )?;
 
         serde_json::to_string(&serde_json::json!({
-            "sha256": sha256,
+            "blossom_url": succeeded_origin,
+            "full_url": validated_url,
             "url": validated_url,
+            "sha256": sha256,
             "mime": wire.mime,
             "size_bytes": wire.size_bytes,
             "auth_event_kind": 24242,
@@ -4673,6 +4894,16 @@ impl AppRuntime {
 
     pub(crate) fn load_townsquare_state_inner(&self, trace_id: &str) -> Result<String, DomainError> {
         let own_pk = self.security.loaded_vault_pubkey(trace_id).ok();
+        let active_member_roles: Vec<String> = self
+            .communities
+            .lock()
+            .map(|c| {
+                c.active_roles()
+                    .into_iter()
+                    .map(|r| r.as_tag_str().to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
         let dto = {
             let st = self.townsquare_chat.lock().map_err(|_| {
                 DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
@@ -4722,6 +4953,7 @@ impl AppRuntime {
                 tourist_can_post_general: st.tourist_can_post_general,
                 public_blossom_server_url: st.public_blossom_server_url.clone(),
                 show_international_images: st.show_international_images,
+                active_member_roles,
             }
         };
 
@@ -5152,6 +5384,9 @@ impl AppRuntime {
         &self,
         group_id_raw: &str,
         content_raw: &str,
+        image_url_raw: Option<&str>,
+        image_sha256_raw: Option<&str>,
+        image_mime_raw: Option<&str>,
         trace_id: &str,
     ) -> Result<String, DomainError> {
         let group_id = validate_entity_id(
@@ -5183,28 +5418,33 @@ impl AppRuntime {
             .with_detail("tourist role cannot send group chat messages"));
         }
 
+        let has_any_image_field =
+            image_url_raw.is_some() || image_sha256_raw.is_some() || image_mime_raw.is_some();
+
         let trimmed = content_raw.trim();
-        if trimmed.is_empty() || trimmed.len() > MAX_PRIVATE_DM_BYTES {
+        if trimmed.len() > MAX_PRIVATE_DM_BYTES {
             return Err(
                 DomainError::new(ErrorCode::WalletInvoiceMalformed, "app-runtime", trace_id)
-                    .with_detail("group chat message content must be 1..=4096 bytes"),
+                    .with_detail("group chat message content must be <= 4096 bytes"),
             );
         }
-        // SEC-T4-07: Enforce raw-HTML/script & BiDi/control hygiene on group chat message body
-        reject_raw_html_or_script(trimmed, trace_id)?;
-        if has_forbidden_body_control_or_bidi(trimmed) {
-            return Err(
-                DomainError::new(ErrorCode::WalletInvoiceMalformed, "app-runtime", trace_id)
-                    .with_detail(
-                        "group chat message content contains forbidden control or BiDi characters",
-                    ),
-            );
-        }
-        if contains_gps_pattern(&trimmed.to_ascii_lowercase()) {
-            return Err(
-                DomainError::new(ErrorCode::ZeroGpsViolation, "app-runtime", trace_id)
-                    .with_detail("group chat message violates Zero-GPS policy"),
-            );
+        if !trimmed.is_empty() {
+            // SEC-T4-07: Enforce raw-HTML/script & BiDi/control hygiene on group chat message body
+            reject_raw_html_or_script(trimmed, trace_id)?;
+            if has_forbidden_body_control_or_bidi(trimmed) {
+                return Err(
+                    DomainError::new(ErrorCode::WalletInvoiceMalformed, "app-runtime", trace_id)
+                        .with_detail(
+                            "group chat message content contains forbidden control or BiDi characters",
+                        ),
+                );
+            }
+            if contains_gps_pattern(&trimmed.to_ascii_lowercase()) {
+                return Err(
+                    DomainError::new(ErrorCode::ZeroGpsViolation, "app-runtime", trace_id)
+                        .with_detail("group chat message violates Zero-GPS policy"),
+                );
+            }
         }
 
         let priv_refs: Vec<&str> = known_private_origins.iter().map(String::as_str).collect();
@@ -5242,6 +5482,25 @@ impl AppRuntime {
             }
 
             if group.kind == "private_e2ee" {
+                // ADR-0006 §14.4: Plaintext Blossom photo attachments are STRICTLY forbidden in private_e2ee!
+                if has_any_image_field {
+                    return Err(DomainError::new(
+                        ErrorCode::BlossomClassB2PlaintextBlocked,
+                        "app-runtime",
+                        trace_id,
+                    )
+                    .with_detail(
+                        "plaintext Blossom photos are strictly blocked on private_e2ee groups",
+                    ));
+                }
+                if trimmed.is_empty() {
+                    return Err(DomainError::new(
+                        ErrorCode::WalletInvoiceMalformed,
+                        "app-runtime",
+                        trace_id,
+                    )
+                    .with_detail("group chat message content must be 1..=4096 bytes"));
+                }
                 // CR Important #5 / Minor #16: Group creation enforces 3..=25; sending allows >= 2
                 // so a 3-person group still functions cleanly if 1 member leaves!
                 let mut unique = BTreeSet::new();
@@ -5327,14 +5586,48 @@ impl AppRuntime {
                     protocol_label: "Private Group · E2EE".to_string(),
                     event: primary_event,
                     gift_wraps,
+                    image_url: None,
+                    image_sha256: None,
+                    image_mime: None,
                 }
             } else {
                 // `community_nip29`
                 check_channel_write(&group.group_id, &[active_comm.role], &policy, trace_id)?;
-                let tags = vec![
+                let validated_image = if has_any_image_field {
+                    Some(validate_group_chat_image_attachment(
+                        image_url_raw,
+                        image_sha256_raw,
+                        image_mime_raw,
+                        &active_comm.blossom_url,
+                        trace_id,
+                    )?)
+                } else {
+                    None
+                };
+                if trimmed.is_empty() && validated_image.is_none() {
+                    return Err(DomainError::new(
+                        ErrorCode::WalletInvoiceMalformed,
+                        "app-runtime",
+                        trace_id,
+                    )
+                    .with_detail("group chat message content must be 1..=4096 bytes"));
+                }
+                let mut tags = vec![
                     vec!["-".to_string()],
                     vec!["h".to_string(), group.group_id.clone()],
                 ];
+                let (image_url, image_sha256, image_mime) = match validated_image {
+                    Some((u, s, m)) => {
+                        tags.push(vec![
+                            "imeta".to_string(),
+                            format!("url {u}"),
+                            format!("m {m}"),
+                            format!("x {s}"),
+                        ]);
+                        (Some(u), Some(s), Some(m))
+                    }
+                    None => (None, None, None),
+                };
                 let candidate = NostrEventEnvelope {
                     id: String::new(),
                     pubkey: sender_pk.clone(),
@@ -5373,14 +5666,48 @@ impl AppRuntime {
                     protocol_label: "Community Group".to_string(),
                     event: signed,
                     gift_wraps: Vec::new(),
+                    image_url,
+                    image_sha256,
+                    image_mime,
                 }
             }
         } else if is_official_role_channel_slug(&group_id) {
             check_channel_write(&group_id, &[active_comm.role], &policy, trace_id)?;
-            let tags = vec![
+            let validated_image = if has_any_image_field {
+                Some(validate_group_chat_image_attachment(
+                    image_url_raw,
+                    image_sha256_raw,
+                    image_mime_raw,
+                    &active_comm.blossom_url,
+                    trace_id,
+                )?)
+            } else {
+                None
+            };
+            if trimmed.is_empty() && validated_image.is_none() {
+                return Err(DomainError::new(
+                    ErrorCode::WalletInvoiceMalformed,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail("group chat message content must be 1..=4096 bytes"));
+            }
+            let mut tags = vec![
                 vec!["-".to_string()],
                 vec!["h".to_string(), group_id.clone()],
             ];
+            let (image_url, image_sha256, image_mime) = match validated_image {
+                Some((u, s, m)) => {
+                    tags.push(vec![
+                        "imeta".to_string(),
+                        format!("url {u}"),
+                        format!("m {m}"),
+                        format!("x {s}"),
+                    ]);
+                    (Some(u), Some(s), Some(m))
+                }
+                None => (None, None, None),
+            };
             let candidate = NostrEventEnvelope {
                 id: String::new(),
                 pubkey: sender_pk.clone(),
@@ -5419,6 +5746,9 @@ impl AppRuntime {
                 protocol_label: "Role Group".to_string(),
                 event: signed,
                 gift_wraps: Vec::new(),
+                image_url,
+                image_sha256,
+                image_mime,
             }
         } else {
             return Err(DomainError::new(
@@ -6722,6 +7052,9 @@ mod tests {
                     protocol_label: "Community Group".to_string(),
                     event: serde_json::from_value(nip29_msg["event"].clone()).unwrap(),
                     gift_wraps: Vec::new(),
+                    image_url: None,
+                    image_sha256: None,
+                    image_mime: None,
                 });
             // Message in unjoined solar group MUST NOT inflate unread counts!
             st.group_messages
@@ -6737,6 +7070,9 @@ mod tests {
                     protocol_label: "Community Group".to_string(),
                     event: serde_json::from_value(nip29_msg["event"].clone()).unwrap(),
                     gift_wraps: Vec::new(),
+                    image_url: None,
+                    image_sha256: None,
+                    image_mime: None,
                 });
         }
         {
@@ -8606,6 +8942,418 @@ mod tests {
         assert!(
             rt.ingest_synced_nip29_group_metadata_30078(&clean_ev, "t-secd02-clean"),
             "clean group metadata 30078 must ingest"
+        );
+    }
+
+    #[test]
+    fn sprint_g_public_blossom_fallback_chain_and_private_host_firewall() {
+        use crate::network::{LiveNetworkTransport, Nip42SignerFn, TransportFuture};
+        use adapter_relay_sync::http_client::PublicBlossomUploadWireResult;
+        use std::sync::Mutex;
+
+        struct FallbackMockTransport {
+            attempted_origins: Mutex<Vec<String>>,
+            auth_headers: Mutex<Vec<String>>,
+            succeed_on_origin: Mutex<Option<String>>,
+        }
+
+        impl LiveNetworkTransport for FallbackMockTransport {
+            fn is_live_enabled(&self) -> bool {
+                true
+            }
+            fn fetch_nip11<'a>(
+                &'a self,
+                _: &'a str,
+                _: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> TransportFuture<'a, adapter_relay_sync::http_client::Nip11FetchedDocument> {
+                Box::pin(async move {
+                    Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t))
+                })
+            }
+            fn redeem_admission_invite<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: &'a str,
+                _: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> TransportFuture<'a, adapter_relay_sync::http_client::AdmissionRedeemWireResult>
+            {
+                Box::pin(async move {
+                    Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t))
+                })
+            }
+            fn sync_community_relay<'a>(
+                &'a self,
+                _: &'a str,
+                _: Option<i64>,
+                _: Nip42SignerFn,
+                _: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> TransportFuture<'a, crate::network::RelaySyncBatchResult> {
+                Box::pin(async move {
+                    Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t))
+                })
+            }
+            fn publish_community_event<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a NostrEventEnvelope,
+                _: Nip42SignerFn,
+                _: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> TransportFuture<'a, crate::network::RelayPublishResult> {
+                Box::pin(async move {
+                    Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t))
+                })
+            }
+            fn sync_public_relay<'a>(
+                &'a self,
+                _: &'a str,
+                _: Option<i64>,
+                _: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> TransportFuture<'a, Vec<NostrEventEnvelope>> {
+                Box::pin(async move {
+                    Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t))
+                })
+            }
+            fn publish_public_event<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a NostrEventEnvelope,
+                _: &'a [String],
+                _: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> TransportFuture<'a, (bool, String)> {
+                Box::pin(async move {
+                    Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t))
+                })
+            }
+            fn upload_blossom<'a>(
+                &'a self,
+                _: &'a str,
+                _: core_types::MediaClass,
+                _: &'a str,
+                _: &'a [u8],
+                _: &'a str,
+                _: &'a str,
+                _: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> TransportFuture<'a, adapter_relay_sync::http_client::BlossomUploadWireResult> {
+                Box::pin(async move {
+                    Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t))
+                })
+            }
+            fn fetch_blossom<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: core_types::MediaClass,
+                _: Option<&'a str>,
+                _: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> TransportFuture<'a, adapter_relay_sync::http_client::BlossomFetchWireResult> {
+                Box::pin(async move {
+                    Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t))
+                })
+            }
+            fn upload_public_blossom<'a>(
+                &'a self,
+                blossom_origin: &'a str,
+                mime: &'a str,
+                stripped_bytes: &'a [u8],
+                expected_sha256: &'a str,
+                authorization_header: &'a str,
+                _: tokio::sync::watch::Receiver<u64>,
+                trace_id: &'a str,
+            ) -> TransportFuture<'a, PublicBlossomUploadWireResult> {
+                self.attempted_origins
+                    .lock()
+                    .unwrap()
+                    .push(blossom_origin.to_string());
+                self.auth_headers
+                    .lock()
+                    .unwrap()
+                    .push(authorization_header.to_string());
+                let target = self.succeed_on_origin.lock().unwrap().clone();
+                let origin = blossom_origin.to_string();
+                let sha = expected_sha256.to_string();
+                let m = mime.to_string();
+                let sz = stripped_bytes.len() as u64;
+                Box::pin(async move {
+                    if target.as_deref() == Some(origin.as_str()) {
+                        Ok(PublicBlossomUploadWireResult {
+                            url: format!("{origin}/{sha}.png"),
+                            sha256: sha,
+                            mime: m,
+                            size_bytes: sz,
+                        })
+                    } else {
+                        Err(DomainError::new(
+                            ErrorCode::RelayRateLimited,
+                            "mock-public-blossom",
+                            trace_id,
+                        ))
+                    }
+                })
+            }
+        }
+
+        // Candidate chain strictly excludes private community hosts and caps at 3 attempts!
+        let chain_priv_excluded = build_public_blossom_candidate_chain(
+            "https://blossom.primal.net",
+            &[
+                "wss://relay.kijiji.org".to_string(),
+                "https://blossom.band".to_string(),
+            ],
+            "https://media.kijiji.org",
+            "t-sg-chain",
+        )
+        .unwrap();
+        assert_eq!(
+            chain_priv_excluded,
+            vec![
+                "https://blossom.primal.net".to_string(),
+                "https://cdn.satellite.earth".to_string(),
+            ],
+            "private community host colliding with fallback MUST be excluded"
+        );
+        let chain_custom_capped = build_public_blossom_candidate_chain(
+            "https://blossom.nostr.build",
+            &["wss://relay.kijiji.org".to_string()],
+            "https://media.kijiji.org",
+            "t-sg-chain-cap",
+        )
+        .unwrap();
+        assert_eq!(chain_custom_capped.len(), PUBLIC_BLOSSOM_MAX_ATTEMPTS);
+        assert_eq!(
+            chain_custom_capped,
+            vec![
+                "https://blossom.nostr.build".to_string(),
+                "https://blossom.primal.net".to_string(),
+                "https://blossom.band".to_string(),
+            ]
+        );
+
+        // Live upload: primary fails (429) -> fallback 2 (`https://blossom.band`) succeeds with fresh BUD-02 auth!
+        let transport = Arc::new(FallbackMockTransport {
+            attempted_origins: Mutex::new(Vec::new()),
+            auth_headers: Mutex::new(Vec::new()),
+            succeed_on_origin: Mutex::new(Some("https://blossom.band".to_string())),
+        });
+        let clock = Arc::new(VirtualClock::new(1_710_000_500));
+        let rng = Arc::new(SeededDeterministicRng::new(0x56_B1));
+        let rt = AppRuntime::new_with_entropy(false, clock, rng.clone())
+            .with_network_transport(transport.clone());
+
+        let tmp = std::env::temp_dir().join(format!("pca_sg_blossom_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let staging = tmp.join("media_staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let db = tmp.join("vault.db");
+        let _ = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({
+                "command": "configure_native_storage",
+                "storage_root_dir": tmp.to_string_lossy().to_string(),
+                "db_path": db.to_string_lossy().to_string(),
+                "master_storage_key_hex": "88".repeat(32)
+            }),
+        ));
+        let _own_pk = rt
+            .provision_native_account(rng.as_ref(), "1234", "t-sg-bl-prov")
+            .unwrap();
+        {
+            let mut cg = rt.communities.lock().unwrap();
+            let comm = crate::queries::CommunityStateDto {
+                community_id: "hub-bl".to_string(),
+                name: "Blossom Hub".to_string(),
+                relay_url: "wss://relay.bl-hub.org".to_string(),
+                blossom_url: "https://media.bl-hub.org".to_string(),
+                lnurl_domain: "bl-hub.org".to_string(),
+                address_rail_mode: core_types::CommunityLnurlMode::SelfHostedCommunityLnurl,
+                relay_pubkey: None,
+                authoritative_lnurl_nostr_pubkey: None,
+                fiat_currency: "KES".to_string(),
+                city_weather_code: crate::queries::CityWeatherCode::Sunny,
+                role: CommunityRole::Neighbor,
+                p2p_listing_expiry_days: core_types::DEFAULT_MARKET_P2P_EXPIRY_DAYS,
+                market_categories: core_protocol_engine::commerce::default_market_listing_categories(),
+            };
+            cg.active_community_id = comm.community_id.clone();
+            cg.joined = vec![comm];
+        }
+
+        let minimal_png: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, b'I', b'D', b'A', b'T', 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let p_fb = staging.join("fallback_ok.png");
+        #[allow(clippy::disallowed_methods)]
+        std::fs::write(&p_fb, minimal_png).unwrap();
+        let res = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({
+                "command": "upload_public_blossom_image_file",
+                "staged_file_path": p_fb.to_string_lossy().to_string(),
+                "mime": "image/png"
+            }),
+        ));
+        assert_eq!(res["blossom_url"], "https://blossom.band");
+        let sha = res["sha256"].as_str().unwrap();
+        assert_eq!(res["full_url"], format!("https://blossom.band/{sha}.png"));
+        let attempted = transport.attempted_origins.lock().unwrap().clone();
+        assert_eq!(
+            attempted,
+            vec![
+                "https://blossom.primal.net".to_string(),
+                "https://blossom.band".to_string(),
+            ]
+        );
+        assert_eq!(transport.auth_headers.lock().unwrap().len(), 2);
+
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sprint_g_group_chat_kind9_imeta_accepted_and_private_e2ee_blocked() {
+        let clock = Arc::new(VirtualClock::new(1_710_000_900));
+        let rng = Arc::new(SeededDeterministicRng::new(0x56_99));
+        let rt = AppRuntime::new_with_entropy(false, clock, rng.clone());
+        let own_pk = rt
+            .provision_native_account(rng.as_ref(), "1234", "t-sg-k9-prov")
+            .unwrap();
+        set_active_role(&rt, CommunityRole::Neighbor);
+        let peer_a = "aa".repeat(32);
+        let peer_b = "bb".repeat(32);
+
+        // 1. Create a public community group (`community_nip29`)
+        let comm_grp = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({
+                "command": "create_chat_group",
+                "name": "Market Growers",
+                "kind": "community_nip29",
+                "visibility": "open_community",
+                "slug": "group-market-growers"
+            }),
+        ));
+        let comm_gid = comm_grp["group_id"].as_str().unwrap().to_string();
+
+        // 2. Create a private E2EE group (`private_e2ee`, 3 participants)
+        let e2ee_grp = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({
+                "command": "create_chat_group",
+                "name": "Secret Circle",
+                "kind": "private_e2ee",
+                "visibility": "invite_only",
+                "member_pubkeys": [peer_a, peer_b]
+            }),
+        ));
+        let e2ee_gid = e2ee_grp["group_id"].as_str().unwrap().to_string();
+
+        let active_blossom = rt.communities.lock().unwrap().active().blossom_url;
+        let digest = "a1".repeat(32);
+        let pinned_url = format!("{active_blossom}/blossom/{digest}");
+
+        // 3. Community group accepts pinned Blossom photo EVEN with empty text caption & emits NIP-92 imeta!
+        let photo_msg = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({
+                "command": "send_group_chat_message",
+                "group_id": comm_gid,
+                "content": "",
+                "image_url": pinned_url,
+                "image_sha256": digest,
+                "image_mime": "image/jpeg"
+            }),
+        ));
+        assert_eq!(photo_msg["image_url"], pinned_url);
+        assert_eq!(photo_msg["image_sha256"], digest);
+        assert_eq!(photo_msg["image_mime"], "image/jpeg");
+        let signed_ev: NostrEventEnvelope =
+            serde_json::from_value(photo_msg["event"].clone()).unwrap();
+        assert_eq!(signed_ev.kind, KIND_NIP29_CHAT_MESSAGE);
+        assert!(signed_ev.tags.iter().any(|t| {
+            t.len() == 4
+                && t[0] == "imeta"
+                && t[1] == format!("url {pinned_url}")
+                && t[2] == "m image/jpeg"
+                && t[3] == format!("x {digest}")
+        }));
+
+        // 4. Symmetric inbound `ingest_synced_group_chat_kind9` re-hydrates `imeta` cleanly!
+        let remote_ev = {
+            let mut ev = signed_ev.clone();
+            ev.id = "f2".repeat(32);
+            ev.pubkey = own_pk;
+            ev
+        };
+        assert!(rt.ingest_synced_group_chat_kind9(&remote_ev, "t-sg-k9-ingest"));
+        let loaded = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({
+                "command": "load_group_chat_messages",
+                "group_id": comm_gid
+            }),
+        ));
+        let msgs = loaded["messages"].as_array().unwrap();
+        let synced_msg = msgs.iter().find(|m| m["id"] == remote_ev.id).unwrap();
+        assert_eq!(synced_msg["image_url"], pinned_url);
+        assert_eq!(synced_msg["image_sha256"], digest);
+        assert_eq!(synced_msg["image_mime"], "image/jpeg");
+
+        // 5. External unpinned URL or hash mismatch fails closed (`BlossomOriginInsecure`)!
+        expect_err_code(
+            dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "send_group_chat_message",
+                    "group_id": comm_gid,
+                    "content": "bad host",
+                    "image_url": format!("https://evil.tracker.net/blossom/{digest}"),
+                    "image_sha256": digest,
+                    "image_mime": "image/jpeg"
+                }),
+            ),
+            ErrorCode::BlossomOriginInsecure,
+        );
+        expect_err_code(
+            dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "send_group_chat_message",
+                    "group_id": comm_gid,
+                    "content": "hash mismatch",
+                    "image_url": pinned_url,
+                    "image_sha256": "b2".repeat(32),
+                    "image_mime": "image/jpeg"
+                }),
+            ),
+            ErrorCode::BlossomOriginInsecure,
+        );
+
+        // 6. `private_e2ee` group with ANY `image_*` field MUST fail closed with `BlossomClassB2PlaintextBlocked`!
+        expect_err_code(
+            dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "send_group_chat_message",
+                    "group_id": e2ee_gid,
+                    "content": "nope",
+                    "image_url": pinned_url,
+                    "image_sha256": digest,
+                    "image_mime": "image/jpeg"
+                }),
+            ),
+            ErrorCode::BlossomClassB2PlaintextBlocked,
         );
     }
 }

@@ -13,6 +13,7 @@
 /// `lib/core/security/`, or `rust_ffi_runtime_facade.dart` imports. Strictly Stift icons only.
 
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:material_ui/material_ui.dart';
 
@@ -20,6 +21,7 @@ import '../../application/app_runtime_facade.dart';
 import '../../application/screen_security_controller.dart';
 import '../theme.dart';
 import '../widgets/blossom_image.dart';
+import '../widgets/photo_lightbox.dart';
 import '../widgets/rounded_sheet.dart';
 import '../widgets/stift_icon.dart';
 
@@ -33,6 +35,7 @@ Future<void> showGroupChatSheet({
   VoidCallback? onThreadRead,
   ValueChanged<String>? onOpenProfile,
   ScreenSecurityController? screenSecurity,
+  Future<PickedProfileImage?> Function()? pickPhotoOverride,
 }) {
   return showExpandableCommunitySheet<void>(
     context: context,
@@ -44,6 +47,7 @@ Future<void> showGroupChatSheet({
         onThreadRead: onThreadRead,
         onOpenProfile: onOpenProfile,
         screenSecurity: screenSecurity,
+        pickPhotoOverride: pickPhotoOverride,
       );
     },
   );
@@ -58,6 +62,7 @@ class GroupChatSheet extends StatefulWidget {
     this.onThreadRead,
     this.onOpenProfile,
     this.screenSecurity,
+    this.pickPhotoOverride,
   });
 
   final AppRuntimeFacade facade;
@@ -66,6 +71,7 @@ class GroupChatSheet extends StatefulWidget {
   final VoidCallback? onThreadRead;
   final ValueChanged<String>? onOpenProfile;
   final ScreenSecurityController? screenSecurity;
+  final Future<PickedProfileImage?> Function()? pickPhotoOverride;
 
   @override
   State<GroupChatSheet> createState() => _GroupChatSheetState();
@@ -83,6 +89,8 @@ class _GroupChatSheetState extends State<GroupChatSheet> {
   double _sheetExtent = _kInitialExtent;
   String? _errorMessage;
   String? _errorTraceId;
+  PickedProfileImage? _pendingPhoto;
+  bool _sending = false;
   ScreenSecurityController? _activeScreenSecurity;
   bool _securityLockHeld = false;
 
@@ -143,8 +151,53 @@ class _GroupChatSheetState extends State<GroupChatSheet> {
       _activeScreenSecurity?.releaseSensitiveLock().ignore();
       _activeScreenSecurity = null;
     }
+    if (_pendingPhoto != null) {
+      AppRuntimeFacade.zeroizeByteBuffer(_pendingPhoto!.bytes);
+      _pendingPhoto = null;
+    }
     _messageController.dispose();
     super.dispose();
+  }
+
+  void _clearPendingPhoto() {
+    final PickedProfileImage? prev = _pendingPhoto;
+    setState(() {
+      _pendingPhoto = null;
+    });
+    if (prev != null) {
+      AppRuntimeFacade.zeroizeByteBuffer(prev.bytes);
+    }
+  }
+
+  Future<void> _pickPhoto(ChatGroupModel group) async {
+    if (group.kind == ChatGroupKind.privateE2ee || _sending) return;
+    try {
+      final PickedProfileImage? picked = await (widget.pickPhotoOverride != null
+          ? widget.pickPhotoOverride!()
+          : ProfileImagePicker.pickImage());
+      if (!mounted || picked == null) return;
+      final PickedProfileImage? prev = _pendingPhoto;
+      setState(() {
+        _pendingPhoto = picked;
+        _errorMessage = null;
+        _errorTraceId = null;
+      });
+      if (prev != null) {
+        AppRuntimeFacade.zeroizeByteBuffer(prev.bytes);
+      }
+    } on ImageValidationException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _errorMessage = e.message;
+        _errorTraceId = null;
+      });
+    } on Object {
+      if (!mounted) return;
+      setState(() {
+        _errorMessage = 'Could not read that photo. Try a JPEG, PNG, or WebP.';
+        _errorTraceId = null;
+      });
+    }
   }
 
   ChatGroupModel _resolveCurrentGroup() {
@@ -154,23 +207,91 @@ class _GroupChatSheetState extends State<GroupChatSheet> {
     return widget.initialGroup;
   }
 
-  void _sendMessage(ChatGroupModel group) {
+  Future<void> _sendMessage(ChatGroupModel group) async {
+    if (_sending) return;
     final String body = _messageController.text.trim();
-    if (body.isEmpty) return;
-    final GroupMessageOperationResult res = widget.facade.sendGroupChatMessage(
-      groupId: group.id,
-      content: body,
-    );
-    if (res.success) {
-      widget.facade.markChatThreadRead(group.id);
+    final PickedProfileImage? pendingPhoto = _pendingPhoto;
+    if (body.isEmpty && pendingPhoto == null) return;
+
+    String? imageUrl;
+    String? imageSha256;
+    String? imageMime;
+    Uint8List? previewBytes;
+
+    if (pendingPhoto != null) {
+      // Fail closed on private E2EE groups (`ADR-0006` §14.4).
+      if (group.kind == ChatGroupKind.privateE2ee) {
+        setState(() {
+          _errorMessage =
+              'Photos are not enabled in private encrypted groups yet (BLOSSOM_CLASS_B2_PLAINTEXT_BLOCKED)';
+          _errorTraceId = null;
+        });
+        return;
+      }
       setState(() {
-        _messageController.clear();
+        _sending = true;
         _errorMessage = null;
         _errorTraceId = null;
       });
+      final TownsquarePhotoUploadBatchResult uploadRes =
+          await widget.facade.uploadCommunityPhotos(
+        <Uint8List>[Uint8List.fromList(pendingPhoto.bytes)],
+      );
+      if (!mounted) return;
+      if (!uploadRes.success || uploadRes.urls.isEmpty) {
+        setState(() {
+          _sending = false;
+          _errorMessage = uploadRes.errorCode != null
+              ? '${uploadRes.message} (${uploadRes.errorCode})'
+              : uploadRes.message;
+          _errorTraceId = uploadRes.traceId;
+        });
+        return;
+      }
+      final String uploadedRef = uploadRes.urls.first.trim();
+      final String? pinnedOrigin = widget.facade.activeBlossomOriginUrl;
+      imageUrl = AppRuntimeFacade.resolvePinnedBlossomImageUrl(
+            uploadedRef,
+            allowedBlossomOriginUrl: pinnedOrigin,
+          ) ??
+          uploadedRef;
+      imageSha256 = AppRuntimeFacade.extractPinnedBlossomSha256(
+            imageUrl,
+            allowedBlossomOriginUrl: pinnedOrigin,
+          ) ??
+          AppRuntimeFacade.extractPinnedBlossomSha256(
+            uploadedRef,
+            allowedBlossomOriginUrl: pinnedOrigin,
+          );
+      imageMime = pendingPhoto.mimeType;
+      previewBytes = Uint8List.fromList(pendingPhoto.bytes);
+    }
+
+    final GroupMessageOperationResult res = widget.facade.sendGroupChatMessage(
+      groupId: group.id,
+      content: body,
+      imageUrl: imageUrl,
+      imageSha256: imageSha256,
+      imageMime: imageMime,
+      localPhotoBytes: previewBytes,
+    );
+    if (!mounted) return;
+    if (res.success) {
+      widget.facade.markChatThreadRead(group.id);
+      setState(() {
+        _sending = false;
+        _messageController.clear();
+        _pendingPhoto = null;
+        _errorMessage = null;
+        _errorTraceId = null;
+      });
+      if (pendingPhoto != null) {
+        AppRuntimeFacade.zeroizeByteBuffer(pendingPhoto.bytes);
+      }
       widget.onStateChanged();
     } else {
       setState(() {
+        _sending = false;
         _errorMessage = res.errorCode != null
             ? '${res.message} (${res.errorCode})'
             : res.message;
@@ -532,29 +653,100 @@ class _GroupChatSheetState extends State<GroupChatSheet> {
                                   mainAxisSize: MainAxisSize.min,
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   children: <Widget>[
-                                    if (!outgoing && !prevSameSender) ...<Widget>[
-                                      Text(
-                                        msg.senderName,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(
-                                          fontSize: 11,
-                                          fontWeight: FontWeight.w800,
-                                          color: KijijiTokens.accentBitcoinInk,
+                                      if (!outgoing && !prevSameSender) ...<Widget>[
+                                        Text(
+                                          msg.senderName,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.w800,
+                                            color: KijijiTokens.accentBitcoinInk,
+                                          ),
                                         ),
-                                      ),
-                                      const SizedBox(height: 1),
-                                    ],
-                                    Text(
-                                      msg.body,
-                                      style: TextStyle(
-                                        fontSize: 13.5,
-                                        height: 1.32,
-                                        color: outgoing
-                                            ? const Color(0xFFFFFFFF)
-                                            : KijijiTokens.inkPrimary,
-                                      ),
-                                    ),
+                                        const SizedBox(height: 1),
+                                      ],
+                                      if (msg.hasPhoto) ...<Widget>[
+                                        Padding(
+                                          padding: const EdgeInsets.only(
+                                            top: 3,
+                                            bottom: 4,
+                                          ),
+                                          child: GestureDetector(
+                                            key: Key(
+                                              'group_msg_photo_${msg.id}',
+                                            ),
+                                            behavior: HitTestBehavior.opaque,
+                                            onTap: () => showKijijiPhotoLightbox(
+                                              context: context,
+                                              facade: widget.facade,
+                                              imageUrl: msg.imageUrl,
+                                              localBytes: msg.localPhotoBytes,
+                                              allowedBlossomOriginUrl: widget
+                                                  .facade
+                                                  .activeBlossomOriginUrl,
+                                              caption:
+                                                  msg.body.trim().isNotEmpty
+                                                      ? msg.body.trim()
+                                                      : null,
+                                            ),
+                                            child: ClipRRect(
+                                              borderRadius:
+                                                  BorderRadius.circular(12),
+                                              child: SizedBox(
+                                                width: 196,
+                                                height: 148,
+                                                child: msg.localPhotoBytes !=
+                                                        null
+                                                    ? Image.memory(
+                                                        msg.localPhotoBytes!,
+                                                        width: 196,
+                                                        height: 148,
+                                                        fit: BoxFit.cover,
+                                                        gaplessPlayback: true,
+                                                      )
+                                                    : KijijiBlossomImage(
+                                                        facade: widget.facade,
+                                                        imageUrl: msg.imageUrl,
+                                                        allowedBlossomOriginUrl:
+                                                            widget.facade
+                                                                .activeBlossomOriginUrl,
+                                                        width: 196,
+                                                        height: 148,
+                                                        fit: BoxFit.cover,
+                                                        fallbackBuilder: (_) =>
+                                                            Container(
+                                                          width: 196,
+                                                          height: 148,
+                                                          color: KijijiTokens
+                                                              .surfacePaper,
+                                                          alignment:
+                                                              Alignment.center,
+                                                          child:
+                                                              const KijijiStiftIcon(
+                                                            StiftIconId.image,
+                                                            size: 26,
+                                                            color: KijijiTokens
+                                                                .inkMuted,
+                                                          ),
+                                                        ),
+                                                      ),
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                      if (msg.body.trim().isNotEmpty)
+                                        Text(
+                                          msg.body,
+                                          style: TextStyle(
+                                            fontSize: 13.5,
+                                            height: 1.32,
+                                            color: outgoing
+                                                ? const Color(0xFFFFFFFF)
+                                                : KijijiTokens.inkPrimary,
+                                          ),
+                                        ),
                                   ],
                                 ),
                               ),
@@ -698,6 +890,52 @@ class _GroupChatSheetState extends State<GroupChatSheet> {
                   ),
 
                 const Divider(height: 1, color: KijijiTokens.surfacePaper),
+                if (_pendingPhoto != null && !isPrivateE2ee)
+                  Padding(
+                    padding: const EdgeInsetsDirectional.fromSTEB(14, 8, 14, 0),
+                    child: Row(
+                      key: const Key('group_chat_pending_photo_strip'),
+                      children: <Widget>[
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(10),
+                          child: Image.memory(
+                            _pendingPhoto!.bytes,
+                            width: 52,
+                            height: 52,
+                            fit: BoxFit.cover,
+                            gaplessPlayback: true,
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        const Expanded(
+                          child: Text(
+                            'Photo ready · EXIF stripped',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                              color: KijijiTokens.inkSecondary,
+                            ),
+                          ),
+                        ),
+                        SizedBox(
+                          width: 44,
+                          height: 44,
+                          child: IconButton(
+                            key: const Key(
+                              'group_chat_pending_photo_remove_btn',
+                            ),
+                            tooltip: 'Remove photo',
+                            onPressed: _sending ? null : _clearPendingPhoto,
+                            icon: const KijijiStiftIcon(
+                              StiftIconId.close,
+                              size: 16,
+                              color: KijijiTokens.inkSecondary,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
                 Padding(
                   padding: EdgeInsetsDirectional.fromSTEB(
                     12,
@@ -707,6 +945,38 @@ class _GroupChatSheetState extends State<GroupChatSheet> {
                   ),
                   child: Row(
                     children: <Widget>[
+                      if (!isPrivateE2ee &&
+                          group.isJoined &&
+                          group.canWrite &&
+                          !group.isArchived) ...<Widget>[
+                        Semantics(
+                          label: 'Attach photo',
+                          button: true,
+                          child: Tooltip(
+                            message: 'Attach photo',
+                            excludeFromSemantics: true,
+                            child: SizedBox(
+                              width: 44,
+                              height: 44,
+                              child: IconButton(
+                                key: const Key('group_chat_attach_photo_btn'),
+                                onPressed:
+                                    _sending ? null : () => _pickPhoto(group),
+                                style: IconButton.styleFrom(
+                                  backgroundColor: KijijiTokens.surfacePaper,
+                                  shape: const CircleBorder(),
+                                ),
+                                icon: const KijijiStiftIcon(
+                                  StiftIconId.addPhoto,
+                                  size: 20,
+                                  color: KijijiTokens.surfaceEspresso,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                      ],
                       Expanded(
                         child: TextField(
                           key: const Key('group_chat_input'),
@@ -716,7 +986,9 @@ class _GroupChatSheetState extends State<GroupChatSheet> {
                           textInputAction: TextInputAction.send,
                           onSubmitted: (_) => _sendMessage(group),
                           decoration: InputDecoration(
-                            hintText: 'Message ${group.name}…',
+                            hintText: _pendingPhoto != null
+                                ? 'Add an optional caption…'
+                                : 'Message ${group.name}…',
                             filled: true,
                             fillColor: KijijiTokens.surfacePaper,
                             isDense: true,
@@ -743,7 +1015,8 @@ class _GroupChatSheetState extends State<GroupChatSheet> {
                             height: 44,
                             child: FilledButton(
                               key: const Key('group_chat_send_btn'),
-                              onPressed: () => _sendMessage(group),
+                              onPressed:
+                                  _sending ? null : () => _sendMessage(group),
                               style: FilledButton.styleFrom(
                                 backgroundColor: KijijiTokens.surfaceEspresso,
                                 foregroundColor: const Color(0xFFFFFFFF),

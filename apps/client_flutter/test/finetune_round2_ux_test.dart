@@ -1358,7 +1358,8 @@ void main() {
         findsNothing,
       );
 
-      // Following filter keeps only followed author (aminaPubkey -> ts_intl_2)
+      // Following filter keeps only publicly followed International authors (`ADR-0006` §14.3 isolated graph: aminaPubkey -> ts_intl_2)
+      facade.togglePublicFollowPubkey(FakeAppRuntimeFacade.aminaPubkey);
       await tester.ensureVisible(
         find.byKey(const Key('townsquare_intl_filter_following')),
       );

@@ -29,6 +29,7 @@ import 'screens/communities_relays_sheet.dart';
 import 'screens/compose_sheets.dart';
 import 'screens/create_group_chat_sheet.dart';
 import 'screens/group_chat_sheet.dart';
+import 'screens/international_profile_search_sheet.dart';
 import 'screens/local_merchant_map_sheet.dart';
 import 'screens/market_product_detail_sheet.dart';
 import 'screens/merchant_claim_sheet.dart';
@@ -87,6 +88,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
   TownsquareScope _townsquareScope = TownsquareScope.community;
   TownsquareFilter _townsquareFilter = TownsquareFilter.all;
   InternationalFilter _internationalFilter = InternationalFilter.all;
+  List<TownsquarePostItem>? _internationalTrendingPosts;
+  bool _loadingInternationalTrending = false;
   MarketSection _marketSection = MarketSection.products;
   String _marketQuery = '';
   bool _hideBalance = false;
@@ -239,7 +242,19 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
   }
 
   void _selectTownsquareScope(TownsquareScope scope) {
-    setState(() => _townsquareScope = scope);
+    final bool enteringInternational =
+        scope == TownsquareScope.international &&
+            _townsquareScope != TownsquareScope.international;
+    setState(() {
+      _townsquareScope = scope;
+      if (enteringInternational) {
+        final bool hasPublicFollows =
+            widget.facade.loadPublicFollowedPubkeys().isNotEmpty;
+        _internationalFilter = hasPublicFollows
+            ? InternationalFilter.following
+            : InternationalFilter.all;
+      }
+    });
     _syncSensitiveTabSecurityLock();
     if (scope == TownsquareScope.international &&
         widget.facade.isLiveNetworkEnabled &&
@@ -250,6 +265,59 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             .isEmpty) {
       _handleSyncRefresh().ignore();
     }
+  }
+
+  Future<void> _loadInternationalTrending48h({
+    bool forceRefresh = false,
+  }) async {
+    if (_loadingInternationalTrending) return;
+    setState(() => _loadingInternationalTrending = true);
+    try {
+      final InternationalTrendingResult res =
+          await widget.facade.loadInternationalTrending48h(
+        forceRefresh: forceRefresh,
+      );
+      if (!mounted) return;
+      if (res.success && res.posts.isNotEmpty) {
+        setState(() {
+          _internationalTrendingPosts = res.posts;
+        });
+      }
+    } on Object {
+      // Calmly keep local fallback feed if public trending fetch fails.
+    } finally {
+      if (mounted) {
+        setState(() => _loadingInternationalTrending = false);
+      }
+    }
+  }
+
+  void _triggerPublicOutboxFlush() {
+    if (!mounted ||
+        !widget.facade.isLiveNetworkEnabled ||
+        widget.initialConnectivity == ConnectivityState.offline) {
+      return;
+    }
+    widget.facade.flushOutbox().ignore();
+  }
+
+  void _openInternationalProfileSearchSheet(BuildContext context) {
+    showInternationalProfileSearchSheet(
+      context: context,
+      facade: widget.facade,
+      onOpenProfile: (String pubkey) => _openPublicProfileSheet(
+        context,
+        pubkey,
+        scope: TownsquareScope.international,
+        zapScope: 'PUBLIC_INTERNATIONAL',
+      ),
+      onFollowChanged: () {
+        if (mounted) {
+          setState(() {});
+          _triggerPublicOutboxFlush();
+        }
+      },
+    );
   }
 
   static AppLanguage _languageFromCode(String code) {
@@ -483,6 +551,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
     _townsquareSearchOpen = false;
     _townsquareQuery = '';
     _townsquareSearchController.clear();
+    _internationalTrendingPosts = null;
     await lockCallback();
   }
 
@@ -693,27 +762,58 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
     BuildContext context,
     AppNotificationItem item,
   ) {
+    widget.facade.markNotificationRead(item.id);
     switch (item.kind) {
       case AppNotificationKind.dm:
+        final String? peerPk = item.peerPubkey?.trim();
+        if (peerPk != null && peerPk.isNotEmpty) {
+          widget.facade.markChatThreadRead(peerPk);
+        }
         setState(() {
           _activeTab = AppTab.townsquare;
           _townsquareScope = TownsquareScope.dms;
         });
         _syncSensitiveTabSecurityLock();
-        if (item.peerPubkey != null && item.peerPubkey!.trim().isNotEmpty) {
-          _openPrivateDmsSheet(context, initialPeerPubkey: item.peerPubkey);
+        if (peerPk != null && peerPk.isNotEmpty) {
+          _openPrivateDmsSheet(context, initialPeerPubkey: peerPk);
         }
       case AppNotificationKind.groupMessage:
+        final String? gid = item.groupId?.trim();
+        if (gid != null && gid.isNotEmpty) {
+          widget.facade.markChatThreadRead(gid);
+        }
         setState(() {
           _activeTab = AppTab.townsquare;
           _townsquareScope = TownsquareScope.dms;
         });
         _syncSensitiveTabSecurityLock();
-        final String? gid = item.groupId?.trim();
         if (gid != null && gid.isNotEmpty) {
           for (final ChatGroupModel grp in widget.facade.loadChatGroups()) {
             if (grp.id == gid) {
               _openGroupChatSheet(context, grp);
+              break;
+            }
+          }
+        }
+      case AppNotificationKind.townsquarePost:
+        setState(() {
+          _activeTab = AppTab.townsquare;
+          _townsquareScope = TownsquareScope.community;
+          _townsquareFilter = TownsquareFilter.all;
+        });
+        _syncSensitiveTabSecurityLock();
+        final String? targetPostId = item.postId?.trim();
+        if (targetPostId != null && targetPostId.isNotEmpty) {
+          for (final TownsquarePostItem post
+              in widget.facade.loadTownsquareFeed(
+            scope: TownsquareScope.community,
+          )) {
+            if (post.id == targetPostId) {
+              _openTownsquareThreadSheet(
+                context,
+                widget.facade.loadHomeSnapshot(),
+                post,
+              );
               break;
             }
           }
@@ -725,6 +825,32 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           _townsquareFilter = TownsquareFilter.events;
         });
         _syncSensitiveTabSecurityLock();
+      case AppNotificationKind.merchantClaim:
+        setState(() {
+          _activeTab = AppTab.market;
+          _marketSection = MarketSection.merchants;
+        });
+        _syncSensitiveTabSecurityLock();
+      case AppNotificationKind.classroom:
+        if (item.id.startsWith('notif_classroom_sign_')) {
+          setState(() {});
+          _openAdminDashboardLoginSheet(context);
+          break;
+        }
+        setState(() {
+          _activeTab = AppTab.classroom;
+        });
+        _syncSensitiveTabSecurityLock();
+        final String? courseId = item.courseId?.trim();
+        if (courseId != null && courseId.isNotEmpty) {
+          for (final ClassroomCourseModel course
+              in widget.facade.loadClassroomCourses()) {
+            if (course.id == courseId) {
+              _openClassroomCourseDetailSheet(context, course);
+              break;
+            }
+          }
+        }
       case AppNotificationKind.walletPayment:
         _selectTab(AppTab.wallet);
       case AppNotificationKind.moderationReport:
@@ -1235,17 +1361,9 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                   child: Row(
                     children: <Widget>[
                       _buildTownsquareFilterChip(
-                        key: const Key('townsquare_intl_filter_all'),
-                        label: 'All',
-                        selected:
-                            _internationalFilter == InternationalFilter.all,
-                        onTap: () => setState(
-                          () => _internationalFilter = InternationalFilter.all,
-                        ),
-                      ),
-                      _buildTownsquareFilterChip(
                         key: const Key('townsquare_intl_filter_following'),
                         label: 'Following',
+                        compact: true,
                         selected: _internationalFilter ==
                             InternationalFilter.following,
                         onTap: () => setState(
@@ -1254,18 +1372,33 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                         ),
                       ),
                       _buildTownsquareFilterChip(
+                        key: const Key('townsquare_intl_filter_all'),
+                        label: 'Discover',
+                        compact: true,
+                        selected:
+                            _internationalFilter == InternationalFilter.all,
+                        onTap: () => setState(
+                          () => _internationalFilter = InternationalFilter.all,
+                        ),
+                      ),
+                      _buildTownsquareFilterChip(
                         key: const Key('townsquare_intl_filter_trending'),
-                        label: 'Trending',
+                        label: 'Trending 48h',
+                        compact: true,
                         selected: _internationalFilter ==
                             InternationalFilter.trending,
-                        onTap: () => setState(
-                          () => _internationalFilter =
-                              InternationalFilter.trending,
-                        ),
+                        onTap: () {
+                          setState(
+                            () => _internationalFilter =
+                                InternationalFilter.trending,
+                          );
+                          _loadInternationalTrending48h().ignore();
+                        },
                       ),
                       _buildTownsquareFilterChip(
                         key: const Key('townsquare_intl_filter_24h'),
                         label: '24h',
+                        compact: true,
                         selected:
                             _internationalFilter == InternationalFilter.last24h,
                         onTap: () => setState(
@@ -1276,6 +1409,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                       _buildTownsquareFilterChip(
                         key: const Key('townsquare_intl_filter_saved'),
                         label: 'Saved',
+                        compact: true,
                         selected:
                             _internationalFilter == InternationalFilter.saved,
                         onTap: () => setState(
@@ -1283,6 +1417,32 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                         ),
                       ),
                     ],
+                  ),
+                ),
+              ),
+              const SizedBox(width: 6),
+              Material(
+                color: KijijiTokens.surfaceEspressoElevated,
+                borderRadius: BorderRadius.circular(999),
+                child: Tooltip(
+                  message: 'Find npub or name',
+                  child: InkWell(
+                    key: const Key('international_profile_search_btn'),
+                    onTap: () => _openInternationalProfileSearchSheet(context),
+                    borderRadius: BorderRadius.circular(999),
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(
+                        minWidth: 44,
+                        minHeight: 44,
+                      ),
+                      child: const Center(
+                        child: KijijiStiftIcon(
+                          StiftIconId.personPlus,
+                          size: 18,
+                          color: KijijiTokens.inkOnEspresso,
+                        ),
+                      ),
+                    ),
                   ),
                 ),
               ),
@@ -1401,9 +1561,10 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
     required String label,
     required bool selected,
     required VoidCallback onTap,
+    bool compact = false,
   }) {
     return Padding(
-      padding: const EdgeInsetsDirectional.only(end: 8),
+      padding: EdgeInsetsDirectional.only(end: compact ? 6 : 8),
       child: Material(
         color: selected
             ? KijijiTokens.accentBitcoin
@@ -1416,8 +1577,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           child: ConstrainedBox(
             constraints: const BoxConstraints(minHeight: 44, minWidth: 44),
             child: Padding(
-              padding: const EdgeInsets.symmetric(
-                horizontal: 14,
+              padding: EdgeInsets.symmetric(
+                horizontal: compact ? 10 : 14,
                 vertical: 10,
               ),
               child: Center(
@@ -2236,7 +2397,12 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
         );
       case AppTab.townsquare:
         final List<TownsquarePostItem> feedPosts =
-            widget.facade.loadTownsquareFeed(scope: _townsquareScope);
+            (_townsquareScope == TownsquareScope.international &&
+                    _internationalFilter == InternationalFilter.trending &&
+                    _internationalTrendingPosts != null &&
+                    _internationalTrendingPosts!.isNotEmpty)
+                ? _internationalTrendingPosts!
+                : widget.facade.loadTownsquareFeed(scope: _townsquareScope);
         final Set<String> persistedSaved =
             widget.facade.loadSavedTownsquarePostIds();
         final Set<String> activeRsvpIds = feedPosts
@@ -2246,7 +2412,13 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
         return RefreshIndicator(
           key: const Key('kijiji_pull_to_refresh'),
           color: KijijiTokens.accentBitcoin,
-          onRefresh: _handleSyncRefresh,
+          onRefresh: () async {
+            if (_townsquareScope == TownsquareScope.international &&
+                _internationalFilter == InternationalFilter.trending) {
+              await _loadInternationalTrending48h(forceRefresh: true);
+            }
+            await _handleSyncRefresh();
+          },
           child: TownsquareTabBody(
             scope: _townsquareScope,
             filter: _townsquareFilter,
@@ -2257,7 +2429,10 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             savedPostIds: persistedSaved,
             rsvpEventIds: activeRsvpIds,
             nowUnix: snapshot.nowUnix,
-            isFollowingPubkey: widget.facade.isFollowingPubkey,
+            isFollowingPubkey:
+                _townsquareScope == TownsquareScope.international
+                    ? widget.facade.isFollowingPublicPubkey
+                    : widget.facade.isFollowingPubkey,
             onShowAllInternational: () => setState(
               () => _internationalFilter = InternationalFilter.all,
             ),
@@ -2474,6 +2649,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                     _townsquareScope = TownsquareScope.community;
                     _townsquareFilter = TownsquareFilter.all;
                     _internationalFilter = InternationalFilter.all;
+                    _internationalTrendingPosts = null;
                     _hideBalance = false;
                   });
                   _syncSensitiveTabSecurityLock();
@@ -2490,6 +2666,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
               _townsquareScope = TownsquareScope.community;
               _townsquareFilter = TownsquareFilter.all;
               _internationalFilter = InternationalFilter.all;
+              _internationalTrendingPosts = null;
             });
             widget.onCommunityLeft?.call();
             _openCommunitiesRelaysSheet(context);
@@ -2509,6 +2686,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                 _townsquareScope = TownsquareScope.community;
                 _townsquareFilter = TownsquareFilter.all;
                 _internationalFilter = InternationalFilter.all;
+                _internationalTrendingPosts = null;
                 _hideBalance = false;
               });
               _syncSensitiveTabSecurityLock();
@@ -2995,7 +3173,15 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           targetLabel: 'Profile · ${profile.displayName}',
         );
       },
-      onFollowChanged: () => setState(() {}),
+      onFollowChanged: () {
+        if (!mounted) return;
+        setState(() {});
+        if (scope == TownsquareScope.international) {
+          _triggerPublicOutboxFlush();
+        } else {
+          _triggerPostPublishSync();
+        }
+      },
     ).ignore();
   }
 
@@ -3510,7 +3696,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                   ),
                 ),
                 subtitle: const Text(
-                  'Private end-to-end encrypted direct message',
+                  'Direct message with a neighbor',
                   style: TextStyle(
                     fontSize: 12,
                     color: KijijiTokens.inkSecondary,

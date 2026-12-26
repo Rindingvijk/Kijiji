@@ -1,0 +1,15 @@
+# Project_Communty_App — Canonical LF Line-Ending Policy (Tier 1, ADR-0006 §14.1)
+# Enforces strict LF (eol=lf) so Windows git checkout and git archive never corrupt
+# SHA-384 SRI digests on apps/admin_web/** or break scripts, migrations, and infra.
+
+apps/admin_web/** text eol=lf
+apps/admin_web/**/*.svg text eol=lf
+apps/admin_web/**/*.png binary -eol
+apps/admin_web/**/*.jpg binary -eol
+apps/admin_web/**/*.jpeg binary -eol
+apps/admin_web/**/*.webp binary -eol
+apps/admin_web/**/*.ico binary -eol
+apps/admin_web/**/*.woff2 binary -eol
+scripts/** text eol=lf
+migrations/** text eol=lf
+infra/** text eol=lf

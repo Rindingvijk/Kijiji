@@ -871,6 +871,40 @@ abstract class AppRuntimeFacade {
   static const String defaultPublicBlossomServerUrl =
       'https://blossom.primal.net';
 
+  /// Canonical ordered Public Blossom fallback servers (`ADR-0006` §14.2).
+  static const List<String> publicBlossomFallbackUrls = <String>[
+    'https://blossom.primal.net',
+    'https://blossom.band',
+    'https://cdn.satellite.earth',
+  ];
+
+  /// Computes the deduplicated ordered Public Blossom candidate chain (`<= 3` origins)
+  /// with user-configured [primaryUrl] first and automatic public fallbacks next,
+  /// strictly excluding any private community host in [blockedHosts] (`ADR-0006` §14.2).
+  static List<String> publicBlossomFallbackChainFor(
+    String primaryUrl, {
+    Set<String> blockedHosts = const <String>{},
+  }) {
+    final List<String> out = <String>[];
+    final Set<String> seen = <String>{};
+    final Iterable<String> rawCandidates = <String>[
+      primaryUrl,
+      ...publicBlossomFallbackUrls,
+    ];
+    for (final String raw in rawCandidates) {
+      if (out.length >= 3) break;
+      final Uri? parsed = Uri.tryParse(raw.trim());
+      if (parsed == null || parsed.scheme.toLowerCase() != 'https') continue;
+      final String host = parsed.host.trim().toLowerCase();
+      if (host.isEmpty || blockedHosts.contains(host)) continue;
+      final String canon = 'https://$host';
+      if (seen.add(canon)) {
+        out.add(canon);
+      }
+    }
+    return List<String>.unmodifiable(out);
+  }
+
   TownsquareActionResult repostTownsquarePost({
     required String postId,
     required TownsquareScope scope,
@@ -958,6 +992,10 @@ abstract class AppRuntimeFacade {
   GroupMessageOperationResult sendGroupChatMessage({
     required String groupId,
     required String content,
+    String? imageUrl,
+    String? imageSha256,
+    String? imageMime,
+    Uint8List? localPhotoBytes,
   });
   ChatGroupOperationResult archiveChatGroup({
     required String groupId,
@@ -1755,6 +1793,28 @@ abstract class AppRuntimeFacade {
   }
   bool isFollowingPubkey(String pubkey);
   bool toggleFollowPubkey(String pubkey);
+
+  /// Strictly isolated `PublicInternational` Nostr social graph (`international_followed_pubkeys_v1`,
+  /// `ADR-0006` §14.3, `NEG-01` — NEVER shares state with local community `isFollowingPubkey`!).
+  List<String> loadPublicFollowedPubkeys() => const <String>[];
+
+  bool isFollowingPublicPubkey(String pubkey) {
+    final String norm = pubkey.trim().toLowerCase();
+    if (norm.isEmpty) return false;
+    return loadPublicFollowedPubkeys().contains(norm);
+  }
+
+  bool togglePublicFollowPubkey(String pubkey);
+
+  /// Lazy on-demand 48-hour decentralized `Trending` International feed (`ADR-0006` §14.3).
+  Future<InternationalTrendingResult> loadInternationalTrending48h({
+    bool forceRefresh = false,
+  });
+
+  /// Searches public International Nostr profiles by `npub1...`/64-hex or NIP-50 name (`ADR-0006` §14.3).
+  Future<InternationalProfileSearchResult> searchInternationalProfiles(
+    String query,
+  );
   ProfileOperationResult reserveLightningHandle({
     required bool isShop,
     required String handle,
@@ -1851,6 +1911,30 @@ abstract class AppRuntimeFacade {
   List<ConfidentialReportSummary> loadReceivedConfidentialReports() =>
       const <ConfidentialReportSummary>[];
 
+  /// Marks an in-app notification ID as read locally (`ADR-0006` §14.5).
+  void markNotificationRead(String notificationId) {}
+
+  /// Returns `true` iff [notificationId] has been marked read in the active session.
+  bool isNotificationRead(String notificationId) => false;
+
+  /// Hook allowing demo fixtures to suppress static pre-seeded demo alerts without
+  /// affecting any real live synced events (`RustFfiRuntimeFacade` always returns `false`).
+  bool isSuppressedSeededNotification(String notificationId) => false;
+
+  /// Synchronous cache of pending merchant claims for Steward (`Owner | BoardAdmin`) notifications.
+  List<MerchantVerificationClaimModel>
+      loadCachedPendingMerchantClaimsForNotifications() =>
+          const <MerchantVerificationClaimModel>[];
+
+  /// Synchronous cache of the caller's own merchant claim for notification alerts.
+  MerchantVerificationClaimModel? loadCachedMyMerchantClaimForNotifications() =>
+      null;
+
+  /// Synchronous cache of pending Classroom phone signing requests for notification alerts.
+  List<PendingAdminSignRequestModel>
+      loadCachedPendingAdminSignRequestsForNotifications() =>
+          const <PendingAdminSignRequestModel>[];
+
   /// Derives bounded (`<= 40`), newest-first, zero-PII in-app notifications from live facade state.
   List<AppNotificationItem> loadNotifications() =>
       AppRuntimeFacade.deriveNotifications(this);
@@ -1878,6 +1962,22 @@ abstract class AppRuntimeFacade {
         .map((String s) => s.trim().toLowerCase())
         .where((String s) => s.isNotEmpty)
         .toSet();
+    final UserProfileModel ownPersonal = facade.loadOwnProfile(isShop: false);
+    final String ownPersonalPk = ownPersonal.pubkey.trim().toLowerCase();
+    final String ownHandle = (ownPersonal.handle ?? '').trim().toLowerCase();
+    final String? ownShopPk = snap.hasShopVault || snap.isMerchantOrStaff
+        ? facade.loadOwnProfile(isShop: true).pubkey.trim().toLowerCase()
+        : null;
+    final Set<String> activeRoles = facade
+        .loadActiveMemberRoles()
+        .map((String r) => r.trim().toLowerCase())
+        .where((String r) => r.isNotEmpty)
+        .toSet();
+
+    void addIfAllowed(AppNotificationItem item) {
+      if (facade.isSuppressedSeededNotification(item.id)) return;
+      items.add(item);
+    }
 
     // 1. Unread / recent incoming 1-on-1 DMs (zero decrypted plaintext preview!).
     if (prefs.notifyChats) {
@@ -1899,6 +1999,7 @@ abstract class AppRuntimeFacade {
         final String peerPubkey = entry.key;
         final PrivateDmMessage latest = entry.value;
         final int unreadCount = facade.getUnreadCountForThread(peerPubkey);
+        final String notifId = 'notif_dm_${peerPubkey}_${latest.id}';
         final String title = latest.peerName.trim().isNotEmpty
             ? _clampNotificationText(latest.peerName.trim(), 56)
             : 'Neighbor';
@@ -1907,14 +2008,14 @@ abstract class AppRuntimeFacade {
             : (unreadCount == 1
                 ? 'New private encrypted message'
                 : 'Recent private encrypted message');
-        items.add(
+        addIfAllowed(
           AppNotificationItem(
-            id: 'notif_dm_${peerPubkey}_${latest.id}',
+            id: notifId,
             kind: AppNotificationKind.dm,
             title: title,
             subtitle: subtitle,
             timestampUnix: latest.createdAtUnix ?? nowUnix,
-            unread: unreadCount > 0,
+            unread: unreadCount > 0 && !facade.isNotificationRead(notifId),
             targetTab: AppTab.townsquare,
             peerPubkey: peerPubkey,
           ),
@@ -1941,16 +2042,17 @@ abstract class AppRuntimeFacade {
           if (nonMutedTs == null) continue;
           latestUnix = nonMutedTs;
         }
-        items.add(
+        final String notifId = 'notif_group_${grp.id}_$latestUnix';
+        addIfAllowed(
           AppNotificationItem(
-            id: 'notif_group_${grp.id}_$latestUnix',
+            id: notifId,
             kind: AppNotificationKind.groupMessage,
             title: _clampNotificationText(grp.name.trim(), 56),
             subtitle: unreadCount == 1
                 ? '1 new message in group'
                 : '$unreadCount new messages in group',
             timestampUnix: latestUnix,
-            unread: true,
+            unread: !facade.isNotificationRead(notifId),
             targetTab: AppTab.townsquare,
             groupId: grp.id,
           ),
@@ -1958,14 +2060,83 @@ abstract class AppRuntimeFacade {
       }
     }
 
-    // 3. Upcoming community events the user RSVP'd Going to.
+    // 3. Community Townsquare replies, @mentions & upcoming RSVP'd events (`ADR-0006` §14.5).
     if (prefs.notifyAnnouncements) {
-      for (final TownsquarePostItem post
-          in facade.loadTownsquareFeed(scope: TownsquareScope.community)) {
-        if (post.kind != TownsquarePostKind.event || !post.isGoing) continue;
+      final List<TownsquarePostItem> communityPosts =
+          facade.loadTownsquareFeed(scope: TownsquareScope.community);
+      for (final TownsquarePostItem post in communityPosts) {
         final String authorPkLower =
             (post.authorPubkey ?? '').trim().toLowerCase();
         if (authorPkLower.isNotEmpty && muted.contains(authorPkLower)) continue;
+
+        // 3a. Replies to own Townsquare posts
+        if (post.isOwnPost) {
+          for (final TownsquareReplyItem reply
+              in facade.loadTownsquareReplies(post.id)) {
+            final String replyAuthorLower =
+                reply.authorPubkey.trim().toLowerCase();
+            if (replyAuthorLower.isEmpty ||
+                replyAuthorLower == ownPersonalPk ||
+                (ownShopPk != null && replyAuthorLower == ownShopPk) ||
+                muted.contains(replyAuthorLower)) {
+              continue;
+            }
+            final String notifId = 'notif_ts_reply_${post.id}_${reply.id}';
+            final String who = reply.authorName.trim().isNotEmpty
+                ? _clampNotificationText(reply.authorName.trim(), 32)
+                : 'A neighbor';
+            final String snippet = prefs.hideLockscreenPreview
+                ? 'Replied to your Townsquare post'
+                : _clampNotificationText(reply.body, 56);
+            addIfAllowed(
+              AppNotificationItem(
+                id: notifId,
+                kind: AppNotificationKind.townsquarePost,
+                title: '$who replied to your post',
+                subtitle: snippet.isNotEmpty
+                    ? snippet
+                    : 'Open thread in Townsquare',
+                timestampUnix:
+                    reply.createdAtUnix > 0 ? reply.createdAtUnix : nowUnix,
+                unread: !facade.isNotificationRead(notifId),
+                targetTab: AppTab.townsquare,
+                postId: post.id,
+              ),
+            );
+          }
+        }
+
+        // 3b. Direct @handle mentions in Community Townsquare
+        if (!post.isOwnPost && ownHandle.isNotEmpty) {
+          final String bodyLower = post.body.toLowerCase();
+          final RegExp mentionRe = RegExp(
+            '(^|[^a-z0-9_])@${RegExp.escape(ownHandle)}(?![a-z0-9_])',
+          );
+          if (mentionRe.hasMatch(bodyLower)) {
+            final String notifId = 'notif_ts_mention_${post.id}';
+            final String who = post.authorName.trim().isNotEmpty
+                ? _clampNotificationText(post.authorName.trim(), 32)
+                : 'A neighbor';
+            addIfAllowed(
+              AppNotificationItem(
+                id: notifId,
+                kind: AppNotificationKind.townsquarePost,
+                title: '$who mentioned you',
+                subtitle: prefs.hideLockscreenPreview
+                    ? 'Mentioned you in Community Townsquare'
+                    : _clampNotificationText(post.body, 56),
+                timestampUnix:
+                    post.createdAtUnix > 0 ? post.createdAtUnix : nowUnix,
+                unread: !facade.isNotificationRead(notifId),
+                targetTab: AppTab.townsquare,
+                postId: post.id,
+              ),
+            );
+          }
+        }
+
+        // 3c. Upcoming community events the user RSVP'd Going to.
+        if (post.kind != TownsquarePostKind.event || !post.isGoing) continue;
         final int evUnix =
             (post.eventStartUnix != null && post.eventStartUnix! > 0)
                 ? post.eventStartUnix!
@@ -1983,7 +2154,7 @@ abstract class AppRuntimeFacade {
         final String subtitle = whenLabel.isNotEmpty
             ? "You RSVP'd Going · ${_clampNotificationText(whenLabel, 48)}"
             : "You RSVP'd Going · Upcoming event";
-        items.add(
+        addIfAllowed(
           AppNotificationItem(
             id: 'notif_event_${post.id}',
             kind: AppNotificationKind.eventRsvp,
@@ -2008,33 +2179,120 @@ abstract class AppRuntimeFacade {
       ];
       for (final WalletActivityItem act in walletActivities) {
         if (!act.isIncoming || !seenWalletIds.add(act.id)) continue;
+        final String notifId = 'notif_wallet_${act.id}';
         final String counterparty = act.counterparty.trim();
         final String subtitle =
             (!prefs.hideLockscreenPreview && counterparty.isNotEmpty)
                 ? 'From ${_clampNotificationText(counterparty, 48)}'
                 : 'Incoming Bitcoin payment';
-        items.add(
+        addIfAllowed(
           AppNotificationItem(
-            id: 'notif_wallet_${act.id}',
+            id: notifId,
             kind: AppNotificationKind.walletPayment,
             title: 'Received ${act.amountSats} sats',
             subtitle: subtitle,
             timestampUnix: act.timestampUnix ?? nowUnix,
-            unread: true,
+            unread: !facade.isNotificationRead(notifId),
             targetTab: AppTab.wallet,
           ),
         );
       }
     }
 
-    // 5. Confidential Steward moderation reports (Stewards only; strictly zero PII).
+    // 5. Merchant Verification Claims (`Owner | BoardAdmin` pending queue & own status, `ADR-0006` §14.5).
+    if (prefs.notifyMarket) {
+      final bool isOwnerOrBoard =
+          activeRoles.contains('owner') || activeRoles.contains('board_admin');
+      if (isOwnerOrBoard) {
+        for (final MerchantVerificationClaimModel claim
+            in facade.loadCachedPendingMerchantClaimsForNotifications()) {
+          if (claim.status.trim().toLowerCase() != 'pending') continue;
+          final String notifId = 'notif_claim_pending_${claim.claimId}';
+          final String shopTitle =
+              _clampNotificationText(claim.requestedShopName, 44);
+          addIfAllowed(
+            AppNotificationItem(
+              id: notifId,
+              kind: AppNotificationKind.merchantClaim,
+              title: 'Shop verification request',
+              subtitle: shopTitle.isNotEmpty
+                  ? '$shopTitle · Pending review'
+                  : 'Pending merchant verification claim',
+              timestampUnix: claim.updatedAtUnix > 0
+                  ? claim.updatedAtUnix
+                  : (claim.createdAtUnix > 0 ? claim.createdAtUnix : nowUnix),
+              unread: !facade.isNotificationRead(notifId),
+              targetTab: AppTab.market,
+              claimId: claim.claimId,
+            ),
+          );
+        }
+      }
+      final MerchantVerificationClaimModel? myClaim =
+          facade.loadCachedMyMerchantClaimForNotifications();
+      if (myClaim != null &&
+          myClaim.status.trim().toLowerCase() != 'withdrawn') {
+        final String st = myClaim.status.trim().toLowerCase();
+        final String notifId = 'notif_my_claim_${myClaim.claimId}_$st';
+        final String title = switch (st) {
+          'approved' => 'Shop verification approved',
+          'rejected' => 'Shop verification update',
+          _ => 'Shop verification pending',
+        };
+        final String shopLabel =
+            _clampNotificationText(myClaim.requestedShopName, 44);
+        addIfAllowed(
+          AppNotificationItem(
+            id: notifId,
+            kind: AppNotificationKind.merchantClaim,
+            title: title,
+            subtitle: shopLabel.isNotEmpty
+                ? '$shopLabel · Open Market Merchants'
+                : 'View status in Market Merchants',
+            timestampUnix: myClaim.updatedAtUnix > 0
+                ? myClaim.updatedAtUnix
+                : (myClaim.createdAtUnix > 0 ? myClaim.createdAtUnix : nowUnix),
+            unread: !facade.isNotificationRead(notifId),
+            targetTab: AppTab.market,
+            claimId: myClaim.claimId,
+          ),
+        );
+      }
+    }
+
+    // 6. Classroom pending signing requests (`Owner | BoardAdmin | Educator`, `ADR-0006` §14.5).
+    if (prefs.notifyClassroom && facade.canSignClassroomAdminRequests) {
+      for (final PendingAdminSignRequestModel req
+          in facade.loadCachedPendingAdminSignRequestsForNotifications()) {
+        final String notifId = 'notif_classroom_sign_${req.reqId}';
+        final String label = _clampNotificationText(req.summaryLabel, 48);
+        addIfAllowed(
+          AppNotificationItem(
+            id: notifId,
+            kind: AppNotificationKind.classroom,
+            title: 'Classroom ${req.kindLabel.toLowerCase()} awaiting signature',
+            subtitle: label.isNotEmpty
+                ? '$label · Tap to review'
+                : 'Approve and sign from your phone',
+            timestampUnix:
+                req.createdAtUnix > 0 ? req.createdAtUnix : nowUnix,
+            unread: !facade.isNotificationRead(notifId),
+            targetTab: AppTab.classroom,
+            courseId: req.dSlug,
+          ),
+        );
+      }
+    }
+
+    // 7. Confidential Steward moderation reports (Stewards only; strictly zero PII).
     if (facade.isActiveMemberSteward) {
       for (final ConfidentialReportSummary report
           in facade.loadReceivedConfidentialReports()) {
+        final String notifId = 'notif_report_${report.reportId}';
         final String catLabel = safeReportCategoryLabel(report.category);
-        items.add(
+        addIfAllowed(
           AppNotificationItem(
-            id: 'notif_report_${report.reportId}',
+            id: notifId,
             kind: AppNotificationKind.moderationReport,
             title: report.isP0Urgent
                 ? 'Urgent confidential report'
@@ -2042,7 +2300,7 @@ abstract class AppRuntimeFacade {
             subtitle: 'Category: $catLabel · Review in Workshop',
             timestampUnix:
                 report.createdAtUnix > 0 ? report.createdAtUnix : nowUnix,
-            unread: true,
+            unread: !facade.isNotificationRead(notifId),
             targetTab: AppTab.workshop,
           ),
         );
@@ -2425,8 +2683,10 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     List<ClassroomCertificateModel>? initialCertificates,
     bool touristCanPostGeneral = false,
     MerchantVerificationClaimModel? initialMerchantClaim,
+    List<MerchantVerificationClaimModel>? initialPendingMerchantClaims,
     List<PendingAdminSignRequestModel>? initialPendingAdminSignRequests,
     Set<int>? alreadyClaimedOsmNodeIds,
+    Set<String>? initialPublicFollowedPubkeys,
   })  : _isLiveCommunityMode = isLiveCommunityMode,
         _platformLnurlDomain = platformLnurlDomain,
         _hasShopVault = hasShopVault ?? isMerchantOrStaff,
@@ -2450,9 +2710,18 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
             initialSettingsPreferences ?? SettingsPreferencesModel.defaults,
         _touristCanPostGeneral = touristCanPostGeneral,
         _myMerchantClaim = initialMerchantClaim,
+        _pendingMerchantClaimsForSteward = List<MerchantVerificationClaimModel>.of(
+          initialPendingMerchantClaims ??
+              const <MerchantVerificationClaimModel>[],
+        ),
         _pendingAdminSignRequests = List<PendingAdminSignRequestModel>.of(
           initialPendingAdminSignRequests ??
               const <PendingAdminSignRequestModel>[],
+        ),
+        _publicFollowedPubkeys = Set<String>.of(
+          (initialPublicFollowedPubkeys ?? const <String>{})
+              .map((String pk) => pk.trim().toLowerCase())
+              .where((String pk) => pk.isNotEmpty),
         ),
         _claimedOsmNodeIds = Set<int>.of(
           alreadyClaimedOsmNodeIds ?? const <int>{},
@@ -2789,9 +3058,14 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
   final List<String> _activeMemberRoles;
   bool _touristCanPostGeneral;
   MerchantVerificationClaimModel? _myMerchantClaim;
+  final List<MerchantVerificationClaimModel> _pendingMerchantClaimsForSteward;
   final List<int> _merchantClaimSubmissionTimestamps = <int>[];
   final Set<int> _claimedOsmNodeIds;
   final List<PendingAdminSignRequestModel> _pendingAdminSignRequests;
+  final Set<String> _readNotificationIds = <String>{};
+  final Set<String> _publicFollowedPubkeys;
+  int? _trendingCacheFetchedAtUnix;
+  List<TownsquarePostItem>? _trendingCacheItems;
   int _merchantClaimCounter = 1;
   final Map<String, List<TownsquareReplyItem>> _townsquareReplies =
       <String, List<TownsquareReplyItem>>{};
@@ -7075,6 +7349,10 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
   GroupMessageOperationResult sendGroupChatMessage({
     required String groupId,
     required String content,
+    String? imageUrl,
+    String? imageSha256,
+    String? imageMime,
+    Uint8List? localPhotoBytes,
   }) {
     final String traceId = _nextTrace('grp-send');
     if (isActiveMemberTourist) {
@@ -7104,8 +7382,52 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
         traceId: traceId,
       );
     }
+    final bool hasAnyImage = imageUrl != null ||
+        imageSha256 != null ||
+        imageMime != null ||
+        (localPhotoBytes != null && localPhotoBytes.isNotEmpty);
+    if (grp.kind == ChatGroupKind.privateE2ee && hasAnyImage) {
+      return GroupMessageOperationResult(
+        success: false,
+        errorCode: 'BLOSSOM_CLASS_B2_PLAINTEXT_BLOCKED',
+        message: 'Photos are not enabled in private encrypted groups yet.',
+        traceId: traceId,
+      );
+    }
+    String? pinnedImgUrl;
+    String? cleanSha;
+    String? cleanMime;
+    if (hasAnyImage) {
+      if (imageUrl != null && imageUrl.trim().isNotEmpty) {
+        final String trimmedUrl = imageUrl.trim();
+        final String? extractedSha = AppRuntimeFacade.extractPinnedBlossomSha256(
+          trimmedUrl,
+          allowedBlossomOriginUrl: activeBlossomOriginUrl,
+        );
+        if (activeBlossomOriginUrl == null &&
+            trimmedUrl.toLowerCase().startsWith('blossom://') &&
+            extractedSha != null) {
+          pinnedImgUrl = 'blossom://$extractedSha';
+        } else {
+          pinnedImgUrl = AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+            trimmedUrl,
+            allowedBlossomOriginUrl: activeBlossomOriginUrl,
+          );
+        }
+        if (pinnedImgUrl == null) {
+          return GroupMessageOperationResult(
+            success: false,
+            errorCode: 'BLOSSOM_ORIGIN_INSECURE',
+            message: 'Group photo must be hosted on your community media server.',
+            traceId: traceId,
+          );
+        }
+      }
+      cleanSha = imageSha256?.trim().toLowerCase();
+      cleanMime = imageMime?.trim().toLowerCase();
+    }
     final String clean = content.trim();
-    if (clean.isEmpty || utf8.encode(clean).length > 4096) {
+    if ((!hasAnyImage && clean.isEmpty) || utf8.encode(clean).length > 4096) {
       return GroupMessageOperationResult(
         success: false,
         errorCode: 'WALLET_INVOICE_MALFORMED',
@@ -7113,30 +7435,32 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
         traceId: traceId,
       );
     }
-    if (_hasForbiddenControlOrBidi(clean)) {
-      return GroupMessageOperationResult(
-        success: false,
-        errorCode: 'WALLET_INVOICE_MALFORMED',
-        message: 'Remove unsupported control or hidden formatting characters.',
-        traceId: traceId,
-      );
-    }
-    if (_hasRawHtmlOrScript(clean)) {
-      return GroupMessageOperationResult(
-        success: false,
-        errorCode: 'CLASSROOM_RAW_HTML_REJECTED',
-        message: 'Plain text only — raw HTML or script tags are not allowed.',
-        traceId: traceId,
-      );
-    }
-    if (_containsZeroGpsViolation(clean)) {
-      return GroupMessageOperationResult(
-        success: false,
-        errorCode: 'ZERO_GPS_VIOLATION',
-        message:
-            'For your privacy, exact GPS coordinates and map links are not allowed.',
-        traceId: traceId,
-      );
+    if (clean.isNotEmpty) {
+      if (_hasForbiddenControlOrBidi(clean)) {
+        return GroupMessageOperationResult(
+          success: false,
+          errorCode: 'WALLET_INVOICE_MALFORMED',
+          message: 'Remove unsupported control or hidden formatting characters.',
+          traceId: traceId,
+        );
+      }
+      if (_hasRawHtmlOrScript(clean)) {
+        return GroupMessageOperationResult(
+          success: false,
+          errorCode: 'CLASSROOM_RAW_HTML_REJECTED',
+          message: 'Plain text only — raw HTML or script tags are not allowed.',
+          traceId: traceId,
+        );
+      }
+      if (_containsZeroGpsViolation(clean)) {
+        return GroupMessageOperationResult(
+          success: false,
+          errorCode: 'ZERO_GPS_VIOLATION',
+          message:
+              'For your privacy, exact GPS coordinates and map links are not allowed.',
+          traceId: traceId,
+        );
+      }
     }
     final GroupChatMessageModel msg = GroupChatMessageModel(
       id: 'gmsg_${_groupMsgCounter++}',
@@ -7153,12 +7477,16 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
           : (grp.kind == ChatGroupKind.roleChannel
               ? 'Role Group'
               : 'Community Group'),
+      imageUrl: pinnedImgUrl,
+      imageSha256: cleanSha,
+      imageMime: cleanMime,
+      localPhotoBytes: localPhotoBytes,
     );
     _groupChatMessages
         .putIfAbsent(groupId, () => <GroupChatMessageModel>[])
         .add(msg);
     _chatGroups[idx] = grp.copyWith(
-      lastMessagePreview: clean,
+      lastMessagePreview: clean.isNotEmpty ? clean : 'Photo',
       lastMessageUnix: nowUnix,
     );
     markChatThreadRead(groupId);
@@ -8106,6 +8434,33 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
     );
   }
 
+  /// Test helper: appends an incoming neighbor reply on a Townsquare post for notification tests.
+  void addIncomingTownsquareReplyForTest({
+    required String rootPostId,
+    required String authorPubkey,
+    required String authorName,
+    required String body,
+    int? createdAtUnix,
+  }) {
+    final List<TownsquareReplyItem> list = _townsquareReplies.putIfAbsent(
+      rootPostId,
+      () => <TownsquareReplyItem>[],
+    );
+    final int ts = createdAtUnix ?? nowUnix;
+    list.add(
+      TownsquareReplyItem(
+        id: 'ts_reply_in_${_replyCounter++}',
+        rootPostId: rootPostId,
+        authorPubkey: authorPubkey,
+        authorName: authorName,
+        authorInitials: _initialsForDisplayName(authorName),
+        body: body,
+        timestampLabel: formatFeedTimestamp(ts, nowUnix: nowUnix),
+        createdAtUnix: ts,
+      ),
+    );
+  }
+
   /// Test helper: seeds a Steward-visible confidential moderation report.
   void addReceivedConfidentialReportForTest(ConfidentialReportSummary report) {
     _receivedConfidentialReports.insert(0, report);
@@ -8871,6 +9226,10 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
     _staffMembers.clear();
     _privateDms.clear();
     _followedPubkeys.clear();
+    _publicFollowedPubkeys.clear();
+    _trendingCacheFetchedAtUnix = null;
+    _trendingCacheItems = null;
+    _readNotificationIds.clear();
     _savedTownsquarePostIds.clear();
     _rsvpEventPostIds.clear();
     _repostedPostIds.clear();
@@ -8913,7 +9272,8 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
         clearAuthoritativeRole: true,
         isVerifiedMerchant: false,
         isCommunitySteward: false,
-        isFollowing: _followedPubkeys.contains(intlProfile.pubkey),
+        isFollowing:
+            _publicFollowedPubkeys.contains(intlProfile.pubkey.toLowerCase()),
       );
     }
     for (final UserProfileModel p in loadKnownProfiles()) {
@@ -9019,6 +9379,194 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
       return false;
     }
     return true;
+  }
+
+  @override
+  List<String> loadPublicFollowedPubkeys() =>
+      List<String>.unmodifiable(_publicFollowedPubkeys.toList()..sort());
+
+  @override
+  bool isFollowingPublicPubkey(String pubkey) =>
+      _publicFollowedPubkeys.contains(pubkey.trim().toLowerCase());
+
+  @override
+  bool togglePublicFollowPubkey(String pubkey) {
+    final String norm = pubkey.trim().toLowerCase();
+    if (norm.isEmpty) return false;
+    if (!_publicFollowedPubkeys.add(norm)) {
+      _publicFollowedPubkeys.remove(norm);
+      return false;
+    }
+    return true;
+  }
+
+  @override
+  Future<InternationalTrendingResult> loadInternationalTrending48h({
+    bool forceRefresh = false,
+  }) async {
+    if (!forceRefresh &&
+        _trendingCacheFetchedAtUnix != null &&
+        _trendingCacheItems != null &&
+        (nowUnix - _trendingCacheFetchedAtUnix!) >= 0 &&
+        (nowUnix - _trendingCacheFetchedAtUnix!) < 120) {
+      return InternationalTrendingResult(
+        fetchedAtUnix: _trendingCacheFetchedAtUnix!,
+        cached: true,
+        items: List<TownsquarePostItem>.unmodifiable(_trendingCacheItems!),
+      );
+    }
+    final int cutoff = nowUnix - 48 * 3600;
+    final List<TownsquarePostItem> eligible = loadTownsquareFeed(
+      scope: TownsquareScope.international,
+    )
+        .where(
+          (TownsquarePostItem p) =>
+              p.createdAtUnix <= 0 || p.createdAtUnix >= cutoff,
+        )
+        .toList()
+      ..sort((TownsquarePostItem a, TownsquarePostItem b) {
+        final int likeCmp = b.likesCount.compareTo(a.likesCount);
+        if (likeCmp != 0) return likeCmp;
+        final int engCmp = (b.repostsCount + b.repliesCount)
+            .compareTo(a.repostsCount + a.repliesCount);
+        if (engCmp != 0) return engCmp;
+        return b.createdAtUnix.compareTo(a.createdAtUnix);
+      });
+    final List<TownsquarePostItem> capped =
+        eligible.length > 60 ? eligible.sublist(0, 60) : eligible;
+    _trendingCacheFetchedAtUnix = nowUnix;
+    _trendingCacheItems = capped;
+    return InternationalTrendingResult(
+      fetchedAtUnix: nowUnix,
+      cached: false,
+      items: List<TownsquarePostItem>.unmodifiable(capped),
+    );
+  }
+
+  @override
+  Future<InternationalProfileSearchResult> searchInternationalProfiles(
+    String query,
+  ) async {
+    final String trimmed = query.trim();
+    final String lower = trimmed.toLowerCase();
+    if (lower.startsWith('nsec1') ||
+        lower.startsWith('ncryptsec1') ||
+        lower.contains('nsec1') ||
+        lower.contains('ncryptsec1')) {
+      return const InternationalProfileSearchResult(
+        success: false,
+        errorCode: 'RELAY_SCOPE_LEAK_BLOCKED',
+        message: 'Private Nostr keys (nsec/ncryptsec) cannot be searched.',
+      );
+    }
+    if (trimmed.length < 2 || trimmed.length > 64) {
+      return const InternationalProfileSearchResult(
+        success: false,
+        errorCode: 'PROFILE_METADATA_INVALID',
+        message: 'Enter an npub1… key or at least 2 characters to search.',
+      );
+    }
+    final Map<String, InternationalProfileSearchItem> found =
+        <String, InternationalProfileSearchItem>{};
+    for (final UserProfileModel prof in _internationalProfilesByPubkey.values) {
+      final String pk = prof.pubkey.toLowerCase();
+      final bool matches = pk == lower ||
+          prof.displayName.toLowerCase().contains(lower) ||
+          prof.about.toLowerCase().contains(lower) ||
+          (prof.nip05?.toLowerCase().contains(lower) ?? false);
+      if (matches) {
+        found[pk] = InternationalProfileSearchItem(
+          pubkey: pk,
+          npub: 'npub1${pk.substring(0, pk.length >= 16 ? 16 : pk.length)}',
+          displayName: prof.displayName,
+          about: prof.about,
+          pictureUrl: prof.pictureUrl,
+          nip05: prof.nip05,
+          lud16: prof.lud16,
+          isFollowing: isFollowingPublicPubkey(pk),
+        );
+      }
+    }
+    for (final TownsquarePostItem post in _internationalFeed) {
+      final String? pkRaw = post.authorPubkey?.trim().toLowerCase();
+      if (pkRaw == null || pkRaw.isEmpty || found.containsKey(pkRaw)) continue;
+      if (pkRaw == lower || post.authorName.toLowerCase().contains(lower)) {
+        found[pkRaw] = InternationalProfileSearchItem(
+          pubkey: pkRaw,
+          npub: 'npub1${pkRaw.substring(0, pkRaw.length >= 16 ? 16 : pkRaw.length)}',
+          displayName: post.authorName,
+          about: 'Public Nostr author',
+          pictureUrl: post.authorPictureUrl,
+          isFollowing: isFollowingPublicPubkey(pkRaw),
+        );
+      }
+    }
+    if (found.isEmpty &&
+        (RegExp(r'^[0-9a-f]{64}$').hasMatch(lower) ||
+            (lower.startsWith('npub1') && lower.length == 63))) {
+      final String pk = RegExp(r'^[0-9a-f]{64}$').hasMatch(lower)
+          ? lower
+          : 'aa'.padRight(64, '0');
+      found[pk] = InternationalProfileSearchItem(
+        pubkey: pk,
+        npub: lower.startsWith('npub1') ? lower : 'npub1${pk.substring(0, 16)}',
+        displayName: 'Nostr ${pk.substring(0, 8)}…',
+        about: '',
+        isFollowing: isFollowingPublicPubkey(pk),
+      );
+    }
+    return InternationalProfileSearchResult(
+      success: true,
+      profiles: List<InternationalProfileSearchItem>.unmodifiable(
+        found.values.take(20).toList(),
+      ),
+    );
+  }
+
+  @override
+  void markNotificationRead(String notificationId) {
+    final String clean = notificationId.trim();
+    if (clean.isNotEmpty) {
+      _readNotificationIds.add(clean);
+    }
+  }
+
+  @override
+  bool isNotificationRead(String notificationId) =>
+      _readNotificationIds.contains(notificationId.trim());
+
+  @override
+  bool isSuppressedSeededNotification(String notificationId) =>
+      notificationId == 'notif_ts_reply_ts_discount_1_ts_reply_demo_1';
+
+  @override
+  List<MerchantVerificationClaimModel>
+      loadCachedPendingMerchantClaimsForNotifications() =>
+          List<MerchantVerificationClaimModel>.unmodifiable(
+            _pendingMerchantClaimsForSteward,
+          );
+
+  @override
+  MerchantVerificationClaimModel? loadCachedMyMerchantClaimForNotifications() =>
+      _myMerchantClaim;
+
+  @override
+  List<PendingAdminSignRequestModel>
+      loadCachedPendingAdminSignRequestsForNotifications() =>
+          List<PendingAdminSignRequestModel>.unmodifiable(
+            _pendingAdminSignRequests,
+          );
+
+  /// Test helper injecting a live incoming Townsquare reply for notification & thread tests.
+  void injectTownsquareReplyForTest(TownsquareReplyItem reply) {
+    _townsquareReplies
+        .putIfAbsent(reply.rootPostId, () => <TownsquareReplyItem>[])
+        .add(reply);
+  }
+
+  /// Test helper injecting a pending merchant claim for Steward notification tests.
+  void addPendingMerchantClaimForTest(MerchantVerificationClaimModel claim) {
+    _pendingMerchantClaimsForSteward.add(claim);
   }
 
   @override

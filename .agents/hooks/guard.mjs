@@ -78,6 +78,7 @@ export function globToRegExp(glob) {
 const TIER_1_EXPLICIT_GLOBS = [
   "AGENTS.md",
   "GEMINI.md",
+  ".gitattributes",
   ".agents/rules/**",
   ".agents/agents/**",
   ".agents/skills/**",

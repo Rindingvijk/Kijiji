@@ -3223,6 +3223,43 @@ class _InternationalMediaSettingsCardState
                               ),
                             ),
                           ),
+                          Builder(
+                            builder: (_) {
+                              final List<String> chain = AppRuntimeFacade
+                                  .publicBlossomFallbackChainFor(
+                                blossomServer,
+                                blockedHosts:
+                                    widget.facade.privateCommunityHosts,
+                              );
+                              final List<String> fallbacks = chain.length > 1
+                                  ? chain
+                                      .skip(1)
+                                      .map(
+                                        (String u) =>
+                                            Uri.tryParse(u)?.host ?? u,
+                                      )
+                                      .toList(growable: false)
+                                  : const <String>[];
+                              if (fallbacks.isEmpty) {
+                                return const SizedBox.shrink();
+                              }
+                              return Padding(
+                                padding: const EdgeInsets.only(top: 3),
+                                child: Text(
+                                  'Auto-fallback: ${fallbacks.join(' · ')}',
+                                  key: const Key(
+                                    'settings_public_blossom_fallbacks',
+                                  ),
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 11,
+                                    color: KijijiTokens.inkMuted,
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
                         ],
                       ),
                     ),
@@ -3308,11 +3345,20 @@ class _PublicBlossomServerDialogState
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
           const Text(
-            'HTTPS host used when uploading photos to the public International feed. Private community servers are never allowed here.',
+            'HTTPS host used when uploading photos to the public International feed. If your primary server is unavailable, Kijiji tries up to 3 public fallbacks automatically. Private community servers are never used.',
             style: TextStyle(
               fontSize: 12.5,
               height: 1.38,
               color: KijijiTokens.inkSecondary,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            'Automatic fallbacks: ${AppRuntimeFacade.publicBlossomFallbackUrls.map((String u) => Uri.tryParse(u)?.host ?? u).join(' → ')}',
+            key: const Key('settings_public_blossom_dialog_fallbacks'),
+            style: const TextStyle(
+              fontSize: 11.5,
+              color: KijijiTokens.inkMuted,
             ),
           ),
           const SizedBox(height: 10),

@@ -16,9 +16,18 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const SHA384_SRI_RE = /^sha384-[A-Za-z0-9+/=]{64}$/;
+const CRLF_BYTES = Buffer.from("\r\n");
 
 export function computeSha384Sri(bytes) {
   return `sha384-${crypto.createHash("sha384").update(bytes).digest("base64")}`;
+}
+
+function assertLfOnlyBytes(bytes, assetLabel) {
+  if (bytes.includes(CRLF_BYTES)) {
+    throw new Error(
+      `CRLF (\\r\\n) line endings detected in "${assetLabel}" — strict LF (\\n) is required to preserve SHA-384 SRI integrity`,
+    );
+  }
 }
 
 function isLocalRelativeAssetPath(assetPath) {
@@ -75,10 +84,17 @@ export function stampOrVerifyAdminWebSri(adminDir, { verifyOnly = false } = {}) 
     return { ok: false, stamped: false, assets: [], errors: [`Missing ${indexPath}`] };
   }
 
-  const originalHtml = fs.readFileSync(indexPath, "utf8");
+  const originalHtmlBytes = fs.readFileSync(indexPath);
   const errors = [];
   const assets = [];
 
+  if (originalHtmlBytes.includes(CRLF_BYTES)) {
+    errors.push(
+      'CRLF (\\r\\n) line endings detected in "index.html" — strict LF (\\n) is required to preserve SHA-384 SRI integrity',
+    );
+  }
+
+  const originalHtml = originalHtmlBytes.toString("utf8");
   let updatedHtml = originalHtml;
 
   // 1. Process every <link ...> with rel="stylesheet"
@@ -90,7 +106,9 @@ export function stampOrVerifyAdminWebSri(adminDir, { verifyOnly = false } = {}) 
     const href = (attrs.get("href") || "").trim();
     try {
       const fullPath = resolveLocalAsset(resolvedDir, href);
-      const actualSri = computeSha384Sri(fs.readFileSync(fullPath));
+      const assetBytes = fs.readFileSync(fullPath);
+      assertLfOnlyBytes(assetBytes, href);
+      const actualSri = computeSha384Sri(assetBytes);
       const existingSri = (attrs.get("integrity") || "").trim();
       const existingCors = (attrs.get("crossorigin") || "").trim().toLowerCase();
 
@@ -122,7 +140,9 @@ export function stampOrVerifyAdminWebSri(adminDir, { verifyOnly = false } = {}) 
     const src = (attrs.get("src") || "").trim();
     try {
       const fullPath = resolveLocalAsset(resolvedDir, src);
-      const actualSri = computeSha384Sri(fs.readFileSync(fullPath));
+      const assetBytes = fs.readFileSync(fullPath);
+      assertLfOnlyBytes(assetBytes, src);
+      const actualSri = computeSha384Sri(assetBytes);
       const existingSri = (attrs.get("integrity") || "").trim();
       const existingCors = (attrs.get("crossorigin") || "").trim().toLowerCase();
 

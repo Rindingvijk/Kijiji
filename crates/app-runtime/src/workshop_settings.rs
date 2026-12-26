@@ -99,11 +99,14 @@ fn is_allowed_classroom_course_role_tag(raw: &str) -> bool {
 /// Roles strictly barred from claiming or managing member shop verification claims
 /// (`ADR-0007` §10.3, `SEC-SF-02`): `Tourist` and delegated shop staff (`ShopManager`, `CashierPos`).
 #[must_use]
-const fn is_merchant_claim_denied_role(role: CommunityRole) -> bool {
-    matches!(
-        role,
-        CommunityRole::Tourist | CommunityRole::ShopManager | CommunityRole::CashierPos
-    )
+/// Multi-role guard for merchant verification claim eligibility (`ADR-0007` §10.3, `CR-SG-B4`):
+/// fails closed when caller has no non-Tourist role or holds delegated shop staff roles.
+fn are_roles_denied_merchant_claim(roles: &[CommunityRole]) -> bool {
+    roles.is_empty()
+        || roles.iter().all(|r| *r == CommunityRole::Tourist)
+        || roles
+            .iter()
+            .any(|r| matches!(r, CommunityRole::ShopManager | CommunityRole::CashierPos))
 }
 
 fn validate_classroom_quiz_json_strict(quiz_json: &str, trace_id: &str) -> Result<(), DomainError> {
@@ -1072,11 +1075,15 @@ impl AppRuntime {
     // =========================================================================
 
     pub(crate) fn load_workshop_tools_inner(&self, trace_id: &str) -> Result<String, DomainError> {
-        let (active_comm, known_private_origins) = {
+        let (active_comm, caller_roles, known_private_origins) = {
             let c_guard = self.communities.lock().map_err(|_| {
                 DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
             })?;
-            (c_guard.active(), c_guard.known_private_origins())
+            (
+                c_guard.active(),
+                c_guard.active_roles(),
+                c_guard.known_private_origins(),
+            )
         };
         let mut blocked_hosts = known_private_origins;
         if !active_comm.blossom_url.is_empty() {
@@ -1086,7 +1093,6 @@ impl AppRuntime {
             blocked_hosts.push(active_comm.relay_url.clone());
         }
 
-        let caller_roles = [active_comm.role];
         let can_issue_qr =
             !active_comm.community_id.is_empty() && can_role_issue_physical_qr(&caller_roles);
 
@@ -1168,7 +1174,11 @@ impl AppRuntime {
         });
 
         // 3b. Built-in Admin Dashboard Login (`ADR-0006` §12) — STRICTLY Owner | BoardAdmin | Moderator | Educator!
-        if !active_comm.community_id.is_empty() && is_admin_dashboard_eligible_role(active_comm.role)
+        if !active_comm.community_id.is_empty()
+            && caller_roles
+                .iter()
+                .copied()
+                .any(is_admin_dashboard_eligible_role)
         {
             tools.push(WorkshopToolDto {
                 id: "builtin_admin_dashboard_login".to_string(),
@@ -1326,11 +1336,12 @@ impl AppRuntime {
     ) -> Result<String, DomainError> {
         let _caller_pk = self.security.loaded_vault_pubkey(trace_id)?;
         let epoch = self.session_epoch.load(Ordering::SeqCst);
-        let active_comm = self
-            .communities
-            .lock()
-            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
-            .active();
+        let (active_comm, caller_roles) = {
+            let g = self.communities.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            (g.active(), g.active_roles())
+        };
         if active_comm.community_id.is_empty() || active_comm.relay_url.is_empty() {
             return Err(DomainError::new(
                 ErrorCode::RelayMembershipDenied,
@@ -1339,7 +1350,11 @@ impl AppRuntime {
             )
             .with_detail("join a community before signing in to the Admin Dashboard"));
         }
-        if !is_admin_dashboard_eligible_role(active_comm.role) {
+        if !caller_roles
+            .iter()
+            .copied()
+            .any(is_admin_dashboard_eligible_role)
+        {
             return Err(DomainError::new(
                 ErrorCode::RelayChannelAclDenied,
                 "app-runtime",
@@ -1458,11 +1473,12 @@ impl AppRuntime {
     ) -> Result<String, DomainError> {
         let _caller_pk = self.security.loaded_vault_pubkey(trace_id)?;
         let epoch = self.session_epoch.load(Ordering::SeqCst);
-        let active_comm = self
-            .communities
-            .lock()
-            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
-            .active();
+        let (active_comm, caller_roles) = {
+            let g = self.communities.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            (g.active(), g.active_roles())
+        };
         if active_comm.community_id.is_empty() || active_comm.relay_url.is_empty() {
             return Err(DomainError::new(
                 ErrorCode::RelayMembershipDenied,
@@ -1471,7 +1487,11 @@ impl AppRuntime {
             )
             .with_detail("join a community before approving Admin Dashboard sign-in"));
         }
-        if !is_admin_dashboard_eligible_role(active_comm.role) {
+        if !caller_roles
+            .iter()
+            .copied()
+            .any(is_admin_dashboard_eligible_role)
+        {
             return Err(DomainError::new(
                 ErrorCode::RelayChannelAclDenied,
                 "app-runtime",
@@ -1553,11 +1573,12 @@ impl AppRuntime {
     ) -> Result<String, DomainError> {
         let _caller_pk = self.security.loaded_vault_pubkey(trace_id)?;
         let epoch = self.session_epoch.load(Ordering::SeqCst);
-        let active_comm = self
-            .communities
-            .lock()
-            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
-            .active();
+        let (active_comm, caller_roles) = {
+            let g = self.communities.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            (g.active(), g.active_roles())
+        };
         if active_comm.community_id.is_empty() || active_comm.relay_url.is_empty() {
             return Err(DomainError::new(
                 ErrorCode::RelayMembershipDenied,
@@ -1566,21 +1587,21 @@ impl AppRuntime {
             )
             .with_detail("join a community before requesting shop verification"));
         }
-        if is_merchant_claim_denied_role(active_comm.role) {
-            return Err(DomainError::new(
-                ErrorCode::RelayChannelAclDenied,
-                "app-runtime",
-                trace_id,
-            )
-            .with_detail("Tourists and delegated shop staff cannot submit shop verification claims"));
-        }
-        if active_comm.role == CommunityRole::VerifiedMerchant {
+        if caller_roles.contains(&CommunityRole::VerifiedMerchant) {
             return Err(DomainError::new(
                 ErrorCode::MerchantShopAlreadyClaimed,
                 "app-runtime",
                 trace_id,
             )
             .with_detail("Verified merchants already own a verified community shop"));
+        }
+        if are_roles_denied_merchant_claim(&caller_roles) {
+            return Err(DomainError::new(
+                ErrorCode::RelayChannelAclDenied,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("Tourists and delegated shop staff cannot submit shop verification claims"));
         }
         if let Some(node_id) = osm_node_id {
             if node_id <= 0 {
@@ -1738,11 +1759,12 @@ impl AppRuntime {
     pub(crate) fn load_my_merchant_claim_inner(&self, trace_id: &str) -> Result<String, DomainError> {
         let _caller_pk = self.security.loaded_vault_pubkey(trace_id)?;
         let epoch = self.session_epoch.load(Ordering::SeqCst);
-        let active_comm = self
-            .communities
-            .lock()
-            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
-            .active();
+        let (active_comm, caller_roles) = {
+            let g = self.communities.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            (g.active(), g.active_roles())
+        };
         if active_comm.community_id.is_empty() || active_comm.relay_url.is_empty() {
             return Err(DomainError::new(
                 ErrorCode::RelayMembershipDenied,
@@ -1751,7 +1773,7 @@ impl AppRuntime {
             )
             .with_detail("join a community before loading shop verification status"));
         }
-        if is_merchant_claim_denied_role(active_comm.role) {
+        if are_roles_denied_merchant_claim(&caller_roles) {
             return Err(DomainError::new(
                 ErrorCode::RelayChannelAclDenied,
                 "app-runtime",
@@ -1788,11 +1810,12 @@ impl AppRuntime {
     ) -> Result<String, DomainError> {
         let _caller_pk = self.security.loaded_vault_pubkey(trace_id)?;
         let epoch = self.session_epoch.load(Ordering::SeqCst);
-        let active_comm = self
-            .communities
-            .lock()
-            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
-            .active();
+        let (active_comm, caller_roles) = {
+            let g = self.communities.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            (g.active(), g.active_roles())
+        };
         if active_comm.community_id.is_empty() || active_comm.relay_url.is_empty() {
             return Err(DomainError::new(
                 ErrorCode::RelayMembershipDenied,
@@ -1801,7 +1824,7 @@ impl AppRuntime {
             )
             .with_detail("join a community before withdrawing a shop verification claim"));
         }
-        if is_merchant_claim_denied_role(active_comm.role) {
+        if are_roles_denied_merchant_claim(&caller_roles) {
             return Err(DomainError::new(
                 ErrorCode::RelayChannelAclDenied,
                 "app-runtime",
@@ -1844,11 +1867,12 @@ impl AppRuntime {
     ) -> Result<String, DomainError> {
         let _caller_pk = self.security.loaded_vault_pubkey(trace_id)?;
         let epoch = self.session_epoch.load(Ordering::SeqCst);
-        let active_comm = self
-            .communities
-            .lock()
-            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
-            .active();
+        let (active_comm, caller_roles) = {
+            let g = self.communities.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            (g.active(), g.active_roles())
+        };
         if active_comm.community_id.is_empty() || active_comm.relay_url.is_empty() {
             return Err(DomainError::new(
                 ErrorCode::RelayMembershipDenied,
@@ -1857,7 +1881,11 @@ impl AppRuntime {
             )
             .with_detail("join a community before loading pending Classroom signatures"));
         }
-        if !is_classroom_author_eligible_role(active_comm.role) {
+        if !caller_roles
+            .iter()
+            .copied()
+            .any(is_classroom_author_eligible_role)
+        {
             return Err(DomainError::new(
                 ErrorCode::RelayChannelAclDenied,
                 "app-runtime",
@@ -1909,11 +1937,11 @@ impl AppRuntime {
 
         let _caller_pk = self.security.loaded_vault_pubkey(trace_id)?;
         let epoch = self.session_epoch.load(Ordering::SeqCst);
-        let (active_comm, known_private_origins) = {
+        let (active_comm, caller_roles, known_private_origins) = {
             let g = self.communities.lock().map_err(|_| {
                 DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
             })?;
-            (g.active(), g.known_private_origins())
+            (g.active(), g.active_roles(), g.known_private_origins())
         };
         if active_comm.community_id.is_empty() || active_comm.relay_url.is_empty() {
             return Err(DomainError::new(
@@ -1923,7 +1951,11 @@ impl AppRuntime {
             )
             .with_detail("join a community before signing Classroom requests"));
         }
-        if !is_classroom_author_eligible_role(active_comm.role) {
+        if !caller_roles
+            .iter()
+            .copied()
+            .any(is_classroom_author_eligible_role)
+        {
             return Err(DomainError::new(
                 ErrorCode::RelayChannelAclDenied,
                 "app-runtime",
@@ -2005,6 +2037,7 @@ impl AppRuntime {
         reject_raw_html_or_script(&content_z, trace_id)?;
 
         let mut role_tag_count = 0usize;
+        let mut image_tag_count = 0usize;
         for tag in &tags_z {
             let Some(name) = tag.first().map(|s| s.as_str()) else {
                 continue;
@@ -2017,6 +2050,42 @@ impl AppRuntime {
                     trace_id,
                 )
                 .with_detail("Classroom events must not carry restricted NIP-29 'h' channel tags"));
+            }
+            // ADR-0006 §14.1: At most 1 optional `["image", "https://<active_blossom_host>/blossom/<64-lower-hex>"]`
+            // tag on `kind:30004` courses (rejecting external URLs, duplicates, or `kind:30023` fail-closed!).
+            if name == "image" {
+                if kind != 30004 {
+                    return Err(DomainError::new(
+                        ErrorCode::BlossomOriginInsecure,
+                        "app-runtime",
+                        trace_id,
+                    )
+                    .with_detail("Classroom image cover tag is only permitted on kind:30004 courses"));
+                }
+                image_tag_count += 1;
+                if image_tag_count > 1 || tag.len() != 2 {
+                    return Err(DomainError::new(
+                        ErrorCode::BlossomOriginInsecure,
+                        "app-runtime",
+                        trace_id,
+                    )
+                    .with_detail("Classroom course accepts at most one canonical ['image', '<url>'] tag"));
+                }
+                let raw_img = tag[1].as_str();
+                let validated_img = super::validate_pinned_community_blossom_url(
+                    raw_img,
+                    &active_comm.blossom_url,
+                    trace_id,
+                );
+                if validated_img.as_deref() != Some(raw_img) {
+                    return Err(DomainError::new(
+                        ErrorCode::BlossomOriginInsecure,
+                        "app-runtime",
+                        trace_id,
+                    )
+                    .with_detail("Classroom course image URL must be strictly pinned to active community Blossom"));
+                }
+                continue;
             }
             if let Some(val) = tag.get(1).map(|s| s.as_str()) {
                 if matches!(name, "title" | "summary" | "description") {
@@ -2396,6 +2465,7 @@ impl AppRuntime {
             let left_id = active.community_id;
             let left_relay = active.relay_url;
             c_guard.joined.retain(|c| c.community_id != left_id);
+            c_guard.member_roles_by_community.remove(&left_id);
             // SEC-S11-02: Promote first remaining joined community (or empty if none) so cold-restart
             // `configure_native_storage_inner` NEVER fails with KeystoreUnavailable!
             c_guard.active_community_id = c_guard
@@ -5208,5 +5278,269 @@ mod tests {
             }),
         ));
         assert!(!diag_srq["diagnostics_text"].as_str().unwrap().contains("srq_"));
+    }
+
+    #[test]
+    fn sprint_g_classroom_course_kind30004_pinned_image_presign_and_projection() {
+        use crate::network::{
+            CompleteAdminSignRequestWireResponse, LiveNetworkTransport, Nip42SignerFn,
+            TransportFuture,
+        };
+
+        struct ClassroomCoverSignMockTransport;
+        impl LiveNetworkTransport for ClassroomCoverSignMockTransport {
+            fn is_live_enabled(&self) -> bool {
+                true
+            }
+            fn fetch_nip11<'a>(
+                &'a self,
+                _: &'a str,
+                _: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> TransportFuture<'a, adapter_relay_sync::http_client::Nip11FetchedDocument> {
+                Box::pin(async move {
+                    Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t))
+                })
+            }
+            fn redeem_admission_invite<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: &'a str,
+                _: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> TransportFuture<'a, adapter_relay_sync::http_client::AdmissionRedeemWireResult>
+            {
+                Box::pin(async move {
+                    Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t))
+                })
+            }
+            fn sync_community_relay<'a>(
+                &'a self,
+                _: &'a str,
+                _: Option<i64>,
+                _: Nip42SignerFn,
+                _: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> TransportFuture<'a, crate::network::RelaySyncBatchResult> {
+                Box::pin(async move {
+                    Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t))
+                })
+            }
+            fn publish_community_event<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a NostrEventEnvelope,
+                _: Nip42SignerFn,
+                _: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> TransportFuture<'a, crate::network::RelayPublishResult> {
+                Box::pin(async move {
+                    Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t))
+                })
+            }
+            fn sync_public_relay<'a>(
+                &'a self,
+                _: &'a str,
+                _: Option<i64>,
+                _: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> TransportFuture<'a, Vec<NostrEventEnvelope>> {
+                Box::pin(async move {
+                    Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t))
+                })
+            }
+            fn publish_public_event<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a NostrEventEnvelope,
+                _: &'a [String],
+                _: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> TransportFuture<'a, (bool, String)> {
+                Box::pin(async move {
+                    Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t))
+                })
+            }
+            fn upload_blossom<'a>(
+                &'a self,
+                _: &'a str,
+                _: core_types::MediaClass,
+                _: &'a str,
+                _: &'a [u8],
+                _: &'a str,
+                _: &'a str,
+                _: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> TransportFuture<'a, adapter_relay_sync::http_client::BlossomUploadWireResult> {
+                Box::pin(async move {
+                    Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t))
+                })
+            }
+            fn fetch_blossom<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: core_types::MediaClass,
+                _: Option<&'a str>,
+                _: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> TransportFuture<'a, adapter_relay_sync::http_client::BlossomFetchWireResult> {
+                Box::pin(async move {
+                    Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t))
+                })
+            }
+            fn complete_admin_sign_request<'a>(
+                &'a self,
+                _: &'a str,
+                req_id: &'a str,
+                signed_event_json: &'a str,
+                _: &'a str,
+                _: tokio::sync::watch::Receiver<u64>,
+                _: &'a str,
+            ) -> TransportFuture<'a, CompleteAdminSignRequestWireResponse> {
+                let ev: NostrEventEnvelope = serde_json::from_str(signed_event_json).unwrap();
+                let req_owned = req_id.to_string();
+                let d_slug = ev.first_tag_value("d").unwrap_or("btc-basics").to_string();
+                let kind = ev.kind;
+                let event_id = ev.id;
+                Box::pin(async move {
+                    Ok(CompleteAdminSignRequestWireResponse {
+                        req_id: req_owned,
+                        status: "completed".to_string(),
+                        event_id,
+                        kind,
+                        d_slug,
+                    })
+                })
+            }
+        }
+
+        let clock = Arc::new(VirtualClock::new(1_710_100_000));
+        let rng = Arc::new(SeededDeterministicRng::new(0x56_C4));
+        let rt = AppRuntime::new_with_entropy(false, clock, rng.clone())
+            .with_network_transport(Arc::new(ClassroomCoverSignMockTransport));
+        let _own_pk = rt
+            .provision_native_account(rng.as_ref(), "1234", "t-sg-cls-prov")
+            .unwrap();
+        {
+            let mut cg = rt.communities.lock().unwrap();
+            let comm = crate::queries::CommunityStateDto {
+                community_id: "hub-cls".to_string(),
+                name: "Classroom Hub".to_string(),
+                relay_url: "wss://relay.cls-hub.org".to_string(),
+                blossom_url: "https://media.cls-hub.org".to_string(),
+                lnurl_domain: "cls-hub.org".to_string(),
+                address_rail_mode: core_types::CommunityLnurlMode::SelfHostedCommunityLnurl,
+                relay_pubkey: None,
+                authoritative_lnurl_nostr_pubkey: None,
+                fiat_currency: "KES".to_string(),
+                city_weather_code: crate::queries::CityWeatherCode::Sunny,
+                role: CommunityRole::Owner,
+                p2p_listing_expiry_days: core_types::DEFAULT_MARKET_P2P_EXPIRY_DAYS,
+                market_categories: core_protocol_engine::commerce::default_market_listing_categories(),
+            };
+            cg.active_community_id = comm.community_id.clone();
+            cg.joined = vec![comm];
+        }
+        let active_blossom = rt.communities.lock().unwrap().active().blossom_url;
+        let digest = "c3".repeat(32);
+        let pinned_cover = format!("{active_blossom}/blossom/{digest}");
+        let req_id = format!("srq_{}", "99".repeat(12));
+
+        // 1. Rejects external unpinned `image` URL fail-closed (`BlossomOriginInsecure`)
+        expect_err_code(
+            dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "approve_and_sign_admin_request",
+                    "req_id": req_id,
+                    "kind": 30004,
+                    "tags": [
+                        ["-"],
+                        ["d", "btc-basics"],
+                        ["title", "Bitcoin Basics"],
+                        ["role", "neighbor"],
+                        ["image", format!("https://external.cdn.net/blossom/{digest}")]
+                    ],
+                    "content": "Course summary"
+                }),
+            ),
+            ErrorCode::BlossomOriginInsecure,
+        );
+
+        // 2. Rejects duplicate `image` tags fail-closed (`BlossomOriginInsecure`)
+        expect_err_code(
+            dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "approve_and_sign_admin_request",
+                    "req_id": req_id,
+                    "kind": 30004,
+                    "tags": [
+                        ["-"],
+                        ["d", "btc-basics"],
+                        ["title", "Bitcoin Basics"],
+                        ["role", "neighbor"],
+                        ["image", pinned_cover],
+                        ["image", pinned_cover]
+                    ],
+                    "content": "Course summary"
+                }),
+            ),
+            ErrorCode::BlossomOriginInsecure,
+        );
+
+        // 3. Rejects `image` tag on `kind:30023` lesson fail-closed (`BlossomOriginInsecure`)
+        expect_err_code(
+            dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "approve_and_sign_admin_request",
+                    "req_id": req_id,
+                    "kind": 30023,
+                    "tags": [
+                        ["-"],
+                        ["d", "btc-lesson-1"],
+                        ["title", "Lesson 1"],
+                        ["image", pinned_cover]
+                    ],
+                    "content": "Lesson markdown"
+                }),
+            ),
+            ErrorCode::BlossomOriginInsecure,
+        );
+
+        // 4. Accepts valid pinned `["image", "https://<blossom_host>/blossom/<64hex>"]` on `kind:30004`
+        // and immediately projects `cover_image_url` in `query_classroom_overview`!
+        let ok_resp = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({
+                "command": "approve_and_sign_admin_request",
+                "req_id": req_id,
+                "kind": 30004,
+                "tags": [
+                    ["-"],
+                    ["d", "btc-basics"],
+                    ["title", "Bitcoin Basics"],
+                    ["role", "neighbor"],
+                    ["role", "owner"],
+                    ["image", pinned_cover]
+                ],
+                "content": "Course summary"
+            }),
+        ));
+        assert_eq!(ok_resp["status"], "completed");
+
+        let cls_json = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({ "command": "query_classroom_overview" }),
+        ));
+        let courses = cls_json["courses"].as_array().unwrap();
+        let btc_course = courses
+            .iter()
+            .find(|c| c["id"] == "btc-basics")
+            .expect("ingested kind:30004 course must appear in classroom overview");
+        assert_eq!(btc_course["cover_image_url"], pinned_cover);
     }
 }

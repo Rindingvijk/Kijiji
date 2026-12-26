@@ -18,14 +18,15 @@ use crate::{
     db::{BindParam, RelayDbTx},
     map_merchants::validate_plain_text_field,
     sovereign_export::parse_nip40_expiration,
-    tombstone_ledger::{is_tombstoned_in_tx, TombstoneArtifactType},
+    tombstone_ledger::{is_tombstoned, is_tombstoned_in_tx, TombstoneArtifactType},
     ws_transport::RelayAppState,
 };
+use adapter_blossom_security::strip_image_metadata_strict;
 use axum::{
     body::Bytes,
-    extract::{Path, State},
-    http::{HeaderMap, StatusCode, Uri},
-    response::Response,
+    extract::{rejection::BytesRejection, Path, State},
+    http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode, Uri},
+    response::{IntoResponse, Response},
 };
 use core_custody::verify_nostr_event_signature;
 use core_ports::EntropyPort;
@@ -33,7 +34,7 @@ use core_protocol_engine::{
     channel_acl::extract_event_channel_scopes,
     classroom::{reject_raw_html_or_script, KIND_CLASSROOM_LESSON, KIND_CLASSROOM_SYLLABUS},
     directory_and_gps::enforce_zero_gps_on_event,
-    handles_and_profiles::has_forbidden_control_or_bidi,
+    handles_and_profiles::{has_forbidden_control_or_bidi, is_canonical_hex64},
     moderation_and_blossom::sha256_hex,
 };
 use core_redaction::contains_gps_pattern;
@@ -44,6 +45,8 @@ use std::sync::Arc;
 
 /// Route-scoped body size ceiling for Classroom authoring & signing endpoints (`64 KiB`, `ADR-0006` §13.1).
 pub const CLASSROOM_ADMIN_MAX_BODY_BYTES: usize = 64 * 1024;
+/// Route-scoped body size ceiling for Classroom course cover uploads (`2 MiB`, `ADR-0006` §14.1).
+pub const CLASSROOM_COVER_MAX_BYTES: usize = 2 * 1024 * 1024;
 /// Phone signing request TTL (`10 min` = `600 s`, via `ClockPort`, `ADR-0006` §13.3).
 pub const ADMIN_SIGN_REQUEST_TTL_SECONDS: i64 = 600;
 /// Maximum concurrently pending phone signing requests per educator pubkey (`16`, `ADR-0006` §13.3).
@@ -96,6 +99,60 @@ fn is_allowed_classroom_course_role(raw: &str) -> bool {
             | "board_admin"
             | "owner"
     )
+}
+
+/// Strict MIME allowlist for Classroom course covers (`ADR-0006` §14.1 #1), stripping optional `;...` params.
+fn parse_allowed_cover_mime(raw: &str) -> Option<&'static str> {
+    let media_type = raw.split(';').next()?.trim().to_ascii_lowercase();
+    match media_type.as_str() {
+        "image/jpeg" => Some("image/jpeg"),
+        "image/png" => Some("image/png"),
+        "image/webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+/// Validates that a `kind:30004` `["image", "<url>"]` tag strictly matches canonical
+/// `https://<active_blossom_host>/blossom/<64-lower-hex>` (`ADR-0006` §14.1 #2):
+/// - Lowercase `https://` scheme, HTTPS port `443` only (implicit or `:443`)
+/// - Exact lowercase host match against `state.blossom_host`
+/// - Canonical `/blossom/<64-lower-hex>` path only
+/// - Zero query, fragment, userinfo, backslash, whitespace, control, or BiDi characters
+fn canonicalize_pinned_classroom_cover_url(
+    raw_url: &str,
+    active_blossom_host: &str,
+) -> Option<String> {
+    let expected_host = active_blossom_host.trim();
+    if expected_host.is_empty()
+        || raw_url.is_empty()
+        || raw_url.len() > 2048
+        || raw_url.contains('\\')
+        || raw_url.contains('@')
+        || raw_url.contains('?')
+        || raw_url.contains('#')
+        || raw_url.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || has_forbidden_control_or_bidi(raw_url, false)
+    {
+        return None;
+    }
+    let without_scheme = raw_url.strip_prefix("https://")?;
+    let (authority, rest_path) = without_scheme.split_once('/')?;
+    let host = if let Some((h, port)) = authority.split_once(':') {
+        if port != "443" {
+            return None;
+        }
+        h
+    } else {
+        authority
+    };
+    if host != expected_host {
+        return None;
+    }
+    let digest = rest_path.strip_prefix("blossom/")?;
+    if !is_canonical_hex64(digest) {
+        return None;
+    }
+    Some(format!("https://{expected_host}/blossom/{digest}"))
 }
 
 fn validate_quiz_json_strict(raw: &str) -> Result<(), (StatusCode, &'static str)> {
@@ -193,12 +250,13 @@ fn validate_quiz_json_strict(raw: &str) -> Result<(), (StatusCode, &'static str)
 }
 
 /// Validates Classroom draft fields (`kind`, `tags`, `content`) BEFORE storing in `admin_sign_requests`
-/// AND as Points 1, 4, 5, 6 of the shared 6-Point Classroom Validator (`ADR-0006` §§13.2–13.3).
+/// AND as Points 1, 4, 5, 6 of the shared 6-Point Classroom Validator (`ADR-0006` §§13.2–13.3, §14.1 #2).
 /// Returns the validated `d_slug`.
 fn validate_classroom_draft_tags_and_content(
     kind: u16,
     tags: &[Vec<String>],
     content: &str,
+    active_blossom_host: &str,
 ) -> Result<String, (StatusCode, &'static str)> {
     // Point 1: kind in {30004, 30023}
     if kind != KIND_CLASSROOM_SYLLABUS && kind != KIND_CLASSROOM_LESSON {
@@ -221,6 +279,7 @@ fn validate_classroom_draft_tags_and_content(
     let mut found_d_slug: Option<&str> = None;
     let mut quiz_count: usize = 0;
     let mut role_count: usize = 0;
+    let mut image_count: usize = 0;
 
     for tag in tags {
         let Some(key) = tag.first().map(String::as_str) else {
@@ -296,6 +355,27 @@ fn validate_classroom_draft_tags_and_content(
                 }
                 role_count += 1;
             }
+            "image" => {
+                // ADR-0006 §14.1 #2: At most 1 optional `["image", "https://<active_blossom_host>/blossom/<64hex>"]`
+                // strictly on `kind:30004` (rejected fail-closed with 400 BLOSSOM_ORIGIN_INSECURE otherwise).
+                if kind != KIND_CLASSROOM_SYLLABUS {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        ErrorCode::BlossomOriginInsecure.as_str(),
+                    ));
+                }
+                image_count += 1;
+                if image_count > 1
+                    || tag.len() != 2
+                    || canonicalize_pinned_classroom_cover_url(&tag[1], active_blossom_host)
+                        .is_none()
+                {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        ErrorCode::BlossomOriginInsecure.as_str(),
+                    ));
+                }
+            }
             _ => {}
         }
     }
@@ -326,10 +406,11 @@ fn validate_classroom_draft_tags_and_content(
 }
 
 /// Shared 6-Point Fail-Closed Validator enforced identically by `/publish` AND `/sign-requests/{req_id}/complete`
-/// (`ADR-0006` §13.2 #2 & §13.3 #2).
+/// (`ADR-0006` §13.2 #2, §13.3 #2 & §14.1 #2).
 fn validate_signed_classroom_event(
     event: &NostrEventEnvelope,
     caller_pubkey: &str,
+    active_blossom_host: &str,
 ) -> Result<String, (StatusCode, &'static str)> {
     // Point 1: kind in {30004, 30023}
     if event.kind != KIND_CLASSROOM_SYLLABUS && event.kind != KIND_CLASSROOM_LESSON {
@@ -343,8 +424,13 @@ fn validate_signed_classroom_event(
     if verify_nostr_event_signature(event, "admin-classroom-sig").is_err() {
         return Err((StatusCode::BAD_REQUEST, "ADMIN_CLASSROOM_INVALID_SIGNATURE"));
     }
-    // Points 4, 5, 6: NIP-70 `["-"]`, valid `d` slug, zero HTML/script, strict QuizSchemaV1, kind:30004 roles
-    let d_slug = validate_classroom_draft_tags_and_content(event.kind, &event.tags, &event.content)?;
+    // Points 4, 5, 6: NIP-70 `["-"]`, valid `d` slug, zero HTML/script, strict QuizSchemaV1, kind:30004 roles & cover image
+    let d_slug = validate_classroom_draft_tags_and_content(
+        event.kind,
+        &event.tags,
+        &event.content,
+        active_blossom_host,
+    )?;
     // Defense-in-depth Zero-GPS check matching WS transport & Sovereign Exit import
     if enforce_zero_gps_on_event(event, "admin-classroom-gps").is_err() {
         return Err((StatusCode::BAD_REQUEST, ErrorCode::ZeroGpsViolation.as_str()));
@@ -475,6 +561,8 @@ struct AdminClassroomCourseDto {
     d_slug: String,
     title: String,
     description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cover_image_url: Option<String>,
     allowed_roles: Vec<String>,
     lesson_refs: Vec<String>,
     author_pubkey: String,
@@ -689,10 +777,13 @@ pub(super) async fn admin_classroom_get_handler(
                     lesson_refs.push(tag[1].clone());
                 }
             }
+            let cover_image_url = first_tag_val(&ev.tags, "image")
+                .and_then(|u| canonicalize_pinned_classroom_cover_url(u, &state.blossom_host));
             courses.push(AdminClassroomCourseDto {
                 d_slug: ev.d_slug,
                 title,
                 description,
+                cover_image_url,
                 allowed_roles,
                 lesson_refs,
                 author_pubkey: ev.pubkey,
@@ -796,10 +887,11 @@ pub(super) async fn admin_classroom_publish_handler(
         return admin_json_err(StatusCode::BAD_REQUEST, "ADMIN_INVALID_PAYLOAD");
     };
 
-    let d_slug = match validate_signed_classroom_event(&req.event, &admin.pubkey) {
-        Ok(slug) => slug,
-        Err((status, code)) => return admin_json_err(status, code),
-    };
+    let d_slug =
+        match validate_signed_classroom_event(&req.event, &admin.pubkey, &state.blossom_host) {
+            Ok(slug) => slug,
+            Err((status, code)) => return admin_json_err(status, code),
+        };
 
     let now = state.clock.now_unix();
     let _write_guard = state.audit_log_write_lock.lock().await;
@@ -916,7 +1008,12 @@ pub(super) async fn admin_classroom_sign_request_create_handler(
         return admin_json_err(StatusCode::BAD_REQUEST, ErrorCode::ZeroGpsViolation.as_str());
     }
 
-    let d_slug = match validate_classroom_draft_tags_and_content(req.kind, &req.tags, &req.content) {
+    let d_slug = match validate_classroom_draft_tags_and_content(
+        req.kind,
+        &req.tags,
+        &req.content,
+        &state.blossom_host,
+    ) {
         Ok(slug) => slug,
         Err((status, code)) => return admin_json_err(status, code),
     };
@@ -1199,8 +1296,12 @@ pub(super) async fn admin_classroom_sign_request_complete_handler(
         return admin_json_err(StatusCode::BAD_REQUEST, "ADMIN_SIGN_REQUEST_TAMPERED");
     }
 
-    // 3. Run the exact 6-point Classroom validator (`§13.2` #2)
-    let d_slug = match validate_signed_classroom_event(&req.signed_event, &admin.pubkey) {
+    // 3. Run the exact 6-point Classroom validator (`§13.2` #2 & `§14.1` #2)
+    let d_slug = match validate_signed_classroom_event(
+        &req.signed_event,
+        &admin.pubkey,
+        &state.blossom_host,
+    ) {
         Ok(slug) => slug,
         Err((st, code)) => {
             let _ = tx.rollback().await;
@@ -1390,4 +1491,454 @@ pub(super) async fn admin_classroom_sign_request_delete_handler(
             "status": "cancelled",
         }),
     )
+}
+
+/// `POST /api/v1/admin/classroom/cover-upload` (`Owner` | `BoardAdmin` | `Educator` ONLY;
+/// route-scoped `<= 2 MiB`; dual `NIP-98` or QR `Bearer + X-Kijiji-Csrf`; `ADR-0006` §14.1 #1).
+///
+/// Accepts raw `image/jpeg`, `image/png`, or `image/webp` bytes (zero multipart deps), strips
+/// EXIF/GPS/IPTC/XMP/comment/post-EOF metadata and enforces `100 MP` decompression-bomb guard via
+/// Tier-1 `adapter_blossom_security::strip_image_metadata_strict`, checks `blossom_denylist` and
+/// `backup_tombstone_ledger`, stores idempotently into `blossom_blobs` as Class `A` / `CLEAN`,
+/// appends hash-chained `ADMIN_CLASSROOM_COVER_UPLOADED` audit entry, and returns `201 Created`
+/// with canonical `https://<active_blossom_host>/blossom/<64-lower-hex>`.
+pub(super) async fn admin_classroom_cover_upload_handler(
+    State(state): State<Arc<RelayAppState>>,
+    uri: Uri,
+    headers: HeaderMap,
+    body_res: Result<Bytes, BytesRejection>,
+) -> Response {
+    if !state.admin_api_writes_enabled() {
+        return admin_json_err(StatusCode::SERVICE_UNAVAILABLE, "ADMIN_API_WRITES_DISABLED");
+    }
+    if !state.feature_flags.blossom_uploads_enabled() {
+        state
+            .metrics
+            .record_error(MODULE_BOUNDARY, ErrorCode::BlossomQuotaExceeded);
+        return admin_json_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::BlossomQuotaExceeded.as_str(),
+        );
+    }
+    if let Err(resp) = reject_non_empty_query(&uri) {
+        return resp;
+    }
+    if let Err(resp) = verify_admin_csrf_headers(&state, &headers, true) {
+        return resp;
+    }
+
+    let body = match body_res {
+        Ok(b) => b,
+        Err(rej) if rej.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            state
+                .metrics
+                .record_error(MODULE_BOUNDARY, ErrorCode::BlossomQuotaExceeded);
+            return admin_json_err(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                ErrorCode::BlossomQuotaExceeded.as_str(),
+            );
+        }
+        Err(_) => return admin_json_err(StatusCode::BAD_REQUEST, "ADMIN_INVALID_PAYLOAD"),
+    };
+    if body.len() > CLASSROOM_COVER_MAX_BYTES {
+        state
+            .metrics
+            .record_error(MODULE_BOUNDARY, ErrorCode::BlossomQuotaExceeded);
+        return admin_json_err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            ErrorCode::BlossomQuotaExceeded.as_str(),
+        );
+    }
+
+    let body_sha = if body.is_empty() {
+        None
+    } else {
+        Some(sha256_hex(&body))
+    };
+    let admin = match authenticate_admin_mutation(
+        &state,
+        &uri,
+        &headers,
+        "POST",
+        "/api/v1/admin/classroom/cover-upload",
+        body_sha.as_deref(),
+        true,
+        false,
+    )
+    .await
+    {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+
+    if !admin.capabilities.classroom_write {
+        return admin_json_err(StatusCode::FORBIDDEN, "ADMIN_ROLE_FORBIDDEN");
+    }
+
+    if body.is_empty() {
+        return admin_json_err(StatusCode::BAD_REQUEST, "ADMIN_INVALID_PAYLOAD");
+    }
+
+    // Strict single Content-Type allowlist (`image/jpeg` | `image/png` | `image/webp`)
+    let mut ct_iter = headers.get_all(header::CONTENT_TYPE).iter();
+    let canonical_mime = match (ct_iter.next(), ct_iter.next()) {
+        (Some(v), None) => match v.to_str().ok().and_then(parse_allowed_cover_mime) {
+            Some(m) => m,
+            None => {
+                state
+                    .metrics
+                    .record_error(MODULE_BOUNDARY, ErrorCode::BlossomMimeRejected);
+                return admin_json_err(
+                    StatusCode::BAD_REQUEST,
+                    ErrorCode::BlossomMimeRejected.as_str(),
+                );
+            }
+        },
+        _ => {
+            state
+                .metrics
+                .record_error(MODULE_BOUNDARY, ErrorCode::BlossomMimeRejected);
+            return admin_json_err(
+                StatusCode::BAD_REQUEST,
+                ErrorCode::BlossomMimeRejected.as_str(),
+            );
+        }
+    };
+
+    // Structural magic-byte verification + EXIF/GPS/IPTC/XMP/comment/post-EOF strip + 100 MP bomb guard
+    let sanitized = match strip_image_metadata_strict(
+        &body,
+        canonical_mime,
+        "admin-classroom-cover-upload",
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            state.metrics.record_error(MODULE_BOUNDARY, err.code);
+            return admin_json_err(StatusCode::BAD_REQUEST, err.code.as_str());
+        }
+    };
+    if sanitized.bytes.is_empty() || sanitized.bytes.len() > CLASSROOM_COVER_MAX_BYTES {
+        state
+            .metrics
+            .record_error(MODULE_BOUNDARY, ErrorCode::BlossomQuotaExceeded);
+        return admin_json_err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            ErrorCode::BlossomQuotaExceeded.as_str(),
+        );
+    }
+    let Ok(size_i64) = i64::try_from(sanitized.bytes.len()) else {
+        return admin_json_err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            ErrorCode::BlossomQuotaExceeded.as_str(),
+        );
+    };
+    let size_u64 = sanitized.bytes.len() as u64;
+    let sha256 = sha256_hex(&sanitized.bytes);
+
+    let now = state.clock.now_unix();
+    let _write_guard = state.audit_log_write_lock.lock().await;
+    let mut tx = match state.pool.begin_write_tx().await {
+        Ok(tx) => tx,
+        Err(_) => {
+            drop(_write_guard);
+            return admin_json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE");
+        }
+    };
+
+    // Fail-closed denylist & immutable backup purge tombstone check
+    let denylisted = match tx
+        .fetch_optional(
+            "SELECT 1 FROM blossom_denylist WHERE lower(sha256) = ?1 LIMIT 1",
+            &[BindParam::Text(&sha256)],
+        )
+        .await
+    {
+        Ok(opt) => opt.is_some(),
+        Err(_) => {
+            let _ = tx.rollback().await;
+            drop(_write_guard);
+            return admin_json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE");
+        }
+    };
+    if denylisted {
+        let _ = tx.rollback().await;
+        drop(_write_guard);
+        state
+            .metrics
+            .record_error(MODULE_BOUNDARY, ErrorCode::BlossomHashDenylisted);
+        return admin_json_err(
+            StatusCode::FORBIDDEN,
+            ErrorCode::BlossomHashDenylisted.as_str(),
+        );
+    }
+
+    let tombstoned = match is_tombstoned_in_tx(
+        &mut tx,
+        TombstoneArtifactType::Blob,
+        &sha256,
+        "admin-classroom-cover-tombstone",
+    )
+    .await
+    {
+        Ok(t) => t,
+        Err(_) => {
+            let _ = tx.rollback().await;
+            drop(_write_guard);
+            return admin_json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE");
+        }
+    };
+    if tombstoned {
+        let _ = tx.rollback().await;
+        drop(_write_guard);
+        state
+            .metrics
+            .record_error(MODULE_BOUNDARY, ErrorCode::BlossomHashDenylisted);
+        return admin_json_err(
+            StatusCode::CONFLICT,
+            ErrorCode::BlossomHashDenylisted.as_str(),
+        );
+    }
+
+    let rows_affected = match tx
+        .execute(
+            "INSERT INTO blossom_blobs \
+             (sha256, storage_class, mime, size_bytes, uploader_pubkey, delete_token_hash, scan_status, created_at_unix, payload) \
+             VALUES (?1, 'A', ?2, ?3, ?4, NULL, 'CLEAN', ?5, ?6) \
+             ON CONFLICT (sha256) DO NOTHING",
+            &[
+                BindParam::Text(&sha256),
+                BindParam::Text(canonical_mime),
+                BindParam::I64(size_i64),
+                BindParam::Text(&admin.pubkey),
+                BindParam::I64(now),
+                BindParam::Bytes(&sanitized.bytes),
+            ],
+        )
+        .await
+    {
+        Ok(n) => n,
+        Err(_) => {
+            let _ = tx.rollback().await;
+            drop(_write_guard);
+            return admin_json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE");
+        }
+    };
+
+    // Idempotent on identical existing Class A CLEAN hash + MIME + size; 409 on class/MIME collision!
+    if rows_affected == 0 {
+        let existing_opt = match tx
+            .fetch_optional(
+                "SELECT storage_class, mime, size_bytes, scan_status \
+                 FROM blossom_blobs WHERE sha256 = ?1 LIMIT 1",
+                &[BindParam::Text(&sha256)],
+            )
+            .await
+        {
+            Ok(opt) => opt,
+            Err(_) => {
+                let _ = tx.rollback().await;
+                drop(_write_guard);
+                return admin_json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE");
+            }
+        };
+        let Some(existing) = existing_opt else {
+            let _ = tx.rollback().await;
+            drop(_write_guard);
+            return admin_json_err(StatusCode::CONFLICT, ErrorCode::BlossomHashMismatch.as_str());
+        };
+        let (Ok(ex_class), Ok(ex_mime), Ok(ex_size), Ok(ex_scan)) = (
+            existing.try_get_string("storage_class"),
+            existing.try_get_string("mime"),
+            existing.try_get_i64("size_bytes"),
+            existing.try_get_string("scan_status"),
+        ) else {
+            let _ = tx.rollback().await;
+            drop(_write_guard);
+            return admin_json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE");
+        };
+        if ex_scan != "CLEAN" {
+            let _ = tx.rollback().await;
+            drop(_write_guard);
+            state
+                .metrics
+                .record_error(MODULE_BOUNDARY, ErrorCode::ModerationScanQuarantined);
+            return admin_json_err(
+                StatusCode::FORBIDDEN,
+                ErrorCode::ModerationScanQuarantined.as_str(),
+            );
+        }
+        if ex_class != "A" || ex_mime != canonical_mime || ex_size != size_i64 {
+            let _ = tx.rollback().await;
+            drop(_write_guard);
+            state
+                .metrics
+                .record_error(MODULE_BOUNDARY, ErrorCode::BlossomHashMismatch);
+            return admin_json_err(StatusCode::CONFLICT, ErrorCode::BlossomHashMismatch.as_str());
+        }
+    }
+
+    let target_ref = format!("classroom:cover:{sha256}");
+    let reason_code = format!(
+        "{}:{}",
+        if rows_affected == 0 {
+            "COVER_REUSED"
+        } else {
+            "COVER_UPLOADED"
+        },
+        admin.auth_method.audit_suffix()
+    );
+    if append_audit_log_in_tx(
+        &mut tx,
+        &admin.pubkey,
+        "ADMIN_CLASSROOM_COVER_UPLOADED",
+        &target_ref,
+        &reason_code,
+        now,
+        "admin-classroom-cover-upload",
+    )
+    .await
+    .is_err()
+    {
+        let _ = tx.rollback().await;
+        drop(_write_guard);
+        return admin_json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE");
+    }
+
+    if tx.commit().await.is_err() {
+        drop(_write_guard);
+        return admin_json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE");
+    }
+    drop(_write_guard);
+
+    let url = format!("https://{}/blossom/{sha256}", state.blossom_host);
+    admin_json_ok(
+        StatusCode::CREATED,
+        &serde_json::json!({
+            "sha256": sha256,
+            "url": url,
+            "mime": canonical_mime,
+            "size_bytes": size_u64,
+        }),
+    )
+}
+
+/// `GET /api/v1/admin/classroom/covers/{sha256}` (`Owner` | `BoardAdmin` | `Educator` ONLY;
+/// same-origin RAM Bearer or `NIP-98`; `ADR-0006` §14.1 #3).
+///
+/// Serves ONLY Class `A` `CLEAN` non-denylisted `image/jpeg|image/png|image/webp` blobs so
+/// `/admin/` previews saved course covers via `connect-src 'self'` -> `FileReader.readAsDataURL`
+/// without weakening `/admin/*` CSP (`img-src 'self' data:` unchanged). Uniform `404` for
+/// missing, Class `B-1`/`B-2`, quarantined, non-image, denylisted, or tombstoned hashes.
+pub(super) async fn admin_classroom_cover_get_handler(
+    State(state): State<Arc<RelayAppState>>,
+    Path(sha256): Path<String>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = reject_non_empty_query(&uri) {
+        return resp;
+    }
+    if !is_canonical_hex64(&sha256) {
+        return admin_json_err(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::BlossomHashMismatch.as_str(),
+        );
+    }
+    let path = format!("/api/v1/admin/classroom/covers/{sha256}");
+    let admin = match authenticate_admin_read(&state, &headers, &path).await {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+    if !admin.capabilities.classroom_read {
+        return admin_json_err(StatusCode::FORBIDDEN, "ADMIN_ROLE_FORBIDDEN");
+    }
+
+    let denylisted = match state
+        .pool
+        .fetch_optional(
+            "SELECT 1 FROM blossom_denylist WHERE lower(sha256) = ?1 LIMIT 1",
+            &[BindParam::Text(&sha256)],
+        )
+        .await
+    {
+        Ok(opt) => opt.is_some(),
+        Err(_) => return admin_json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE"),
+    };
+    if denylisted {
+        return admin_json_err(StatusCode::NOT_FOUND, "ADMIN_CLASSROOM_COVER_NOT_FOUND");
+    }
+
+    let tombstoned = match is_tombstoned(
+        &state.pool,
+        TombstoneArtifactType::Blob,
+        &sha256,
+        "admin-classroom-cover-get-tombstone",
+    )
+    .await
+    {
+        Ok(t) => t,
+        Err(_) => return admin_json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE"),
+    };
+    if tombstoned {
+        return admin_json_err(StatusCode::NOT_FOUND, "ADMIN_CLASSROOM_COVER_NOT_FOUND");
+    }
+
+    let row = match state
+        .pool
+        .fetch_optional(
+            "SELECT storage_class, mime, scan_status, payload \
+             FROM blossom_blobs WHERE sha256 = ?1 LIMIT 1",
+            &[BindParam::Text(&sha256)],
+        )
+        .await
+    {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return admin_json_err(StatusCode::NOT_FOUND, "ADMIN_CLASSROOM_COVER_NOT_FOUND")
+        }
+        Err(_) => return admin_json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE"),
+    };
+
+    let (Ok(storage_class), Ok(mime), Ok(scan_status), Ok(payload)) = (
+        row.try_get_string("storage_class"),
+        row.try_get_string("mime"),
+        row.try_get_string("scan_status"),
+        row.try_get_bytes("payload"),
+    ) else {
+        return admin_json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE");
+    };
+
+    let Some(canonical_mime) = parse_allowed_cover_mime(&mime) else {
+        return admin_json_err(StatusCode::NOT_FOUND, "ADMIN_CLASSROOM_COVER_NOT_FOUND");
+    };
+    if storage_class != "A" || scan_status != "CLEAN" {
+        return admin_json_err(StatusCode::NOT_FOUND, "ADMIN_CLASSROOM_COVER_NOT_FOUND");
+    }
+    if sha256_hex(&payload) != sha256 {
+        return admin_json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorCode::BlossomHashMismatch.as_str(),
+        );
+    }
+
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(canonical_mime));
+    resp_headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp_headers.insert(
+        HeaderName::from_static("cross-origin-resource-policy"),
+        HeaderValue::from_static("same-origin"),
+    );
+    resp_headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    resp_headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; sandbox"),
+    );
+
+    (StatusCode::OK, resp_headers, payload).into_response()
 }

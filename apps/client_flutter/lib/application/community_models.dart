@@ -3795,7 +3795,7 @@ class ChatGroupModel {
   }
 }
 
-/// Message inside a hybrid chat group (`ADR-0006` §10.2).
+/// Message inside a hybrid chat group (`ADR-0006` §10.2 & §14.4).
 class GroupChatMessageModel {
   const GroupChatMessageModel({
     required this.id,
@@ -3808,6 +3808,10 @@ class GroupChatMessageModel {
     required this.createdAtUnix,
     required this.isOutgoing,
     this.protocolLabel = 'Community Group',
+    this.imageUrl,
+    this.imageSha256,
+    this.imageMime,
+    this.localPhotoBytes,
   });
 
   final String id;
@@ -3820,6 +3824,14 @@ class GroupChatMessageModel {
   final int createdAtUnix;
   final bool isOutgoing;
   final String protocolLabel;
+  final String? imageUrl;
+  final String? imageSha256;
+  final String? imageMime;
+  final Uint8List? localPhotoBytes;
+
+  bool get hasPhoto =>
+      (imageUrl != null && imageUrl!.trim().isNotEmpty) ||
+      (localPhotoBytes != null && localPhotoBytes!.isNotEmpty);
 }
 
 /// Generic result for Townsquare post actions (repost, RSVP, delete, moderate).
@@ -4234,11 +4246,14 @@ class SafeDiagnosticsResult {
   final String? traceId;
 }
 
-/// Semantic category for an in-app Notification Center item (Sprint B3).
+/// Semantic category for an in-app Notification Center item (Sprint B3 & `ADR-0006` §14.5).
 enum AppNotificationKind {
   dm,
   groupMessage,
+  townsquarePost,
   eventRsvp,
+  merchantClaim,
+  classroom,
   walletPayment,
   moderationReport,
 }
@@ -4257,6 +4272,9 @@ class AppNotificationItem {
     this.peerPubkey,
     this.groupId,
     this.eventId,
+    this.postId,
+    this.claimId,
+    this.courseId,
   });
 
   final String id;
@@ -4269,6 +4287,111 @@ class AppNotificationItem {
   final String? peerPubkey;
   final String? groupId;
   final String? eventId;
+  final String? postId;
+  final String? claimId;
+  final String? courseId;
+}
+
+/// International Nostr profile search match returned by `search_international_profiles` (`ADR-0006` §14.3).
+class InternationalProfileSearchItem {
+  const InternationalProfileSearchItem({
+    required this.pubkey,
+    required this.npub,
+    required this.displayName,
+    this.about = '',
+    this.pictureUrl,
+    this.nip05,
+    this.lud16,
+    this.isFollowing = false,
+  });
+
+  factory InternationalProfileSearchItem.fromJson(Map<String, dynamic> json) {
+    String? optStr(Object? raw) {
+      if (raw is! String) return null;
+      final String t = raw.trim();
+      return t.isEmpty ? null : t;
+    }
+
+    final String pk = (json['pubkey'] ?? '').toString().trim().toLowerCase();
+    final String npub = (json['npub'] ?? '').toString().trim();
+    final String name = (json['display_name'] ?? '').toString().trim();
+    return InternationalProfileSearchItem(
+      pubkey: pk,
+      npub: npub.isNotEmpty ? npub : pk,
+      displayName: name.isNotEmpty
+          ? name
+          : (pk.length >= 8 ? 'Nostr ${pk.substring(0, 8)}…' : 'Nostr User'),
+      about: (json['about'] ?? '').toString().trim(),
+      pictureUrl: optStr(json['picture_url']),
+      nip05: optStr(json['nip05']),
+      lud16: optStr(json['lud16']),
+      isFollowing: json['is_following'] == true,
+    );
+  }
+
+  final String pubkey;
+  final String npub;
+  final String displayName;
+  final String about;
+  final String? pictureUrl;
+  final String? nip05;
+  final String? lud16;
+  final bool isFollowing;
+
+  InternationalProfileSearchItem copyWith({
+    bool? isFollowing,
+  }) {
+    return InternationalProfileSearchItem(
+      pubkey: pubkey,
+      npub: npub,
+      displayName: displayName,
+      about: about,
+      pictureUrl: pictureUrl,
+      nip05: nip05,
+      lud16: lud16,
+      isFollowing: isFollowing ?? this.isFollowing,
+    );
+  }
+}
+
+/// Result envelope for `search_international_profiles` (`ADR-0006` §14.3).
+class InternationalProfileSearchResult {
+  const InternationalProfileSearchResult({
+    required this.success,
+    this.profiles = const <InternationalProfileSearchItem>[],
+    this.errorCode,
+    this.message,
+    this.traceId,
+  });
+
+  final bool success;
+  final List<InternationalProfileSearchItem> profiles;
+  final String? errorCode;
+  final String? message;
+  final String? traceId;
+}
+
+/// Result envelope for lazy on-demand 48-hour International `Trending` (`ADR-0006` §14.3).
+class InternationalTrendingResult {
+  const InternationalTrendingResult({
+    required this.fetchedAtUnix,
+    required this.cached,
+    required this.items,
+    this.success = true,
+    this.errorCode,
+    this.message,
+    this.traceId,
+  });
+
+  final int fetchedAtUnix;
+  final bool cached;
+  final List<TownsquarePostItem> items;
+  final bool success;
+  final String? errorCode;
+  final String? message;
+  final String? traceId;
+
+  List<TownsquarePostItem> get posts => items;
 }
 
 /// Lightweight Steward-only confidential moderation report summary

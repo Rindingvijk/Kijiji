@@ -387,3 +387,30 @@ test("Design architecture Tier-1 tools precedence over Tier-3 design/** & apps/c
     assert.equal(cls.tier, 3, `Expected Tier 3 for ${rel}, got Tier ${cls.tier} (${cls.reason})`);
   }
 });
+
+test("ADR-0006 §14.1: root .gitattributes (+ NTFS case variant) is Explicit Tier-1 and denied under PCA_AUTONOMOUS_R3=1", () => {
+  for (const rel of [".gitattributes", ".GITATTRIBUTES"]) {
+    const cls = classifyPath(rel);
+    assert.equal(cls.tier, 1, `Expected Tier 1 for ${rel}, got Tier ${cls.tier} (${cls.reason})`);
+    assert.match(
+      cls.reason,
+      /^Explicit Tier-1 immutable path:/,
+      `Expected Explicit Tier-1 classification (not Default-Deny) for ${rel}, got: ${cls.reason}`
+    );
+    assert.doesNotMatch(cls.reason, /Default-Deny/i);
+
+    const denied = evaluateHookPayload(
+      {
+        hookEventName: "PreToolUse",
+        workspacePaths: [ROOT],
+        toolCall: {
+          name: "edit_file",
+          args: { Path: `${ROOT}/${rel}`, Replacement: "* text=auto" },
+        },
+      },
+      { PCA_AUTONOMOUS_R3: "1" }
+    );
+    assert.equal(denied.decision, "deny");
+    assert.match(denied.reason, /Explicit Tier-1 immutable path:/);
+  }
+});

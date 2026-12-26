@@ -1026,6 +1026,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   UserProfileModel? _cachedShopProfile;
   CommunitySummaryModel? _cachedActiveCommunity;
   String? _cachedActiveCommunityRole;
+  List<String>? _cachedActiveCommunityRoles;
+  bool _activeMemberRolesHydratedFromRust = false;
   String? _cachedActiveBlossomUrl;
   bool? _cachedLiveNetworkEnabled;
   bool? _liveNetworkEnabledOverrideForTest;
@@ -1037,6 +1039,14 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       <CommunitySummaryModel>[];
   final List<PrivateDmMessage> _cachedPrivateDms = <PrivateDmMessage>[];
   final Set<String> _followedPubkeys = <String>{};
+  final Set<String> _publicFollowedPubkeys = <String>{};
+  bool _publicFollowedHydratedFromRust = false;
+  final Set<String> _readNotificationIds = <String>{};
+  MerchantVerificationClaimModel? _cachedMyMerchantClaim;
+  final List<MerchantVerificationClaimModel> _cachedPendingMerchantClaims =
+      <MerchantVerificationClaimModel>[];
+  final List<PendingAdminSignRequestModel> _cachedPendingAdminSignRequests =
+      <PendingAdminSignRequestModel>[];
   final Set<String> _cachedSavedPostIds = <String>{};
   final Set<String> _cachedMutedPubkeys = <String>{};
   final Set<String> _cachedHiddenPostIds = <String>{};
@@ -1167,7 +1177,63 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   @visibleForTesting
   void setActiveCommunityRoleForTest(String? role) {
     _cachedActiveCommunityRole = role;
+    _cachedActiveCommunityRoles = null;
+    _activeMemberRolesHydratedFromRust = true;
   }
+
+  @visibleForTesting
+  void setActiveCommunityRolesForTest(List<String>? roles) {
+    if (roles == null) {
+      _cachedActiveCommunityRoles = null;
+      _activeMemberRolesHydratedFromRust = false;
+    } else {
+      final List<String> normalized = _normalizeActiveMemberRolesList(roles);
+      _cachedActiveCommunityRoles = normalized;
+      _cachedActiveCommunityRole =
+          normalized.isNotEmpty ? normalized.first : null;
+      _activeMemberRolesHydratedFromRust = true;
+    }
+  }
+
+  static List<String> _normalizeActiveMemberRolesList(Iterable<dynamic> raw) {
+    final List<String> out = <String>[];
+    final Set<String> seen = <String>{};
+    for (final dynamic item in raw) {
+      final String s = item.toString().trim();
+      if (s.isEmpty) continue;
+      final String norm = _normalizeClassroomRoleWire(s);
+      if (seen.add(norm)) {
+        out.add(norm);
+      }
+    }
+    return List<String>.unmodifiable(out);
+  }
+
+  List<String> _cachedRolesListOrFallback() {
+    final List<String> out = <String>[];
+    final Set<String> seen = <String>{};
+    final List<String>? multi = _cachedActiveCommunityRoles;
+    if (multi != null) {
+      for (final String r in multi) {
+        final String clean = r.trim();
+        if (clean.isEmpty) continue;
+        final String norm = _normalizeClassroomRoleWire(clean);
+        if (seen.add(norm)) out.add(norm);
+      }
+    }
+    final String? single = _cachedActiveCommunityRole?.trim();
+    if (single != null && single.isNotEmpty) {
+      final String norm = _normalizeClassroomRoleWire(single);
+      if (seen.add(norm)) out.add(norm);
+    }
+    if (out.isEmpty) {
+      return const <String>['tourist'];
+    }
+    return List<String>.unmodifiable(out);
+  }
+
+  bool _hasCachedMerchantOrStaffRole() =>
+      _cachedRolesListOrFallback().any(_isMerchantOrStaffRole);
 
   static bool _isMerchantOrStaffRole(String? role) {
     switch ((role ?? '').trim().toLowerCase()) {
@@ -1381,6 +1447,10 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   }
 
   @visibleForTesting
+  int get cachedInternationalProfileCountForTest =>
+      _cachedInternationalProfiles.length;
+
+  @visibleForTesting
   int get slice5CacheEntryCountForTest =>
       (_cachedPersonalProfile != null ? 1 : 0) +
       (_cachedShopProfile != null ? 1 : 0) +
@@ -1432,6 +1502,12 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     _liveMapHydratedFromRust = false;
     _followedPubkeys.clear();
     _followedHydratedFromRust = false;
+    _activeMemberRolesHydratedFromRust = false;
+    _cachedActiveCommunityRoles = null;
+    _readNotificationIds.clear();
+    _cachedMyMerchantClaim = null;
+    _cachedPendingMerchantClaims.clear();
+    _cachedPendingAdminSignRequests.clear();
     _cachedHomeCompletedLessons = null;
     _cachedHomeTotalLessons = null;
   }
@@ -1480,6 +1556,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     _cachedShopProfile = null;
     _cachedActiveCommunity = null;
     _cachedActiveCommunityRole = null;
+    _cachedActiveCommunityRoles = null;
+    _activeMemberRolesHydratedFromRust = false;
     _cachedActiveBlossomUrl = null;
     _cachedPlatformLnurlDomain = '';
     _cachedOptionalCommunityAliasDomain = null;
@@ -1505,6 +1583,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     _cachedCommunities.clear();
     _cachedPrivateDms.clear();
     _followedPubkeys.clear();
+    _publicFollowedPubkeys.clear();
+    _publicFollowedHydratedFromRust = false;
     _clearCommunityScopedTownsquareAndChatCaches();
     _cachedMutedPubkeys.clear();
     _cachedPublicBlossomServerUrl =
@@ -2182,7 +2262,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
           activeComm?.weatherCode ??
           'sunny';
       final bool activeIsMerchantOrStaff =
-          _isMerchantOrStaffRole(_cachedActiveCommunityRole);
+          loadActiveMemberRoles().any(_isMerchantOrStaffRole);
 
       String nextEventTitle = 'No upcoming community events yet';
       try {
@@ -3159,7 +3239,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
             pictureUrl: envAuthorPictureSanitized,
             bannerUrl: envAuthorBannerSanitized,
             roleBadge: 'Nostr Member',
-            isFollowing: _followedPubkeys.contains(pubkey),
+            isFollowing: isFollowingPublicPubkey(pubkey),
           ),
         );
       } else {
@@ -3168,7 +3248,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
             displayName: envAuthorName ?? existingIntl.displayName,
             pictureUrl: envAuthorPictureSanitized ?? existingIntl.pictureUrl,
             bannerUrl: envAuthorBannerSanitized ?? existingIntl.bannerUrl,
-            isFollowing: _followedPubkeys.contains(pubkey),
+            isFollowing: isFollowingPublicPubkey(pubkey),
           ),
         );
       }
@@ -3454,6 +3534,15 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     );
     if (pubBlossom != null) {
       _cachedPublicBlossomServerUrl = pubBlossom;
+    }
+    if (dto['active_member_roles'] is List<dynamic>) {
+      final List<String> parsedRoles = _normalizeActiveMemberRolesList(
+        dto['active_member_roles'] as List<dynamic>,
+      );
+      if (parsedRoles.isNotEmpty) {
+        _cachedActiveCommunityRoles = parsedRoles;
+        _activeMemberRolesHydratedFromRust = true;
+      }
     }
 
     _cachedPinnedPostIds
@@ -4606,6 +4695,34 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         (senderPk.isNotEmpty &&
             (senderPk == _provisionedPubkey ||
                 senderPk == _cachedPersonalProfile?.pubkey));
+    final String? rawImageUrl = _nonEmptyString(m['image_url']);
+    final String? pinnedImageUrl = rawImageUrl != null
+        ? AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+            rawImageUrl,
+            allowedBlossomOriginUrl: activeBlossomOriginUrl,
+          )
+        : null;
+    final String? rawImageSha = _nonEmptyString(m['image_sha256'])?.toLowerCase();
+    final String? imageSha = (rawImageSha != null &&
+            _canonicalHex64Pattern.hasMatch(rawImageSha))
+        ? rawImageSha
+        : (pinnedImageUrl != null
+            ? AppRuntimeFacade.extractPinnedBlossomSha256(
+                pinnedImageUrl,
+                allowedBlossomOriginUrl: activeBlossomOriginUrl,
+              )
+            : null);
+    final String? imageMime = _nonEmptyString(m['image_mime'])?.toLowerCase();
+    final Uint8List? cachedPhoto = imageSha != null
+        ? (_blossomImageCache.get(imageSha) ?? _listingPhotoCache.get(imageSha))
+        : null;
+    if (cachedPhoto == null &&
+        imageSha != null &&
+        pinnedImageUrl != null &&
+        isLiveNetworkEnabled &&
+        _storageRootDir != null) {
+      _hydrateBlossomImageToCacheBackground(imageSha).ignore();
+    }
     return GroupChatMessageModel(
       id: id,
       groupId: groupId,
@@ -4618,6 +4735,10 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       createdAtUnix: createdAt,
       isOutgoing: isOutgoing,
       protocolLabel: _nonEmptyString(m['protocol_label']) ?? 'Community Group',
+      imageUrl: pinnedImageUrl,
+      imageSha256: pinnedImageUrl != null ? imageSha : null,
+      imageMime: pinnedImageUrl != null ? imageMime : null,
+      localPhotoBytes: cachedPhoto,
     );
   }
 
@@ -4796,25 +4917,60 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   GroupMessageOperationResult sendGroupChatMessage({
     required String groupId,
     required String content,
+    String? imageUrl,
+    String? imageSha256,
+    String? imageMime,
+    Uint8List? localPhotoBytes,
   }) {
     _ensureOpen();
     _guardNoNul(groupId, 'groupId');
     _guardNoNul(content, 'content');
+    if (imageUrl != null) _guardNoNul(imageUrl, 'imageUrl');
+    if (imageSha256 != null) _guardNoNul(imageSha256, 'imageSha256');
+    if (imageMime != null) _guardNoNul(imageMime, 'imageMime');
     final String traceId = 'dart-ffi-grp-send-${_cmdCounter++}';
-    final Map<String, dynamic> resp = _lib.dispatch(
-      _handle,
-      <String, dynamic>{
-        'command': 'send_group_chat_message',
-        'group_id': groupId,
-        'content': content,
-      },
-      traceId,
+    final Map<String, dynamic> cmdPayload = <String, dynamic>{
+      'command': 'send_group_chat_message',
+      'group_id': groupId,
+      'content': content,
+      if (imageUrl != null && imageUrl.trim().isNotEmpty)
+        'image_url': imageUrl.trim(),
+      if (imageSha256 != null && imageSha256.trim().isNotEmpty)
+        'image_sha256': imageSha256.trim().toLowerCase(),
+      if (imageMime != null && imageMime.trim().isNotEmpty)
+        'image_mime': imageMime.trim().toLowerCase(),
+    };
+    final Map<String, dynamic> resp = dispatchRuntimeCommandJson(
+      cmdPayload,
+      traceId: traceId,
     );
     if (resp['status'] == 'ok') {
       final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
-      final GroupChatMessageModel? msg = dto != null
+      GroupChatMessageModel? msg = dto != null
           ? _parseGroupMessageMap(dto, fallbackGroupId: groupId)
           : null;
+      if (msg != null && localPhotoBytes != null && localPhotoBytes.isNotEmpty) {
+        final String? sha = msg.imageSha256 ?? imageSha256?.trim().toLowerCase();
+        if (sha != null && _canonicalHex64Pattern.hasMatch(sha)) {
+          _blossomImageCache.putOwnedCopy(sha, localPhotoBytes);
+        }
+        msg = GroupChatMessageModel(
+          id: msg.id,
+          groupId: msg.groupId,
+          senderPubkey: msg.senderPubkey,
+          senderName: msg.senderName,
+          senderInitials: msg.senderInitials,
+          body: msg.body,
+          timestampLabel: msg.timestampLabel,
+          createdAtUnix: msg.createdAtUnix,
+          isOutgoing: msg.isOutgoing,
+          protocolLabel: msg.protocolLabel,
+          imageUrl: msg.imageUrl ?? imageUrl?.trim(),
+          imageSha256: sha,
+          imageMime: msg.imageMime ?? imageMime?.trim().toLowerCase(),
+          localPhotoBytes: localPhotoBytes,
+        );
+      }
       return GroupMessageOperationResult(
         success: true,
         chatMessage: msg,
@@ -5875,7 +6031,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         (_cachedHasShopVault ||
             (_provisionedShopPubkey != null &&
                 _provisionedShopPubkey!.trim().isNotEmpty) ||
-            _isMerchantOrStaffRole(_cachedActiveCommunityRole));
+            _hasCachedMerchantOrStaffRole());
     if (hasOwnCreatedShop) {
       final UserProfileModel shop = _cachedShopProfile!;
       final String shopPkLower = shop.pubkey.trim().toLowerCase();
@@ -6052,7 +6208,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     final String effectiveTraceId =
         traceId ?? 'dart-ffi-cmd-${_cmdCounter++}';
     _guardNoNul(effectiveTraceId, 'traceId');
-    return _lib.dispatch(_handle, cmd, effectiveTraceId);
+    return syncDispatchHookForTest?.call(cmd, effectiveTraceId) ??
+        _lib.dispatch(_handle, cmd, effectiveTraceId);
   }
 
   static String _normalizeClassroomRoleWire(String raw) {
@@ -6262,22 +6419,47 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
 
   @override
   List<String> loadActiveMemberRoles() {
-    if (_cachedActiveCommunityRole == null &&
+    if (!_activeMemberRolesHydratedFromRust &&
         !_disposing &&
         !_disposed &&
-        _handle != nullptr) {
-      try {
-        _refreshProfileStateFromRust();
-      } on Object {
-        // Fail closed to least-privilege Tourist below if state cannot be loaded.
+        (_handle != nullptr || syncDispatchHookForTest != null)) {
+      if (_cachedActiveCommunityRole == null &&
+          _handle != nullptr &&
+          syncDispatchHookForTest == null) {
+        try {
+          _refreshProfileStateFromRust();
+        } on Object {
+          // Fail closed to least-privilege Tourist below if state cannot be loaded.
+        }
+      }
+      if (!_activeMemberRolesHydratedFromRust) {
+        try {
+          final Map<String, dynamic> ownResp = dispatchRuntimeCommandJson(
+            const <String, dynamic>{
+              'command': 'query_own_profile',
+              'slot': 'personal',
+            },
+            traceId: 'dart-ffi-qown-roles-${_cmdCounter++}',
+          );
+          if (ownResp['status'] == 'ok') {
+            final Map<String, dynamic>? ownDto =
+                _tryDecodeJsonMap(ownResp['message']);
+            if (ownDto?['active_member_roles'] is List<dynamic>) {
+              final List<String> parsed = _normalizeActiveMemberRolesList(
+                ownDto!['active_member_roles'] as List<dynamic>,
+              );
+              if (parsed.isNotEmpty) {
+                _cachedActiveCommunityRoles = parsed;
+              }
+            }
+            _activeMemberRolesHydratedFromRust = true;
+          }
+        } on Object {
+          // Non-fatal fallback to `_cachedActiveCommunityRole` below.
+        }
       }
     }
-    final String? rawRole = _cachedActiveCommunityRole?.trim();
-    if (rawRole == null || rawRole.isEmpty) {
-      return const <String>['tourist'];
-    }
-    final String role = _normalizeClassroomRoleWire(rawRole);
-    return <String>[role];
+    return _cachedRolesListOrFallback();
   }
 
   @override
@@ -7142,7 +7324,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         (_cachedHasShopVault ||
             (_provisionedShopPubkey != null &&
                 _provisionedShopPubkey!.trim().isNotEmpty) ||
-            _isMerchantOrStaffRole(_cachedActiveCommunityRole));
+            _hasCachedMerchantOrStaffRole());
     // SEC-SB-01: NEVER trust unverified remote `kind:0` `is_shop_profile` or `role_badge`
     // as authoritative merchant/steward verification!
     final bool parsedIsVerifiedMerchant =
@@ -7447,12 +7629,23 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     if (activeCommMap != null && activeCommId != null) {
       final String? parsedRole = _nonEmptyString(activeCommMap['role']);
       _cachedActiveCommunityRole = parsedRole;
+      if (activeCommMap['roles'] is List<dynamic>) {
+        final List<String> parsedRoles = _normalizeActiveMemberRolesList(
+          activeCommMap['roles'] as List<dynamic>,
+        );
+        if (parsedRoles.isNotEmpty) {
+          _cachedActiveCommunityRoles = parsedRoles;
+          _activeMemberRolesHydratedFromRust = true;
+        }
+      }
       _cachedActiveBlossomUrl = _nonEmptyString(activeCommMap['blossom_url']);
       _cachedActiveCommunity = _parseCommunityMap(activeCommMap);
     } else {
       _cachedActiveCommunity = null;
       _cachedActiveBlossomUrl = null;
       _cachedActiveCommunityRole = null;
+      _cachedActiveCommunityRoles = null;
+      _activeMemberRolesHydratedFromRust = false;
     }
     final Map<String, dynamic>? personalMap =
         _tryDecodeJsonMap(resp['personal_profile']);
@@ -7466,16 +7659,17 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       if (personalMap['sync_profile_to_public_nostr'] is bool) {
         _cachedPersonalSyncProfileToPublicNostr =
             personalMap['sync_profile_to_public_nostr'] as bool;
-      } else if (_cachedPersonalSyncProfileToPublicNostr == null &&
-          hydratedPersonalPk != null) {
+      }
+      if (hydratedPersonalPk != null &&
+          (_cachedPersonalSyncProfileToPublicNostr == null ||
+              !_activeMemberRolesHydratedFromRust)) {
         try {
-          final Map<String, dynamic> ownResp = _lib.dispatch(
-            _handle,
+          final Map<String, dynamic> ownResp = dispatchRuntimeCommandJson(
             const <String, dynamic>{
               'command': 'query_own_profile',
               'slot': 'personal',
             },
-            'dart-ffi-qown-sync-${_cmdCounter++}',
+            traceId: 'dart-ffi-qown-sync-${_cmdCounter++}',
           );
           if (ownResp['status'] == 'ok') {
             final Map<String, dynamic>? ownDto =
@@ -7484,6 +7678,15 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
               _cachedPersonalSyncProfileToPublicNostr =
                   ownDto!['sync_profile_to_public_nostr'] as bool;
             }
+            if (ownDto?['active_member_roles'] is List<dynamic>) {
+              final List<String> parsed = _normalizeActiveMemberRolesList(
+                ownDto!['active_member_roles'] as List<dynamic>,
+              );
+              if (parsed.isNotEmpty) {
+                _cachedActiveCommunityRoles = parsed;
+              }
+            }
+            _activeMemberRolesHydratedFromRust = true;
           }
         } on Object {
           // Non-fatal fallback to Decision A1 default (true).
@@ -7685,7 +7888,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       );
       _putInternationalProfileBounded(sanitizedIntl);
       return sanitizedIntl.copyWith(
-        isFollowing: _followedPubkeys.contains(sanitizedIntl.pubkey),
+        isFollowing: isFollowingPublicPubkey(sanitizedIntl.pubkey),
       );
     }
     _cachedSyncedProfiles[parsed.pubkey] = parsed;
@@ -7723,7 +7926,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
               _cachedInternationalProfiles[cleanLower];
       if (cachedIntl != null) {
         return _sanitizeInternationalProfileView(cachedIntl).copyWith(
-          isFollowing: _followedPubkeys.contains(cachedIntl.pubkey),
+          isFollowing: isFollowingPublicPubkey(cachedIntl.pubkey),
         );
       }
       final UserProfileModel? fromRustIntl = queryProfileByPubkeyFromRust(
@@ -7732,7 +7935,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       );
       if (fromRustIntl != null) {
         return _sanitizeInternationalProfileView(fromRustIntl).copyWith(
-          isFollowing: _followedPubkeys.contains(fromRustIntl.pubkey),
+          isFollowing: isFollowingPublicPubkey(fromRustIntl.pubkey),
         );
       }
       return null;
@@ -7766,7 +7969,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
             _cachedInternationalProfiles[cleanLower];
     if (cachedIntl != null) {
       return cachedIntl.copyWith(
-        isFollowing: _followedPubkeys.contains(cachedIntl.pubkey),
+        isFollowing: isFollowingPublicPubkey(cachedIntl.pubkey),
       );
     }
     for (final UserProfileModel p in loadKnownProfiles()) {
@@ -7848,8 +8051,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     }
     if (_cachedShopProfile != null &&
         _cachedShopProfile!.pubkey.isNotEmpty &&
-        (!isLiveCommunityMode ||
-            _isMerchantOrStaffRole(_cachedActiveCommunityRole))) {
+        (!isLiveCommunityMode || _hasCachedMerchantOrStaffRole())) {
       byPubkey[_cachedShopProfile!.pubkey] = _cachedShopProfile!;
     }
     return List<UserProfileModel>.unmodifiable(byPubkey.values);
@@ -7960,6 +8162,362 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       return false;
     }
     return true;
+  }
+
+  void _hydratePublicFollowedPubkeysFromRust() {
+    if (_disposed ||
+        _disposing ||
+        (_handle == nullptr && syncDispatchHookForTest == null)) {
+      return;
+    }
+    final Map<String, dynamic> resp = dispatchRuntimeCommandJson(
+      const <String, dynamic>{'command': 'load_public_followed_pubkeys'},
+      traceId: 'dart-ffi-pub-follows-query-${_cmdCounter++}',
+    );
+    if (resp['status'] != 'ok') return;
+    final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+    if (dto == null) return;
+    final dynamic rawList = dto['pubkeys'] ?? dto['followed_pubkeys'];
+    if (rawList is List<dynamic>) {
+      _publicFollowedPubkeys
+        ..clear()
+        ..addAll(
+          rawList
+              .map((dynamic e) => e.toString().trim().toLowerCase())
+              .where((String s) => _canonicalHex64Pattern.hasMatch(s)),
+        );
+      _publicFollowedHydratedFromRust = true;
+    }
+  }
+
+  @override
+  List<String> loadPublicFollowedPubkeys() {
+    if (!_publicFollowedHydratedFromRust &&
+        !_disposed &&
+        !_disposing &&
+        (_handle != nullptr || syncDispatchHookForTest != null)) {
+      try {
+        _hydratePublicFollowedPubkeysFromRust();
+      } on Object {
+        // Non-fatal fallback to current cache.
+      }
+    }
+    final List<String> out = _publicFollowedPubkeys.toList()..sort();
+    return List<String>.unmodifiable(out);
+  }
+
+  @override
+  bool isFollowingPublicPubkey(String pubkey) {
+    final String clean = pubkey.trim().toLowerCase();
+    if (clean.isEmpty) return false;
+    if (!_publicFollowedHydratedFromRust &&
+        !_disposed &&
+        !_disposing &&
+        (_handle != nullptr || syncDispatchHookForTest != null)) {
+      try {
+        _hydratePublicFollowedPubkeysFromRust();
+      } on Object {
+        // Non-fatal fallback.
+      }
+    }
+    return _publicFollowedPubkeys.contains(clean);
+  }
+
+  @override
+  bool togglePublicFollowPubkey(String pubkey) {
+    final String clean = pubkey.trim().toLowerCase();
+    if (!_canonicalHex64Pattern.hasMatch(clean)) return false;
+    if (!_disposed &&
+        !_disposing &&
+        (_handle != nullptr || syncDispatchHookForTest != null)) {
+      try {
+        _guardNoNul(clean, 'pubkey');
+        final Map<String, dynamic> resp = dispatchRuntimeCommandJson(
+          <String, dynamic>{
+            'command': 'toggle_public_follow_pubkey',
+            'pubkey': clean,
+          },
+          traceId: 'dart-ffi-pub-follow-toggle-${_cmdCounter++}',
+        );
+        if (resp['status'] == 'ok') {
+          final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+          final dynamic rawList = dto?['pubkeys'] ?? dto?['followed_pubkeys'];
+          if (rawList is List<dynamic>) {
+            _publicFollowedPubkeys
+              ..clear()
+              ..addAll(
+                rawList
+                    .map((dynamic e) => e.toString().trim().toLowerCase())
+                    .where((String s) => _canonicalHex64Pattern.hasMatch(s)),
+              );
+          }
+          final bool following = (dto?['following'] as bool?) ??
+              _publicFollowedPubkeys.contains(clean);
+          if (following) {
+            _publicFollowedPubkeys.add(clean);
+          } else {
+            _publicFollowedPubkeys.remove(clean);
+          }
+          _publicFollowedHydratedFromRust = true;
+          return following;
+        }
+        // Fail closed on valid Rust error without mutating cache.
+        if (resp['status'] == 'err' &&
+            !_isUnsupportedRustCommandResponse(resp)) {
+          return _publicFollowedPubkeys.contains(clean);
+        }
+      } on ArgumentError {
+        return _publicFollowedPubkeys.contains(clean);
+      } on Object {
+        // Fall through ONLY when FFI command is unavailable on a pre-G DLL.
+      }
+    }
+    if (!_publicFollowedPubkeys.add(clean)) {
+      _publicFollowedPubkeys.remove(clean);
+      return false;
+    }
+    return true;
+  }
+
+  @override
+  Future<InternationalTrendingResult> loadInternationalTrending48h({
+    bool forceRefresh = false,
+  }) async {
+    _ensureOpen();
+    final String traceId = 'dart-ffi-intl-trending-${_cmdCounter++}';
+    try {
+      final Map<String, dynamic> resp = await _dispatchAsyncJsonCommand(
+        <String, dynamic>{
+          'command': 'load_international_trending_48h',
+          'force_refresh': forceRefresh,
+        },
+        traceId,
+      );
+      if (resp['status'] != 'ok') {
+        final ({
+          String code,
+          String message,
+          String? traceId,
+          String? pendingConfirmTargetSha256,
+        }) err = _extractError(resp);
+        return InternationalTrendingResult(
+          fetchedAtUnix: 0,
+          cached: false,
+          items: const <TownsquarePostItem>[],
+          success: false,
+          errorCode: err.code,
+          message: err.message,
+          traceId: err.traceId ?? traceId,
+        );
+      }
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+      if (dto == null) {
+        return InternationalTrendingResult(
+          fetchedAtUnix: 0,
+          cached: false,
+          items: const <TownsquarePostItem>[],
+          traceId: traceId,
+        );
+      }
+      final dynamic rawItems = dto['items'] ?? dto['posts'];
+      final List<TownsquarePostItem> posts = <TownsquarePostItem>[];
+      if (rawItems is List<dynamic>) {
+        for (final dynamic raw in rawItems) {
+          final Map<String, dynamic>? item = _tryDecodeJsonMap(raw);
+          if (item == null) continue;
+          final Map<String, dynamic>? ev = _tryDecodeJsonMap(item['event']);
+          if (ev == null) continue;
+          final int likeCount = (item['like_count'] as num?)?.toInt() ?? 0;
+          final Map<String, dynamic> enriched = Map<String, dynamic>.of(ev);
+          final String? authorName = _nonEmptyString(item['author_name']);
+          final String? authorPic = _nonEmptyString(item['author_picture_url']);
+          final String? authorBanner =
+              _nonEmptyString(item['author_banner_url']);
+          if (authorName != null) enriched['author_name'] = authorName;
+          if (authorPic != null) enriched['author_picture_url'] = authorPic;
+          if (authorBanner != null) {
+            enriched['author_banner_url'] = authorBanner;
+          }
+          final TownsquarePostItem parsed = _envelopeToPost(
+            enriched,
+            isInternational: true,
+          );
+          final String authorPk = (parsed.authorPubkey ?? '').trim().toLowerCase();
+          if (_cachedMutedPubkeys.contains(authorPk) ||
+              _cachedHiddenPostIds.contains(parsed.id)) {
+            continue;
+          }
+          final int effectiveLikes = likeCount > parsed.likesCount
+              ? likeCount
+              : parsed.likesCount;
+          if (effectiveLikes > (_cachedLikeCounts[parsed.id] ?? 0)) {
+            _cachedLikeCounts[parsed.id] = effectiveLikes;
+          }
+          posts.add(parsed.copyWith(likesCount: effectiveLikes));
+        }
+      }
+      final int fetchedAt = (dto['fetched_at_unix'] as num?)?.toInt() ??
+          (dto['cached_at_unix'] as num?)?.toInt() ??
+          0;
+      final bool fromCache =
+          (dto['cached'] as bool?) ?? (dto['from_cache'] as bool?) ?? false;
+      return InternationalTrendingResult(
+        fetchedAtUnix: fetchedAt,
+        cached: fromCache,
+        items: List<TownsquarePostItem>.unmodifiable(posts),
+        traceId: traceId,
+      );
+    } on RuntimeCommandException catch (e) {
+      return InternationalTrendingResult(
+        fetchedAtUnix: 0,
+        cached: false,
+        items: const <TownsquarePostItem>[],
+        success: false,
+        errorCode: e.errorCode,
+        message: e.message,
+        traceId: e.traceId ?? traceId,
+      );
+    } on Object {
+      return InternationalTrendingResult(
+        fetchedAtUnix: 0,
+        cached: false,
+        items: const <TownsquarePostItem>[],
+        success: false,
+        errorCode: 'RELAY_UNREACHABLE',
+        message: 'Could not load 48h trending posts from public relays.',
+        traceId: traceId,
+      );
+    }
+  }
+
+  @override
+  Future<InternationalProfileSearchResult> searchInternationalProfiles(
+    String query,
+  ) async {
+    _ensureOpen();
+    final String clean = query.trim();
+    if (clean.isEmpty) {
+      return const InternationalProfileSearchResult(
+        success: true,
+        profiles: <InternationalProfileSearchItem>[],
+      );
+    }
+    final String lower = clean.toLowerCase();
+    if (lower.contains('nsec1') || lower.contains('ncryptsec1')) {
+      return const InternationalProfileSearchResult(
+        success: false,
+        errorCode: 'RELAY_SCOPE_LEAK_BLOCKED',
+        message: 'Never enter a secret key (nsec) into search.',
+      );
+    }
+    _guardNoNul(clean, 'query');
+    final String traceId = 'dart-ffi-intl-search-${_cmdCounter++}';
+    try {
+      final Map<String, dynamic> resp = await _dispatchAsyncJsonCommand(
+        <String, dynamic>{
+          'command': 'search_international_profiles',
+          'query': clean,
+        },
+        traceId,
+      );
+      if (resp['status'] != 'ok') {
+        final ({
+          String code,
+          String message,
+          String? traceId,
+          String? pendingConfirmTargetSha256,
+        }) err = _extractError(resp);
+        return InternationalProfileSearchResult(
+          success: false,
+          errorCode: err.code,
+          message: err.code == 'RELAY_SCOPE_LEAK_BLOCKED'
+              ? 'Never enter a secret key (nsec) into search.'
+              : err.message,
+          traceId: err.traceId ?? traceId,
+        );
+      }
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+      final dynamic rawList = dto?['profiles'];
+      final List<InternationalProfileSearchItem> out =
+          <InternationalProfileSearchItem>[];
+      final Set<String> blockedHosts = privateCommunityHosts;
+      if (rawList is List<dynamic>) {
+        for (final dynamic raw in rawList) {
+          final Map<String, dynamic>? m = _tryDecodeJsonMap(raw);
+          if (m == null) continue;
+          final String pk = (_nonEmptyString(m['pubkey']) ?? '').toLowerCase();
+          if (!_canonicalHex64Pattern.hasMatch(pk)) continue;
+          final String displayName =
+              _nonEmptyString(m['display_name']) ??
+                  '${pk.substring(0, 8)}…';
+          final String about = (m['about'] as String?)?.trim() ?? '';
+          final String? rawPic = _nonEmptyString(m['picture_url']);
+          final String? safePic = rawPic != null
+              ? ExternalMediaLinkSanitizer.sanitizeUrl(
+                  rawPic,
+                  forceImageKind: true,
+                  blockedHosts: blockedHosts,
+                )?.url
+              : null;
+          final String? nip05 = _nonEmptyString(m['nip05']);
+          final String? lud16 = _nonEmptyString(m['lud16']);
+          final bool isFollowing =
+              (m['is_following'] as bool?) ?? isFollowingPublicPubkey(pk);
+          final String npub = _nonEmptyString(m['npub']) ??
+              'npub1${pk.substring(0, 6)}…${pk.substring(pk.length - 4)}';
+          out.add(
+            InternationalProfileSearchItem(
+              pubkey: pk,
+              npub: npub,
+              displayName: displayName,
+              about: about,
+              pictureUrl: safePic,
+              nip05: nip05,
+              lud16: lud16,
+              isFollowing: isFollowing,
+            ),
+          );
+          // CR-SG-B5 / SEC-SG-02: Never insert own pubkey & enforce 256-entry bounded cache cap!
+          if (!_isOwnProfilePubkey(pk)) {
+            _putInternationalProfileBounded(
+              UserProfileModel(
+                pubkey: pk,
+                isShopProfile: false,
+                displayName: displayName,
+                about: about,
+                pictureUrl: safePic,
+                nip05: nip05,
+                lud16: lud16,
+                isFollowing: isFollowing,
+                isVerifiedMerchant: false,
+                isCommunitySteward: false,
+              ),
+            );
+          }
+        }
+      }
+      return InternationalProfileSearchResult(
+        success: true,
+        profiles: List<InternationalProfileSearchItem>.unmodifiable(out),
+        traceId: traceId,
+      );
+    } on RuntimeCommandException catch (e) {
+      return InternationalProfileSearchResult(
+        success: false,
+        errorCode: e.errorCode,
+        message: e.errorCode == 'RELAY_SCOPE_LEAK_BLOCKED'
+            ? 'Never enter a secret key (nsec) into search.'
+            : e.message,
+        traceId: e.traceId ?? traceId,
+      );
+    } on Object {
+      return InternationalProfileSearchResult(
+        success: false,
+        errorCode: 'RELAY_UNREACHABLE',
+        message: 'Could not reach public Nostr search relays.',
+        traceId: traceId,
+      );
+    }
   }
 
   @override
@@ -9512,6 +10070,38 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   }
 
   @override
+  void markNotificationRead(String notificationId) {
+    final String clean = notificationId.trim();
+    if (clean.isEmpty) return;
+    _readNotificationIds.add(clean);
+  }
+
+  @override
+  bool isNotificationRead(String notificationId) =>
+      _readNotificationIds.contains(notificationId.trim());
+
+  @override
+  bool isSuppressedSeededNotification(String notificationId) => false;
+
+  @override
+  List<MerchantVerificationClaimModel>
+      loadCachedPendingMerchantClaimsForNotifications() =>
+          List<MerchantVerificationClaimModel>.unmodifiable(
+            _cachedPendingMerchantClaims,
+          );
+
+  @override
+  MerchantVerificationClaimModel?
+      loadCachedMyMerchantClaimForNotifications() => _cachedMyMerchantClaim;
+
+  @override
+  List<PendingAdminSignRequestModel>
+      loadCachedPendingAdminSignRequestsForNotifications() =>
+          List<PendingAdminSignRequestModel>.unmodifiable(
+            _cachedPendingAdminSignRequests,
+          );
+
+  @override
   List<AppNotificationItem> loadNotifications() =>
       AppRuntimeFacade.deriveNotifications(this);
 
@@ -10196,6 +10786,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
 
   void _teardownRevokedCommunityCaches() {
     _cachedSyncedProfiles.clear();
+    _cachedActiveCommunityRole = null;
     _cachedHomeCompletedLessons = null;
     _cachedHomeTotalLessons = null;
     _clearCommunityScopedTownsquareAndChatCaches();
@@ -10264,6 +10855,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         _teardownRevokedCommunityCaches();
         return dto;
       }
+      _activeMemberRolesHydratedFromRust = false;
       try {
         _refreshProfileStateFromRust();
       } on StateError {
@@ -10278,6 +10870,13 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         _hydrateFollowedPubkeysFromRust();
       } on Object {
         // Non-fatal.
+      }
+      if (includePublicInternational) {
+        try {
+          _hydratePublicFollowedPubkeysFromRust();
+        } on Object {
+          // Non-fatal.
+        }
       }
       try {
         _hydrateWalletContactsFromRust();
@@ -10914,7 +11513,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         return true;
       }
       if (_isOwnPersonalPubkey(pkLower) &&
-          _isMerchantOrStaffRole(_cachedActiveCommunityRole)) {
+          loadActiveMemberRoles().any(_isMerchantOrStaffRole)) {
         return true;
       }
       if (_isPubkeyCorroboratedVerifiedMerchant(pkLower)) {
@@ -11851,6 +12450,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       _cachedActiveCommunity = null;
       _cachedActiveBlossomUrl = null;
       _cachedActiveCommunityRole = null;
+      _cachedActiveCommunityRoles = null;
+      _activeMemberRolesHydratedFromRust = false;
       _cachedSyncedProfiles.clear();
       _refreshProfileStateFromRust();
       return SimpleActionResult(
@@ -11908,6 +12509,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       _cachedCommunities.clear();
       _cachedActiveBlossomUrl = null;
       _cachedActiveCommunityRole = null;
+      _cachedActiveCommunityRoles = null;
+      _activeMemberRolesHydratedFromRust = false;
       _cachedSyncedProfiles.clear();
       _cachedSettingsPreferences = SettingsPreferencesModel.defaults;
       _cachedPublicBlossomServerUrl =
@@ -12180,7 +12783,10 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         traceId,
       );
       final Map<String, dynamic> dto = _parseOkJsonPayload(resp, traceId);
-      return MerchantVerificationClaimModel.fromJson(dto['claim']);
+      final MerchantVerificationClaimModel? claim =
+          MerchantVerificationClaimModel.fromJson(dto['claim']);
+      _cachedMyMerchantClaim = claim;
+      return claim;
     } on Object {
       return null;
     }
@@ -12249,6 +12855,9 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
           out.add(parsed);
         }
       }
+      _cachedPendingAdminSignRequests
+        ..clear()
+        ..addAll(out);
       return List<PendingAdminSignRequestModel>.unmodifiable(out);
     } on Object {
       return const <PendingAdminSignRequestModel>[];

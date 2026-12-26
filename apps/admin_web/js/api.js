@@ -5,6 +5,11 @@
   const HEX128_RE = /^[0-9a-f]{128}$/;
   const CLAIM_ID_RE = /^mcl_[0-9a-f]{24}$/;
   const SIGN_REQ_ID_RE = /^srq_[0-9a-f]{24}$/;
+  const ALLOWED_COVER_MIMES = new Set(["image/jpeg", "image/png", "image/webp"]);
+  const MAX_COVER_BYTES = 2 * 1024 * 1024;
+  const BLOSSOM_COVER_URL_RE =
+    /^https:\/\/([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*)\/blossom\/([0-9a-f]{64})$/;
+  const SAFE_IMAGE_DATA_URL_RE = /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/;
 
   class AdminApiError extends Error {
     constructor(message, status, code) {
@@ -24,6 +29,109 @@
       throw new AdminApiError(fieldLabel + " must be a 64-character hex string", 400, "INVALID_HEX64");
     }
     return clean;
+  }
+
+  function assertStrictLowerHex64(raw, fieldLabel) {
+    if (typeof raw !== "string" || !HEX64_RE.test(raw)) {
+      throw new AdminApiError(fieldLabel + " must be a 64-character lowercase hex string", 400, "INVALID_HEX64");
+    }
+    return raw;
+  }
+
+  function normalizeCoverMime(rawMime) {
+    if (typeof rawMime !== "string") return "";
+    return rawMime.split(";")[0].trim().toLowerCase();
+  }
+
+  function isSafeImageDataUrl(value) {
+    return typeof value === "string" && SAFE_IMAGE_DATA_URL_RE.test(value);
+  }
+
+  function parseBlossomCoverUrl(rawUrl) {
+    if (typeof rawUrl !== "string") return null;
+    const trimmed = rawUrl.trim();
+    const match = BLOSSOM_COVER_URL_RE.exec(trimmed);
+    if (!match) return null;
+    return {
+      url: trimmed,
+      host: match[1],
+      sha256: match[2],
+    };
+  }
+
+  async function readFileArrayBuffer(file) {
+    if (typeof file.arrayBuffer === "function") {
+      const ab = await file.arrayBuffer();
+      return ArrayBuffer.isView(ab)
+        ? new Uint8Array(ab.buffer, ab.byteOffset, ab.byteLength)
+        : new Uint8Array(ab);
+    }
+    if (typeof root.FileReader === "function") {
+      return new Promise((resolve, reject) => {
+        const reader = new root.FileReader();
+        reader.onload = function () {
+          const res = reader.result;
+          if (res && typeof res.byteLength === "number") {
+            resolve(
+              ArrayBuffer.isView(res)
+                ? new Uint8Array(res.buffer, res.byteOffset, res.byteLength)
+                : new Uint8Array(res),
+            );
+          } else {
+            reject(new AdminApiError("Could not read cover image bytes", 400, "INVALID_COVER_FILE"));
+          }
+        };
+        reader.onerror = function () {
+          reject(new AdminApiError("Could not read cover image bytes", 400, "INVALID_COVER_FILE"));
+        };
+        reader.readAsArrayBuffer(file);
+      });
+    }
+    throw new AdminApiError("Cover image file cannot be read in this browser", 400, "INVALID_COVER_FILE");
+  }
+
+  function readBlobAsSafeImageDataUrl(blob) {
+    if (!blob || typeof blob !== "object") {
+      return Promise.reject(new AdminApiError("Cover image data is required", 400, "INVALID_COVER_FILE"));
+    }
+    if (typeof blob.type === "string" && blob.type.trim() !== "") {
+      const mime = normalizeCoverMime(blob.type);
+      if (!ALLOWED_COVER_MIMES.has(mime)) {
+        return Promise.reject(
+          new AdminApiError(
+            "Only JPEG, PNG, or WebP images are allowed for course covers",
+            415,
+            "INVALID_COVER_MIME",
+          ),
+        );
+      }
+    }
+    if (typeof root.FileReader !== "function") {
+      return Promise.reject(
+        new AdminApiError("FileReader is unavailable in this browser", 500, "FILEREADER_UNAVAILABLE"),
+      );
+    }
+    return new Promise((resolve, reject) => {
+      const reader = new root.FileReader();
+      reader.onload = function () {
+        const dataUrl = typeof reader.result === "string" ? reader.result : "";
+        if (!isSafeImageDataUrl(dataUrl)) {
+          reject(
+            new AdminApiError(
+              "Cover preview failed strict JPEG/PNG/WebP data URL check",
+              415,
+              "INVALID_COVER_DATA_URL",
+            ),
+          );
+          return;
+        }
+        resolve(dataUrl);
+      };
+      reader.onerror = function () {
+        reject(new AdminApiError("Could not decode cover image preview", 400, "COVER_READ_FAILED"));
+      };
+      reader.readAsDataURL(blob);
+    });
   }
 
   function assertClaimId(raw) {
@@ -122,15 +230,21 @@
     return root.btoa(binary);
   }
 
-  async function sha256Hex(text) {
-    const encoded = new TextEncoder().encode(text);
-    const digest = await root.crypto.subtle.digest("SHA-256", encoded);
-    const bytes = new Uint8Array(digest);
+  async function sha256BytesHex(bytes) {
+    const view = ArrayBuffer.isView(bytes)
+      ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+      : new Uint8Array(bytes);
+    const digest = await root.crypto.subtle.digest("SHA-256", view);
+    const out = new Uint8Array(digest);
     let hex = "";
-    for (let i = 0; i < bytes.length; i += 1) {
-      hex += bytes[i].toString(16).padStart(2, "0");
+    for (let i = 0; i < out.length; i += 1) {
+      hex += out[i].toString(16).padStart(2, "0");
     }
     return hex;
+  }
+
+  async function sha256Hex(text) {
+    return sha256BytesHex(new TextEncoder().encode(text));
   }
 
   function hasNip07Extension() {
@@ -173,7 +287,7 @@
     };
   }
 
-  async function signNip98Header(method, apiPath, bodyText) {
+  async function signNip98Header(method, apiPath, bodyPayload) {
     if (!hasNip07Extension()) {
       throw new AdminApiError(
         "No Nostr browser extension detected. Install a NIP-07 extension or scan the QR code with your Kijiji app.",
@@ -187,8 +301,16 @@
       ["u", fullUrl],
       ["method", upperMethod],
     ];
-    if (typeof bodyText === "string" && bodyText.length > 0) {
-      const bodySha = await sha256Hex(bodyText);
+    if (typeof bodyPayload === "string" && bodyPayload.length > 0) {
+      const bodySha = await sha256Hex(bodyPayload);
+      tags.push(["payload", bodySha]);
+    } else if (
+      bodyPayload &&
+      typeof bodyPayload === "object" &&
+      typeof bodyPayload.byteLength === "number" &&
+      bodyPayload.byteLength > 0
+    ) {
+      const bodySha = await sha256BytesHex(bodyPayload);
       tags.push(["payload", bodySha]);
     }
     const unsignedEvent = {
@@ -592,6 +714,204 @@
         return request("DELETE", "/api/v1/admin/classroom/sign-requests/" + cleanId, null);
       },
 
+      // Classroom Course Cover Upload & CSP-Safe Same-Origin Preview (ADR-0006 §14.1)
+      async uploadClassroomCover(file) {
+        if (!file || typeof file !== "object") {
+          throw new AdminApiError("Choose a JPEG, PNG, or WebP cover image", 400, "INVALID_COVER_FILE");
+        }
+        const mime = normalizeCoverMime(file.type);
+        if (!ALLOWED_COVER_MIMES.has(mime)) {
+          throw new AdminApiError(
+            "Cover image must be JPEG, PNG, or WebP (image/jpeg, image/png, or image/webp)",
+            400,
+            "INVALID_COVER_MIME",
+          );
+        }
+        const declaredSize = Number(file.size);
+        if (!Number.isFinite(declaredSize) || declaredSize <= 0) {
+          throw new AdminApiError("Cover image file must not be empty", 400, "INVALID_COVER_SIZE");
+        }
+        if (declaredSize > MAX_COVER_BYTES) {
+          throw new AdminApiError("Cover image must be 2 MB (2,097,152 bytes) or smaller", 413, "COVER_TOO_LARGE");
+        }
+
+        const bodyBytes = await readFileArrayBuffer(file);
+        if (bodyBytes.byteLength <= 0) {
+          throw new AdminApiError("Cover image file must not be empty", 400, "INVALID_COVER_SIZE");
+        }
+        if (bodyBytes.byteLength > MAX_COVER_BYTES) {
+          throw new AdminApiError("Cover image must be 2 MB (2,097,152 bytes) or smaller", 413, "COVER_TOO_LARGE");
+        }
+
+        const apiPath = "/api/v1/admin/classroom/cover-upload";
+        const headers = {
+          Accept: "application/json",
+          "Content-Type": mime,
+        };
+
+        if (authMethod === "nip07" && hasNip07Extension()) {
+          headers.Authorization = await signNip98Header("POST", apiPath, bodyBytes);
+          if (csrfToken) {
+            headers["X-Kijiji-Csrf"] = csrfToken;
+          }
+        } else {
+          if (sessionToken) {
+            headers.Authorization = "Bearer " + sessionToken;
+          }
+          if (csrfToken) {
+            headers["X-Kijiji-Csrf"] = csrfToken;
+          }
+        }
+
+        let response;
+        try {
+          response = await root.fetch(apiPath, {
+            method: "POST",
+            headers,
+            body: bodyBytes,
+            cache: "no-store",
+            credentials: "same-origin",
+            referrerPolicy: "no-referrer",
+          });
+        } catch {
+          throw new AdminApiError(
+            "Could not reach community relay server to upload cover image.",
+            0,
+            "NETWORK_ERROR",
+          );
+        }
+
+        const data = await parseJsonSafe(response);
+        if (!response.ok) {
+          const errCode = (data && (data.error || data.code)) || "HTTP_" + String(response.status);
+          const errMsg =
+            (data && (data.message || data.detail || data.error)) ||
+            "Cover upload failed with status " + String(response.status);
+          if (response.status === 401) {
+            wipeSession();
+            if (onSessionExpired) {
+              onSessionExpired(String(errMsg));
+            }
+          }
+          throw new AdminApiError(String(errMsg), response.status, String(errCode));
+        }
+
+        if (!data || typeof data !== "object") {
+          throw new AdminApiError("Relay returned an invalid cover upload response", 502, "INVALID_COVER_RESPONSE");
+        }
+        const sha256 = assertStrictLowerHex64(data.sha256, "cover.sha256");
+        const parsedUrl = parseBlossomCoverUrl(data.url);
+        if (!parsedUrl || parsedUrl.sha256 !== sha256) {
+          throw new AdminApiError(
+            "Relay returned an invalid or mismatched Blossom cover URL",
+            502,
+            "INVALID_COVER_URL",
+          );
+        }
+        const respMime = normalizeCoverMime(data.mime);
+        if (!ALLOWED_COVER_MIMES.has(respMime)) {
+          throw new AdminApiError(
+            "Relay returned an unsupported cover MIME type",
+            502,
+            "INVALID_COVER_MIME",
+          );
+        }
+        const sizeBytes = Math.trunc(Number(data.size_bytes));
+        if (!Number.isFinite(sizeBytes) || sizeBytes <= 0 || sizeBytes > MAX_COVER_BYTES) {
+          throw new AdminApiError(
+            "Relay returned an invalid cover size_bytes value",
+            502,
+            "INVALID_COVER_SIZE",
+          );
+        }
+
+        return {
+          sha256,
+          url: parsedUrl.url,
+          mime: respMime,
+          size_bytes: sizeBytes,
+        };
+      },
+
+      async fetchClassroomCoverDataUrl(sha256) {
+        const cleanSha = assertStrictLowerHex64(sha256, "cover.sha256");
+        const apiPath = "/api/v1/admin/classroom/covers/" + cleanSha;
+        const headers = {
+          Accept: "image/*",
+        };
+
+        if (sessionToken) {
+          headers.Authorization = "Bearer " + sessionToken;
+        } else if (hasNip07Extension()) {
+          headers.Authorization = await signNip98Header("GET", apiPath, "");
+        }
+
+        let response;
+        try {
+          response = await root.fetch(apiPath, {
+            method: "GET",
+            headers,
+            cache: "no-store",
+            credentials: "same-origin",
+            referrerPolicy: "no-referrer",
+          });
+        } catch {
+          throw new AdminApiError(
+            "Could not reach community relay server to load cover preview.",
+            0,
+            "NETWORK_ERROR",
+          );
+        }
+
+        if (!response.ok) {
+          const data = typeof response.text === "function" ? await parseJsonSafe(response) : null;
+          const errCode = (data && (data.error || data.code)) || "HTTP_" + String(response.status);
+          const errMsg =
+            (data && (data.message || data.detail || data.error)) ||
+            "Cover fetch failed with status " + String(response.status);
+          if (response.status === 401) {
+            wipeSession();
+            if (onSessionExpired) {
+              onSessionExpired(String(errMsg));
+            }
+          }
+          throw new AdminApiError(String(errMsg), response.status, String(errCode));
+        }
+
+        const headerContentType =
+          response.headers && typeof response.headers.get === "function"
+            ? response.headers.get("content-type")
+            : null;
+        if (headerContentType) {
+          const ctMime = normalizeCoverMime(headerContentType);
+          if (!ALLOWED_COVER_MIMES.has(ctMime)) {
+            throw new AdminApiError(
+              "Unsupported cover image MIME type: " + ctMime,
+              415,
+              "INVALID_COVER_MIME",
+            );
+          }
+        }
+
+        if (typeof response.blob !== "function") {
+          throw new AdminApiError("Invalid cover response body", 502, "INVALID_COVER_RESPONSE");
+        }
+        const blob = await response.blob();
+        if (!blob || typeof blob !== "object") {
+          throw new AdminApiError("Relay returned empty cover image", 502, "INVALID_COVER_RESPONSE");
+        }
+        if (typeof blob.size === "number") {
+          if (blob.size <= 0) {
+            throw new AdminApiError("Relay returned empty cover image", 502, "INVALID_COVER_SIZE");
+          }
+          if (blob.size > MAX_COVER_BYTES) {
+            throw new AdminApiError("Cover image exceeds 2 MB limit", 413, "COVER_TOO_LARGE");
+          }
+        }
+
+        return readBlobAsSafeImageDataUrl(blob);
+      },
+
       // Members & Invites endpoints
       async getMembers() {
         return request("GET", "/api/v1/admin/members", null);
@@ -650,5 +970,10 @@
     createAdminApi,
     hasNip07Extension,
     signNostrEventNip07,
+    readImageFileAsDataUrl: readBlobAsSafeImageDataUrl,
+    isSafeImageDataUrl,
+    parseBlossomCoverUrl,
+    ALLOWED_COVER_MIMES,
+    MAX_COVER_BYTES,
   });
 })(typeof globalThis !== "undefined" ? globalThis : window);

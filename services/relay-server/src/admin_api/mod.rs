@@ -18,7 +18,7 @@ mod classroom;
 mod merchant_claims;
 
 pub use classroom::{
-    ADMIN_SIGN_REQUEST_TTL_SECONDS, CLASSROOM_ADMIN_MAX_BODY_BYTES,
+    ADMIN_SIGN_REQUEST_TTL_SECONDS, CLASSROOM_ADMIN_MAX_BODY_BYTES, CLASSROOM_COVER_MAX_BYTES,
     MAX_PENDING_SIGN_REQUESTS_PER_PUBKEY,
 };
 
@@ -3418,10 +3418,12 @@ async fn admin_audit_log_get_handler(
 }
 
 /// Mounts all Slice-1 & Slice-2 `/api/v1/admin/*` routes (`16 KiB` default body limit;
-/// route-scoped `64 KiB` strictly for Classroom authoring & phone-signing endpoints).
+/// route-scoped `64 KiB` for Classroom authoring & phone-signing endpoints; route-scoped
+/// `2 MiB` strictly for `POST /api/v1/admin/classroom/cover-upload`).
 pub fn mount_admin_routes(router: Router<Arc<RelayAppState>>) -> Router<Arc<RelayAppState>> {
     let limit = DefaultBodyLimit::max(ADMIN_API_MAX_BODY_BYTES);
     let classroom_limit = DefaultBodyLimit::max(CLASSROOM_ADMIN_MAX_BODY_BYTES);
+    let classroom_cover_limit = DefaultBodyLimit::max(CLASSROOM_COVER_MAX_BYTES);
     router
         .route(
             "/api/v1/admin/auth/challenge",
@@ -3531,6 +3533,14 @@ pub fn mount_admin_routes(router: Router<Arc<RelayAppState>>) -> Router<Arc<Rela
         .route(
             "/api/v1/admin/classroom/sign-requests/{req_id}",
             delete(classroom::admin_classroom_sign_request_delete_handler),
+        )
+        .route(
+            "/api/v1/admin/classroom/cover-upload",
+            post(classroom::admin_classroom_cover_upload_handler).layer(classroom_cover_limit),
+        )
+        .route(
+            "/api/v1/admin/classroom/covers/{sha256}",
+            get(classroom::admin_classroom_cover_get_handler),
         )
 }
 
@@ -6060,5 +6070,976 @@ mod tests {
             quoted_pos < fallback_pos,
             "JSON double-quoted steward_note OTTL rule MUST run before unquoted fallback"
         );
+    }
+
+    fn test_jpeg_with_exif_and_trailer(width: u16, height: u16) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0xFF, 0xD8]); // SOI
+        // APP1 EXIF/GPS segment that MUST be stripped
+        let exif_payload = b"Exif\0\0GPS_SECRET_COORD_1.2345";
+        let app1_len = (exif_payload.len() + 2) as u16;
+        out.extend_from_slice(&[0xFF, 0xE1]);
+        out.extend_from_slice(&app1_len.to_be_bytes());
+        out.extend_from_slice(exif_payload);
+        // SOF0 dimensions
+        out.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x0B, 0x08]);
+        out.extend_from_slice(&height.to_be_bytes());
+        out.extend_from_slice(&width.to_be_bytes());
+        out.extend_from_slice(&[0x01, 0x01, 0x11, 0x00]);
+        // SOS + entropy + EOI
+        out.extend_from_slice(&[
+            0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0x01,
+        ]);
+        out.extend_from_slice(&[0xFF, 0xD9]);
+        // Trailing post-EOI polyglot payload that MUST be stripped
+        out.extend_from_slice(b"POST_EOI_TRAILING_SECRET");
+        out
+    }
+
+    fn test_minimal_png() -> Vec<u8> {
+        vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, b'I', b'D', b'A', b'T', 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+        ]
+    }
+
+    fn test_minimal_webp() -> Vec<u8> {
+        let bits: u32 = 0; // 1x1 VP8L
+        let mut payload = vec![0x2F];
+        payload.extend_from_slice(&bits.to_le_bytes());
+        let padded_len = payload.len() + (payload.len() & 1);
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"RIFF");
+        raw.extend_from_slice(&(4u32 + 8 + padded_len as u32).to_le_bytes());
+        raw.extend_from_slice(b"WEBP");
+        raw.extend_from_slice(b"VP8L");
+        raw.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&payload);
+        if payload.len() & 1 == 1 {
+            raw.push(0x00);
+        }
+        raw
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_admin_binary_req(
+        app: &Router,
+        method: Method,
+        uri: &str,
+        content_type: Option<&str>,
+        auth_header: Option<&str>,
+        csrf_header: Option<&str>,
+        origin: Option<&str>,
+        sec_fetch_site: Option<&str>,
+        body: Vec<u8>,
+        peer_ip: IpAddr,
+    ) -> axum::response::Response {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .extension(ConnectInfo(SocketAddr::new(peer_ip, 51235)));
+        if let Some(ct) = content_type {
+            builder = builder.header(header::CONTENT_TYPE, ct);
+        }
+        if let Some(a) = auth_header {
+            builder = builder.header(header::AUTHORIZATION, a);
+        }
+        if let Some(c) = csrf_header {
+            builder = builder.header("x-kijiji-csrf", c);
+        }
+        if let Some(o) = origin {
+            builder = builder.header(header::ORIGIN, o);
+        }
+        if let Some(s) = sec_fetch_site {
+            builder = builder.header("sec-fetch-site", s);
+        }
+        app.clone()
+            .oneshot(builder.body(Body::from(body)).unwrap())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn sprint_g1_classroom_cover_upload_preview_isolation_and_image_tag_validation() {
+        let (state, app, clock, _rng, _tiles, owner, board, moderator, educator, _merchant, neighbor, banned) =
+            build_sprint_e_harness(serde_json::json!({ "elements": [] })).await;
+        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 81));
+
+        let (own_tok, own_csrf, _) = qr_login_helper(&app, &clock, &owner, "sg1-own", ip).await;
+        let (ba_tok, ba_csrf, _) = qr_login_helper(&app, &clock, &board, "sg1-ba", ip).await;
+        let (mod_tok, mod_csrf, _) = qr_login_helper(&app, &clock, &moderator, "sg1-mod", ip).await;
+        let (edu_tok, edu_csrf, _) = qr_login_helper(&app, &clock, &educator, "sg1-edu", ip).await;
+        let own_b = format!("Bearer {own_tok}");
+        let ba_b = format!("Bearer {ba_tok}");
+        let mod_b = format!("Bearer {mod_tok}");
+        let edu_b = format!("Bearer {edu_tok}");
+
+        // 1. Educator uploads JPEG carrying EXIF GPS + post-EOI trailer -> 201 Created, metadata stripped,
+        //    Class A / CLEAN persisted, canonical URL emitted, ADMIN_CLASSROOM_COVER_UPLOADED audited!
+        let dirty_jpeg = test_jpeg_with_exif_and_trailer(640, 360);
+        let expected_clean = adapter_blossom_security::strip_image_metadata_strict(
+            &dirty_jpeg,
+            "image/jpeg",
+            "t-clean-ref",
+        )
+        .unwrap();
+        assert!(expected_clean.stripped_segments > 0);
+        assert!(expected_clean.stripped_trailing_bytes > 0);
+        let expected_sha = sha256_hex(&expected_clean.bytes);
+
+        let resp_up = send_admin_binary_req(
+            &app,
+            Method::POST,
+            "/api/v1/admin/classroom/cover-upload",
+            Some("image/jpeg; charset=binary"),
+            Some(&edu_b),
+            Some(&edu_csrf),
+            Some(TEST_ORIGIN),
+            Some("same-origin"),
+            dirty_jpeg.clone(),
+            ip,
+        )
+        .await;
+        assert_eq!(resp_up.status(), StatusCode::CREATED);
+        assert_admin_security_headers(&resp_up);
+        let up_json: Value = serde_json::from_slice(
+            &resp_up.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(up_json["sha256"], expected_sha);
+        assert_eq!(
+            up_json["url"],
+            format!("{TEST_MEDIA}/blossom/{expected_sha}")
+        );
+        assert_eq!(up_json["mime"], "image/jpeg");
+        assert_eq!(up_json["size_bytes"], expected_clean.bytes.len() as u64);
+
+        // Verify stored blob in blossom_blobs is Class A, CLEAN, uploader = educator, zero EXIF/trailer!
+        let blob_row = state
+            .pool
+            .fetch_optional(
+                "SELECT storage_class, mime, size_bytes, uploader_pubkey, delete_token_hash, scan_status, payload \
+                 FROM blossom_blobs WHERE sha256 = ?1",
+                &[BindParam::Text(&expected_sha)],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(blob_row.try_get_string("storage_class").unwrap(), "A");
+        assert_eq!(blob_row.try_get_string("mime").unwrap(), "image/jpeg");
+        assert_eq!(
+            blob_row.try_get_i64("size_bytes").unwrap(),
+            expected_clean.bytes.len() as i64
+        );
+        assert_eq!(
+            blob_row.try_get_opt_string("uploader_pubkey").unwrap().as_deref(),
+            Some(educator.nostr_pubkey_hex64())
+        );
+        assert_eq!(blob_row.try_get_opt_string("delete_token_hash").unwrap(), None);
+        assert_eq!(blob_row.try_get_string("scan_status").unwrap(), "CLEAN");
+        let stored_payload = blob_row.try_get_bytes("payload").unwrap();
+        assert_eq!(stored_payload, expected_clean.bytes);
+        assert!(!stored_payload.windows(4).any(|w| w == b"Exif"));
+        assert!(!stored_payload.windows(8).any(|w| w == b"POST_EOI"));
+
+        // Verify hash-chained ADMIN_CLASSROOM_COVER_UPLOADED audit entry & full chain validity
+        let audit_rows = state
+            .pool
+            .fetch_all(
+                "SELECT seq, prev_hash, steward_pubkey, action, target_ref, reason_code, timestamp_unix, entry_hash \
+                 FROM moderation_audit_log ORDER BY seq ASC",
+                &[],
+            )
+            .await
+            .unwrap();
+        let audit_entries: Vec<AuditLogEntry> = audit_rows
+            .iter()
+            .map(|r| AuditLogEntry {
+                seq: r.try_get_i64("seq").unwrap() as u64,
+                prev_hash: r.try_get_string("prev_hash").unwrap(),
+                steward_pubkey: r.try_get_string("steward_pubkey").unwrap(),
+                action: r.try_get_string("action").unwrap(),
+                target_ref: r.try_get_string("target_ref").unwrap(),
+                reason_code: r.try_get_string("reason_code").unwrap(),
+                timestamp_unix: r.try_get_i64("timestamp_unix").unwrap(),
+                entry_hash: r.try_get_string("entry_hash").unwrap(),
+            })
+            .collect();
+        assert!(verify_audit_chain(&audit_entries, "t-sg1-audit").is_ok());
+        assert!(audit_entries.iter().any(|e| {
+            e.action == "ADMIN_CLASSROOM_COVER_UPLOADED"
+                && e.steward_pubkey == educator.nostr_pubkey_hex64()
+                && e.target_ref == format!("classroom:cover:{expected_sha}")
+                && e.reason_code == "COVER_UPLOADED:AUTH_METHOD_QR_APP"
+        }));
+
+        // 2. Idempotent re-upload via NIP-98 (Owner) + PNG & WebP uploads (BoardAdmin) -> 201 Created!
+        let nip98_up = sign_nip98_bearer_header(
+            &owner,
+            TEST_ORIGIN,
+            "POST",
+            "/api/v1/admin/classroom/cover-upload",
+            Some(&dirty_jpeg),
+            "sg1-nip98-reup",
+            clock.now_unix(),
+        );
+        let resp_reup = send_admin_binary_req(
+            &app,
+            Method::POST,
+            "/api/v1/admin/classroom/cover-upload",
+            Some("image/jpeg"),
+            Some(&nip98_up),
+            None,
+            Some(TEST_ORIGIN),
+            Some("same-origin"),
+            dirty_jpeg.clone(),
+            ip,
+        )
+        .await;
+        assert_eq!(resp_reup.status(), StatusCode::CREATED);
+        let reup_json: Value = serde_json::from_slice(
+            &resp_reup.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(reup_json["sha256"], expected_sha);
+
+        let png_bytes = test_minimal_png();
+        let resp_png = send_admin_binary_req(
+            &app,
+            Method::POST,
+            "/api/v1/admin/classroom/cover-upload",
+            Some("image/png"),
+            Some(&ba_b),
+            Some(&ba_csrf),
+            Some(TEST_ORIGIN),
+            Some("same-origin"),
+            png_bytes.clone(),
+            ip,
+        )
+        .await;
+        assert_eq!(resp_png.status(), StatusCode::CREATED);
+        let png_json: Value = serde_json::from_slice(
+            &resp_png.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(png_json["mime"], "image/png");
+
+        let webp_bytes = test_minimal_webp();
+        let resp_webp = send_admin_binary_req(
+            &app,
+            Method::POST,
+            "/api/v1/admin/classroom/cover-upload",
+            Some("image/webp"),
+            Some(&own_b),
+            Some(&own_csrf),
+            Some(TEST_ORIGIN),
+            Some("same-origin"),
+            webp_bytes.clone(),
+            ip,
+        )
+        .await;
+        assert_eq!(resp_webp.status(), StatusCode::CREATED);
+        let webp_json: Value = serde_json::from_slice(
+            &resp_webp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(webp_json["mime"], "image/webp");
+
+        // 3. Negative uploads: > 2 MiB -> 413 BLOSSOM_QUOTA_EXCEEDED; 0 bytes -> 400; SVG/spoofed MIME/100MP bomb -> 400!
+        let oversized = vec![0xFFu8; CLASSROOM_COVER_MAX_BYTES + 1];
+        let resp_big = send_admin_binary_req(
+            &app,
+            Method::POST,
+            "/api/v1/admin/classroom/cover-upload",
+            Some("image/jpeg"),
+            Some(&edu_b),
+            Some(&edu_csrf),
+            Some(TEST_ORIGIN),
+            Some("same-origin"),
+            oversized,
+            ip,
+        )
+        .await;
+        assert_eq!(resp_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_admin_security_headers(&resp_big);
+        let big_j: Value = serde_json::from_slice(
+            &resp_big.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(big_j["error"], "BLOSSOM_QUOTA_EXCEEDED");
+
+        let resp_empty = send_admin_binary_req(
+            &app,
+            Method::POST,
+            "/api/v1/admin/classroom/cover-upload",
+            Some("image/jpeg"),
+            Some(&edu_b),
+            Some(&edu_csrf),
+            Some(TEST_ORIGIN),
+            Some("same-origin"),
+            Vec::new(),
+            ip,
+        )
+        .await;
+        assert_eq!(resp_empty.status(), StatusCode::BAD_REQUEST);
+
+        let svg_bytes = b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>".to_vec();
+        let resp_svg = send_admin_binary_req(
+            &app,
+            Method::POST,
+            "/api/v1/admin/classroom/cover-upload",
+            Some("image/svg+xml"),
+            Some(&edu_b),
+            Some(&edu_csrf),
+            Some(TEST_ORIGIN),
+            Some("same-origin"),
+            svg_bytes.clone(),
+            ip,
+        )
+        .await;
+        assert_eq!(resp_svg.status(), StatusCode::BAD_REQUEST);
+        let svg_j: Value = serde_json::from_slice(
+            &resp_svg.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(svg_j["error"], "BLOSSOM_MIME_REJECTED");
+
+        // Spoofed MIME: declares image/jpeg but body is PNG/SVG!
+        let resp_spoof = send_admin_binary_req(
+            &app,
+            Method::POST,
+            "/api/v1/admin/classroom/cover-upload",
+            Some("image/jpeg"),
+            Some(&edu_b),
+            Some(&edu_csrf),
+            Some(TEST_ORIGIN),
+            Some("same-origin"),
+            svg_bytes,
+            ip,
+        )
+        .await;
+        assert_eq!(resp_spoof.status(), StatusCode::BAD_REQUEST);
+        let spoof_j: Value = serde_json::from_slice(
+            &resp_spoof.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(spoof_j["error"], "BLOSSOM_MIME_REJECTED");
+
+        // 100 MP decompression bomb (> 10000 x 10000) -> 400 MODERATION_SCAN_QUARANTINED!
+        let bomb_jpeg = test_jpeg_with_exif_and_trailer(10_001, 10_000);
+        let resp_bomb = send_admin_binary_req(
+            &app,
+            Method::POST,
+            "/api/v1/admin/classroom/cover-upload",
+            Some("image/jpeg"),
+            Some(&edu_b),
+            Some(&edu_csrf),
+            Some(TEST_ORIGIN),
+            Some("same-origin"),
+            bomb_jpeg,
+            ip,
+        )
+        .await;
+        assert_eq!(resp_bomb.status(), StatusCode::BAD_REQUEST);
+        let bomb_j: Value = serde_json::from_slice(
+            &resp_bomb.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(bomb_j["error"], "MODERATION_SCAN_QUARANTINED");
+
+        // 4. RBAC negative: Moderator, Neighbor & Banned -> 403 on POST /cover-upload AND GET /covers/{sha256}!
+        let resp_mod_up = send_admin_binary_req(
+            &app,
+            Method::POST,
+            "/api/v1/admin/classroom/cover-upload",
+            Some("image/png"),
+            Some(&mod_b),
+            Some(&mod_csrf),
+            Some(TEST_ORIGIN),
+            Some("same-origin"),
+            png_bytes.clone(),
+            ip,
+        )
+        .await;
+        assert_eq!(resp_mod_up.status(), StatusCode::FORBIDDEN);
+
+        for (label, actor) in [("neighbor", &neighbor), ("banned", &banned)] {
+            let auth = sign_nip98_bearer_header(
+                actor,
+                TEST_ORIGIN,
+                "POST",
+                "/api/v1/admin/classroom/cover-upload",
+                Some(&png_bytes),
+                &format!("sg1-deny-up-{label}"),
+                clock.now_unix(),
+            );
+            let r = send_admin_binary_req(
+                &app,
+                Method::POST,
+                "/api/v1/admin/classroom/cover-upload",
+                Some("image/png"),
+                Some(&auth),
+                None,
+                Some(TEST_ORIGIN),
+                Some("same-origin"),
+                png_bytes.clone(),
+                ip,
+            )
+            .await;
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "{label} MUST be 403 on cover-upload");
+        }
+
+        // Kill switches: FF_BLOSSOM_UPLOADS_ENABLED=false & FF_ADMIN_API_WRITES_ENABLED=false -> 503
+        state.feature_flags.set_blossom_uploads_enabled(false);
+        let resp_ff_blossom = send_admin_binary_req(
+            &app,
+            Method::POST,
+            "/api/v1/admin/classroom/cover-upload",
+            Some("image/png"),
+            Some(&edu_b),
+            Some(&edu_csrf),
+            Some(TEST_ORIGIN),
+            Some("same-origin"),
+            png_bytes.clone(),
+            ip,
+        )
+        .await;
+        assert_eq!(resp_ff_blossom.status(), StatusCode::SERVICE_UNAVAILABLE);
+        state.feature_flags.set_blossom_uploads_enabled(true);
+
+        state.set_admin_api_writes_enabled(false);
+        let resp_ff_admin = send_admin_binary_req(
+            &app,
+            Method::POST,
+            "/api/v1/admin/classroom/cover-upload",
+            Some("image/png"),
+            Some(&edu_b),
+            Some(&edu_csrf),
+            Some(TEST_ORIGIN),
+            Some("same-origin"),
+            png_bytes.clone(),
+            ip,
+        )
+        .await;
+        assert_eq!(resp_ff_admin.status(), StatusCode::SERVICE_UNAVAILABLE);
+        state.set_admin_api_writes_enabled(true);
+
+        // 5. Denylist & Tombstone enforcement on cover-upload (403 / 409) AND Class B-1 collision (409)!
+        let deny_jpeg = test_jpeg_with_exif_and_trailer(320, 200);
+        let deny_clean = adapter_blossom_security::strip_image_metadata_strict(
+            &deny_jpeg,
+            "image/jpeg",
+            "t-deny",
+        )
+        .unwrap();
+        let deny_sha = sha256_hex(&deny_clean.bytes);
+        state
+            .pool
+            .execute(
+                "INSERT INTO blossom_denylist (sha256, reason_code, added_at_unix) VALUES (?1, 'ABUSE_PURGE', ?2)",
+                &[BindParam::Text(&deny_sha), BindParam::I64(clock.now_unix())],
+            )
+            .await
+            .unwrap();
+        let resp_deny_up = send_admin_binary_req(
+            &app,
+            Method::POST,
+            "/api/v1/admin/classroom/cover-upload",
+            Some("image/jpeg"),
+            Some(&edu_b),
+            Some(&edu_csrf),
+            Some(TEST_ORIGIN),
+            Some("same-origin"),
+            deny_jpeg,
+            ip,
+        )
+        .await;
+        assert_eq!(resp_deny_up.status(), StatusCode::FORBIDDEN);
+        let deny_j: Value = serde_json::from_slice(
+            &resp_deny_up.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(deny_j["error"], "BLOSSOM_HASH_DENYLISTED");
+
+        // Class B-1 collision -> 409 BLOSSOM_HASH_MISMATCH
+        let b1_jpeg = test_jpeg_with_exif_and_trailer(200, 120);
+        let b1_clean = adapter_blossom_security::strip_image_metadata_strict(
+            &b1_jpeg,
+            "image/jpeg",
+            "t-b1",
+        )
+        .unwrap();
+        let b1_sha = sha256_hex(&b1_clean.bytes);
+        state
+            .pool
+            .execute(
+                "INSERT INTO blossom_blobs \
+                 (sha256, storage_class, mime, size_bytes, uploader_pubkey, delete_token_hash, scan_status, created_at_unix, payload) \
+                 VALUES (?1, 'B-1', 'image/jpeg', ?2, ?3, NULL, 'CLEAN', ?4, ?5)",
+                &[
+                    BindParam::Text(&b1_sha),
+                    BindParam::I64(b1_clean.bytes.len() as i64),
+                    BindParam::Text(neighbor.nostr_pubkey_hex64()),
+                    BindParam::I64(clock.now_unix()),
+                    BindParam::Bytes(&b1_clean.bytes),
+                ],
+            )
+            .await
+            .unwrap();
+        let resp_b1_col = send_admin_binary_req(
+            &app,
+            Method::POST,
+            "/api/v1/admin/classroom/cover-upload",
+            Some("image/jpeg"),
+            Some(&edu_b),
+            Some(&edu_csrf),
+            Some(TEST_ORIGIN),
+            Some("same-origin"),
+            b1_jpeg,
+            ip,
+        )
+        .await;
+        assert_eq!(resp_b1_col.status(), StatusCode::CONFLICT);
+        let b1_col_j: Value = serde_json::from_slice(
+            &resp_b1_col.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(b1_col_j["error"], "BLOSSOM_HASH_MISMATCH");
+
+        // 6. GET /api/v1/admin/classroom/covers/{sha256}: Class A clean OK with strict headers;
+        //    B-1 / B-2 / quarantined / denylisted / missing -> uniform 404; Moderator -> 403; bad hex -> 400!
+        let cover_get_uri = format!("/api/v1/admin/classroom/covers/{expected_sha}");
+        let resp_get_ok = send_admin_binary_req(
+            &app,
+            Method::GET,
+            &cover_get_uri,
+            None,
+            Some(&edu_b),
+            None,
+            None,
+            Some("same-origin"),
+            Vec::new(),
+            ip,
+        )
+        .await;
+        assert_eq!(resp_get_ok.status(), StatusCode::OK);
+        assert_eq!(
+            resp_get_ok.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("image/jpeg")
+        );
+        assert_eq!(
+            resp_get_ok.headers().get(header::X_CONTENT_TYPE_OPTIONS).and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            resp_get_ok
+                .headers()
+                .get("cross-origin-resource-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("same-origin")
+        );
+        assert_eq!(
+            resp_get_ok.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some("private, no-store")
+        );
+        assert_eq!(
+            resp_get_ok
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("default-src 'none'; sandbox")
+        );
+        let fetched_bytes = resp_get_ok.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(fetched_bytes.as_ref(), expected_clean.bytes.as_slice());
+
+        // Moderator -> 403 on GET /covers/{sha256}
+        let resp_mod_get = send_admin_binary_req(
+            &app,
+            Method::GET,
+            &cover_get_uri,
+            None,
+            Some(&mod_b),
+            None,
+            None,
+            None,
+            Vec::new(),
+            ip,
+        )
+        .await;
+        assert_eq!(resp_mod_get.status(), StatusCode::FORBIDDEN);
+
+        // Non-64-hex -> 400; query param -> 400
+        let resp_bad_hex = send_admin_binary_req(
+            &app,
+            Method::GET,
+            "/api/v1/admin/classroom/covers/NOT_VALID_HEX",
+            None,
+            Some(&edu_b),
+            None,
+            None,
+            None,
+            Vec::new(),
+            ip,
+        )
+        .await;
+        assert_eq!(resp_bad_hex.status(), StatusCode::BAD_REQUEST);
+
+        let resp_q = send_admin_binary_req(
+            &app,
+            Method::GET,
+            &format!("{cover_get_uri}?token=secret"),
+            None,
+            Some(&edu_b),
+            None,
+            None,
+            None,
+            Vec::new(),
+            ip,
+        )
+        .await;
+        assert_eq!(resp_q.status(), StatusCode::BAD_REQUEST);
+
+        // Seed Class B-2 ciphertext + Class A QUARANTINED + Class A PDF + denylisted Class A -> ALL uniform 404!
+        let b2_payload = b"opaque-e2ee-homework-ciphertext".to_vec();
+        let b2_sha = sha256_hex(&b2_payload);
+        let q_jpeg = test_jpeg_with_exif_and_trailer(100, 100);
+        let q_clean = adapter_blossom_security::strip_image_metadata_strict(&q_jpeg, "image/jpeg", "t-q").unwrap();
+        let q_sha = sha256_hex(&q_clean.bytes);
+        let pdf_payload = b"%PDF-1.4\n%%EOF\n".to_vec();
+        let pdf_sha = sha256_hex(&pdf_payload);
+
+        state
+            .pool
+            .execute(
+                "INSERT INTO blossom_blobs \
+                 (sha256, storage_class, mime, size_bytes, uploader_pubkey, delete_token_hash, scan_status, created_at_unix, payload) \
+                 VALUES (?1, 'B-2', 'application/octet-stream', ?2, NULL, ?3, 'CLEAN', ?4, ?5)",
+                &[
+                    BindParam::Text(&b2_sha),
+                    BindParam::I64(b2_payload.len() as i64),
+                    BindParam::Text(&"a".repeat(64)),
+                    BindParam::I64(clock.now_unix()),
+                    BindParam::Bytes(&b2_payload),
+                ],
+            )
+            .await
+            .unwrap();
+        state
+            .pool
+            .execute(
+                "INSERT INTO blossom_blobs \
+                 (sha256, storage_class, mime, size_bytes, uploader_pubkey, delete_token_hash, scan_status, created_at_unix, payload) \
+                 VALUES (?1, 'A', 'image/jpeg', ?2, ?3, NULL, 'QUARANTINED', ?4, ?5)",
+                &[
+                    BindParam::Text(&q_sha),
+                    BindParam::I64(q_clean.bytes.len() as i64),
+                    BindParam::Text(educator.nostr_pubkey_hex64()),
+                    BindParam::I64(clock.now_unix()),
+                    BindParam::Bytes(&q_clean.bytes),
+                ],
+            )
+            .await
+            .unwrap();
+        state
+            .pool
+            .execute(
+                "INSERT INTO blossom_blobs \
+                 (sha256, storage_class, mime, size_bytes, uploader_pubkey, delete_token_hash, scan_status, created_at_unix, payload) \
+                 VALUES (?1, 'A', 'application/pdf', ?2, ?3, NULL, 'CLEAN', ?4, ?5)",
+                &[
+                    BindParam::Text(&pdf_sha),
+                    BindParam::I64(pdf_payload.len() as i64),
+                    BindParam::Text(educator.nostr_pubkey_hex64()),
+                    BindParam::I64(clock.now_unix()),
+                    BindParam::Bytes(&pdf_payload),
+                ],
+            )
+            .await
+            .unwrap();
+        // Also insert a Class A CLEAN row for `deny_sha` (already in blossom_denylist) -> still MUST be 404!
+        state
+            .pool
+            .execute(
+                "INSERT INTO blossom_blobs \
+                 (sha256, storage_class, mime, size_bytes, uploader_pubkey, delete_token_hash, scan_status, created_at_unix, payload) \
+                 VALUES (?1, 'A', 'image/jpeg', ?2, ?3, NULL, 'CLEAN', ?4, ?5)",
+                &[
+                    BindParam::Text(&deny_sha),
+                    BindParam::I64(deny_clean.bytes.len() as i64),
+                    BindParam::Text(educator.nostr_pubkey_hex64()),
+                    BindParam::I64(clock.now_unix()),
+                    BindParam::Bytes(&deny_clean.bytes),
+                ],
+            )
+            .await
+            .unwrap();
+
+        for (label, hash) in [
+            ("class-B-1", b1_sha.as_str()),
+            ("class-B-2", b2_sha.as_str()),
+            ("quarantined-A", q_sha.as_str()),
+            ("pdf-A", pdf_sha.as_str()),
+            ("denylisted-A", deny_sha.as_str()),
+            ("missing", &"f".repeat(64)),
+        ] {
+            let r = send_admin_binary_req(
+                &app,
+                Method::GET,
+                &format!("/api/v1/admin/classroom/covers/{hash}"),
+                None,
+                Some(&edu_b),
+                None,
+                None,
+                None,
+                Vec::new(),
+                ip,
+            )
+            .await;
+            assert_eq!(
+                r.status(),
+                StatusCode::NOT_FOUND,
+                "GET /covers for {label} MUST return uniform 404"
+            );
+        }
+
+        // 7. kind:30004 valid pinned ["image", "https://<blossom_host>/blossom/<64hex>"] accepted & returned in cover_image_url!
+        let valid_cover_url = format!("{TEST_MEDIA}/blossom/{expected_sha}");
+        let course_ev = educator
+            .sign_nostr_event(
+                clock.now_unix(),
+                30004,
+                vec![
+                    vec!["d".to_string(), "bitcoin-basics-cover".to_string()],
+                    vec!["-".to_string()],
+                    vec!["title".to_string(), "Bitcoin Basics".to_string()],
+                    vec!["description".to_string(), "Intro with cover".to_string()],
+                    vec!["role".to_string(), "tourist".to_string()],
+                    vec!["role".to_string(), "neighbor".to_string()],
+                    vec!["image".to_string(), valid_cover_url.clone()],
+                ],
+                String::new(),
+                "t-sg1-course",
+            )
+            .unwrap();
+        let pub_body = serde_json::json!({ "event": course_ev }).to_string();
+        let pub_auth = sign_nip98_bearer_header(
+            &educator,
+            TEST_ORIGIN,
+            "POST",
+            "/api/v1/admin/classroom/publish",
+            Some(pub_body.as_bytes()),
+            "sg1-course-pub",
+            clock.now_unix(),
+        );
+        let (st_pub, j_pub) = send_admin_req(
+            &app,
+            Method::POST,
+            "/api/v1/admin/classroom/publish",
+            Some(&pub_auth),
+            None,
+            Some(TEST_ORIGIN),
+            Some("same-origin"),
+            &pub_body,
+            ip,
+        )
+        .await;
+        assert_eq!(st_pub, StatusCode::OK, "valid kind:30004 with cover image MUST publish: {j_pub}");
+
+        // Publish second course WITHOUT image tag to verify backwards-compatible omission of cover_image_url
+        let no_cover_ev = educator
+            .sign_nostr_event(
+                clock.now_unix() + 1,
+                30004,
+                vec![
+                    vec!["d".to_string(), "no-cover-course".to_string()],
+                    vec!["-".to_string()],
+                    vec!["title".to_string(), "No Cover Course".to_string()],
+                    vec!["role".to_string(), "neighbor".to_string()],
+                ],
+                String::new(),
+                "t-sg1-nocover",
+            )
+            .unwrap();
+        let nc_body = serde_json::json!({ "event": no_cover_ev }).to_string();
+        let nc_auth = sign_nip98_bearer_header(
+            &educator,
+            TEST_ORIGIN,
+            "POST",
+            "/api/v1/admin/classroom/publish",
+            Some(nc_body.as_bytes()),
+            "sg1-nocover-pub",
+            clock.now_unix(),
+        );
+        assert_eq!(
+            send_admin_req(
+                &app,
+                Method::POST,
+                "/api/v1/admin/classroom/publish",
+                Some(&nc_auth),
+                None,
+                Some(TEST_ORIGIN),
+                Some("same-origin"),
+                &nc_body,
+                ip,
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+
+        let (st_get, j_get) = send_admin_req(
+            &app,
+            Method::GET,
+            "/api/v1/admin/classroom",
+            Some(&edu_b),
+            None,
+            None,
+            None,
+            "",
+            ip,
+        )
+        .await;
+        assert_eq!(st_get, StatusCode::OK);
+        let courses = j_get["courses"].as_array().unwrap();
+        let with_cover = courses
+            .iter()
+            .find(|c| c["d_slug"] == "bitcoin-basics-cover")
+            .unwrap();
+        assert_eq!(with_cover["cover_image_url"], valid_cover_url);
+        let without_cover = courses
+            .iter()
+            .find(|c| c["d_slug"] == "no-cover-course")
+            .unwrap();
+        assert!(
+            without_cover.get("cover_image_url").is_none(),
+            "course without image tag must omit cover_image_url"
+        );
+
+        // 8. Negative image tag validation -> 400 BLOSSOM_ORIGIN_INSECURE on BOTH /publish and /sign-requests!
+        let bad_tag_cases: Vec<(&str, u16, Vec<Vec<String>>)> = vec![
+            (
+                "external-origin",
+                30004,
+                vec![
+                    vec!["d".to_string(), "bad-ext".to_string()],
+                    vec!["-".to_string()],
+                    vec!["role".to_string(), "neighbor".to_string()],
+                    vec!["image".to_string(), format!("https://tracker.evil.example/blossom/{expected_sha}")],
+                ],
+            ),
+            (
+                "http-insecure",
+                30004,
+                vec![
+                    vec!["d".to_string(), "bad-http".to_string()],
+                    vec!["-".to_string()],
+                    vec!["role".to_string(), "neighbor".to_string()],
+                    vec!["image".to_string(), format!("http://media.kijiji-e1.example/blossom/{expected_sha}")],
+                ],
+            ),
+            (
+                "non-blossom-path",
+                30004,
+                vec![
+                    vec!["d".to_string(), "bad-path".to_string()],
+                    vec!["-".to_string()],
+                    vec!["role".to_string(), "neighbor".to_string()],
+                    vec!["image".to_string(), format!("{TEST_MEDIA}/uploads/cover.jpg")],
+                ],
+            ),
+            (
+                "query-tracker",
+                30004,
+                vec![
+                    vec!["d".to_string(), "bad-query".to_string()],
+                    vec!["-".to_string()],
+                    vec!["role".to_string(), "neighbor".to_string()],
+                    vec!["image".to_string(), format!("{TEST_MEDIA}/blossom/{expected_sha}?track=1")],
+                ],
+            ),
+            (
+                "duplicate-image",
+                30004,
+                vec![
+                    vec!["d".to_string(), "bad-dup".to_string()],
+                    vec!["-".to_string()],
+                    vec!["role".to_string(), "neighbor".to_string()],
+                    vec!["image".to_string(), valid_cover_url.clone()],
+                    vec!["image".to_string(), valid_cover_url.clone()],
+                ],
+            ),
+            (
+                "image-on-lesson-30023",
+                30023,
+                vec![
+                    vec!["d".to_string(), "bad-lesson-img".to_string()],
+                    vec!["-".to_string()],
+                    vec!["image".to_string(), valid_cover_url.clone()],
+                ],
+            ),
+        ];
+
+        for (idx, (label, kind, tags)) in bad_tag_cases.into_iter().enumerate() {
+            // /sign-requests rejects 400 BLOSSOM_ORIGIN_INSECURE
+            let sr_body = serde_json::json!({
+                "kind": kind,
+                "tags": tags,
+                "content": "Body",
+                "summary_label": format!("Bad cover {label}"),
+            })
+            .to_string();
+            let (st_sr, j_sr) = send_admin_req(
+                &app,
+                Method::POST,
+                "/api/v1/admin/classroom/sign-requests",
+                Some(&edu_b),
+                Some(&edu_csrf),
+                Some(TEST_ORIGIN),
+                Some("same-origin"),
+                &sr_body,
+                ip,
+            )
+            .await;
+            assert_eq!(st_sr, StatusCode::BAD_REQUEST, "{label} sign-request MUST be 400");
+            assert_eq!(j_sr["error"], "BLOSSOM_ORIGIN_INSECURE", "{label} sign-request error code");
+
+            // /publish rejects 400 BLOSSOM_ORIGIN_INSECURE
+            let bad_ev = educator
+                .sign_nostr_event(
+                    clock.now_unix() + 10 + idx as i64,
+                    kind,
+                    tags,
+                    "Body".to_string(),
+                    "t-sg1-bad",
+                )
+                .unwrap();
+            let bad_pub_body = serde_json::json!({ "event": bad_ev }).to_string();
+            let bad_pub_auth = sign_nip98_bearer_header(
+                &educator,
+                TEST_ORIGIN,
+                "POST",
+                "/api/v1/admin/classroom/publish",
+                Some(bad_pub_body.as_bytes()),
+                &format!("sg1-bad-pub-{idx}"),
+                clock.now_unix(),
+            );
+            let (st_bp, j_bp) = send_admin_req(
+                &app,
+                Method::POST,
+                "/api/v1/admin/classroom/publish",
+                Some(&bad_pub_auth),
+                None,
+                Some(TEST_ORIGIN),
+                Some("same-origin"),
+                &bad_pub_body,
+                ip,
+            )
+            .await;
+            assert_eq!(st_bp, StatusCode::BAD_REQUEST, "{label} publish MUST be 400");
+            assert_eq!(j_bp["error"], "BLOSSOM_ORIGIN_INSECURE", "{label} publish error code");
+        }
     }
 }

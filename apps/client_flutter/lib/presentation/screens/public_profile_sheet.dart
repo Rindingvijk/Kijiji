@@ -20,6 +20,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../application/app_runtime_facade.dart';
 import '../theme.dart';
 import '../widgets/blossom_image.dart';
+import '../widgets/photo_lightbox.dart';
 import '../widgets/rounded_sheet.dart';
 import '../widgets/stift_icon.dart';
 import 'bitcoin_amount_sheet.dart';
@@ -287,8 +288,12 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
       pubkey: _currentPubkey,
       isShopProfile: false,
       displayName: 'Member $shortKey',
-      about: 'Member of your local Bitcoin community.',
-      isFollowing: widget.facade.isFollowingPubkey(_currentPubkey),
+      about: _isInternationalViewScope
+          ? 'Public Nostr profile.'
+          : 'Member of your local Bitcoin community.',
+      isFollowing: _isInternationalViewScope
+          ? widget.facade.isFollowingPublicPubkey(_currentPubkey)
+          : widget.facade.isFollowingPubkey(_currentPubkey),
     );
   }
 
@@ -353,7 +358,11 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
         _rateLimitedNotice = false;
         _errorMessage = null;
         _errorTraceId = null;
-        widget.facade.toggleFollowPubkey(profile.pubkey);
+        if (_isInternationalViewScope) {
+          widget.facade.togglePublicFollowPubkey(profile.pubkey);
+        } else {
+          widget.facade.toggleFollowPubkey(profile.pubkey);
+        }
       });
       widget.onFollowChanged();
     } on Object {
@@ -627,7 +636,9 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
     final UserProfileModel profile = _resolveProfile();
     final bool isInternationalScope = _isInternationalViewScope ||
         widget.facade.isInternationalProfile(profile.pubkey);
-    final bool isFollowing = widget.facade.isFollowingPubkey(profile.pubkey);
+    final bool isFollowing = _isInternationalViewScope
+        ? widget.facade.isFollowingPublicPubkey(profile.pubkey)
+        : widget.facade.isFollowingPubkey(profile.pubkey);
     final UserProfileModel? linkedProfile = _isInternationalViewScope
         ? null
         : widget.facade.loadVerifiedLinkedProfile(profile);
@@ -1226,59 +1237,59 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
           PositionedDirectional(
             start: 16.0,
             top: coverHeight - 28.0,
-            child: Container(
-              width: avatarSize,
-              height: avatarSize,
-              padding: const EdgeInsets.all(3),
-              decoration: const BoxDecoration(
-                color: KijijiTokens.surfaceCardWhite,
-                shape: BoxShape.circle,
-                boxShadow: KijijiTokens.cardShadow,
-              ),
-              child: ClipOval(
-                child: Container(
-                  color: KijijiTokens.surfacePaper,
-                  child: profile.pictureBytes != null
-                      ? Image.memory(
-                          profile.pictureBytes!,
-                          key: const Key('public_profile_avatar_memory_image'),
-                          fit: BoxFit.cover,
-                          gaplessPlayback: true,
-                        )
-                      : (pinnedAvatarUrl != null
-                          ? KijijiBlossomImage(
-                              key: const Key(
-                                'public_profile_avatar_network_image',
-                              ),
-                              facade: widget.facade,
-                              imageUrl: pinnedAvatarUrl,
-                              isInternational: isInternationalScope,
-                              showInternationalImages:
-                                  widget.facade.showInternationalImages,
-                              privateCommunityHosts:
-                                  widget.facade.privateCommunityHosts,
-                              allowedBlossomOriginUrl: _allowedBlossomOrigin,
-                              allowPublicHttps: !profile.isShopProfile,
-                              fit: BoxFit.cover,
-                              fallbackBuilder: (_) => Center(
-                                child: Text(
-                                  profile.initials,
-                                  style: const TextStyle(
-                                    fontSize: 18,
-                                    fontWeight: FontWeight.w800,
-                                    color: KijijiTokens.inkPrimary,
-                                  ),
+            child: GestureDetector(
+              key: const Key('public_profile_avatar_lightbox_tap'),
+              onTap: (profile.pictureBytes != null || pinnedAvatarUrl != null)
+                  ? () => showKijijiPhotoLightbox(
+                        context: context,
+                        facade: widget.facade,
+                        imageUrl: pinnedAvatarUrl,
+                        localBytes: profile.pictureBytes,
+                        isInternational: isInternationalScope,
+                        showInternationalImages:
+                            widget.facade.showInternationalImages,
+                        privateCommunityHosts:
+                            widget.facade.privateCommunityHosts,
+                        allowedBlossomOriginUrl: _allowedBlossomOrigin,
+                        allowPublicHttps: !profile.isShopProfile,
+                        caption: profile.displayName,
+                      )
+                  : null,
+              child: Container(
+                width: avatarSize,
+                height: avatarSize,
+                padding: const EdgeInsets.all(3),
+                decoration: const BoxDecoration(
+                  color: KijijiTokens.surfaceCardWhite,
+                  shape: BoxShape.circle,
+                  boxShadow: KijijiTokens.cardShadow,
+                ),
+                child: ClipOval(
+                  child: Container(
+                    color: KijijiTokens.surfacePaper,
+                    child: profile.pictureBytes != null
+                        ? Image.memory(
+                            profile.pictureBytes!,
+                            key: const Key('public_profile_avatar_memory_image'),
+                            fit: BoxFit.cover,
+                            gaplessPlayback: true,
+                          )
+                        : (pinnedAvatarUrl != null
+                            ? KijijiBlossomImage(
+                                key: const Key(
+                                  'public_profile_avatar_network_image',
                                 ),
-                              ),
-                            )
-                          : (profile.pictureAssetPath != null &&
-                                  profile.pictureAssetPath!
-                                      .startsWith('assets/')
-                              ? Image.asset(
-                                  profile.pictureAssetPath!,
-                                  fit: BoxFit.cover,
-                                )
-                              : Center(
+                                facade: widget.facade,
+                                imageUrl: pinnedAvatarUrl,
+                                isInternational: isInternationalScope,
+                                showInternationalImages:
+                                    widget.facade.showInternationalImages,
+                                privateCommunityHosts:
+                                    widget.facade.privateCommunityHosts,
+                                allowedBlossomOriginUrl: _allowedBlossomOrigin,
+                                allowPublicHttps: !profile.isShopProfile,
+                                fit: BoxFit.cover,
+                                fallbackBuilder: (_) => Center(
                                   child: Text(
                                     profile.initials,
                                     style: const TextStyle(
@@ -1287,7 +1298,26 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                                       color: KijijiTokens.inkPrimary,
                                     ),
                                   ),
-                                ))),
+                                ),
+                              )
+                            : (profile.pictureAssetPath != null &&
+                                    profile.pictureAssetPath!
+                                        .startsWith('assets/')
+                                ? Image.asset(
+                                    profile.pictureAssetPath!,
+                                    fit: BoxFit.cover,
+                                  )
+                                : Center(
+                                    child: Text(
+                                      profile.initials,
+                                      style: const TextStyle(
+                                        fontSize: 18,
+                                        fontWeight: FontWeight.w800,
+                                        color: KijijiTokens.inkPrimary,
+                                      ),
+                                    ),
+                                  ))),
+                  ),
                 ),
               ),
             ),

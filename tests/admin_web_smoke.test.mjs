@@ -1461,3 +1461,458 @@ test("ADR-0006 §13.2: kind:30004 role tags (incl. tourist), kind:30023 QuizSche
   assert.equal(classroom.pending_sign_requests.length, 1);
   assert.equal(classroom.pending_sign_requests[0].req_id, "srq_0123456789abcdef01234567");
 });
+
+// ==================== SPRINT G (ADR-0006 §14.1): CLASSROOM COVER UPLOADER & CSP-SAFE PREVIEW ====================
+
+test("ADR-0006 §14.1: zero blob:, createObjectURL, inline style, or CRLF line endings in apps/admin_web/** assets", () => {
+  const files = walkFiles(ADMIN_WEB_DIR);
+  const cspViolationPatterns = [
+    { name: "blob:", re: /\bblob:/i },
+    { name: "createObjectURL", re: /\bcreateObjectURL\b/ },
+    { name: "inline style attribute", re: /\sstyle\s*=/i },
+    { name: "inline <style>", re: /<style\b/i },
+    { name: "JS .style mutation", re: /\.style(?:\s*=|\.[a-z])/ },
+    { name: 'setAttribute("style")', re: /setAttribute\s*\(\s*["']style["']/i },
+  ];
+
+  for (const full of files) {
+    const rel = path.relative(REPO_ROOT, full).replace(/\\/g, "/");
+    const rawBytes = fs.readFileSync(full);
+    const content = rawBytes.toString("utf8");
+
+    if (/\.(?:html|css|js)$/i.test(full)) {
+      assert.equal(
+        rawBytes.includes(Buffer.from("\r\n")),
+        false,
+        `CRLF (\\r\\n) line ending detected in ${rel} (strict LF required for deterministic SHA-384 SRI)`,
+      );
+      for (const { name, re } of cspViolationPatterns) {
+        assert.equal(re.test(content), false, `Forbidden CSP/style regression "${name}" found in ${rel}`);
+      }
+    }
+  }
+});
+
+test("ADR-0006 §14.1: uploadClassroomCover (valid JPEG QR + NIP-98 ArrayBuffer SHA-256, rejects SVG & > 2 MiB)", async () => {
+  const jpegBytes = Uint8Array.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01]);
+  const expectedBodySha = crypto.createHash("sha256").update(jpegBytes).digest("hex");
+  const serverSha = "ab".repeat(32);
+  const serverUrl = `https://media.example/blossom/${serverSha}`;
+
+  const captured = [];
+  let serverOverrideResponse = null;
+
+  const sandbox = loadScriptInSandbox("js/api.js", {
+    location: { origin: "https://relay.example.community" },
+    addEventListener() {},
+    async fetch(url, opts) {
+      captured.push({ url, opts });
+      if (url === "/api/v1/admin/auth/qr-poll") {
+        return {
+          ok: true,
+          status: 200,
+          async text() {
+            return JSON.stringify({
+              status: "approved",
+              session_token: "adm_0123456789abcdef0123456789abcdef",
+              csrf_token: "csrf_cover_qr_token",
+              auth_method: "qr_app",
+              expires_at_unix: 1999999999,
+            });
+          },
+        };
+      }
+      if (url === "/api/v1/admin/auth/challenge") {
+        return {
+          ok: true,
+          status: 200,
+          async text() {
+            return JSON.stringify({ challenge_id: "ch_cover_nip07" });
+          },
+        };
+      }
+      if (url === "/api/v1/admin/auth/login") {
+        return {
+          ok: true,
+          status: 200,
+          async text() {
+            return JSON.stringify({
+              session_token: "adm_fedcba9876543210fedcba9876543210",
+              csrf_token: "csrf_cover_nip07_token",
+              auth_method: "nip07",
+              expires_at_unix: 1999999999,
+            });
+          },
+        };
+      }
+      if (url === "/api/v1/admin/classroom/cover-upload") {
+        const body = serverOverrideResponse || {
+          sha256: serverSha,
+          url: serverUrl,
+          mime: "image/jpeg",
+          size_bytes: jpegBytes.byteLength,
+        };
+        return {
+          ok: true,
+          status: 201,
+          async text() {
+            return JSON.stringify(body);
+          },
+        };
+      }
+      return { ok: true, status: 200, async text() { return "{}"; } };
+    },
+  });
+
+  const api = sandbox.KijijiApi.createAdminApi();
+  await api.pollQrChallenge("ch_qr_cover", "poll_secret_cover");
+
+  // 1. Valid JPEG upload via QR session sends raw binary body + Content-Type + Bearer + X-Kijiji-Csrf
+  const validJpegFile = {
+    type: "image/jpeg",
+    size: jpegBytes.byteLength,
+    async arrayBuffer() {
+      return jpegBytes.buffer.slice(jpegBytes.byteOffset, jpegBytes.byteOffset + jpegBytes.byteLength);
+    },
+  };
+  const qrUploaded = await api.uploadClassroomCover(validJpegFile);
+  assert.deepEqual(
+    { ...qrUploaded },
+    {
+      sha256: serverSha,
+      url: serverUrl,
+      mime: "image/jpeg",
+      size_bytes: jpegBytes.byteLength,
+    },
+  );
+  const qrCall = captured.at(-1);
+  assert.equal(qrCall.url, "/api/v1/admin/classroom/cover-upload");
+  assert.equal(qrCall.opts.method, "POST");
+  assert.equal(qrCall.opts.headers["Content-Type"], "image/jpeg");
+  assert.equal(qrCall.opts.headers.Authorization, "Bearer adm_0123456789abcdef0123456789abcdef");
+  assert.equal(qrCall.opts.headers["X-Kijiji-Csrf"], "csrf_cover_qr_token");
+  assert.equal(qrCall.opts.credentials, "same-origin");
+  assert.equal(qrCall.opts.cache, "no-store");
+  assert.deepEqual(Buffer.from(qrCall.opts.body), Buffer.from(jpegBytes));
+
+  // 2. Rejects SVG MIME fail-closed BEFORE calling fetch
+  const callCountBeforeInvalid = captured.length;
+  await assert.rejects(
+    () =>
+      api.uploadClassroomCover({
+        type: "image/svg+xml",
+        size: 32,
+        async arrayBuffer() {
+          return new TextEncoder().encode("<svg></svg>").buffer;
+        },
+      }),
+    (err) => err.code === "INVALID_COVER_MIME",
+  );
+  assert.equal(captured.length, callCountBeforeInvalid, "SVG upload must fail closed before fetch");
+
+  // 3. Rejects > 2 MiB fail-closed BEFORE calling fetch
+  const tooLargeSize = 2 * 1024 * 1024 + 1;
+  await assert.rejects(
+    () =>
+      api.uploadClassroomCover({
+        type: "image/jpeg",
+        size: tooLargeSize,
+        async arrayBuffer() {
+          return new Uint8Array(tooLargeSize).buffer;
+        },
+      }),
+    (err) => err.code === "COVER_TOO_LARGE",
+  );
+  assert.equal(captured.length, callCountBeforeInvalid, "> 2 MiB upload must fail closed before fetch");
+
+  // 4. Rejects 0-byte empty file fail-closed BEFORE calling fetch
+  await assert.rejects(
+    () =>
+      api.uploadClassroomCover({
+        type: "image/png",
+        size: 0,
+        async arrayBuffer() {
+          return new ArrayBuffer(0);
+        },
+      }),
+    (err) => err.code === "INVALID_COVER_SIZE",
+  );
+  assert.equal(captured.length, callCountBeforeInvalid, "Empty file must fail closed before fetch");
+
+  // 5. Rejects non-Blossom / mismatched response URL fail-closed
+  serverOverrideResponse = {
+    sha256: serverSha,
+    url: "https://evil.example/not-blossom/cover.jpg",
+    mime: "image/jpeg",
+    size_bytes: jpegBytes.byteLength,
+  };
+  await assert.rejects(
+    () => api.uploadClassroomCover(validJpegFile),
+    (err) => err.code === "INVALID_COVER_URL",
+  );
+  serverOverrideResponse = null;
+
+  // 6. NIP-07 session sends fresh NIP-98 header with SHA-256 payload computed over exact ArrayBuffer bytes
+  sandbox.nostr = {
+    async signEvent(ev) {
+      return { ...ev, pubkey: "11".repeat(32), id: "22".repeat(32), sig: "33".repeat(64) };
+    },
+  };
+  await api.loginWithNip07();
+  const nipUploaded = await api.uploadClassroomCover(validJpegFile);
+  assert.equal(nipUploaded.url, serverUrl);
+  const nipCall = captured.at(-1);
+  assert.ok(nipCall.opts.headers.Authorization.startsWith("Nostr "));
+  assert.equal(nipCall.opts.headers["Content-Type"], "image/jpeg");
+  const signedNip98 = JSON.parse(
+    Buffer.from(nipCall.opts.headers.Authorization.slice(6), "base64").toString("utf8"),
+  );
+  assert.equal(signedNip98.kind, 27235);
+  assert.deepEqual(signedNip98.tags[0], [
+    "u",
+    "https://relay.example.community/api/v1/admin/classroom/cover-upload",
+  ]);
+  assert.deepEqual(signedNip98.tags[1], ["method", "POST"]);
+  assert.deepEqual(signedNip98.tags[2], ["payload", expectedBodySha]);
+});
+
+test("ADR-0006 §14.1: fetchClassroomCoverDataUrl (valid data:image/jpeg;base64,... & rejects svg+xml)", async () => {
+  const validSha = "cd".repeat(32);
+  const jpegBytes = Uint8Array.from([0xff, 0xd8, 0xff, 0xdb, 0x00, 0x43, 0x00, 0x08]);
+  const expectedDataUrl = "data:image/jpeg;base64," + Buffer.from(jpegBytes).toString("base64");
+
+  class MockFileReader {
+    readAsDataURL(blob) {
+      Promise.resolve()
+        .then(async () => {
+          const ab = typeof blob.arrayBuffer === "function" ? await blob.arrayBuffer() : new ArrayBuffer(0);
+          const b64 = Buffer.from(new Uint8Array(ab)).toString("base64");
+          const mime = blob.forceDataUrlMime ?? blob.type ?? "application/octet-stream";
+          this.result = `data:${mime};base64,${b64}`;
+          if (typeof this.onload === "function") this.onload();
+        })
+        .catch((err) => {
+          this.error = err;
+          if (typeof this.onerror === "function") this.onerror(err);
+        });
+    }
+  }
+
+  let nextResponseFactory = () => ({
+    ok: true,
+    status: 200,
+    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "image/jpeg" : null) },
+    async blob() {
+      return {
+        type: "image/jpeg",
+        size: jpegBytes.byteLength,
+        async arrayBuffer() {
+          return jpegBytes.buffer.slice(jpegBytes.byteOffset, jpegBytes.byteOffset + jpegBytes.byteLength);
+        },
+      };
+    },
+  });
+
+  const captured = [];
+  const sandbox = loadScriptInSandbox("js/api.js", {
+    location: { origin: "https://relay.example.community" },
+    FileReader: MockFileReader,
+    addEventListener() {},
+    async fetch(url, opts) {
+      captured.push({ url, opts });
+      if (url === "/api/v1/admin/auth/qr-poll") {
+        return {
+          ok: true,
+          status: 200,
+          async text() {
+            return JSON.stringify({
+              status: "approved",
+              session_token: "adm_0123456789abcdef0123456789abcdef",
+              csrf_token: "csrf_cover_fetch",
+              auth_method: "qr_app",
+              expires_at_unix: 1999999999,
+            });
+          },
+        };
+      }
+      return nextResponseFactory();
+    },
+  });
+
+  const api = sandbox.KijijiApi.createAdminApi();
+  await api.pollQrChallenge("ch_qr_fetch", "poll_secret_fetch");
+
+  // 1. Valid JPEG returns strict data:image/jpeg;base64,... via FileReader (never blob:)
+  const dataUrl = await api.fetchClassroomCoverDataUrl(validSha);
+  assert.equal(dataUrl, expectedDataUrl);
+  assert.ok(dataUrl.startsWith("data:image/jpeg;base64,"));
+  assert.equal(dataUrl.startsWith("blob:"), false);
+  const fetchCall = captured.at(-1);
+  assert.equal(fetchCall.url, `/api/v1/admin/classroom/covers/${validSha}`);
+  assert.equal(fetchCall.opts.method, "GET");
+  assert.equal(fetchCall.opts.headers.Authorization, "Bearer adm_0123456789abcdef0123456789abcdef");
+  assert.equal(fetchCall.opts.headers.Accept, "image/*");
+
+  // 2. Rejects invalid / uppercase / traversal sha256 fail-closed before calling fetch
+  const countBeforeBadSha = captured.length;
+  for (const badSha of ["not-a-hex", "AB".repeat(32), "../etc/passwd", "a".repeat(63)]) {
+    await assert.rejects(
+      () => api.fetchClassroomCoverDataUrl(badSha),
+      (err) => err.code === "INVALID_HEX64",
+    );
+  }
+  assert.equal(captured.length, countBeforeBadSha);
+
+  // 3. Rejects Content-Type: image/svg+xml fail-closed
+  nextResponseFactory = () => ({
+    ok: true,
+    status: 200,
+    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "image/svg+xml" : null) },
+    async blob() {
+      const svg = new TextEncoder().encode("<svg onload=alert(1)></svg>");
+      return { type: "image/svg+xml", size: svg.byteLength, async arrayBuffer() { return svg.buffer; } };
+    },
+  });
+  await assert.rejects(
+    () => api.fetchClassroomCoverDataUrl(validSha),
+    (err) => err.code === "INVALID_COVER_MIME",
+  );
+
+  // 4. Rejects disguised SVG Data URL produced by FileReader even if Content-Type header was omitted
+  nextResponseFactory = () => ({
+    ok: true,
+    status: 200,
+    headers: { get: () => null },
+    async blob() {
+      const svg = new TextEncoder().encode("<svg></svg>");
+      return {
+        type: "",
+        forceDataUrlMime: "image/svg+xml",
+        size: svg.byteLength,
+        async arrayBuffer() {
+          return svg.buffer;
+        },
+      };
+    },
+  });
+  await assert.rejects(
+    () => api.fetchClassroomCoverDataUrl(validSha),
+    (err) => err.code === "INVALID_COVER_DATA_URL",
+  );
+
+  // 5. Standalone NIP-07 fallback (no Bearer token) signs fresh NIP-98 GET header
+  api.wipeSession();
+  sandbox.nostr = {
+    async signEvent(ev) {
+      return { ...ev, pubkey: "11".repeat(32), id: "22".repeat(32), sig: "33".repeat(64) };
+    },
+  };
+  nextResponseFactory = () => ({
+    ok: true,
+    status: 200,
+    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "image/jpeg" : null) },
+    async blob() {
+      return {
+        type: "image/jpeg",
+        size: jpegBytes.byteLength,
+        async arrayBuffer() {
+          return jpegBytes.buffer.slice(jpegBytes.byteOffset, jpegBytes.byteOffset + jpegBytes.byteLength);
+        },
+      };
+    },
+  });
+  const nipDataUrl = await api.fetchClassroomCoverDataUrl(validSha);
+  assert.equal(nipDataUrl, expectedDataUrl);
+  const nipGetCall = captured.at(-1);
+  assert.ok(nipGetCall.opts.headers.Authorization.startsWith("Nostr "));
+  const nipGetEv = JSON.parse(
+    Buffer.from(nipGetCall.opts.headers.Authorization.slice(6), "base64").toString("utf8"),
+  );
+  assert.equal(nipGetEv.kind, 27235);
+  assert.deepEqual(nipGetEv.tags[0], [
+    "u",
+    `https://relay.example.community/api/v1/admin/classroom/covers/${validSha}`,
+  ]);
+  assert.deepEqual(nipGetEv.tags[1], ["method", "GET"]);
+});
+
+test("ADR-0006 §14.1: buildCourseEventDraft emits ['image', blossomUrl] and rejects external non-blossom cover URLs", () => {
+  const { KijijiAdminNormalizers: N } = loadScriptInSandbox("js/app.js");
+  const coverSha = "ef".repeat(32);
+  const validBlossomCover = `https://media.example/blossom/${coverSha}`;
+
+  // 1. Valid canonical Blossom cover URL emits exact ["image", "https://media.example/blossom/<64hex>"] tag
+  const draft = N.buildCourseEventDraft({
+    slug: "bitcoin-basics",
+    title: "Bitcoin Basics",
+    description: "Practical introduction to self-custody.",
+    cover_image_url: validBlossomCover,
+    allowedRoles: ["tourist", "neighbor"],
+    createdAt: 1735200000,
+  });
+
+  const tags = Array.from(draft.event.tags, (t) => Array.from(t));
+  assert.equal(draft.event.kind, 30004);
+  assert.deepEqual(
+    tags.find((t) => t[0] === "image"),
+    ["image", validBlossomCover],
+  );
+  assert.equal(N.extractBlossomCoverSha256(validBlossomCover), coverSha);
+
+  // 2. Rejects external non-blossom, insecure http, query/fragment/userinfo/port, data:, and malformed cover URLs
+  const forbiddenCovers = [
+    "https://evil.example/cover.jpg",
+    "https://imgur.com/abc123.png",
+    `http://media.example/blossom/${coverSha}`,
+    `https://media.example/blossom/${coverSha}?tracker=1`,
+    `https://media.example/blossom/${coverSha}#frag`,
+    `https://media.example:8443/blossom/${coverSha}`,
+    `https://user@media.example/blossom/${coverSha}`,
+    `https://media.example/blossom/${coverSha}.jpg`,
+    `https://MEDIA.EXAMPLE/blossom/${coverSha}`,
+    "https://media.example/blossom/not-64-hex",
+    "data:image/jpeg;base64,/9j/4AAQ",
+    "javascript:alert(1)",
+  ];
+  for (const badCover of forbiddenCovers) {
+    assert.throws(
+      () =>
+        N.buildCourseEventDraft({
+          slug: "bad-cover-course",
+          title: "Bad Cover Course",
+          description: "Must fail closed",
+          cover_image_url: badCover,
+          allowedRoles: ["neighbor"],
+        }),
+      /Blossom HTTPS URL/i,
+      `Expected buildCourseEventDraft to reject non-Blossom cover URL: ${badCover}`,
+    );
+  }
+
+  // 3. normalizeClassroomCourse preserves valid Blossom cover_image_url and strips untrusted external URLs to null
+  const normalizedGood = N.normalizeClassroomCourse({
+    d_slug: "bitcoin-basics",
+    title: "Bitcoin Basics",
+    description: "Desc",
+    cover_image_url: validBlossomCover,
+    allowed_roles: ["neighbor"],
+    lesson_refs: [],
+    author_pubkey: "11".repeat(32),
+    created_at: 1735200000,
+    event_id: "22".repeat(32),
+  });
+  assert.equal(normalizedGood.cover_image_url, validBlossomCover);
+
+  const normalizedBad = N.normalizeClassroomCourse({
+    d_slug: "external-tracker",
+    title: "External Tracker",
+    description: "Desc",
+    cover_image_url: "https://tracker.evil/pixel.png",
+    allowed_roles: ["neighbor"],
+    lesson_refs: [],
+    author_pubkey: "11".repeat(32),
+    created_at: 1735200000,
+    event_id: "22".repeat(32),
+  });
+  assert.equal(normalizedBad.cover_image_url, null);
+});

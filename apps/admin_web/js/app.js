@@ -61,6 +61,11 @@
   const CLASSROOM_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,127}$/;
   const LESSON_REF_RE = /^30023:[0-9a-f]{64}:[a-z0-9][a-z0-9_-]{0,127}$/;
   const HEX64_RE = /^[0-9a-f]{64}$/;
+  const ALLOWED_COVER_MIMES = new Set(["image/jpeg", "image/png", "image/webp"]);
+  const MAX_COVER_BYTES = 2 * 1024 * 1024;
+  const BLOSSOM_COVER_URL_RE =
+    /^https:\/\/([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*)\/blossom\/([0-9a-f]{64})$/;
+  const SAFE_IMAGE_DATA_URL_RE = /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/;
   const LESSON_FORMATS = Object.freeze(["Reading", "Quiz", "Audio + Reading", "Video + Reading"]);
 
   const ALLOWED_ICONS = new Set([
@@ -130,6 +135,7 @@
     "scope",
     "inputmode",
     "rows",
+    "accept",
   ]);
 
   function el(tag, attrs, children) {
@@ -483,6 +489,62 @@
     };
   }
 
+  function parseBlossomCoverUrl(rawUrl) {
+    if (typeof rawUrl !== "string") return null;
+    const trimmed = rawUrl.trim();
+    const match = BLOSSOM_COVER_URL_RE.exec(trimmed);
+    if (!match) return null;
+    return {
+      url: trimmed,
+      host: match[1],
+      sha256: match[2],
+    };
+  }
+
+  function isValidBlossomCoverUrl(rawUrl) {
+    return parseBlossomCoverUrl(rawUrl) !== null;
+  }
+
+  function extractBlossomCoverSha256(rawUrl) {
+    const parsed = parseBlossomCoverUrl(rawUrl);
+    return parsed ? parsed.sha256 : null;
+  }
+
+  function isSafeImageDataUrl(value) {
+    return typeof value === "string" && SAFE_IMAGE_DATA_URL_RE.test(value);
+  }
+
+  function readCoverFileAsSafeDataUrl(file) {
+    if (root.KijijiApi && typeof root.KijijiApi.readImageFileAsDataUrl === "function") {
+      return root.KijijiApi.readImageFileAsDataUrl(file);
+    }
+    if (!file || typeof file !== "object") {
+      return Promise.reject(new Error("Select a JPEG, PNG, or WebP cover image."));
+    }
+    const mime = typeof file.type === "string" ? file.type.split(";")[0].trim().toLowerCase() : "";
+    if (!ALLOWED_COVER_MIMES.has(mime)) {
+      return Promise.reject(new Error("Cover image must be JPEG, PNG, or WebP."));
+    }
+    if (typeof root.FileReader !== "function") {
+      return Promise.reject(new Error("FileReader is unavailable in this browser."));
+    }
+    return new Promise((resolve, reject) => {
+      const reader = new root.FileReader();
+      reader.onload = function () {
+        const result = typeof reader.result === "string" ? reader.result : "";
+        if (!isSafeImageDataUrl(result)) {
+          reject(new Error("Cover preview failed strict JPEG/PNG/WebP data URL check."));
+          return;
+        }
+        resolve(result);
+      };
+      reader.onerror = function () {
+        reject(new Error("Could not read cover image preview."));
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+
   function normalizeClassroomCourse(item) {
     const src = item && typeof item === "object" ? item : {};
     const rolesRaw = Array.isArray(src.allowed_roles) ? src.allowed_roles : [];
@@ -496,10 +558,12 @@
     const lessonRefs = Array.isArray(src.lesson_refs)
       ? src.lesson_refs.map((x) => String(x || "").trim()).filter(Boolean)
       : [];
+    const parsedCover = parseBlossomCoverUrl(src.cover_image_url);
     return {
       d_slug: String(src.d_slug || ""),
       title: String(src.title || src.d_slug || "Untitled Course"),
       description: String(src.description || ""),
+      cover_image_url: parsedCover ? parsedCover.url : null,
       allowed_roles: allowedRoles,
       lesson_refs: lessonRefs,
       author_pubkey: String(src.author_pubkey || "").toLowerCase(),
@@ -833,12 +897,28 @@
       throw new Error("Select at least one allowed role for this course.");
     }
 
+    const rawCover = src.cover_image_url !== undefined ? src.cover_image_url : src.coverImageUrl;
+    let coverUrl = null;
+    if (rawCover !== null && rawCover !== undefined && String(rawCover).trim() !== "") {
+      if (typeof rawCover !== "string") {
+        throw new Error("Course cover image URL must be a valid community Blossom HTTPS URL (/blossom/<64-hex>).");
+      }
+      const parsedCover = parseBlossomCoverUrl(rawCover);
+      if (!parsedCover) {
+        throw new Error("Course cover image URL must be a valid community Blossom HTTPS URL (/blossom/<64-hex>).");
+      }
+      coverUrl = parsedCover.url;
+    }
+
     const tags = [
       ["-"],
       ["d", slug],
       ["title", title],
       ["description", description],
     ];
+    if (coverUrl) {
+      tags.push(["image", coverUrl]);
+    }
     for (let i = 0; i < allowedRoles.length; i += 1) {
       tags.push(["role", allowedRoles[i]]);
     }
@@ -972,6 +1052,12 @@
       slug: "",
       slugTouched: false,
       description: "",
+      coverImageUrl: null,
+      coverPreviewDataUrl: null,
+      coverUploading: false,
+      coverUploadedSuccess: false,
+      coverError: null,
+      coverUploadSeq: 0,
       allowedRoles: new Set(["neighbor"]),
       lessonRefs: [],
     };
@@ -1067,6 +1153,10 @@
       classroomPublishing: false,
       courseDraft: makeBlankCourseDraft(),
       lessonDraft: makeBlankLessonDraft(),
+      coverPreviewCache: new Map(),
+      coverPreviewInFlight: new Map(),
+      coverPreviewFailed: new Set(),
+      coverSessionEpoch: 0,
       signPollTimer: null,
       signTickTimer: null,
 
@@ -1206,6 +1296,10 @@
       state.classroomSubTab = "courses";
       state.courseDraft = makeBlankCourseDraft();
       state.lessonDraft = makeBlankLessonDraft();
+      state.coverSessionEpoch += 1;
+      state.coverPreviewCache.clear();
+      state.coverPreviewInFlight.clear();
+      state.coverPreviewFailed.clear();
       state.members = [];
       state.membersLoaded = false;
       state.invites = [];
@@ -1524,6 +1618,7 @@
       const perms = getPermissions();
       if (!perms.canReadClassroom) return;
       state.classroomLoading = true;
+      state.coverPreviewFailed.clear();
       try {
         const res = await api.getClassroom();
         const norm = normalizeClassroomResponse(res);
@@ -5202,13 +5297,73 @@
       return box;
     }
 
+    function ensureCoverDataUrl(sha256) {
+      if (!HEX64_RE.test(sha256)) return Promise.resolve(null);
+      if (state.coverPreviewCache.has(sha256)) {
+        return Promise.resolve(state.coverPreviewCache.get(sha256));
+      }
+      if (state.coverPreviewFailed.has(sha256)) {
+        return Promise.resolve(null);
+      }
+      if (state.coverPreviewInFlight.has(sha256)) {
+        return state.coverPreviewInFlight.get(sha256);
+      }
+      const epoch = state.coverSessionEpoch;
+      const job = api
+        .fetchClassroomCoverDataUrl(sha256)
+        .then(function (dataUrl) {
+          state.coverPreviewInFlight.delete(sha256);
+          if (epoch !== state.coverSessionEpoch) return null;
+          if (isSafeImageDataUrl(dataUrl)) {
+            if (state.coverPreviewCache.size >= 64) {
+              const oldestKey = state.coverPreviewCache.keys().next().value;
+              if (oldestKey) state.coverPreviewCache.delete(oldestKey);
+            }
+            state.coverPreviewCache.set(sha256, dataUrl);
+            state.coverPreviewFailed.delete(sha256);
+            return dataUrl;
+          }
+          state.coverPreviewFailed.add(sha256);
+          return null;
+        })
+        .catch(function () {
+          state.coverPreviewInFlight.delete(sha256);
+          if (epoch === state.coverSessionEpoch) {
+            state.coverPreviewFailed.add(sha256);
+          }
+          return null;
+        });
+      state.coverPreviewInFlight.set(sha256, job);
+      return job;
+    }
+
+    function createSafeCoverImg(dataUrl, altText, className) {
+      if (!isSafeImageDataUrl(dataUrl)) return null;
+      const img = document.createElement("img");
+      img.className = className;
+      img.alt = String(altText || "Course cover preview");
+      img.src = dataUrl;
+      return img;
+    }
+
     function loadCourseIntoEditor(course) {
+      const parsedCover = parseBlossomCoverUrl(course.cover_image_url);
+      const cachedPreview =
+        parsedCover && state.coverPreviewCache.has(parsedCover.sha256)
+          ? state.coverPreviewCache.get(parsedCover.sha256)
+          : null;
       state.courseDraft = {
         editingSlug: course.d_slug,
         title: course.title,
         slug: course.d_slug,
         slugTouched: true,
         description: course.description,
+        coverImageUrl: parsedCover ? parsedCover.url : null,
+        coverPreviewDataUrl: cachedPreview,
+        coverUploading: false,
+        coverUploadedSuccess: false,
+        coverError: null,
+        coverUploadSeq: 0,
         allowedRoles: new Set(course.allowed_roles.length > 0 ? course.allowed_roles : ["neighbor"]),
         lessonRefs: course.lesson_refs.slice(),
       };
@@ -5316,12 +5471,36 @@
             loadCourseIntoEditor(c);
           });
 
+          const coverSha = extractBlossomCoverSha256(c.cover_image_url);
+          const headLeftChildren = [];
+          if (coverSha) {
+            const thumbBox = el("div", { className: "course-card-thumb" });
+            const cachedThumb = state.coverPreviewCache.get(coverSha);
+            if (isSafeImageDataUrl(cachedThumb)) {
+              thumbBox.appendChild(createSafeCoverImg(cachedThumb, c.title + " cover", "course-card-thumb-img"));
+            } else {
+              thumbBox.appendChild(iconEl("graduation-cap", "icon-sm"));
+              const epoch = state.coverSessionEpoch;
+              ensureCoverDataUrl(coverSha).then(function (dataUrl) {
+                if (!thumbBox.isConnected || epoch !== state.coverSessionEpoch) return;
+                const img = createSafeCoverImg(dataUrl, c.title + " cover", "course-card-thumb-img");
+                if (img) {
+                  thumbBox.replaceChildren(img);
+                }
+              });
+            }
+            headLeftChildren.push(thumbBox);
+          }
+          headLeftChildren.push(
+            el("div", { className: "course-card-head-text" }, [
+              el("h4", { className: "merchant-name", text: c.title }),
+              el("div", { className: "field-hint mono", text: "d:" + c.d_slug }),
+            ]),
+          );
+
           card.appendChild(
             el("div", { className: "merchant-head" }, [
-              el("div", null, [
-                el("h4", { className: "merchant-name", text: c.title }),
-                el("div", { className: "field-hint mono", text: "d:" + c.d_slug }),
-              ]),
+              el("div", { className: "course-card-head-main" }, headLeftChildren),
               perms.canWriteClassroom ? editBtn : null,
             ]),
           );
@@ -5460,6 +5639,204 @@
           descInput,
         ]),
       );
+
+      // Course Cover Image Uploader (ADR-0006 §14.1 — CSP-safe data: preview, zero external img src)
+      const coverField = el("div", { className: "field" }, [
+        el("label", { for: "course-cover-input", text: "Course Cover Image" }),
+      ]);
+      const coverBox = el("div", { className: "course-cover-box" });
+      const coverInput = el("input", {
+        id: "course-cover-input",
+        className: "course-cover-file-input",
+        type: "file",
+        accept: "image/jpeg,image/png,image/webp",
+        disabled: !perms.canWriteClassroom || d.coverUploading,
+      });
+
+      coverInput.addEventListener("change", async function () {
+        const files = coverInput.files;
+        const selected = files && files.length > 0 ? files[0] : null;
+        if (!selected) return;
+
+        const mime = typeof selected.type === "string" ? selected.type.split(";")[0].trim().toLowerCase() : "";
+        if (!ALLOWED_COVER_MIMES.has(mime)) {
+          d.coverError = "Cover image must be JPEG, PNG, or WebP.";
+          coverInput.value = "";
+          showToast(d.coverError, "danger");
+          render();
+          return;
+        }
+        const sizeNum = Number(selected.size);
+        if (!Number.isFinite(sizeNum) || sizeNum <= 0 || sizeNum > MAX_COVER_BYTES) {
+          d.coverError = "Cover image must be between 1 byte and 2 MB.";
+          coverInput.value = "";
+          showToast(d.coverError, "danger");
+          render();
+          return;
+        }
+
+        const seq = (d.coverUploadSeq || 0) + 1;
+        d.coverUploadSeq = seq;
+        const epoch = state.coverSessionEpoch;
+        const prevCoverUrl = d.coverImageUrl;
+        const prevPreview = d.coverPreviewDataUrl;
+        const prevUploadedSuccess = d.coverUploadedSuccess;
+
+        d.coverUploading = true;
+        d.coverUploadedSuccess = false;
+        d.coverError = null;
+        render();
+
+        let localDataUrl = null;
+        try {
+          localDataUrl = await readCoverFileAsSafeDataUrl(selected);
+        } catch (readErr) {
+          if (state.courseDraft !== d || d.coverUploadSeq !== seq || epoch !== state.coverSessionEpoch) return;
+          d.coverUploading = false;
+          d.coverError = readErr ? readErr.message : "Could not preview selected cover image.";
+          showToast(d.coverError, "danger");
+          render();
+          return;
+        }
+
+        if (state.courseDraft !== d || d.coverUploadSeq !== seq || epoch !== state.coverSessionEpoch) return;
+        d.coverPreviewDataUrl = localDataUrl;
+        render();
+
+        try {
+          const uploaded = await api.uploadClassroomCover(selected);
+          if (state.courseDraft !== d || d.coverUploadSeq !== seq || epoch !== state.coverSessionEpoch) return;
+          d.coverImageUrl = uploaded.url;
+          d.coverUploading = false;
+          d.coverUploadedSuccess = true;
+          d.coverError = null;
+          if (isSafeImageDataUrl(localDataUrl)) {
+            if (state.coverPreviewCache.size >= 64) {
+              const oldestKey = state.coverPreviewCache.keys().next().value;
+              if (oldestKey) state.coverPreviewCache.delete(oldestKey);
+            }
+            state.coverPreviewCache.set(uploaded.sha256, localDataUrl);
+            state.coverPreviewFailed.delete(uploaded.sha256);
+          }
+          showToast("Cover uploaded to community Blossom", "positive");
+        } catch (uploadErr) {
+          if (state.courseDraft !== d || d.coverUploadSeq !== seq || epoch !== state.coverSessionEpoch) return;
+          d.coverImageUrl = prevCoverUrl;
+          d.coverPreviewDataUrl = prevPreview;
+          d.coverUploadedSuccess = prevUploadedSuccess;
+          d.coverUploading = false;
+          d.coverError = uploadErr ? uploadErr.message : "Could not upload cover image.";
+          showToast(d.coverError, "danger");
+        } finally {
+          if (state.courseDraft === d && d.coverUploadSeq === seq && epoch === state.coverSessionEpoch) {
+            render();
+          }
+        }
+      });
+
+      const coverStatusPills = [];
+      if (d.coverUploading) {
+        coverStatusPills.push(
+          el("span", { className: "pill pill-gold" }, [iconEl("clock", "icon-sm"), "Uploading cover\u2026"]),
+        );
+      } else if (d.coverUploadedSuccess && d.coverImageUrl) {
+        coverStatusPills.push(
+          el("span", { className: "pill pill-positive" }, [
+            iconEl("check-circle", "icon-sm icon-positive"),
+            "Cover uploaded to community Blossom",
+          ]),
+        );
+      } else if (d.coverImageUrl) {
+        const savedSha = extractBlossomCoverSha256(d.coverImageUrl);
+        coverStatusPills.push(
+          el("span", { className: "pill pill-neutral mono" }, [
+            iconEl("check-circle", "icon-sm"),
+            savedSha ? "Blossom " + shortHex(savedSha, 8, 6) : "Blossom cover attached",
+          ]),
+        );
+      }
+
+      const coverActionChildren = [coverInput];
+      if ((d.coverImageUrl || d.coverPreviewDataUrl) && perms.canWriteClassroom) {
+        const removeCoverBtn = el("button", { type: "button", className: "btn btn-danger btn-sm" }, [
+          iconEl("trash", "icon-sm icon-danger"),
+          "Remove Cover",
+        ]);
+        removeCoverBtn.addEventListener("click", function () {
+          d.coverUploadSeq = (d.coverUploadSeq || 0) + 1;
+          d.coverImageUrl = null;
+          d.coverPreviewDataUrl = null;
+          d.coverUploading = false;
+          d.coverUploadedSuccess = false;
+          d.coverError = null;
+          render();
+        });
+        coverActionChildren.push(el("div", { className: "btn-row" }, [removeCoverBtn]));
+      }
+      if (coverStatusPills.length > 0) {
+        coverActionChildren.push(el("div", { className: "merchant-meta" }, coverStatusPills));
+      }
+      if (d.coverError) {
+        coverActionChildren.push(
+          el("div", { className: "banner banner-danger", role: "alert" }, [
+            iconEl("warning", "icon-sm icon-danger"),
+            el("span", { text: d.coverError }),
+          ]),
+        );
+      }
+
+      const coverRowChildren = [];
+      if (d.coverPreviewDataUrl || d.coverImageUrl) {
+        const previewFrame = el("div", { className: "course-cover-preview-frame" });
+        if (isSafeImageDataUrl(d.coverPreviewDataUrl)) {
+          previewFrame.appendChild(
+            createSafeCoverImg(d.coverPreviewDataUrl, "Course cover preview", "course-cover-preview-img"),
+          );
+        } else if (d.coverImageUrl) {
+          const existingSha = extractBlossomCoverSha256(d.coverImageUrl);
+          if (existingSha) {
+            const expectedCoverUrl = d.coverImageUrl;
+            const epoch = state.coverSessionEpoch;
+            previewFrame.appendChild(
+              el("span", {
+                className: "course-cover-placeholder",
+                text: state.coverPreviewFailed.has(existingSha) ? "Preview unavailable" : "Loading preview\u2026",
+              }),
+            );
+            ensureCoverDataUrl(existingSha).then(function (dataUrl) {
+              if (
+                !previewFrame.isConnected ||
+                epoch !== state.coverSessionEpoch ||
+                state.courseDraft !== d ||
+                d.coverImageUrl !== expectedCoverUrl
+              ) {
+                return;
+              }
+              const img = createSafeCoverImg(dataUrl, "Course cover preview", "course-cover-preview-img");
+              if (img) {
+                d.coverPreviewDataUrl = dataUrl;
+                previewFrame.replaceChildren(img);
+              } else {
+                previewFrame.replaceChildren(
+                  el("span", { className: "course-cover-placeholder", text: "Preview unavailable" }),
+                );
+              }
+            });
+          }
+        }
+        coverRowChildren.push(previewFrame);
+      }
+      coverRowChildren.push(el("div", { className: "course-cover-controls" }, coverActionChildren));
+      coverBox.appendChild(el("div", { className: "course-cover-preview-wrap" }, coverRowChildren));
+      coverField.appendChild(coverBox);
+      coverField.appendChild(
+        el("div", {
+          className: "field-hint",
+          text: "Optional \u00B7 JPEG, PNG, or WebP up to 2 MB \u00B7 EXIF metadata stripped automatically",
+        }),
+      );
+      form.appendChild(coverField);
+
       form.appendChild(htmlWarnSlot);
       refreshCourseHtmlWarning();
 
@@ -5626,7 +6003,7 @@
         {
           type: "submit",
           className: isDirectNip07 ? "btn btn-primary" : "btn btn-espresso",
-          disabled: !perms.canWriteClassroom || state.classroomPublishing,
+          disabled: !perms.canWriteClassroom || state.classroomPublishing || d.coverUploading,
         },
         [
           iconEl(isDirectNip07 ? "key" : "send", isDirectNip07 ? "icon-sm" : "icon-sm icon-on-dark"),
@@ -5646,13 +6023,14 @@
 
       form.addEventListener("submit", async function (evt) {
         evt.preventDefault();
-        if (!perms.canWriteClassroom || state.classroomPublishing) return;
+        if (!perms.canWriteClassroom || state.classroomPublishing || d.coverUploading) return;
         let built;
         try {
           built = buildCourseEventDraft({
             slug: d.slug,
             title: d.title,
             description: d.description,
+            cover_image_url: d.coverImageUrl,
             allowedRoles: d.allowedRoles,
             educatorPubkey: state.me ? state.me.pubkey : "",
             lessonRefs: d.lessonRefs,
@@ -6448,6 +6826,10 @@
     buildQuizSchemaV1,
     buildCourseEventDraft,
     buildLessonEventDraft,
+    parseBlossomCoverUrl,
+    isValidBlossomCoverUrl,
+    extractBlossomCoverSha256,
+    isSafeImageDataUrl,
   });
 
   if (typeof document !== "undefined") {

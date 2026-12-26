@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { stampOrVerifyAdminWebSri } from "./build_admin_web_sri.mjs";
 import {
   verifyAdminWebBundle,
   verifyCaddySecurityHeaders,
@@ -602,4 +603,92 @@ test("NB-R2-02: live tracked apps/admin_web bundle passes verifyAdminWebBundle(R
     `Expected tracked apps/admin_web bundle to pass verifyAdminWebBundle: ${res.errors.join(" | ")}`,
   );
   assert.deepEqual(res.errors, []);
+});
+
+test("ADR-0006 §14.1: stampOrVerifyAdminWebSri fails closed on CRLF (\\r\\n) in .css, .js, or index.html (both stamp and --verify-only)", () => {
+  const sha384 = (text) =>
+    `sha384-${crypto.createHash("sha384").update(Buffer.from(text, "utf8")).digest("base64")}`;
+
+  function createSriFixture({
+    cssBody = "body { margin: 0; }\n",
+    jsBody = "export function init() { return true; }\n",
+    htmlEol = "\n",
+  } = {}) {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pca-admin-crlf-"));
+    fs.mkdirSync(path.join(tmpDir, "styles"), { recursive: true });
+    fs.mkdirSync(path.join(tmpDir, "js"), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, "styles", "admin.css"), Buffer.from(cssBody, "utf8"));
+    fs.writeFileSync(path.join(tmpDir, "js", "app.js"), Buffer.from(jsBody, "utf8"));
+
+    const cssSri = sha384(cssBody);
+    const jsSri = sha384(jsBody);
+    const html = [
+      "<!DOCTYPE html>",
+      '<html lang="en">',
+      "<head>",
+      '  <meta charset="utf-8">',
+      `  <link rel="stylesheet" href="styles/admin.css" integrity="${cssSri}" crossorigin="anonymous">`,
+      `  <script defer src="js/app.js" integrity="${jsSri}" crossorigin="anonymous"></script>`,
+      "</head>",
+      "<body></body>",
+      "</html>",
+      "",
+    ].join(htmlEol);
+    fs.writeFileSync(path.join(tmpDir, "index.html"), Buffer.from(html, "utf8"));
+    return tmpDir;
+  }
+
+  const cleanupDirs = [];
+  try {
+    // 1. Clean LF bundle passes both verify-only and stamp modes
+    const okDir = createSriFixture();
+    cleanupDirs.push(okDir);
+    const okVerify = stampOrVerifyAdminWebSri(okDir, { verifyOnly: true });
+    assert.equal(okVerify.ok, true, `Expected LF fixture to pass verify-only: ${okVerify.errors.join(" | ")}`);
+    const okStamp = stampOrVerifyAdminWebSri(okDir, { verifyOnly: false });
+    assert.equal(okStamp.ok, true, `Expected LF fixture to pass stamp: ${okStamp.errors.join(" | ")}`);
+
+    // 2. Negative: CRLF in stylesheet fails closed even when SRI matches CRLF bytes
+    const crlfCssDir = createSriFixture({ cssBody: "body { margin: 0; }\r\n" });
+    cleanupDirs.push(crlfCssDir);
+    for (const verifyOnly of [true, false]) {
+      const res = stampOrVerifyAdminWebSri(crlfCssDir, { verifyOnly });
+      assert.equal(res.ok, false, `CRLF stylesheet MUST fail closed (verifyOnly=${verifyOnly})`);
+      assert.equal(res.stamped, false);
+      assert.ok(
+        res.errors.some((e) => e.includes("CRLF") && e.includes("styles/admin.css")),
+        `Expected CRLF error naming styles/admin.css, got: ${res.errors.join(" | ")}`,
+      );
+    }
+
+    // 3. Negative: CRLF in JS asset fails closed in both modes
+    const crlfJsDir = createSriFixture({ jsBody: "export function init() {\r\n  return true;\r\n}\r\n" });
+    cleanupDirs.push(crlfJsDir);
+    for (const verifyOnly of [true, false]) {
+      const res = stampOrVerifyAdminWebSri(crlfJsDir, { verifyOnly });
+      assert.equal(res.ok, false, `CRLF JS asset MUST fail closed (verifyOnly=${verifyOnly})`);
+      assert.equal(res.stamped, false);
+      assert.ok(
+        res.errors.some((e) => e.includes("CRLF") && e.includes("js/app.js")),
+        `Expected CRLF error naming js/app.js, got: ${res.errors.join(" | ")}`,
+      );
+    }
+
+    // 4. Negative: CRLF in index.html fails closed in both modes
+    const crlfHtmlDir = createSriFixture({ htmlEol: "\r\n" });
+    cleanupDirs.push(crlfHtmlDir);
+    for (const verifyOnly of [true, false]) {
+      const res = stampOrVerifyAdminWebSri(crlfHtmlDir, { verifyOnly });
+      assert.equal(res.ok, false, `CRLF index.html MUST fail closed (verifyOnly=${verifyOnly})`);
+      assert.equal(res.stamped, false);
+      assert.ok(
+        res.errors.some((e) => e.includes("CRLF") && e.includes("index.html")),
+        `Expected CRLF error naming index.html, got: ${res.errors.join(" | ")}`,
+      );
+    }
+  } finally {
+    for (const dir of cleanupDirs) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
 });
