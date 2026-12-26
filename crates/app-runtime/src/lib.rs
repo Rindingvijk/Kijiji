@@ -3368,13 +3368,42 @@ impl AppRuntime {
             event,
             enqueued_at_unix: self.security.now_unix(),
         };
-        let inserted = {
+        OutboxStore::verify_entry_before_flush(
+            &entry,
+            entry.origin_scope,
+            &entry.origin_relay_url,
+            &priv_refs,
+            trace_id,
+        )?;
+        let (inserted, mutated) = {
             let mut ob = self.outbox.lock().map_err(|_| {
                 DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
             })?;
-            ob.enqueue(entry, &priv_refs, trace_id)?
+            let mut superseded = false;
+            if origin_scope == RelayScope::LocalCommunity && entry.event.kind == 0 {
+                let stale_ids: Vec<String> = ob
+                    .snapshot()
+                    .entries
+                    .into_iter()
+                    .filter(|e| {
+                        e.origin_scope == RelayScope::LocalCommunity
+                            && e.origin_relay_url == entry.origin_relay_url
+                            && e.event.kind == 0
+                            && e.event.pubkey == entry.event.pubkey
+                            && e.event.id != entry.event.id
+                    })
+                    .map(|e| e.event.id)
+                    .collect();
+                for stale_id in stale_ids {
+                    if ob.remove_by_event_id_and_relay(&stale_id, &entry.origin_relay_url) {
+                        superseded = true;
+                    }
+                }
+            }
+            let added = ob.enqueue(entry, &priv_refs, trace_id)?;
+            (added, added || superseded)
         };
-        if inserted {
+        if mutated {
             self.persist_outbox_state_if_configured(trace_id)?;
         }
         Ok(inserted)
@@ -9001,22 +9030,14 @@ impl AppRuntime {
             .flatten();
         let keep_compatible = |existing: Option<String>| -> Option<String> {
             let url = existing?;
-            if slot == ProfileSlot::Shop {
-                match active_blossom_host.as_deref() {
-                    Some(blossom_host) => validate_public_https_url(&url, trace_id)
-                        .ok()
-                        .filter(|(h, _)| h == blossom_host)
-                        .map(|(_, clean)| clean),
-                    None => validate_public_https_url(&url, trace_id)
-                        .ok()
-                        .map(|(_, clean)| clean),
-                }
-            } else {
-                // Decision A1/A2: Personal profiles preserve valid public HTTPS URLs
-                // (community Blossom, blossom.primal.net, or imported Primal/Damus URLs).
-                validate_public_https_url(&url, trace_id)
+            match active_blossom_host.as_deref() {
+                Some(blossom_host) => validate_public_https_url(&url, trace_id)
                     .ok()
-                    .map(|(_, clean)| clean)
+                    .filter(|(h, _)| h == blossom_host)
+                    .map(|(_, clean)| clean),
+                None => validate_public_https_url(&url, trace_id)
+                    .ok()
+                    .map(|(_, clean)| clean),
             }
         };
         meta.picture = keep_compatible(meta.picture);
@@ -9027,11 +9048,8 @@ impl AppRuntime {
             meta.linked_shop_pubkey = None;
         }
 
-        let blossom_pin = if slot == ProfileSlot::Shop && !active_comm.blossom_url.is_empty() {
-            Some(active_comm.blossom_url.as_str())
-        } else {
-            None
-        };
+        let blossom_pin =
+            (!active_comm.blossom_url.is_empty()).then_some(active_comm.blossom_url.as_str());
         validate_profile_metadata(&meta, RelayScope::LocalCommunity, blossom_pin, trace_id)?;
 
         if !active_comm.relay_url.is_empty() {
@@ -10067,7 +10085,7 @@ impl AppRuntime {
                 .map(ToString::to_string)
                 .or_else(|| preserve_if_compatible(existing_picture))
         };
-        let resolved_banner = if clear_banner {
+        let mut resolved_banner = if clear_banner {
             None
         } else {
             banner_url
@@ -10076,6 +10094,19 @@ impl AppRuntime {
                 .map(ToString::to_string)
                 .or_else(|| preserve_if_compatible(existing_banner))
         };
+
+        // Fail closed on explicitly supplied invalid non-HTTPS/private picture_url or banner_url
+        // before attempting external mirroring or stripping for LocalCommunity Blossom pinning.
+        if !clear_picture {
+            if let Some(raw_pic) = picture_url.map(str::trim).filter(|s| !s.is_empty()) {
+                let _ = validate_public_https_url(raw_pic, trace_id)?;
+            }
+        }
+        if !clear_banner {
+            if let Some(raw_ban) = banner_url.map(str::trim).filter(|s| !s.is_empty()) {
+                let _ = validate_public_https_url(raw_ban, trace_id)?;
+            }
+        }
 
         // CR-SD-B01 Option 1 Dual-Upload: resolve separate Personal `public_picture` / `public_banner`
         let resolve_public_media_field = |explicit_public: Option<&str>,
@@ -10131,7 +10162,7 @@ impl AppRuntime {
             clear_picture,
             "public_picture_url",
         )?;
-        let resolved_public_banner = resolve_public_media_field(
+        let mut resolved_public_banner = resolve_public_media_field(
             public_banner_url,
             banner_url,
             existing_public_banner,
@@ -10139,57 +10170,87 @@ impl AppRuntime {
             "public_banner_url",
         )?;
 
-        // ADR-0006 §16.3: Automatic best-effort external avatar mirror on Personal profile save.
-        // Fetches external `https://` picture, strips EXIF/GPS/polyglot, uploads as Class B-1 to
-        // active community Blossom, and pins ONLY LocalCommunity `kind:0` while preserving the
-        // untouched external URL in `resolved_public_picture` / `PublicInternational` `kind:0`.
-        if slot == ProfileSlot::Personal && !clear_picture {
-            if let (Some(ext_url), Some(blossom_host)) =
-                (resolved_picture.as_deref(), active_blossom_host.as_deref())
-            {
+        // ADR-0006 §16.3: Automatic best-effort external avatar & banner mirror on Personal profile save.
+        // Fetches external `https://` picture/banner, strips EXIF/GPS/polyglot, uploads as Class B-1 to
+        // active community Blossom, and pins ONLY LocalCommunity `kind:0` while preserving untouched
+        // external URLs in `resolved_public_picture` / `resolved_public_banner` (`PublicInternational`).
+        // If mirroring fails/offline, omits the unpinned URL (`None`) from LocalCommunity `kind:0` so
+        // the live community relay's `blossom_url` pin check NEVER rejects the event!
+        if slot == ProfileSlot::Personal {
+            if let Some(blossom_host) = active_blossom_host.as_deref() {
                 let canonical_blossom_origin = format!("https://{blossom_host}");
-                if validate_pinned_community_blossom_url(
-                    ext_url,
-                    &canonical_blossom_origin,
-                    trace_id,
-                )
-                .is_none()
-                {
-                    if resolved_public_picture.is_none() {
-                        resolved_public_picture = validate_international_profile_media_url(
-                            ext_url,
-                            &known_priv_hosts,
-                            trace_id,
-                        );
-                    }
-                    if let Some(mirrored_url) = self
-                        .fetch_strip_and_upload_external_avatar_best_effort(
-                            ext_url,
-                            &canonical_blossom_origin,
-                            blossom_host,
-                            &known_priv_hosts,
-                            true,
-                            epoch,
-                            trace_id,
-                        )
-                    {
-                        self.ensure_epoch_unchanged(epoch, trace_id)?;
-                        let still_same_comm = self
-                            .communities
-                            .lock()
-                            .map(|cg| {
-                                let cur = cg.active();
-                                cur.relay_url == active_comm.relay_url
-                                    && cur.blossom_url == active_comm.blossom_url
-                            })
-                            .unwrap_or(false);
-                        if still_same_comm {
-                            resolved_picture = Some(mirrored_url);
+                let mirror_or_strip_for_local =
+                    |resolved_local: &mut Option<String>,
+                     resolved_public: &mut Option<String>,
+                     cleared: bool|
+                     -> Result<(), DomainError> {
+                        if cleared {
+                            return Ok(());
                         }
-                    } else {
-                        self.ensure_epoch_unchanged(epoch, trace_id)?;
-                    }
-                }
+                        let already_pinned = resolved_local.as_deref().is_some_and(|u| {
+                            validate_pinned_community_blossom_url(
+                                u,
+                                &canonical_blossom_origin,
+                                trace_id,
+                            )
+                            .is_some()
+                        });
+                        if already_pinned {
+                            return Ok(());
+                        }
+                        if let Some(ext_url) = resolved_local.as_deref() {
+                            if resolved_public.is_none() {
+                                *resolved_public = validate_international_profile_media_url(
+                                    ext_url,
+                                    &known_priv_hosts,
+                                    trace_id,
+                                );
+                            }
+                        }
+                        let candidate = resolved_local
+                            .clone()
+                            .or_else(|| resolved_public.clone());
+                        if let Some(ext_url) = candidate.as_deref() {
+                            let mirrored = self.fetch_strip_and_upload_external_avatar_best_effort(
+                                ext_url,
+                                &canonical_blossom_origin,
+                                blossom_host,
+                                &known_priv_hosts,
+                                true,
+                                epoch,
+                                trace_id,
+                            );
+                            self.ensure_epoch_unchanged(epoch, trace_id)?;
+                            let still_same_comm = self
+                                .communities
+                                .lock()
+                                .map(|cg| {
+                                    let cur = cg.active();
+                                    cur.relay_url == active_comm.relay_url
+                                        && cur.blossom_url == active_comm.blossom_url
+                                })
+                                .unwrap_or(false);
+                            if still_same_comm {
+                                *resolved_local = mirrored;
+                            } else {
+                                *resolved_local = None;
+                            }
+                        } else {
+                            *resolved_local = None;
+                        }
+                        Ok(())
+                    };
+
+                mirror_or_strip_for_local(
+                    &mut resolved_picture,
+                    &mut resolved_public_picture,
+                    clear_picture,
+                )?;
+                mirror_or_strip_for_local(
+                    &mut resolved_banner,
+                    &mut resolved_public_banner,
+                    clear_banner,
+                )?;
             }
         }
 
@@ -10276,11 +10337,8 @@ impl AppRuntime {
             ));
         }
 
-        let blossom_pin = if slot == ProfileSlot::Shop && !active_comm.blossom_url.is_empty() {
-            Some(active_comm.blossom_url.as_str())
-        } else {
-            None
-        };
+        let blossom_pin =
+            (!active_comm.blossom_url.is_empty()).then_some(active_comm.blossom_url.as_str());
         validate_profile_metadata(&meta, RelayScope::LocalCommunity, blossom_pin, trace_id)?;
 
         let mut content_val = serde_json::to_value(&meta).map_err(|_| {
@@ -14058,11 +14116,15 @@ impl AppRuntime {
         Some(mirrored_url)
     }
 
-    /// Best-effort automatic external avatar mirror & `LocalCommunity`-only `kind:0` publisher
+    /// Best-effort automatic external avatar & banner mirror + `LocalCommunity`-only `kind:0` publisher
     /// (`ADR-0006` §16.3):
     /// - Triggers during `HydrateOwnProfileFromPublicRelays` and `sync_active_community_with_epoch`
-    ///   when Personal `LocalCommunity` `kind:0` does not yet carry a community-Blossom-pinned `picture`.
-    /// - Preserves `RelayScope::PublicInternational` `kind:0` and `public_picture` 100% untouched.
+    ///   when Personal `LocalCommunity` `kind:0` does not yet carry a community-Blossom-pinned `picture`
+    ///   OR still carries an unpinned `banner` URL (including self-healing prior stuck profiles).
+    /// - Always validates `LocalCommunity` `kind:0` against `Some(&active_blossom_origin)` so the live
+    ///   relay's `handle_replaceable_kind0` NEVER rejects the signed event; unreachable external URLs are
+    ///   preserved in `public_picture` / `public_banner` and omitted (`None`) from `LocalCommunity` `kind:0`.
+    /// - Preserves `RelayScope::PublicInternational` `kind:0`, `public_picture`, and `public_banner` 100% untouched.
     /// - Strictly best-effort: never fails login, hydration, profile save, or sync.
     fn mirror_external_avatar_to_community_blossom_best_effort(
         &self,
@@ -14093,45 +14155,122 @@ impl AppRuntime {
             blocked_hosts.push(blossom_host.clone());
         }
 
-        let (candidate_external_url, expected_prev_picture, expected_prev_public_picture) = {
+        let (
+            pic_already_pinned,
+            pic_is_unpinned_present,
+            candidate_ext_picture,
+            banner_already_pinned,
+            banner_is_unpinned_present,
+            candidate_ext_banner,
+            has_existing_local_event,
+            expected_prev_picture,
+            expected_prev_banner,
+            expected_prev_public_picture,
+            expected_prev_public_banner,
+        ) = {
             let p_guard = self.profiles.lock().ok()?;
-            let (meta, _) = p_guard.by_slot.get(&ProfileSlot::Personal)?;
-            if meta.picture.as_deref().is_some_and(|u| {
+            let (meta, prev_ev) = p_guard.by_slot.get(&ProfileSlot::Personal)?;
+
+            let pic_pinned = meta.picture.as_deref().is_some_and(|u| {
                 validate_pinned_community_blossom_url(u, &active_blossom_origin, trace_id).is_some()
-            }) {
-                return None;
-            }
-            let candidate = meta
+            });
+            let pic_unpinned = meta
                 .picture
                 .as_deref()
-                .and_then(|u| {
-                    validate_external_avatar_https_url(u, &blocked_hosts, trace_id)
-                        .ok()
-                        .map(|v| v.canonical_url())
-                })
-                .or_else(|| {
-                    p_guard.public_picture.as_deref().and_then(|u| {
+                .is_some_and(|u| !u.trim().is_empty())
+                && !pic_pinned;
+            let cand_pic = if pic_pinned {
+                None
+            } else {
+                meta.picture
+                    .as_deref()
+                    .and_then(|u| {
                         validate_external_avatar_https_url(u, &blocked_hosts, trace_id)
                             .ok()
                             .map(|v| v.canonical_url())
                     })
-                })?;
+                    .or_else(|| {
+                        p_guard.public_picture.as_deref().and_then(|u| {
+                            validate_external_avatar_https_url(u, &blocked_hosts, trace_id)
+                                .ok()
+                                .map(|v| v.canonical_url())
+                        })
+                    })
+            };
+
+            let ban_pinned = meta.banner.as_deref().is_some_and(|u| {
+                validate_pinned_community_blossom_url(u, &active_blossom_origin, trace_id).is_some()
+            });
+            let ban_unpinned = meta
+                .banner
+                .as_deref()
+                .is_some_and(|u| !u.trim().is_empty())
+                && !ban_pinned;
+            let cand_ban = if ban_pinned {
+                None
+            } else {
+                meta.banner
+                    .as_deref()
+                    .and_then(|u| {
+                        validate_external_avatar_https_url(u, &blocked_hosts, trace_id)
+                            .ok()
+                            .map(|v| v.canonical_url())
+                    })
+                    .or_else(|| {
+                        p_guard.public_banner.as_deref().and_then(|u| {
+                            validate_external_avatar_https_url(u, &blocked_hosts, trace_id)
+                                .ok()
+                                .map(|v| v.canonical_url())
+                        })
+                    })
+            };
+
+            let needs_work = (!pic_pinned && (cand_pic.is_some() || pic_unpinned))
+                || (!ban_pinned && (cand_ban.is_some() || ban_unpinned));
+            if !needs_work {
+                return None;
+            }
             (
-                candidate,
+                pic_pinned,
+                pic_unpinned,
+                cand_pic,
+                ban_pinned,
+                ban_unpinned,
+                cand_ban,
+                prev_ev.is_some(),
                 meta.picture.clone(),
+                meta.banner.clone(),
                 p_guard.public_picture.clone(),
+                p_guard.public_banner.clone(),
             )
         };
 
-        let mirrored_url = self.fetch_strip_and_upload_external_avatar_best_effort(
-            &candidate_external_url,
-            &active_blossom_origin,
-            &blossom_host,
-            &known_priv_hosts,
-            allow_retry_transient,
-            epoch,
-            trace_id,
-        )?;
+        let mirrored_picture = match candidate_ext_picture.as_deref() {
+            Some(ext_url) if !pic_already_pinned => self
+                .fetch_strip_and_upload_external_avatar_best_effort(
+                    ext_url,
+                    &active_blossom_origin,
+                    &blossom_host,
+                    &known_priv_hosts,
+                    allow_retry_transient,
+                    epoch,
+                    trace_id,
+                ),
+            _ => None,
+        };
+        let mirrored_banner = match candidate_ext_banner.as_deref() {
+            Some(ext_url) if !banner_already_pinned => self
+                .fetch_strip_and_upload_external_avatar_best_effort(
+                    ext_url,
+                    &active_blossom_origin,
+                    &blossom_host,
+                    &known_priv_hosts,
+                    allow_retry_transient,
+                    epoch,
+                    trace_id,
+                ),
+            _ => None,
+        };
 
         if self.session_epoch.load(Ordering::SeqCst) != epoch {
             return None;
@@ -14148,11 +14287,31 @@ impl AppRuntime {
             return None;
         }
 
+        let should_publish_local = mirrored_picture.is_some()
+            || mirrored_banner.is_some()
+            || (has_existing_local_event && (pic_is_unpinned_present || banner_is_unpinned_present));
+        if !should_publish_local {
+            return None;
+        }
+
+        let final_picture = if pic_already_pinned {
+            expected_prev_picture.clone()
+        } else {
+            mirrored_picture.clone()
+        };
+        let final_banner = if banner_already_pinned {
+            expected_prev_banner.clone()
+        } else {
+            mirrored_banner.clone()
+        };
+
         let updated_meta = {
             let p_guard = self.profiles.lock().ok()?;
             let (current_meta, _) = p_guard.by_slot.get(&ProfileSlot::Personal)?;
             if current_meta.picture != expected_prev_picture
+                || current_meta.banner != expected_prev_banner
                 || p_guard.public_picture != expected_prev_public_picture
+                || p_guard.public_banner != expected_prev_public_banner
             {
                 return None;
             }
@@ -14160,12 +14319,18 @@ impl AppRuntime {
             if next.name.trim().is_empty() {
                 next.name = format!("member_{}", &caller_pk[..8]);
             }
-            next.picture = Some(mirrored_url.clone());
+            next.picture = final_picture.clone();
+            next.banner = final_banner.clone();
             next
         };
 
-        validate_profile_metadata(&updated_meta, RelayScope::LocalCommunity, None, trace_id)
-            .ok()?;
+        validate_profile_metadata(
+            &updated_meta,
+            RelayScope::LocalCommunity,
+            Some(&active_blossom_origin),
+            trace_id,
+        )
+        .ok()?;
         let content_json = serde_json::to_string(&updated_meta).ok()?;
         let envelope = self
             .security
@@ -14186,7 +14351,9 @@ impl AppRuntime {
             let mut p_guard = self.profiles.lock().ok()?;
             if let Some((current_meta, _)) = p_guard.by_slot.get(&ProfileSlot::Personal) {
                 if current_meta.picture != expected_prev_picture
+                    || current_meta.banner != expected_prev_banner
                     || p_guard.public_picture != expected_prev_public_picture
+                    || p_guard.public_banner != expected_prev_public_banner
                 {
                     return None;
                 }
@@ -14196,7 +14363,10 @@ impl AppRuntime {
                 (updated_meta, Some(envelope.clone())),
             );
             if p_guard.public_picture.is_none() {
-                p_guard.public_picture = Some(candidate_external_url);
+                p_guard.public_picture = candidate_ext_picture;
+            }
+            if p_guard.public_banner.is_none() {
+                p_guard.public_banner = candidate_ext_banner;
             }
         }
         let _ = self.enqueue_signed_event_to_outbox(
@@ -14231,7 +14401,10 @@ impl AppRuntime {
             }
         }
 
-        Some(mirrored_url)
+        mirrored_picture
+            .or(mirrored_banner)
+            .or(final_picture)
+            .or(final_banner)
     }
 
     fn upload_blossom_image_file_inner(
@@ -27775,11 +27948,23 @@ mod tests {
             assert!(local_k0.event.has_nip70_protected_tag());
             let local_json: serde_json::Value =
                 serde_json::from_str(&local_k0.event.content).unwrap();
-            assert_eq!(local_json["picture"], "https://blossom.primal.net/avatar123.jpg");
-            assert_eq!(local_json["banner"], "https://cdn.primal.net/banner456.jpg");
+            // Live relay pins LocalCommunity kind:0 picture/banner to active community Blossom:
+            // when external Primal media cannot be mirrored offline, LocalCommunity kind:0 omits
+            // unpinned URLs while PublicInternational kind:0 & personal_profile fallback preserve them!
+            assert!(local_json.get("picture").is_none());
+            assert!(local_json.get("banner").is_none());
             assert_eq!(local_json["nip05"], "satoshi@primal.net");
             assert_eq!(local_json["lud16"], "satoshi@getalby.com");
             assert_eq!(local_json["neighborhood_label"], "Kilifi Market");
+            let prof_after_local_save = rt.query_profile_state();
+            assert_eq!(
+                prof_after_local_save.personal_profile.picture_url.as_deref(),
+                Some("https://blossom.primal.net/avatar123.jpg")
+            );
+            assert_eq!(
+                prof_after_local_save.personal_profile.banner_url.as_deref(),
+                Some("https://cdn.primal.net/banner456.jpg")
+            );
 
             let pub_k0s: Vec<_> = outbox_snap
                 .entries
@@ -30362,6 +30547,235 @@ mod tests {
         assert!(
             rt.mirrored_external_avatars.lock().unwrap().is_empty(),
             "CR-I1-07: purge_private_media_if_configured() MUST clear mirrored_external_avatars in RAM"
+        );
+
+        // 7. S24+ live-device regression: external picture + external banner mirror, unreachable
+        //    banner stripping on LocalCommunity kind:0, strict Some(active_blossom_origin) relay
+        //    validation, and superseding previously stuck LocalCommunity kind:0 entries in outbox!
+        *transport.upload_scan_status.lock().unwrap() = "CLEAN".to_string();
+        let ext_pic_both = "https://cdn.primal.net/ramon_avatar.jpg".to_string();
+        let ext_ban_ok = "https://cdn.primal.net/ramon_banner_ok.jpg".to_string();
+        let ext_ban_offline = "https://cdn.primal.net/ramon_banner_offline.jpg".to_string();
+        transport.external_responses.lock().unwrap().insert(
+            ext_pic_both.clone(),
+            Ok(ExternalAvatarFetchResult {
+                mime: "image/jpeg".to_string(),
+                bytes: sample_jpeg_with_gps_exif(0x51),
+            }),
+        );
+        transport.external_responses.lock().unwrap().insert(
+            ext_ban_ok.clone(),
+            Ok(ExternalAvatarFetchResult {
+                mime: "image/jpeg".to_string(),
+                bytes: sample_jpeg_with_gps_exif(0x52),
+            }),
+        );
+
+        // 7a. PublishProfileMetadata with BOTH reachable external picture & banner -> BOTH mirrored
+        //     to active community Blossom for LocalCommunity kind:0, while PublicInternational keeps
+        //     both untouched external URLs AND older queued LocalCommunity kind:0 is superseded!
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::PublishProfileMetadata {
+                    slot: ProfileSlot::Personal,
+                    display_name: "Ramon Both".to_string(),
+                    about: "Avatar and banner mirrored".to_string(),
+                    picture_url: Some(ext_pic_both.clone()),
+                    banner_url: Some(ext_ban_ok.clone()),
+                    public_picture_url: None,
+                    public_banner_url: None,
+                    clear_picture: false,
+                    clear_banner: false,
+                    website: None,
+                    neighborhood_label: None,
+                    linked_shop_pubkey: None,
+                    linked_owner_pubkey: None,
+                },
+                "t-i1c-both-ok"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let ob_both = rt.query_outbox_snapshot();
+        let local_k0_both: Vec<_> = ob_both
+            .entries
+            .iter()
+            .filter(|e| e.origin_scope == RelayScope::LocalCommunity && e.event.kind == 0)
+            .collect();
+        assert_eq!(
+            local_k0_both.len(),
+            1,
+            "enqueue_signed_event_to_outbox MUST supersede older LocalCommunity kind:0 for same relay+pubkey"
+        );
+        let meta_both: NostrProfileMetadata =
+            serde_json::from_str(&local_k0_both[0].event.content).unwrap();
+        assert!(meta_both
+            .picture
+            .as_deref()
+            .is_some_and(|u| u.starts_with("https://media.privatehub.org/blossom/")));
+        assert!(meta_both
+            .banner
+            .as_deref()
+            .is_some_and(|u| u.starts_with("https://media.privatehub.org/blossom/")));
+        validate_profile_metadata(
+            &meta_both,
+            RelayScope::LocalCommunity,
+            Some("https://media.privatehub.org"),
+            "t-i1c-relay-val-both",
+        )
+        .expect("LocalCommunity kind:0 with mirrored picture+banner MUST pass relay blossom pin validation");
+        let pub_both = ob_both
+            .entries
+            .iter()
+            .rev()
+            .find(|e| e.origin_scope == RelayScope::PublicInternational && e.event.kind == 0)
+            .unwrap();
+        let pub_both_json: serde_json::Value =
+            serde_json::from_str(&pub_both.event.content).unwrap();
+        assert_eq!(pub_both_json["picture"], ext_pic_both);
+        assert_eq!(pub_both_json["banner"], ext_ban_ok);
+
+        // 7b. PublishProfileMetadata with reachable external picture + UNREACHABLE external banner ->
+        //     LocalCommunity kind:0 keeps pinned picture and omits unpinned banner (relay-valid!),
+        //     while PublicInternational kind:0 preserves BOTH external URLs!
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::PublishProfileMetadata {
+                    slot: ProfileSlot::Personal,
+                    display_name: "Ramon Unreachable Banner".to_string(),
+                    about: "Unreachable banner omitted locally".to_string(),
+                    picture_url: Some(ext_pic_both.clone()),
+                    banner_url: Some(ext_ban_offline.clone()),
+                    public_picture_url: None,
+                    public_banner_url: None,
+                    clear_picture: false,
+                    clear_banner: false,
+                    website: None,
+                    neighborhood_label: None,
+                    linked_shop_pubkey: None,
+                    linked_owner_pubkey: None,
+                },
+                "t-i1c-ban-offline-save"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let ob_ban_off = rt.query_outbox_snapshot();
+        let local_k0_ban_off: Vec<_> = ob_ban_off
+            .entries
+            .iter()
+            .filter(|e| e.origin_scope == RelayScope::LocalCommunity && e.event.kind == 0)
+            .collect();
+        assert_eq!(local_k0_ban_off.len(), 1);
+        let meta_ban_off: NostrProfileMetadata =
+            serde_json::from_str(&local_k0_ban_off[0].event.content).unwrap();
+        assert!(meta_ban_off
+            .picture
+            .as_deref()
+            .is_some_and(|u| u.starts_with("https://media.privatehub.org/blossom/")));
+        assert!(
+            meta_ban_off.banner.is_none(),
+            "unreachable external banner MUST be stripped to None on LocalCommunity kind:0"
+        );
+        validate_profile_metadata(
+            &meta_ban_off,
+            RelayScope::LocalCommunity,
+            Some("https://media.privatehub.org"),
+            "t-i1c-relay-val-ban-off",
+        )
+        .expect("LocalCommunity kind:0 MUST pass relay blossom pin validation");
+        let pub_ban_off = ob_ban_off
+            .entries
+            .iter()
+            .rev()
+            .find(|e| e.origin_scope == RelayScope::PublicInternational && e.event.kind == 0)
+            .unwrap();
+        let pub_ban_off_json: serde_json::Value =
+            serde_json::from_str(&pub_ban_off.event.content).unwrap();
+        assert_eq!(pub_ban_off_json["picture"], ext_pic_both);
+        assert_eq!(pub_ban_off_json["banner"], ext_ban_offline);
+
+        // 7c. Self-heal on Launch #2 (Ramon S24+ exact state): picture is ALREADY pinned to
+        //     media.privatehub.org, banner is stuck as an unpinned external URL, and an older
+        //     invalid LocalCommunity kind:0 sits in outbox -> SyncActiveCommunity heals it,
+        //     passes relay blossom pin validation, publishes immediately, and empties the outbox!
+        let pinned_pic_url = meta_ban_off.picture.clone().unwrap();
+        let stuck_meta = NostrProfileMetadata {
+            name: "ramon".to_string(),
+            display_name: "Ramon".to_string(),
+            about: "Stuck launch #1 profile".to_string(),
+            picture: Some(pinned_pic_url.clone()),
+            banner: Some(ext_ban_offline.clone()),
+            lud16: None,
+            nip05: None,
+            website: None,
+            neighborhood_label: None,
+            linked_shop_pubkey: None,
+            linked_owner_pubkey: None,
+        };
+        let stuck_ev = ext_vault
+            .sign_nostr_event(
+                now + 10,
+                0,
+                vec![vec!["-".to_string()]],
+                serde_json::to_string(&stuck_meta).unwrap(),
+                "t-i1c-stuck-ev",
+            )
+            .unwrap();
+        {
+            let mut pg = rt.profiles.lock().unwrap();
+            pg.by_slot
+                .insert(ProfileSlot::Personal, (stuck_meta, Some(stuck_ev.clone())));
+            pg.public_picture = Some(ext_pic_both);
+            pg.public_banner = Some(ext_ban_offline.clone());
+        }
+        rt.enqueue_signed_event_to_outbox(
+            RelayScope::LocalCommunity,
+            "wss://relay.privatehub.org",
+            stuck_ev,
+            "t-i1c-enqueue-stuck",
+        )
+        .unwrap();
+        transport.published_local.lock().unwrap().clear();
+        let pub_count_before_heal = transport.published_public.lock().unwrap().len();
+
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::SyncActiveCommunity {
+                    include_public_international: false,
+                    flush_outbox_first: false,
+                },
+                "t-i1c-sync-self-heal"
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let healed_events = transport.published_local.lock().unwrap().clone();
+        assert_eq!(healed_events.len(), 1);
+        let healed_meta: NostrProfileMetadata =
+            serde_json::from_str(&healed_events[0].content).unwrap();
+        assert_eq!(healed_meta.picture.as_deref(), Some(pinned_pic_url.as_str()));
+        assert!(healed_meta.banner.is_none());
+        validate_profile_metadata(
+            &healed_meta,
+            RelayScope::LocalCommunity,
+            Some("https://media.privatehub.org"),
+            "t-i1c-relay-val-healed",
+        )
+        .expect("self-healed LocalCommunity kind:0 MUST pass relay blossom pin validation");
+        assert_eq!(
+            transport.published_public.lock().unwrap().len(),
+            pub_count_before_heal,
+            "self-heal MUST NEVER publish or alter PublicInternational kind:0"
+        );
+        assert_eq!(
+            rt.profiles.lock().unwrap().public_banner.as_deref(),
+            Some(ext_ban_offline.as_str()),
+            "public_banner MUST stay preserved for PublicInternational"
+        );
+        assert!(
+            rt.query_outbox_snapshot()
+                .entries
+                .iter()
+                .all(|e| !(e.origin_scope == RelayScope::LocalCommunity && e.event.kind == 0)),
+            "stuck LocalCommunity kind:0 in outbox MUST be superseded and cleared on heal"
         );
     }
 }
