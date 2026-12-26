@@ -63,6 +63,7 @@
   const HEX64_RE = /^[0-9a-f]{64}$/;
   const ALLOWED_COVER_MIMES = new Set(["image/jpeg", "image/png", "image/webp"]);
   const MAX_COVER_BYTES = 2 * 1024 * 1024;
+  const MAX_MARKDOWN_IMPORT_BYTES = 64 * 1024;
   const BLOSSOM_COVER_URL_RE =
     /^https:\/\/([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*)\/blossom\/([0-9a-f]{64})$/;
   const SAFE_IMAGE_DATA_URL_RE = /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/;
@@ -110,7 +111,211 @@
     "tourist",
     "eye",
     "warning",
+    "house",
+    "menu",
+    "relay",
+    "arrow-right",
+    "home-heart",
+    "megaphone",
+    "chat-bubble",
+    "wrench",
+    "sparkle",
+    "plug",
+    "gear",
+    "upload",
+    "lightbulb",
+    "list",
+    "image",
+    "info",
+    "arrow-left",
   ]);
+
+  const COURSE_COVER_PRESETS = Object.freeze([
+    { id: "village", label: "Community & Village", src: "assets/cover_village.png" },
+    { id: "market", label: "Local Market", src: "assets/cover_market.png" },
+    { id: "savings", label: "Savings & Wallet", src: "assets/cover_savings.jpg" },
+    { id: "classroom", label: "Classroom", src: "assets/cover_classroom.png" },
+  ]);
+
+  const SAFE_COVER_SRC_RE = /^assets\/[a-z0-9][a-z0-9_-]*\.(?:png|jpg|jpeg|webp)$/;
+
+  function parseBlossomCoverUrl(rawUrl) {
+    if (typeof rawUrl !== "string") return null;
+    const trimmed = rawUrl.trim();
+    const match = BLOSSOM_COVER_URL_RE.exec(trimmed);
+    if (!match) return null;
+    return {
+      url: trimmed,
+      host: match[1],
+      sha256: match[2],
+    };
+  }
+
+  function isValidBlossomCoverUrl(rawUrl) {
+    return parseBlossomCoverUrl(rawUrl) !== null;
+  }
+
+  function extractBlossomCoverSha256(rawUrl) {
+    const parsed = parseBlossomCoverUrl(rawUrl);
+    return parsed ? parsed.sha256 : null;
+  }
+
+  function isSafeImageDataUrl(value) {
+    return typeof value === "string" && SAFE_IMAGE_DATA_URL_RE.test(value);
+  }
+
+  function isSafeDisplayCoverSrc(value) {
+    if (typeof value !== "string") return false;
+    const trimmed = value.trim();
+    if (!trimmed || trimmed.includes("..")) return false;
+    return isSafeImageDataUrl(trimmed) || SAFE_COVER_SRC_RE.test(trimmed);
+  }
+
+  function readCoverFileAsSafeDataUrl(file) {
+    if (root.KijijiApi && typeof root.KijijiApi.readImageFileAsDataUrl === "function") {
+      return root.KijijiApi.readImageFileAsDataUrl(file);
+    }
+    if (!file || typeof file !== "object") {
+      return Promise.reject(new Error("Select a JPEG, PNG, or WebP cover image."));
+    }
+    const mime = typeof file.type === "string" ? file.type.split(";")[0].trim().toLowerCase() : "";
+    if (!ALLOWED_COVER_MIMES.has(mime)) {
+      return Promise.reject(new Error("Cover image must be JPEG, PNG, or WebP."));
+    }
+    if (typeof root.FileReader !== "function") {
+      return Promise.reject(new Error("FileReader is unavailable in this browser."));
+    }
+    return new Promise((resolve, reject) => {
+      const reader = new root.FileReader();
+      reader.onload = function () {
+        const result = typeof reader.result === "string" ? reader.result : "";
+        if (!isSafeImageDataUrl(result)) {
+          reject(new Error("Cover preview failed strict JPEG/PNG/WebP data URL check."));
+          return;
+        }
+        resolve(result);
+      };
+      reader.onerror = function () {
+        reject(new Error("Could not read cover image preview."));
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+
+  function createSafeImageEl(src, altText, className, fallbackSrc) {
+    const img = document.createElement("img");
+    if (className) img.className = className;
+    img.alt = String(altText || "Course cover preview");
+    const chosen = isSafeDisplayCoverSrc(src)
+      ? String(src).trim()
+      : isSafeDisplayCoverSrc(fallbackSrc)
+        ? String(fallbackSrc).trim()
+        : COURSE_COVER_PRESETS[0].src;
+    img.src = chosen;
+    return img;
+  }
+
+  function resolveCourseCover(course, overrides) {
+    const slug = String((course && course.d_slug) || "").trim().toLowerCase();
+    if (overrides && slug && typeof overrides[slug] === "string" && isSafeDisplayCoverSrc(overrides[slug])) {
+      return overrides[slug].trim();
+    }
+    const rawImg = String((course && course.image) || "").trim();
+    if (SAFE_COVER_SRC_RE.test(rawImg)) {
+      return rawImg;
+    }
+    const haystack = (slug + " " + String((course && course.title) || "")).toLowerCase();
+    if (/(?:tour|village|walk|communit|neighbor|welcome)/.test(haystack)) {
+      return COURSE_COVER_PRESETS[0].src;
+    }
+    if (/(?:merchant|market|shop|pos|store|trade|bakery|cafe)/.test(haystack)) {
+      return COURSE_COVER_PRESETS[1].src;
+    }
+    if (/(?:sav|wallet|backup|lightning|bitcoin|sat|money|budget)/.test(haystack)) {
+      return COURSE_COVER_PRESETS[2].src;
+    }
+    return COURSE_COVER_PRESETS[3].src;
+  }
+
+  const PLANNED_MODULES = Object.freeze({
+    profile: {
+      title: "Community Profile",
+      icon: "home-heart",
+      lead: "Shape how your community appears to members and visitors across the Kijiji app and web.",
+      features: [
+        { title: "Identity & Branding", desc: "Community name, short description, cover banner, and avatar." },
+        { title: "Relay Metadata", desc: "Public discovery details and operator contact information." },
+        { title: "Onboarding Welcome", desc: "Friendly welcome message shown to new members on first sign-in." },
+        { title: "Language & Region", desc: "Default community language and local currency display." },
+      ],
+    },
+    townsquare: {
+      title: "Townsquare",
+      icon: "megaphone",
+      lead: "Publish official community announcements and moderate the local board with clear audit trails.",
+      features: [
+        { title: "Official Announcements", desc: "Create and pin up to 2 official community announcements." },
+        { title: "Visitor Posting Policy", desc: "Control whether visiting tourists may post in general Townsquare." },
+        { title: "Post Moderation Log", desc: "Hide or remove spam posts with a required moderation reason." },
+        { title: "Confidential Reports", desc: "Review member reports submitted inside the local community feed." },
+      ],
+    },
+    chats: {
+      title: "Group Chats",
+      icon: "chat-bubble",
+      lead: "Oversee official role channels and member-created community groups while keeping private DMs strictly encrypted.",
+      features: [
+        { title: "Official Role Channels", desc: "View Merchants, Program, Board, and Classroom group channels." },
+        { title: "Community Groups", desc: "Inspect open or invite-only community groups created by members." },
+        { title: "Emergency Archive", desc: "Archive abusive or spam public groups with an audited reason." },
+        { title: "Private E2EE Boundary", desc: "End-to-end encrypted private chats remain invisible to the relay." },
+      ],
+    },
+    workshop: {
+      title: "Workshop Toolbox",
+      icon: "wrench",
+      lead: "Curate the Workshop screen in the Kijiji app with house rules, verified stewards, and trusted community tools.",
+      features: [
+        { title: "Community Info Card", desc: "House rules, market schedule, and emergency community notices." },
+        { title: "Verified Stewards", desc: "Choose Board-verified stewards that tourists can message in one tap." },
+        { title: "External Tool Tiles", desc: "Add up to 24 role-gated tool shortcuts with Stift icons." },
+        { title: "AI Tile Visibility", desc: "Enable or hide the optional AI helper tile per member role." },
+      ],
+    },
+    ai: {
+      title: "AI Assistant",
+      icon: "sparkle",
+      lead: "Connect an optional self-hosted local AI assistant for lesson drafting and member support without cloud lock-in.",
+      features: [
+        { title: "Local-First Provider", desc: "Point to a local or self-hosted model endpoint under your control." },
+        { title: "Role Access Rules", desc: "Decide which roles can use AI assistance inside Workshop." },
+        { title: "Lesson Drafting Helper", desc: "Optional outline and quiz drafting inside Classroom Studio." },
+        { title: "Zero Data Leakage", desc: "Community data stays strictly inside your chosen host boundary." },
+      ],
+    },
+    mcp: {
+      title: "MCP / API",
+      icon: "plug",
+      lead: "Connect local automation tools and MCP clients securely to your community relay.",
+      features: [
+        { title: "Local MCP Bridge", desc: "Expose read/write community tools to local desktop assistants." },
+        { title: "Scoped Access Tokens", desc: "Issue short-lived, role-bounded credentials for integrations." },
+        { title: "Relay Health Endpoints", desc: "Inspect live API status and integration diagnostics." },
+        { title: "Full Audit Visibility", desc: "Every API mutation lands in the community audit log." },
+      ],
+    },
+    settings: {
+      title: "Settings",
+      icon: "gear",
+      lead: "Manage community-wide defaults, security policies, and portable Sovereign Exit backups.",
+      features: [
+        { title: "Community Policies", desc: "Default member permissions, rate limits, and visitor rules." },
+        { title: "Sovereign Exit Export", desc: "Download portable community backups anytime with zero lock-in." },
+        { title: "Relay Operations", desc: "Storage health, retention windows, and maintenance controls." },
+        { title: "Steward Security", desc: "Session timeout policies and signing preferences." },
+      ],
+    },
+  });
 
   const SAFE_ATTRS = new Set([
     "id",
@@ -222,6 +427,102 @@
     const t = tail || 6;
     if (s.length <= h + t + 3) return s;
     return s.slice(0, h) + "\u2026" + s.slice(-t);
+  }
+
+  const BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+  const BECH32_GEN = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+
+  function bech32Polymod(values) {
+    let chk = 1;
+    for (let i = 0; i < values.length; i += 1) {
+      const b = chk >>> 25;
+      chk = ((chk & 0x1ffffff) << 5) ^ values[i];
+      for (let j = 0; j < 5; j += 1) {
+        if ((b >>> j) & 1) {
+          chk ^= BECH32_GEN[j];
+        }
+      }
+    }
+    return chk;
+  }
+
+  function bech32HrpExpand(hrp) {
+    const out = [];
+    for (let i = 0; i < hrp.length; i += 1) out.push(hrp.charCodeAt(i) >>> 5);
+    out.push(0);
+    for (let i = 0; i < hrp.length; i += 1) out.push(hrp.charCodeAt(i) & 31);
+    return out;
+  }
+
+  function pubkeyHexToNpub(hexPubkey) {
+    const clean = String(hexPubkey || "").trim().toLowerCase();
+    if (!HEX64_RE.test(clean)) return clean;
+    const bytes = [];
+    for (let i = 0; i < 64; i += 2) {
+      bytes.push(Number.parseInt(clean.slice(i, i + 2), 16));
+    }
+    const words = [];
+    let acc = 0;
+    let bits = 0;
+    for (let i = 0; i < bytes.length; i += 1) {
+      acc = (acc << 8) | bytes[i];
+      bits += 8;
+      while (bits >= 5) {
+        bits -= 5;
+        words.push((acc >>> bits) & 31);
+      }
+    }
+    if (bits > 0) {
+      words.push((acc << (5 - bits)) & 31);
+    }
+    const hrp = "npub";
+    const checksumInput = bech32HrpExpand(hrp).concat(words, [0, 0, 0, 0, 0, 0]);
+    const mod = bech32Polymod(checksumInput) ^ 1;
+    let encoded = hrp + "1";
+    for (let i = 0; i < words.length; i += 1) {
+      encoded += BECH32_CHARSET[words[i]];
+    }
+    for (let i = 0; i < 6; i += 1) {
+      encoded += BECH32_CHARSET[(mod >>> (5 * (5 - i))) & 31];
+    }
+    return encoded;
+  }
+
+  function formatNpubShort(hexOrNpub) {
+    const str = String(hexOrNpub || "").trim();
+    if (!str) return "";
+    const npub = HEX64_RE.test(str.toLowerCase()) ? pubkeyHexToNpub(str) : str;
+    if (npub.length <= 20) return npub;
+    return npub.slice(0, 11) + "\u2026" + npub.slice(-6);
+  }
+
+  function formatRelayHost(origin) {
+    const raw = String(origin || "").trim();
+    if (!raw) return "local-relay";
+    const idx = raw.indexOf("://");
+    const stripped = idx >= 0 ? raw.slice(idx + 3) : raw;
+    return stripped.replace(/\/+$/, "") || "local-relay";
+  }
+
+  function computeProfileInitials(displayName, primaryRole) {
+    const clean = String(displayName || "")
+      .replace(/^@+/, "")
+      .trim();
+    if (clean) {
+      const parts = clean.split(/[\s._-]+/).filter(Boolean);
+      if (parts.length >= 2) {
+        return (parts[0][0] + parts[1][0]).toUpperCase();
+      }
+      return clean.slice(0, 2).toUpperCase();
+    }
+    const roleClean = String(primaryRole || "ST")
+      .replace(/_/g, " ")
+      .trim();
+    const rParts = roleClean.split(/\s+/).filter(Boolean);
+    if (rParts.length >= 2) {
+      return (rParts[0][0] + rParts[1][0]).toUpperCase();
+    }
+    return roleClean.slice(0, 2).toUpperCase() || "ST";
   }
 
   function formatShortCode(code) {
@@ -489,62 +790,6 @@
     };
   }
 
-  function parseBlossomCoverUrl(rawUrl) {
-    if (typeof rawUrl !== "string") return null;
-    const trimmed = rawUrl.trim();
-    const match = BLOSSOM_COVER_URL_RE.exec(trimmed);
-    if (!match) return null;
-    return {
-      url: trimmed,
-      host: match[1],
-      sha256: match[2],
-    };
-  }
-
-  function isValidBlossomCoverUrl(rawUrl) {
-    return parseBlossomCoverUrl(rawUrl) !== null;
-  }
-
-  function extractBlossomCoverSha256(rawUrl) {
-    const parsed = parseBlossomCoverUrl(rawUrl);
-    return parsed ? parsed.sha256 : null;
-  }
-
-  function isSafeImageDataUrl(value) {
-    return typeof value === "string" && SAFE_IMAGE_DATA_URL_RE.test(value);
-  }
-
-  function readCoverFileAsSafeDataUrl(file) {
-    if (root.KijijiApi && typeof root.KijijiApi.readImageFileAsDataUrl === "function") {
-      return root.KijijiApi.readImageFileAsDataUrl(file);
-    }
-    if (!file || typeof file !== "object") {
-      return Promise.reject(new Error("Select a JPEG, PNG, or WebP cover image."));
-    }
-    const mime = typeof file.type === "string" ? file.type.split(";")[0].trim().toLowerCase() : "";
-    if (!ALLOWED_COVER_MIMES.has(mime)) {
-      return Promise.reject(new Error("Cover image must be JPEG, PNG, or WebP."));
-    }
-    if (typeof root.FileReader !== "function") {
-      return Promise.reject(new Error("FileReader is unavailable in this browser."));
-    }
-    return new Promise((resolve, reject) => {
-      const reader = new root.FileReader();
-      reader.onload = function () {
-        const result = typeof reader.result === "string" ? reader.result : "";
-        if (!isSafeImageDataUrl(result)) {
-          reject(new Error("Cover preview failed strict JPEG/PNG/WebP data URL check."));
-          return;
-        }
-        resolve(result);
-      };
-      reader.onerror = function () {
-        reject(new Error("Could not read cover image preview."));
-      };
-      reader.readAsDataURL(file);
-    });
-  }
-
   function normalizeClassroomCourse(item) {
     const src = item && typeof item === "object" ? item : {};
     const rolesRaw = Array.isArray(src.allowed_roles) ? src.allowed_roles : [];
@@ -774,6 +1019,398 @@
     container.replaceChildren(...nodes);
   }
 
+  // ==================== NOTION-STYLE VISUAL BLOCK ENGINE (ZERO DOM-XSS) ====================
+
+  const NOTION_BLOCK_TYPES = Object.freeze([
+    { type: "heading1", label: "Heading 1", icon: "graduation-cap" },
+    { type: "heading2", label: "Heading 2", icon: "graduation-cap" },
+    { type: "heading3", label: "Heading 3", icon: "graduation-cap" },
+    { type: "paragraph", label: "Text", icon: "edit" },
+    { type: "callout", label: "Callout", icon: "lightbulb" },
+    { type: "quote", label: "Quote", icon: "book" },
+    { type: "bullet_list", label: "Bullet List", icon: "list" },
+    { type: "numbered_list", label: "Numbered List", icon: "list" },
+    { type: "checklist", label: "Checklist", icon: "checklist" },
+    { type: "code", label: "Code Block", icon: "file" },
+    { type: "divider", label: "Divider", icon: "menu" },
+  ]);
+
+  let nextNotionBlockId = 1;
+
+  function createNotionBlock(type, overrides) {
+    const src = overrides && typeof overrides === "object" ? overrides : {};
+    const t = type || "paragraph";
+    const id = src.id || "nblk_" + String(nextNotionBlockId++);
+    if (t === "callout") {
+      const tone = src.tone === "warning" || src.tone === "note" ? src.tone : "tip";
+      return { id, type: "callout", tone, text: String(src.text || "") };
+    }
+    if (t === "checklist") {
+      const items =
+        Array.isArray(src.items) && src.items.length > 0
+          ? src.items.map(function (it) {
+              return { checked: Boolean(it && it.checked), text: String((it && it.text) || "") };
+            })
+          : [{ checked: false, text: "" }];
+      return { id, type: "checklist", items };
+    }
+    if (t === "code") {
+      return { id, type: "code", lang: String(src.lang || ""), text: String(src.text || "") };
+    }
+    if (t === "divider") {
+      return { id, type: "divider", text: "" };
+    }
+    return { id, type: t, text: String(src.text || "") };
+  }
+
+  function sanitizeImportedMarkdown(rawMarkdown) {
+    let clean = String(rawMarkdown || "").replace(/\r\n?/g, "\n");
+    const blockTagRe = /<(script|style|iframe|svg|object|embed)\b[\s\S]*?<\/\1\s*>/gi;
+    const anyTagRe = /<\/?[a-zA-Z!][^>]*>/g;
+    const unclosedDangerTagRe =
+      /<(?:script|style|iframe|svg|object|embed|img|video|audio|form|meta|link|base|math|html|body|a[\s/])[^\n]*/gi;
+    const unsafeLinkRe = new RegExp("\\]\\(\\s*(?:" + "java" + "script|vb" + "script|data)\\s*:[^)]*\\)", "gi");
+    const bareScriptSchemeRe = new RegExp("(?:" + "java" + "script|vb" + "script)\\s*:", "gi");
+    const dangerousDataUriRe = /data:\s*(?:text\/|image\/|application\/|audio\/|video\/|,|;|base64)[^\s)\]"']*/gi;
+    const inlineHandlerRe = /(^|[^a-z0-9])on[a-z]+\s*=/gi;
+
+    for (let pass = 0; pass < 10; pass += 1) {
+      const prev = clean;
+      clean = clean.replace(blockTagRe, "");
+      clean = clean.replace(anyTagRe, "");
+      clean = clean.replace(unclosedDangerTagRe, "");
+      clean = clean.replace(unsafeLinkRe, "](#blocked)");
+      clean = clean.replace(bareScriptSchemeRe, "");
+      clean = clean.replace(dangerousDataUriRe, "");
+      clean = clean.replace(inlineHandlerRe, "$1");
+      if (clean === prev) break;
+    }
+    return clean.trim();
+  }
+
+  function markdownToNotionBlocks(markdownText) {
+    const lines = String(markdownText || "").replace(/\r\n?/g, "\n").split("\n");
+    const blocks = [];
+    let i = 0;
+
+    while (i < lines.length) {
+      const trimmed = lines[i].trim();
+      if (!trimmed) {
+        i += 1;
+        continue;
+      }
+
+      if (trimmed.startsWith("```")) {
+        const lang = trimmed.slice(3).trim();
+        const codeLines = [];
+        i += 1;
+        while (i < lines.length && !lines[i].trim().startsWith("```")) {
+          codeLines.push(lines[i]);
+          i += 1;
+        }
+        if (i < lines.length) i += 1;
+        blocks.push(createNotionBlock("code", { lang, text: codeLines.join("\n") }));
+        continue;
+      }
+
+      if (/^(?:---|\*\*\*|___)\s*$/.test(trimmed)) {
+        blocks.push(createNotionBlock("divider"));
+        i += 1;
+        continue;
+      }
+
+      const hMatch = trimmed.match(/^(#{1,3})\s+(.+)$/);
+      if (hMatch) {
+        blocks.push(createNotionBlock("heading" + String(hMatch[1].length), { text: hMatch[2].trim() }));
+        i += 1;
+        continue;
+      }
+
+      if (trimmed.startsWith(">")) {
+        const quoteLines = [];
+        while (i < lines.length && lines[i].trim().startsWith(">")) {
+          quoteLines.push(lines[i].trim().replace(/^>\s?/, ""));
+          i += 1;
+        }
+        const calloutMatch = quoteLines[0] && quoteLines[0].match(/^\[!(TIP|NOTE|WARNING|IMPORTANT|CAUTION)\]\s*(.*)$/i);
+        if (calloutMatch) {
+          const rawTone = calloutMatch[1].toLowerCase();
+          const tone =
+            rawTone === "warning" || rawTone === "caution"
+              ? "warning"
+              : rawTone === "note"
+                ? "note"
+                : "tip";
+          const rest = calloutMatch[2] ? [calloutMatch[2]].concat(quoteLines.slice(1)) : quoteLines.slice(1);
+          blocks.push(createNotionBlock("callout", { tone, text: rest.join("\n").trim() }));
+        } else {
+          blocks.push(createNotionBlock("quote", { text: quoteLines.join("\n").trim() }));
+        }
+        continue;
+      }
+
+      if (/^[-*]\s+\[[ xX]\]\s+/.test(trimmed)) {
+        const items = [];
+        while (i < lines.length) {
+          const cm = lines[i].trim().match(/^[-*]\s+\[([ xX])\]\s+(.*)$/);
+          if (!cm) break;
+          items.push({ checked: cm[1].toLowerCase() === "x", text: cm[2] });
+          i += 1;
+        }
+        blocks.push(createNotionBlock("checklist", { items }));
+        continue;
+      }
+
+      if (/^[-*]\s+/.test(trimmed)) {
+        const items = [];
+        while (i < lines.length) {
+          const bm = lines[i].trim().match(/^[-*]\s+(.*)$/);
+          if (!bm || /^\[[ xX]\]\s+/.test(bm[1])) break;
+          items.push(bm[1]);
+          i += 1;
+        }
+        blocks.push(createNotionBlock("bullet_list", { text: items.join("\n") }));
+        continue;
+      }
+
+      if (/^\d+\.\s+/.test(trimmed)) {
+        const items = [];
+        while (i < lines.length) {
+          const nm = lines[i].trim().match(/^\d+\.\s+(.*)$/);
+          if (!nm) break;
+          items.push(nm[1]);
+          i += 1;
+        }
+        blocks.push(createNotionBlock("numbered_list", { text: items.join("\n") }));
+        continue;
+      }
+
+      const paraLines = [];
+      while (i < lines.length) {
+        const cur = lines[i].trim();
+        if (
+          !cur ||
+          cur.startsWith("```") ||
+          cur.startsWith(">") ||
+          /^(#{1,3})\s+/.test(cur) ||
+          /^(?:---|\*\*\*|___)\s*$/.test(cur) ||
+          /^[-*]\s+/.test(cur) ||
+          /^\d+\.\s+/.test(cur)
+        ) {
+          break;
+        }
+        paraLines.push(lines[i]);
+        i += 1;
+      }
+      blocks.push(createNotionBlock("paragraph", { text: paraLines.join("\n").trim() }));
+    }
+
+    if (blocks.length === 0) {
+      blocks.push(createNotionBlock("paragraph", { text: "" }));
+    }
+    return blocks;
+  }
+
+  function notionBlocksToMarkdown(blocks) {
+    if (!Array.isArray(blocks) || blocks.length === 0) return "";
+    const chunks = [];
+    for (let i = 0; i < blocks.length; i += 1) {
+      const blk = blocks[i];
+      if (!blk || !blk.type) continue;
+      if (blk.type === "heading1") {
+        const t = String(blk.text || "").trim();
+        if (t) chunks.push("# " + t);
+      } else if (blk.type === "heading2") {
+        const t = String(blk.text || "").trim();
+        if (t) chunks.push("## " + t);
+      } else if (blk.type === "heading3") {
+        const t = String(blk.text || "").trim();
+        if (t) chunks.push("### " + t);
+      } else if (blk.type === "callout") {
+        const tag = blk.tone === "warning" ? "WARNING" : blk.tone === "note" ? "NOTE" : "TIP";
+        const bodyLines = String(blk.text || "").split("\n");
+        chunks.push(["> [!" + tag + "]"].concat(bodyLines.map(function (l) { return "> " + l; })).join("\n"));
+      } else if (blk.type === "quote") {
+        const qLines = String(blk.text || "").split("\n");
+        if (qLines.some(function (l) { return l.trim().length > 0; })) {
+          chunks.push(qLines.map(function (l) { return "> " + l; }).join("\n"));
+        }
+      } else if (blk.type === "bullet_list") {
+        const lines = String(blk.text || "").split("\n").map(function (l) { return l.trim(); }).filter(Boolean);
+        if (lines.length > 0) chunks.push(lines.map(function (l) { return "- " + l; }).join("\n"));
+      } else if (blk.type === "numbered_list") {
+        const lines = String(blk.text || "").split("\n").map(function (l) { return l.trim(); }).filter(Boolean);
+        if (lines.length > 0) {
+          chunks.push(lines.map(function (l, idx) { return String(idx + 1) + ". " + l; }).join("\n"));
+        }
+      } else if (blk.type === "checklist") {
+        const items = Array.isArray(blk.items) ? blk.items : [];
+        const lines = items
+          .filter(function (it) { return String((it && it.text) || "").trim().length > 0; })
+          .map(function (it) { return "- [" + (it.checked ? "x" : " ") + "] " + String(it.text).trim(); });
+        if (lines.length > 0) chunks.push(lines.join("\n"));
+      } else if (blk.type === "code") {
+        const lang = String(blk.lang || "").replace(/[^a-zA-Z0-9_-]/g, "");
+        chunks.push("```" + lang + "\n" + String(blk.text || "") + "\n```");
+      } else if (blk.type === "divider") {
+        chunks.push("---");
+      } else {
+        const p = String(blk.text || "").trim();
+        if (p) chunks.push(p);
+      }
+    }
+    return chunks.join("\n\n");
+  }
+
+  function parseMarkdownImport(rawMarkdown, fileName) {
+    const rawStr = String(rawMarkdown || "");
+    const byteLen =
+      typeof TextEncoder === "function" ? new TextEncoder().encode(rawStr).byteLength : rawStr.length;
+    if (byteLen > MAX_MARKDOWN_IMPORT_BYTES) {
+      throw new Error("Markdown file exceeds the 64 KB size limit.");
+    }
+    const clean = sanitizeImportedMarkdown(rawStr);
+    const lines = clean.split("\n");
+    let extractedTitle = "";
+    let bodyLines = lines;
+    const firstIdx = lines.findIndex(function (l) { return l.trim().length > 0; });
+    if (firstIdx >= 0) {
+      const m = lines[firstIdx].match(/^#\s+(.+)$/);
+      if (m) {
+        extractedTitle = sanitizeImportedMarkdown(m[1]).slice(0, 128).trim();
+        bodyLines = lines.slice(firstIdx + 1);
+      }
+    }
+    if (!extractedTitle && fileName) {
+      const rawFileTitle = String(fileName)
+        .replace(/\.[^.]+$/, "")
+        .replace(/[-_]+/g, " ")
+        .replace(/\b\w/g, function (c) { return c.toUpperCase(); });
+      extractedTitle = sanitizeImportedMarkdown(rawFileTitle).slice(0, 128).trim();
+    }
+    const finalTitle = extractedTitle || "Imported Lesson";
+    const blocks = markdownToNotionBlocks(bodyLines.join("\n"));
+    const finalMarkdown = notionBlocksToMarkdown(blocks);
+
+    const cleanCheck = detectRawHtmlOrScript(clean);
+    const titleCheck = detectRawHtmlOrScript(finalTitle);
+    const mdCheck = detectRawHtmlOrScript(finalMarkdown);
+    if (!cleanCheck.ok || !titleCheck.ok || !mdCheck.ok) {
+      throw new Error(
+        (!cleanCheck.ok ? cleanCheck.reason : !mdCheck.ok ? mdCheck.reason : titleCheck.reason) ||
+          "Imported Markdown contains disallowed HTML or script content.",
+      );
+    }
+
+    const hadUnsafeHtml = clean !== rawStr.replace(/\r\n?/g, "\n").trim();
+    return {
+      title: finalTitle,
+      blocks,
+      markdown: finalMarkdown,
+      hadUnsafeHtml,
+    };
+  }
+
+  function renderRichInlineNodes(lineText) {
+    const source = String(lineText || "");
+    const nodes = [];
+    const tokenRe = /(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`)/g;
+    let lastIndex = 0;
+    let match;
+    while ((match = tokenRe.exec(source)) !== null) {
+      if (match.index > lastIndex) {
+        nodes.push(document.createTextNode(source.slice(lastIndex, match.index)));
+      }
+      const tok = match[0];
+      if (tok.startsWith("**") && tok.endsWith("**") && tok.length > 4) {
+        nodes.push(el("strong", { text: tok.slice(2, -2) }));
+      } else if (tok.startsWith("*") && tok.endsWith("*") && tok.length > 2) {
+        nodes.push(el("em", { text: tok.slice(1, -1) }));
+      } else if (tok.startsWith("`") && tok.endsWith("`") && tok.length > 2) {
+        nodes.push(el("code", { className: "inline-code", text: tok.slice(1, -1) }));
+      } else {
+        nodes.push(document.createTextNode(tok));
+      }
+      lastIndex = match.index + tok.length;
+    }
+    if (lastIndex < source.length) {
+      nodes.push(document.createTextNode(source.slice(lastIndex)));
+    }
+    return nodes;
+  }
+
+  function renderNotionBlocksPreview(container, blocks) {
+    if (!container) return;
+    const list = Array.isArray(blocks) ? blocks : [];
+    const rendered = [];
+    for (let i = 0; i < list.length; i += 1) {
+      const b = list[i];
+      if (!b || !b.type) continue;
+      if (b.type === "heading1" && String(b.text || "").trim()) {
+        rendered.push(el("h1", { text: b.text.trim() }));
+      } else if (b.type === "heading2" && String(b.text || "").trim()) {
+        rendered.push(el("h2", { text: b.text.trim() }));
+      } else if (b.type === "heading3" && String(b.text || "").trim()) {
+        rendered.push(el("h3", { text: b.text.trim() }));
+      } else if (b.type === "callout" && String(b.text || "").trim()) {
+        const toneCls =
+          b.tone === "warning"
+            ? "notion-callout notion-callout-warning"
+            : b.tone === "note"
+              ? "notion-callout notion-callout-note"
+              : "notion-callout notion-callout-tip";
+        const toneTitle = b.tone === "warning" ? "Warning" : b.tone === "note" ? "Note" : "Tip";
+        const toneIcon = b.tone === "warning" ? "warning" : b.tone === "note" ? "info" : "lightbulb";
+        rendered.push(
+          el("div", { className: toneCls }, [
+            el("div", { className: "toggle-title" }, [iconEl(toneIcon, "icon-sm"), toneTitle]),
+            el("p", null, renderRichInlineNodes(b.text.trim())),
+          ]),
+        );
+      } else if (b.type === "quote" && String(b.text || "").trim()) {
+        rendered.push(el("blockquote", null, renderRichInlineNodes(b.text.trim())));
+      } else if (b.type === "bullet_list") {
+        const items = String(b.text || "").split("\n").map(function (l) { return l.trim(); }).filter(Boolean);
+        if (items.length > 0) {
+          rendered.push(el("ul", null, items.map(function (it) { return el("li", null, renderRichInlineNodes(it)); })));
+        }
+      } else if (b.type === "numbered_list") {
+        const items = String(b.text || "").split("\n").map(function (l) { return l.trim(); }).filter(Boolean);
+        if (items.length > 0) {
+          rendered.push(el("ol", null, items.map(function (it) { return el("li", null, renderRichInlineNodes(it)); })));
+        }
+      } else if (b.type === "checklist") {
+        const items = (Array.isArray(b.items) ? b.items : []).filter(function (it) {
+          return String((it && it.text) || "").trim().length > 0;
+        });
+        if (items.length > 0) {
+          rendered.push(
+            el(
+              "div",
+              { className: "notion-checklist-rows" },
+              items.map(function (it) {
+                return el("div", { className: "notion-check-row" }, [
+                  iconEl(it.checked ? "check-circle" : "checklist", "icon-sm"),
+                  el("span", null, renderRichInlineNodes(it.text.trim())),
+                ]);
+              }),
+            ),
+          );
+        }
+      } else if (b.type === "code" && String(b.text || "").trim()) {
+        rendered.push(el("pre", null, el("code", { text: b.text })));
+      } else if (b.type === "divider") {
+        rendered.push(el("hr", { className: "notion-divider-line" }));
+      } else if (String(b.text || "").trim()) {
+        rendered.push(el("p", null, renderRichInlineNodes(b.text.trim())));
+      }
+    }
+    if (rendered.length === 0) {
+      rendered.push(el("p", { className: "md-preview-empty", text: "Start adding blocks to see how learners will read this lesson." }));
+    }
+    container.replaceChildren(...rendered);
+  }
+
   function buildQuizSchemaV1(input) {
     const src = input && typeof input === "object" ? input : {};
     const quizId = slugifyClassroomId(src.quizId || src.quiz_id || "lesson-quiz") || "lesson-quiz";
@@ -897,7 +1534,12 @@
       throw new Error("Select at least one allowed role for this course.");
     }
 
-    const rawCover = src.cover_image_url !== undefined ? src.cover_image_url : src.coverImageUrl;
+    const rawCover =
+      src.cover_image_url !== undefined
+        ? src.cover_image_url
+        : src.coverImageUrl !== undefined
+          ? src.coverImageUrl
+          : src.coverImage;
     let coverUrl = null;
     if (rawCover !== null && rawCover !== undefined && String(rawCover).trim() !== "") {
       if (typeof rawCover !== "string") {
@@ -1054,11 +1696,12 @@
       description: "",
       coverImageUrl: null,
       coverPreviewDataUrl: null,
+      selectedPresetSrc: null,
       coverUploading: false,
       coverUploadedSuccess: false,
       coverError: null,
       coverUploadSeq: 0,
-      allowedRoles: new Set(["neighbor"]),
+      allowedRoles: new Set(["neighbor", "verified_merchant"]),
       lessonRefs: [],
     };
   }
@@ -1094,7 +1737,10 @@
 
     const state = {
       view: "login", // "login" | "dashboard"
-      activeTab: "map", // "map" | "merchants" | "classroom" | "members" | "audit"
+      loginMethod: "qr", // "qr" | "nip07"
+      activeTab: "home", // "home" | "map" | "merchants" | "classroom" | "members" | "audit"
+      sidebarCollapsed: false,
+      homeRefreshing: false,
       me: null,
       loginBanner: null,
 
@@ -1144,7 +1790,15 @@
       shopInviteModal: null,
 
       // Classroom Authoring & Zero-Custody Phone Signing Queue (ADR-0006 §13)
-      classroomSubTab: "courses", // "courses" | "lessons" | "pending"
+      classroomSubTab: "courses", // legacy alias kept for pending polling
+      classroomView: "gallery", // "gallery" | "wizard" | "studio" | "pending"
+      wizardStep: 1, // 1 | 2 | 3
+      activeCourseSlug: null,
+      lessonEditorMode: "blocks", // "blocks" | "preview" | "quiz"
+      lessonBlocks: [createNotionBlock("paragraph", { text: "" })],
+      blockPaletteOpen: false,
+      studioOrderDirty: false,
+      courseCoverOverrides: {},
       classroomCourses: [],
       classroomLessons: [],
       pendingSignRequests: [],
@@ -1282,6 +1936,10 @@
       state.storefrontFormOpen = false;
       state.storefrontDraft = null;
       state.linkingOsmId = null;
+      state.linkingPubkey = "";
+      state.linkingSaving = false;
+      state.merchantSearch = "";
+      state.confirmDeleteMerchant = null;
       state.merchantClaims = [];
       state.claimsLoaded = false;
       state.claimsShowHistory = false;
@@ -1294,6 +1952,14 @@
       state.pendingSignRequests = [];
       state.classroomLoaded = false;
       state.classroomSubTab = "courses";
+      state.classroomView = "gallery";
+      state.wizardStep = 1;
+      state.activeCourseSlug = null;
+      state.lessonEditorMode = "blocks";
+      state.lessonBlocks = [createNotionBlock("paragraph", { text: "" })];
+      state.blockPaletteOpen = false;
+      state.studioOrderDirty = false;
+      state.courseCoverOverrides = {};
       state.courseDraft = makeBlankCourseDraft();
       state.lessonDraft = makeBlankLessonDraft();
       state.coverSessionEpoch += 1;
@@ -1302,16 +1968,28 @@
       state.coverPreviewFailed.clear();
       state.members = [];
       state.membersLoaded = false;
+      state.memberSearch = "";
+      state.memberStatusFilter = "all";
+      state.editingRolesPubkey = null;
+      state.editingRolesDraft = new Set();
+      state.banningPubkey = null;
+      state.banReasonDraft = "";
       state.invites = [];
       state.invitesLoaded = false;
       state.createdInvite = null;
+      state.confirmRevokeInvite = null;
       state.auditEntries = [];
       state.auditLoaded = false;
+      state.homeRefreshing = false;
+      state.activeTab = "home";
+      state.loginMethod = "qr";
     }
 
     window.addEventListener("pagehide", function () {
       stopQrTimers();
       clearDashboardVolatileData();
+      state.me = null;
+      appRoot.replaceChildren();
     });
 
     window.addEventListener("keydown", function (evt) {
@@ -1384,15 +2062,10 @@
       const me = await api.getMe();
       state.me = me;
       state.view = "dashboard";
-      state.activeTab = "map";
+      state.activeTab = "home";
       state.loginBanner = null;
       render();
-      const perms = getPermissions();
-      const bootJobs = [loadTabData("map")];
-      if (perms.canReadClassroom) {
-        bootJobs.push(loadClassroom(true));
-      }
-      await Promise.all(bootJobs);
+      await loadHomeOverview(true);
       render();
     }
 
@@ -1677,7 +2350,8 @@
       }
     }
 
-    async function loadMembersAndInvites() {
+    async function loadMembersAndInvites(silent) {
+      const isSilent = silent === true;
       const perms = getPermissions();
       const tasks = [];
       if (perms.canViewMembers) {
@@ -1699,31 +2373,61 @@
         );
       }
       const results = await Promise.allSettled(tasks);
-      for (let i = 0; i < results.length; i += 1) {
-        if (results[i].status === "rejected") {
-          showToast(results[i].reason.message || "Failed to load members or invites", "danger");
+      if (!isSilent) {
+        for (let i = 0; i < results.length; i += 1) {
+          if (results[i].status === "rejected") {
+            showToast(results[i].reason.message || "Failed to load members or invites", "danger");
+          }
         }
       }
     }
 
-    async function loadAuditLog() {
+    async function loadAuditLog(silent) {
+      const isSilent = silent === true;
       state.auditLoading = true;
-      render();
+      if (!isSilent) render();
       try {
         const res = await api.getAuditLog();
         state.auditEntries = Array.isArray(res && res.entries) ? res.entries : [];
         state.auditLoaded = true;
       } catch (err) {
-        showToast(err ? err.message : "Could not load audit log", "danger");
+        if (!isSilent) {
+          showToast(err ? err.message : "Could not load audit log", "danger");
+        }
       } finally {
         state.auditLoading = false;
-        render();
+        if (!isSilent) render();
+      }
+    }
+
+    async function loadHomeOverview(silent) {
+      const isSilent = silent === true;
+      const perms = getPermissions();
+      state.homeRefreshing = true;
+      if (!isSilent) render();
+      try {
+        const jobs = [loadMapAndMerchants()];
+        if (perms.canReadClassroom) {
+          jobs.push(loadClassroom(true));
+        }
+        if (perms.canViewMembers || perms.canViewInvites) {
+          jobs.push(loadMembersAndInvites(true));
+        }
+        if (perms.canViewAudit) {
+          jobs.push(loadAuditLog(true));
+        }
+        await Promise.allSettled(jobs);
+      } finally {
+        state.homeRefreshing = false;
       }
     }
 
     async function loadTabData(tab) {
       const perms = getPermissions();
-      if (tab === "map") {
+      if (tab === "home") {
+        await loadHomeOverview(false);
+        render();
+      } else if (tab === "map") {
         await loadMapAndMerchants();
         render();
       } else if (tab === "merchants") {
@@ -1745,11 +2449,11 @@
       } else if (tab === "classroom" && perms.canReadClassroom) {
         await loadClassroom(false);
         render();
-      } else if (tab === "members") {
-        await loadMembersAndInvites();
+      } else if (tab === "users" || tab === "invites" || tab === "admins" || tab === "members") {
+        await loadMembersAndInvites(false);
         render();
       } else if (tab === "audit") {
-        await loadAuditLog();
+        await loadAuditLog(false);
       }
     }
 
@@ -1773,19 +2477,11 @@
 
     function renderLoginView() {
       const shell = el("div", { className: "login-shell" });
-
-      const hero = el("div", { className: "login-hero" }, [
-        el("div", { className: "login-hero-medallion" }, iconEl("kijiji-k", "icon-xl")),
-        el("h1", { text: "Kijiji Community Admin" }),
-        el("p", {
-          text: "Passwordless local administration. Your private keys stay strictly on your own device.",
-        }),
-      ]);
-      shell.appendChild(hero);
+      const gate = el("div", { className: "auth-gate" });
 
       if (state.loginBanner) {
         const bannerCls = "banner banner-" + state.loginBanner.kind;
-        shell.appendChild(
+        gate.appendChild(
           el("div", { className: bannerCls, role: "alert" }, [
             iconEl(state.loginBanner.kind === "danger" ? "alert-circle" : "check-circle", "icon-sm"),
             el("span", { text: state.loginBanner.text }),
@@ -1793,297 +2489,838 @@
         );
       }
 
-      const grid = el("div", { className: "login-grid" });
+      const card = el("section", { className: "auth-card" });
 
-      // Option 1: Workshop QR Card
-      const qrCard = el("section", { className: "card login-card" });
-      qrCard.appendChild(
-        el("div", { className: "card-header" }, [
-          el("div", null, [
-            el("h2", { className: "card-title" }, [
-              iconEl("qr-code"),
-              "Scan with Kijiji App (Workshop)",
-            ]),
-            el("p", {
-              className: "card-subtitle",
-              text: "Open Workshop \u2192 Admin Dashboard Login in your Kijiji app and scan or enter the 8-character code.",
-            }),
+      card.appendChild(
+        el("header", { className: "auth-card-hero" }, [
+          el("div", { className: "login-hero-medallion" }, iconEl("kijiji-k", "icon-xl")),
+          el("div", { className: "auth-hero-copy" }, [
+            el("h1", { text: "Kijiji Community Admin" }),
+            el("p", { text: "Sign in with your steward key to manage this community." }),
           ]),
-          el("span", { className: "pill pill-gold", text: "Recommended" }),
         ]),
       );
 
-      const qrStage = el("div", { className: "qr-stage" });
+      const body = el("div", { className: "auth-card-body" });
 
-      if (state.qrError) {
-        qrStage.appendChild(
-          el("div", { className: "banner banner-danger" }, [
-            iconEl("alert-circle", "icon-sm icon-danger"),
-            el("span", { text: state.qrError }),
-          ]),
-        );
-      } else if (state.qrChallenge) {
-        const canvas = el("canvas", {
-          className: "qr-canvas",
-          "aria-label": "Kijiji Admin Login QR Code",
-        });
-        const frame = el("div", { className: "qr-canvas-frame" }, canvas);
-        qrStage.appendChild(frame);
-
-        try {
-          root.KijijiQr.renderToCanvas(canvas, state.qrChallenge.qr_uri, {
-            pixelSize: 240,
-            quietZone: 4,
-            darkColor: "#1E1512",
-            lightColor: "#FFFFFF",
-          });
-        } catch (err) {
-          qrStage.appendChild(
-            el("div", { className: "banner banner-danger", text: "Could not render QR matrix: " + err.message }),
-          );
+      const qrModeBtn = el(
+        "button",
+        {
+          type: "button",
+          role: "tab",
+          "aria-selected": state.loginMethod === "qr" ? "true" : "false",
+          className: state.loginMethod === "qr" ? "auth-segment-btn is-active" : "auth-segment-btn",
+        },
+        [iconEl("qr-code", "icon-sm"), "Kijiji App (QR)"],
+      );
+      qrModeBtn.addEventListener("click", function () {
+        if (state.loginMethod === "qr") return;
+        state.loginMethod = "qr";
+        render();
+        if (!state.qrChallenge && !state.qrError) {
+          startQrChallenge();
         }
-
-        const shortCodeDisplay = formatShortCode(state.qrChallenge.short_code || "");
-        const copyCodeBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
-          iconEl("copy", "icon-sm"),
-          "Copy Code",
-        ]);
-        copyCodeBtn.addEventListener("click", function () {
-          copyText(state.qrChallenge.short_code || "", "8-character login code");
-        });
-
-        qrStage.appendChild(
-          el("div", { className: "short-code-box" }, [
-            el("span", { className: "short-code-label", text: "Or Type 8-Character Code in Workshop" }),
-            el("div", { className: "short-code-value", text: shortCodeDisplay }),
-            copyCodeBtn,
-          ]),
-        );
-
-        qrStage.appendChild(
-          el("div", { className: "sas-box" }, [
-            el("div", null, [
-              el("div", { className: "short-code-label", text: "4-Digit Verification Code (SAS)" }),
-              el("div", {
-                className: "field-hint",
-                text: "Verify this code matches inside Kijiji before approving.",
-              }),
-            ]),
-            el("span", { className: "sas-code", text: String(state.qrChallenge.sas_code || "----") }),
-          ]),
-        );
-
-        const prog = el("progress", {
-          id: "qr-progress-bar",
-          className: "qr-progress",
-          max: "90",
-        });
-        prog.value = state.qrSecondsLeft;
-
-        qrStage.appendChild(
-          el("div", { className: "qr-timer-row" }, [
-            prog,
-            el("div", { className: "qr-timer-meta" }, [
-              el("span", { text: state.qrStatusText }),
-              el("strong", {
-                id: "qr-countdown-label",
-                text:
-                  state.qrSecondsLeft > 0
-                    ? "Expires in " + String(state.qrSecondsLeft) + " s"
-                    : "Expired",
-              }),
-            ]),
-          ]),
-        );
-      } else {
-        qrStage.appendChild(el("p", { className: "card-subtitle", text: state.qrStatusText }));
-      }
-
-      const refreshQrBtn = el("button", { type: "button", className: "btn btn-secondary" }, [
-        iconEl("refresh", "icon-sm"),
-        "Refresh QR",
-      ]);
-      refreshQrBtn.addEventListener("click", startQrChallenge);
-      qrStage.appendChild(refreshQrBtn);
-      qrCard.appendChild(qrStage);
-
-      // Option 2: Browser NIP-07 Card
-      const nip07Detected = api.hasNip07Extension();
-      const nip07Card = el("section", { className: "card login-card" });
-      nip07Card.appendChild(
-        el("div", { className: "card-header" }, [
-          el("div", null, [
-            el("h2", { className: "card-title" }, [
-              iconEl("key"),
-              "Browser Nostr Extension (NIP-07)",
-            ]),
-            el("p", {
-              className: "card-subtitle",
-              text: "Sign in with one click using a desktop browser signer extension.",
-            }),
-          ]),
-          el("span", {
-            className: nip07Detected ? "pill pill-positive" : "pill pill-neutral",
-            text: nip07Detected ? "Extension Detected" : "Not Detected",
-          }),
-        ]),
-      );
-
-      nip07Card.appendChild(
-        el("div", { className: nip07Detected ? "banner banner-positive" : "banner banner-info" }, [
-          iconEl(nip07Detected ? "check-circle" : "alert-circle", "icon-sm"),
-          el("span", {
-            text: nip07Detected
-              ? "A NIP-07 browser extension is ready. Every mutating admin action will request a fresh NIP-98 signature."
-              : "No browser extension found. Install a NIP-07 signer extension (such as Alby or nos2x), or simply scan the QR code with your Kijiji mobile app.",
-          }),
-        ]),
-      );
-
-      const nip07Btn = el(
-        "button",
-        {
-          type: "button",
-          className: "btn btn-primary",
-          disabled: state.nip07Busy || !nip07Detected,
-        },
-        [
-          iconEl("key", "icon-sm"),
-          state.nip07Busy ? "Waiting for Extension Signature\u2026" : "Sign in with Nostr Extension",
-        ],
-      );
-      nip07Btn.addEventListener("click", handleNip07Login);
-      nip07Card.appendChild(nip07Btn);
-
-      nip07Card.appendChild(
-        el("div", { className: "card card-compact" }, [
-          el("div", { className: "toggle-title", text: "Security Guarantees" }),
-          el("p", {
-            className: "field-hint",
-            text: "Zero passwords, zero private key paste boxes, zero cookies or browser disk caches. Closing or leaving this tab immediately clears your volatile RAM session.",
-          }),
-        ]),
-      );
-
-      grid.appendChild(qrCard);
-      grid.appendChild(nip07Card);
-      shell.appendChild(grid);
-      return shell;
-    }
-
-    // ==================== AUTHENTICATED SHELL ====================
-
-    function renderTopBar(perms) {
-      const me = state.me || {};
-      const authMeta = api.getAuthMeta();
-      const methodLabel = (me.auth_method || authMeta.authMethod) === "nip07" ? "NIP-07" : "Kijiji App";
-      const methodIcon = methodLabel === "NIP-07" ? "key" : "qr-code";
-
-      const copyPubkeyBtn = el(
-        "button",
-        {
-          type: "button",
-          className: "btn btn-topbar btn-sm mono",
-          title: "Copy your full public key",
-        },
-        [iconEl("copy", "icon-sm icon-on-dark"), shortHex(me.pubkey, 8, 6)],
-      );
-      copyPubkeyBtn.addEventListener("click", function () {
-        copyText(me.pubkey || "", "Pubkey");
       });
 
-      const rolePills = perms.roles.slice(0, 2).map((r) =>
-        el("span", { className: r === "owner" ? "pill pill-gold" : "pill pill-espresso", text: roleLabel(r) }),
+      const nip07ModeBtn = el(
+        "button",
+        {
+          type: "button",
+          role: "tab",
+          "aria-selected": state.loginMethod === "nip07" ? "true" : "false",
+          className: state.loginMethod === "nip07" ? "auth-segment-btn is-active" : "auth-segment-btn",
+        },
+        [iconEl("key", "icon-sm"), "Browser Signer"],
+      );
+      nip07ModeBtn.addEventListener("click", function () {
+        if (state.loginMethod === "nip07") return;
+        state.loginMethod = "nip07";
+        render();
+      });
+
+      body.appendChild(
+        el("div", { className: "auth-segment", role: "tablist", "aria-label": "Sign-in method" }, [
+          qrModeBtn,
+          nip07ModeBtn,
+        ]),
       );
 
-      const signOutBtn = el("button", { type: "button", className: "btn btn-topbar btn-sm" }, [
-        iconEl("logout", "icon-sm icon-on-dark"),
-        "Sign Out",
-      ]);
-      signOutBtn.addEventListener("click", handleSignOut);
+      if (state.loginMethod === "qr") {
+        const panel = el("div", { className: "auth-panel" });
+        panel.appendChild(
+          el("p", {
+            className: "auth-explain",
+            text: "Open Workshop \u2192 Admin Dashboard Login in your Kijiji app and scan this QR code or type the 8-character code.",
+          }),
+        );
 
-      return el("header", { className: "topbar" }, [
-        el("div", { className: "topbar-inner" }, [
-          el("div", { className: "brand-lockup" }, [
-            el("div", { className: "brand-medallion" }, iconEl("kijiji-k", "icon-lg")),
-            el("div", { className: "brand-text" }, [
-              el("h1", { className: "brand-title", text: me.community_name || "Kijiji Community" }),
-              el("span", {
-                className: "brand-subtitle",
-                text: (me.community_slug ? me.community_slug + " \u00B7 " : "") + (me.relay_origin || window.location.origin),
+        const qrStage = el("div", { className: "qr-stage" });
+
+        if (state.qrError) {
+          qrStage.appendChild(
+            el("div", { className: "banner banner-danger" }, [
+              iconEl("alert-circle", "icon-sm icon-danger"),
+              el("span", { text: state.qrError }),
+            ]),
+          );
+        } else if (state.qrChallenge) {
+          const canvas = el("canvas", {
+            className: "qr-canvas",
+            "aria-label": "Kijiji Admin Login QR Code",
+          });
+          qrStage.appendChild(el("div", { className: "qr-canvas-frame" }, canvas));
+
+          try {
+            root.KijijiQr.renderToCanvas(canvas, state.qrChallenge.qr_uri, {
+              pixelSize: 240,
+              quietZone: 4,
+              darkColor: "#1E1512",
+              lightColor: "#FFFFFF",
+            });
+          } catch (err) {
+            qrStage.appendChild(
+              el("div", { className: "banner banner-danger", text: "Could not render QR matrix: " + err.message }),
+            );
+          }
+
+          const shortCodeDisplay = formatShortCode(state.qrChallenge.short_code || "");
+          const copyCodeBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
+            iconEl("copy", "icon-sm"),
+            "Copy Code",
+          ]);
+          copyCodeBtn.addEventListener("click", function () {
+            copyText(state.qrChallenge.short_code || "", "8-character login code");
+          });
+
+          qrStage.appendChild(
+            el("div", { className: "short-code-box" }, [
+              el("span", { className: "short-code-label", text: "Or Type 8-Character Code in App" }),
+              el("div", { className: "short-code-value", text: shortCodeDisplay }),
+              copyCodeBtn,
+            ]),
+          );
+
+          qrStage.appendChild(
+            el("div", { className: "sas-box" }, [
+              el("div", null, [
+                el("div", { className: "short-code-label", text: "Security Match Code" }),
+                el("div", {
+                  className: "field-hint",
+                  text: "Confirm this 4-digit code matches inside your Kijiji app.",
+                }),
+              ]),
+              el("span", { className: "sas-code", text: String(state.qrChallenge.sas_code || "----") }),
+            ]),
+          );
+
+          const prog = el("progress", {
+            id: "qr-progress-bar",
+            className: "qr-progress",
+            max: "90",
+          });
+          prog.value = state.qrSecondsLeft;
+
+          qrStage.appendChild(
+            el("div", { className: "qr-timer-row" }, [
+              prog,
+              el("div", { className: "qr-timer-meta" }, [
+                el("span", { text: state.qrStatusText }),
+                el("strong", {
+                  id: "qr-countdown-label",
+                  text:
+                    state.qrSecondsLeft > 0
+                      ? "Expires in " + String(state.qrSecondsLeft) + " s"
+                      : "Expired",
+                }),
+              ]),
+            ]),
+          );
+        } else {
+          qrStage.appendChild(el("p", { className: "card-subtitle", text: state.qrStatusText }));
+        }
+
+        const refreshQrBtn = el("button", { type: "button", className: "btn btn-secondary" }, [
+          iconEl("refresh", "icon-sm"),
+          "Refresh QR",
+        ]);
+        refreshQrBtn.addEventListener("click", startQrChallenge);
+        qrStage.appendChild(refreshQrBtn);
+
+        panel.appendChild(qrStage);
+        body.appendChild(panel);
+      } else {
+        const nip07Detected = api.hasNip07Extension();
+        const panel = el("div", { className: "auth-panel" });
+
+        panel.appendChild(
+          el("div", { className: "card-header" }, [
+            el("div", null, [
+              el("h2", { className: "card-title", text: "Desktop Browser Signer" }),
+              el("p", {
+                className: "card-subtitle",
+                text: "Sign in with one click using your browser Nostr signer extension.",
               }),
             ]),
-          ]),
-          el("div", { className: "topbar-meta" }, [
-            copyPubkeyBtn,
-            ...rolePills,
-            el("span", { className: "pill pill-espresso" }, [
-              iconEl(methodIcon, "icon-sm icon-on-dark"),
-              methodLabel,
-            ]),
-            signOutBtn,
-          ]),
-        ]),
-      ]);
-    }
-
-    function renderNavBar(perms) {
-      const pendingClaimsCount = perms.canWriteMerchants ? getPendingClaimsCount() : 0;
-      const pendingSignsCount = perms.canReadClassroom ? state.pendingSignRequests.length : 0;
-      const tabs = [
-        { id: "map", label: "Map & Location", icon: "map", visible: true, badge: 0 },
-        {
-          id: "merchants",
-          label: "Merchants",
-          icon: "market-stall",
-          visible: true,
-          badge: pendingClaimsCount,
-          badgeLabel: "pending merchant claims",
-        },
-        {
-          id: "classroom",
-          label: "Classroom",
-          icon: "graduation-cap",
-          visible: perms.canReadClassroom,
-          badge: pendingSignsCount,
-          badgeLabel: "pending phone signatures",
-        },
-        { id: "members", label: "Members & Invites", icon: "people", visible: perms.canViewMembers, badge: 0 },
-        { id: "audit", label: "Audit Log", icon: "history", visible: perms.canViewAudit, badge: 0 },
-      ];
-
-      const inner = el("div", { className: "nav-bar-inner", role: "tablist" });
-      for (let i = 0; i < tabs.length; i += 1) {
-        const t = tabs[i];
-        if (!t.visible) continue;
-        const active = state.activeTab === t.id;
-        const btnChildren = [iconEl(t.icon, "icon-sm"), t.label];
-        if (t.badge > 0) {
-          btnChildren.push(
             el("span", {
-              className: "nav-tab-badge",
-              "aria-label": String(t.badge) + " " + (t.badgeLabel || "pending"),
-              text: String(t.badge),
+              className: nip07Detected ? "pill pill-positive" : "pill pill-neutral",
+              text: nip07Detected ? "Ready" : "Not Detected",
             }),
-          );
-        }
-        const btn = el(
+          ]),
+        );
+
+        panel.appendChild(
+          el("div", { className: nip07Detected ? "banner banner-positive" : "banner banner-info" }, [
+            iconEl(nip07Detected ? "check-circle" : "alert-circle", "icon-sm"),
+            el("span", {
+              text: nip07Detected
+                ? "Browser signer detected. You will confirm sign-in and each admin save in your extension."
+                : "No browser signer extension detected. Install a desktop Nostr signer (such as Alby or nos2x), or switch back to Kijiji App (QR).",
+            }),
+          ]),
+        );
+
+        const nip07Btn = el(
           "button",
           {
             type: "button",
-            role: "tab",
-            "aria-selected": active ? "true" : "false",
-            className: active ? "nav-tab is-active" : "nav-tab",
+            className: "btn btn-primary",
+            disabled: state.nip07Busy || !nip07Detected,
           },
-          btnChildren,
+          [
+            iconEl("key", "icon-sm"),
+            state.nip07Busy ? "Waiting for Extension Signature\u2026" : "Sign in with Browser Signer",
+          ],
         );
-        btn.addEventListener("click", function () {
-          switchTab(t.id);
-        });
-        inner.appendChild(btn);
+        nip07Btn.addEventListener("click", handleNip07Login);
+        panel.appendChild(nip07Btn);
+
+        body.appendChild(panel);
       }
 
-      return el("nav", { className: "nav-bar", "aria-label": "Admin sections" }, inner);
+      body.appendChild(
+        el("p", {
+          className: "auth-foot",
+          text: "Passwordless sign-in \u00B7 Private keys never leave your device \u00B7 Session clears automatically when this tab closes.",
+        }),
+      );
+
+      card.appendChild(body);
+      gate.appendChild(card);
+
+      gate.appendChild(
+        el("div", { className: "auth-relay-chip" }, [
+          iconEl("relay", "icon-sm"),
+          formatRelayHost(window.location.origin),
+        ]),
+      );
+
+      shell.appendChild(gate);
+      return shell;
+    }
+
+    // ==================== AUTHENTICATED SHELL (ESPRESSO SIDEBAR + TOPBAR) ====================
+
+    function getNavGroups(perms) {
+      const pendingClaimsCount = perms.canWriteMerchants ? getPendingClaimsCount() : 0;
+      const pendingSignsCount = perms.canReadClassroom ? state.pendingSignRequests.length : 0;
+
+      const groups = [
+        {
+          heading: "Overview",
+          items: [
+            { id: "home", label: "Home", icon: "house", visible: true, badge: 0, planned: false },
+          ],
+        },
+        {
+          heading: "Community",
+          items: [
+            { id: "profile", label: "Profile", icon: "home-heart", visible: true, badge: 0, planned: true },
+            { id: "map", label: "Map & Location", icon: "map", visible: true, badge: 0, planned: false },
+            {
+              id: "merchants",
+              label: "Merchants",
+              icon: "market-stall",
+              visible: true,
+              badge: pendingClaimsCount,
+              badgeLabel: "pending merchant claims",
+              planned: false,
+            },
+            {
+              id: "classroom",
+              label: "Classroom",
+              icon: "graduation-cap",
+              visible: perms.canReadClassroom,
+              badge: pendingSignsCount,
+              badgeLabel: "pending phone signatures",
+              planned: false,
+            },
+            { id: "townsquare", label: "Townsquare", icon: "megaphone", visible: true, badge: 0, planned: true },
+            { id: "chats", label: "Chats", icon: "chat-bubble", visible: true, badge: 0, planned: true },
+            { id: "workshop", label: "Workshop", icon: "wrench", visible: true, badge: 0, planned: true },
+          ],
+        },
+        {
+          heading: "People & Access",
+          items: [
+            { id: "users", label: "Users", icon: "people", visible: perms.canViewMembers, badge: 0, planned: false },
+            { id: "invites", label: "Invites", icon: "person-plus", visible: perms.canViewInvites, badge: 0, planned: false },
+            { id: "admins", label: "Admins", icon: "shield", visible: perms.canViewMembers, badge: 0, planned: false },
+          ],
+        },
+        {
+          heading: "System & Tools",
+          items: [
+            { id: "ai", label: "AI", icon: "sparkle", visible: true, badge: 0, planned: true },
+            { id: "mcp", label: "MCP / API", icon: "plug", visible: true, badge: 0, planned: true },
+            { id: "audit", label: "Audit Log", icon: "history", visible: perms.canViewAudit, badge: 0, planned: false },
+            { id: "settings", label: "Settings", icon: "gear", visible: true, badge: 0, planned: true },
+          ],
+        },
+      ];
+
+      return groups
+        .map(function (g) {
+          return {
+            heading: g.heading,
+            items: g.items.filter(function (it) {
+              return it.visible;
+            }),
+          };
+        })
+        .filter(function (g) {
+          return g.items.length > 0;
+        });
+    }
+
+    function getActiveTabMeta(perms) {
+      const groups = getNavGroups(perms);
+      for (let g = 0; g < groups.length; g += 1) {
+        const items = groups[g].items;
+        for (let i = 0; i < items.length; i += 1) {
+          if (items[i].id === state.activeTab) return items[i];
+        }
+      }
+      return { id: "home", label: "Home", subtitle: "Community overview" };
+    }
+
+    function renderSidebar(perms) {
+      const me = state.me || {};
+      const authMeta = api.getAuthMeta();
+      const isNip07 = (me.auth_method || authMeta.authMethod) === "nip07";
+      const methodLabel = isNip07 ? "Browser Signer" : "Kijiji App";
+      const methodIcon = isNip07 ? "key" : "phone";
+
+      const sidebar = el("aside", {
+        className: state.sidebarCollapsed ? "shell-sidebar is-collapsed" : "shell-sidebar",
+        "aria-label": "Admin navigation",
+      });
+
+      const topWrap = el("div", { className: "shell-sidebar-top" });
+
+      // Brand header
+      topWrap.appendChild(
+        el("div", { className: "sidebar-brand" }, [
+          el("div", { className: "brand-medallion" }, iconEl("kijiji-k", "icon-lg")),
+          el("div", { className: "brand-text" }, [
+            el("h1", { className: "brand-title", text: me.community_name || "Kijiji Community" }),
+            el("span", {
+              className: "brand-subtitle",
+              text: formatRelayHost(me.relay_origin || window.location.origin),
+            }),
+          ]),
+        ]),
+      );
+
+      // Grouped Navigation
+      const nav = el("nav", { className: "sidebar-nav", role: "tablist", "aria-label": "Admin sections" });
+      const groups = getNavGroups(perms);
+      for (let g = 0; g < groups.length; g += 1) {
+        const group = groups[g];
+        const groupEl = el("div", { className: "sidebar-nav-group" });
+        groupEl.appendChild(el("div", { className: "sidebar-nav-heading", text: group.heading }));
+
+        for (let i = 0; i < group.items.length; i += 1) {
+          const item = group.items[i];
+          const active = state.activeTab === item.id;
+          const iconClass = active ? "icon-sm" : "icon-sm icon-on-dark";
+          const children = [iconEl(item.icon, iconClass), el("span", { className: "sidebar-nav-label", text: item.label })];
+          if (item.badge > 0) {
+            children.push(
+              el("span", {
+                className: "sidebar-nav-badge",
+                "aria-label": String(item.badge) + " " + (item.badgeLabel || "pending"),
+                text: String(item.badge),
+              }),
+            );
+          } else if (item.planned) {
+            children.push(el("span", { className: "sidebar-nav-soon", text: "Soon" }));
+          }
+
+          const itemCls =
+            "sidebar-nav-item" +
+            (active ? " is-active" : "") +
+            (item.planned ? " is-planned" : "");
+
+          const btn = el(
+            "button",
+            {
+              type: "button",
+              role: "tab",
+              title: item.label,
+              "aria-selected": active ? "true" : "false",
+              className: itemCls,
+            },
+            children,
+          );
+          btn.addEventListener("click", function () {
+            switchTab(item.id);
+          });
+          groupEl.appendChild(btn);
+        }
+        nav.appendChild(groupEl);
+      }
+      topWrap.appendChild(nav);
+      sidebar.appendChild(topWrap);
+
+      // Bottom-left signed-in Profile Card + Sign Out
+      const handle = findMemberHandleByPubkey(me.pubkey);
+      const primaryRoleId = perms.roles[0] || "steward";
+      const displayName = handle ? "@" + handle : roleLabel(primaryRoleId);
+      const initials = computeProfileInitials(handle || "", primaryRoleId);
+      const fullNpub = pubkeyHexToNpub(me.pubkey || "");
+      const shortNpub = formatNpubShort(fullNpub || me.pubkey || "");
+
+      const roleChips = perms.roles.slice(0, 2).map(function (r, idx) {
+        return el("span", {
+          className: idx === 0 ? "sidebar-role-chip" : "sidebar-role-chip sidebar-role-chip-muted",
+          text: roleLabel(r),
+        });
+      });
+
+      const copyNpubBtn = el(
+        "button",
+        {
+          type: "button",
+          className: "sidebar-npub-btn",
+          title: "Copy your Nostr public key (" + (fullNpub || me.pubkey || "") + ")",
+        },
+        [
+          iconEl("copy", "icon-sm icon-on-dark"),
+          el("span", { className: "sidebar-npub-text", text: shortNpub || shortHex(me.pubkey, 8, 6) }),
+        ],
+      );
+      copyNpubBtn.addEventListener("click", function () {
+        copyText(fullNpub || me.pubkey || "", "Public key (npub)");
+      });
+
+      const signOutBtn = el(
+        "button",
+        { type: "button", className: "sidebar-logout-btn", title: "Sign Out" },
+        [
+          iconEl("logout", "icon-sm icon-on-dark"),
+          el("span", { className: "sidebar-logout-label", text: "Sign Out" }),
+        ],
+      );
+      signOutBtn.addEventListener("click", handleSignOut);
+
+      const profileCard = el("div", { className: "sidebar-profile" }, [
+        el("div", { className: "sidebar-profile-row" }, [
+          el("div", { className: "sidebar-avatar", "aria-hidden": "true", text: initials }),
+          el("div", { className: "sidebar-profile-meta" }, [
+            el("div", { className: "sidebar-profile-head" }, [
+              el("span", { className: "sidebar-profile-name", text: displayName }),
+            ]),
+            el("div", { className: "sidebar-profile-roles" }, roleChips),
+            copyNpubBtn,
+          ]),
+        ]),
+        el("div", { className: "sidebar-session-row" }, [
+          iconEl(methodIcon, "icon-sm icon-on-dark"),
+          el("span", { text: "Signed in via " + methodLabel }),
+        ]),
+        signOutBtn,
+      ]);
+
+      sidebar.appendChild(el("div", { className: "sidebar-footer" }, profileCard));
+      return sidebar;
+    }
+
+    function renderWorkspaceTopBar(perms) {
+      const me = state.me || {};
+      const activeMeta = getActiveTabMeta(perms);
+
+      const toggleBtn = el(
+        "button",
+        {
+          type: "button",
+          className: "shell-collapse-btn",
+          title: state.sidebarCollapsed ? "Expand navigation" : "Collapse navigation",
+          "aria-label": state.sidebarCollapsed ? "Expand navigation" : "Collapse navigation",
+          "aria-expanded": state.sidebarCollapsed ? "false" : "true",
+        },
+        iconEl("menu", "icon-sm"),
+      );
+      toggleBtn.addEventListener("click", function () {
+        state.sidebarCollapsed = !state.sidebarCollapsed;
+        render();
+      });
+
+      const refreshBtn = el(
+        "button",
+        {
+          type: "button",
+          className: "btn btn-secondary btn-sm",
+          disabled: state.homeRefreshing || state.classroomLoading || state.auditLoading,
+        },
+        [
+          iconEl("refresh", "icon-sm"),
+          state.homeRefreshing ? "Refreshing\u2026" : "Refresh",
+        ],
+      );
+      refreshBtn.addEventListener("click", function () {
+        loadTabData(state.activeTab);
+      });
+
+      const relayHost = formatRelayHost(me.relay_origin || window.location.origin);
+
+      const rightItems = [
+        el("span", { className: "status-pill", title: "Connected community relay" }, [
+          el("span", { className: "status-dot", "aria-hidden": "true" }),
+          el("span", { text: relayHost }),
+        ]),
+      ];
+      if (!activeMeta.planned) {
+        rightItems.push(refreshBtn);
+      }
+
+      return el("header", { className: "shell-topbar" }, [
+        el("div", { className: "shell-topbar-left" }, [
+          toggleBtn,
+          el("div", { className: "shell-heading-group" }, [
+            el("h2", { className: "shell-page-heading", text: activeMeta.label }),
+          ]),
+        ]),
+        el("div", { className: "shell-topbar-right" }, rightItems),
+      ]);
+    }
+
+    function renderPlannedTab(tabId) {
+      const def = PLANNED_MODULES[tabId];
+      if (!def) return renderHomeTab(getPermissions());
+
+      const features = el(
+        "div",
+        { className: "planned-grid" },
+        def.features.map(function (f) {
+          return el("div", { className: "planned-feature" }, [
+            el("span", { className: "planned-feature-title", text: f.title }),
+            el("span", { className: "planned-feature-desc", text: f.desc }),
+          ]);
+        }),
+      );
+
+      return el("section", { className: "card planned-card" }, [
+        el("div", { className: "planned-hero" }, [
+          el("div", { className: "planned-icon-wrap" }, iconEl(def.icon, "icon-lg")),
+          el("div", null, [
+            el("div", { className: "planned-title-row" }, [
+              el("h3", { className: "planned-title", text: def.title }),
+              el("span", { className: "pill pill-neutral", text: "Planned Module" }),
+            ]),
+            el("p", { className: "planned-lead", text: def.lead }),
+          ]),
+        ]),
+        features,
+      ]);
+    }
+
+    // ==================== TAB 0: HOME OVERVIEW ====================
+
+    function makeKpiTile(opts) {
+      const footLeft = opts.pill || el("span", { className: "field-hint", text: opts.ctaLabel || "Open" });
+      const tile = el(
+        "button",
+        {
+          type: "button",
+          className: opts.gold ? "kpi-tile kpi-tile-gold" : "kpi-tile",
+        },
+        [
+          el("div", { className: "kpi-tile-head" }, [
+            el("span", { className: "kpi-tile-label", text: opts.label }),
+            el(
+              "span",
+              { className: opts.gold ? "kpi-icon-badge kpi-icon-badge-gold" : "kpi-icon-badge" },
+              iconEl(opts.icon, "icon-sm"),
+            ),
+          ]),
+          el("div", { className: "kpi-tile-value", text: opts.value }),
+          el("div", { className: "kpi-tile-meta", text: opts.meta }),
+          el("div", { className: "kpi-tile-foot" }, [footLeft, iconEl("arrow-right", "icon-sm")]),
+        ],
+      );
+      tile.addEventListener("click", function () {
+        switchTab(opts.targetTab);
+      });
+      return tile;
+    }
+
+    function renderHomeTab(perms) {
+      const wrap = el("div", { className: "stack-lg" });
+      const me = state.me || {};
+      const authMeta = api.getAuthMeta();
+      const isNip07 = (me.auth_method || authMeta.authMethod) === "nip07";
+
+      const pinnedVerifiedCount = state.verifiedMerchants.filter(function (m) {
+        return m.has_storefront;
+      }).length;
+      const pendingClaimsCount = perms.canWriteMerchants ? getPendingClaimsCount() : 0;
+
+      const activeMembersCount = state.members.filter(function (m) {
+        return !m.is_banned;
+      }).length;
+      const activeInvitesCount = state.invites.filter(function (inv) {
+        return !inv.revoked && !inv.revoked_at_unix && !inv.is_revoked;
+      }).length;
+
+      const mapConfigured = Boolean(state.mapConfig && state.mapConfig.configured_in_db);
+      const mapPreset = state.mapConfig
+        ? root.KijijiMapPicker.getRadiusPreset(state.mapConfig.radius_meters)
+        : null;
+
+      // Row 1: 4 Calm Bento KPI Tiles
+      const kpiCards = [
+        makeKpiTile({
+          label: "Merchants",
+          icon: "market-stall",
+          value: state.merchantsLoaded ? String(state.verifiedMerchants.length) : "\u2014",
+          meta: state.merchantsLoaded ? String(pinnedVerifiedCount) + " on map" : "Loading\u2026",
+          pill:
+            pendingClaimsCount > 0
+              ? el("span", {
+                  className: "pill pill-bitcoin",
+                  text: String(pendingClaimsCount) + " claim" + (pendingClaimsCount === 1 ? "" : "s") + " waiting",
+                })
+              : null,
+          ctaLabel: "Open merchants",
+          targetTab: "merchants",
+        }),
+      ];
+
+      if (perms.canViewMembers) {
+        kpiCards.push(
+          makeKpiTile({
+            label: "Users",
+            icon: "people",
+            value: state.membersLoaded ? String(activeMembersCount) : "\u2014",
+            meta: state.membersLoaded
+              ? String(activeInvitesCount) + " active invite" + (activeInvitesCount === 1 ? "" : "s")
+              : "Loading\u2026",
+            ctaLabel: "View users",
+            targetTab: "users",
+          }),
+        );
+      } else {
+        kpiCards.push(
+          makeKpiTile({
+            label: "Map Area",
+            icon: "map",
+            value: mapPreset ? mapPreset.label : "\u2014",
+            meta: mapConfigured ? "Community boundary active" : "Needs setup",
+            ctaLabel: "Open map",
+            targetTab: "map",
+          }),
+        );
+      }
+
+      if (perms.canReadClassroom) {
+        const pendingSigns = state.pendingSignRequests.length;
+        kpiCards.push(
+          makeKpiTile({
+            label: "Classroom",
+            icon: "graduation-cap",
+            gold: true,
+            value: state.classroomLoaded ? String(state.classroomCourses.length) : "\u2014",
+            meta: state.classroomLoaded
+              ? String(state.classroomLessons.length) + " lesson" + (state.classroomLessons.length === 1 ? "" : "s")
+              : "Loading\u2026",
+            pill:
+              pendingSigns > 0
+                ? el("span", { className: "pill pill-gold", text: String(pendingSigns) + " to sign on phone" })
+                : null,
+            ctaLabel: "Open courses",
+            targetTab: "classroom",
+          }),
+        );
+      }
+
+      if (perms.canViewAudit) {
+        kpiCards.push(
+          makeKpiTile({
+            label: "Audit Log",
+            icon: "history",
+            value: state.auditLoaded ? String(state.auditEntries.length) : "\u2014",
+            meta: state.auditEntries[0]
+              ? formatUnixTime(state.auditEntries[0].timestamp_unix)
+              : state.auditLoaded
+                ? "No entries yet"
+                : "Loading\u2026",
+            ctaLabel: "View log",
+            targetTab: "audit",
+          }),
+        );
+      }
+
+      wrap.appendChild(el("section", { className: "kpi-grid", "aria-label": "Community overview" }, kpiCards));
+
+      // Row 2: Relay Status + Quick Actions
+      const statusCard = el("section", { className: "card" });
+      statusCard.appendChild(
+        el("div", { className: "card-header" }, [
+          el("h3", { className: "card-title" }, [iconEl("relay"), "Relay & Map"]),
+          el("span", {
+            className: mapConfigured ? "pill pill-positive" : "pill pill-bitcoin",
+            text: mapConfigured ? "Healthy" : "Map Setup Needed",
+          }),
+        ]),
+      );
+
+      statusCard.appendChild(
+        el("div", { className: "kv-list" }, [
+          el("div", { className: "kv-row" }, [
+            el("span", { className: "kv-label", text: "Community" }),
+            el("span", { className: "kv-value", text: me.community_name || "Kijiji Community" }),
+          ]),
+          el("div", { className: "kv-row" }, [
+            el("span", { className: "kv-label", text: "Relay" }),
+            el("span", { className: "kv-value mono", text: formatRelayHost(me.relay_origin || window.location.origin) }),
+          ]),
+          el("div", { className: "kv-row" }, [
+            el("span", { className: "kv-label", text: "Map Radius" }),
+            el("span", { className: "kv-value", text: mapPreset ? mapPreset.label : "Loading\u2026" }),
+          ]),
+          el("div", { className: "kv-row" }, [
+            el("span", { className: "kv-label", text: "Signed in with" }),
+            el("span", { className: "kv-value", text: isNip07 ? "Browser Signer" : "Kijiji App" }),
+          ]),
+        ]),
+      );
+
+      const actionsCard = el("section", { className: "card" });
+      actionsCard.appendChild(
+        el("div", { className: "card-header" }, [
+          el("h3", { className: "card-title" }, [iconEl("bolt"), "Quick Actions"]),
+        ]),
+      );
+
+      const actionTiles = [];
+      const addActionTile = function (icon, title, desc, onClick, badgeCount) {
+        const headRight =
+          badgeCount > 0
+            ? el("span", { className: "pill pill-bitcoin", text: String(badgeCount) })
+            : iconEl("arrow-right", "icon-sm");
+        const tile = el("button", { type: "button", className: "quick-action-tile" }, [
+          el("div", { className: "quick-action-head" }, [
+            el("span", { className: "quick-action-title" }, [iconEl(icon, "icon-sm"), title]),
+            headRight,
+          ]),
+          el("span", { className: "quick-action-desc", text: desc }),
+        ]);
+        tile.addEventListener("click", onClick);
+        actionTiles.push(tile);
+      };
+
+      if (perms.canWriteClassroom) {
+        addActionTile(
+          "graduation-cap",
+          "New Course",
+          "Start a guided step-by-step course.",
+          function () {
+            startCourseWizard(null);
+            switchTab("classroom");
+          },
+          0,
+        );
+      }
+      addActionTile(
+        "market-stall",
+        pendingClaimsCount > 0 ? "Review Claims" : "Merchants",
+        pendingClaimsCount > 0 ? String(pendingClaimsCount) + " waiting for review" : "Pins & shop invites",
+        function () {
+          switchTab("merchants");
+        },
+        pendingClaimsCount,
+      );
+      if (perms.canViewInvites) {
+        addActionTile(
+          "person-plus",
+          "Create Invite",
+          "Share a QR code for new members.",
+          function () {
+            switchTab("invites");
+          },
+          0,
+        );
+      }
+      addActionTile(
+        "map",
+        "Map Settings",
+        "Adjust coverage area & OSM sync.",
+        function () {
+          switchTab("map");
+        },
+        0,
+      );
+
+      actionsCard.appendChild(el("div", { className: "quick-actions-grid" }, actionTiles));
+      wrap.appendChild(el("div", { className: "home-bento-row" }, [statusCard, actionsCard]));
+
+      // Row 3: Compact Recent Activity
+      if (perms.canViewAudit) {
+        const auditCard = el("section", { className: "card" });
+        const openAuditBtn = el("button", { type: "button", className: "btn btn-ghost btn-sm" }, [
+          "View All",
+          iconEl("arrow-right", "icon-sm"),
+        ]);
+        openAuditBtn.addEventListener("click", function () {
+          switchTab("audit");
+        });
+
+        auditCard.appendChild(
+          el("div", { className: "card-header" }, [
+            el("h3", { className: "card-title" }, [iconEl("history"), "Recent Activity"]),
+            openAuditBtn,
+          ]),
+        );
+
+        const recent = state.auditEntries.slice(0, 4);
+        if (recent.length === 0) {
+          auditCard.appendChild(
+            el("div", { className: "empty-state" }, [
+              el("p", { text: state.auditLoaded ? "No steward activity yet." : "Loading activity\u2026" }),
+            ]),
+          );
+        } else {
+          const list = el("div", { className: "activity-list" });
+          for (let i = 0; i < recent.length; i += 1) {
+            const entry = recent[i];
+            const stewardHandle = findMemberHandleByPubkey(entry.steward_pubkey);
+            const stewardLabel = stewardHandle ? "@" + stewardHandle : shortHex(entry.steward_pubkey, 6, 4);
+            list.appendChild(
+              el("div", { className: "activity-row" }, [
+                el("div", { className: "activity-left" }, [
+                  el("span", { className: "pill pill-neutral", text: String(entry.action || "action").replace(/_/g, " ") }),
+                  el("span", { className: "activity-meta", text: stewardLabel }),
+                ]),
+                el("span", { className: "field-hint", text: formatUnixTime(entry.timestamp_unix) }),
+              ]),
+            );
+          }
+          auditCard.appendChild(list);
+        }
+        wrap.appendChild(auditCard);
+      }
+
+      return wrap;
     }
 
     // ==================== TAB 1: MAP & LOCATION ====================
@@ -4837,19 +6074,106 @@
       }
 
       wrap.appendChild(rosterCard);
+      return wrap;
+    }
 
-      // Invite Codes Section (Owner / BoardAdmin full; Moderator read-only list)
+    function renderUsersTab(perms) {
+      return renderMembersTab(perms);
+    }
+
+    function renderAdminsTab(perms) {
+      const wrap = el("div", { className: "stack-lg" });
+      const card = el("section", { className: "card" });
+      const manageAllBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
+        iconEl("people", "icon-sm"),
+        "All Users",
+      ]);
+      manageAllBtn.addEventListener("click", function () {
+        switchTab("users");
+      });
+
+      card.appendChild(
+        el("div", { className: "card-header" }, [
+          el("div", null, [
+            el("h2", { className: "card-title" }, [iconEl("shield"), "Community Admins & Stewards"]),
+            el("p", {
+              className: "card-subtitle",
+              text: "Owners, Board Admins, Moderators, and Educators with dashboard access.",
+            }),
+          ]),
+          manageAllBtn,
+        ]),
+      );
+
+      const adminMembers = state.members.filter(function (m) {
+        const roles = Array.isArray(m.roles) ? m.roles.map(normalizeRoleId) : [];
+        return roles.some(function (r) {
+          return r === "owner" || r === "board_admin" || r === "moderator" || r === "educator";
+        });
+      });
+
+      if (adminMembers.length === 0) {
+        card.appendChild(
+          el("div", { className: "empty-state" }, [
+            iconEl("shield", "icon-xl"),
+            el("p", { text: state.membersLoaded ? "No admin accounts listed yet." : "Loading admins\u2026" }),
+          ]),
+        );
+      } else {
+        const list = el("div", { className: "activity-list" });
+        for (let i = 0; i < adminMembers.length; i += 1) {
+          const m = adminMembers[i];
+          const normRoles = Array.isArray(m.roles) ? m.roles.map(normalizeRoleId) : [];
+          const label = m.primary_handle ? "@" + m.primary_handle : formatNpubShort(pubkeyHexToNpub(m.pubkey));
+
+          const editBtn = canEditMemberRoles(perms, m)
+            ? el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
+                iconEl("edit", "icon-sm"),
+                "Edit Roles",
+              ])
+            : null;
+          if (editBtn) {
+            editBtn.addEventListener("click", function () {
+              state.editingRolesPubkey = m.pubkey;
+              state.editingRolesDraft = new Set(normRoles);
+              state.banningPubkey = null;
+              switchTab("users");
+            });
+          }
+
+          list.appendChild(
+            el("div", { className: "activity-row" }, [
+              el("div", { className: "activity-left" }, [
+                el("strong", { text: label }),
+                el("span", { className: "mono field-hint", text: formatNpubShort(pubkeyHexToNpub(m.pubkey)) }),
+                ...normRoles.map(function (r) {
+                  return el("span", { className: roleBadgeClass(r), text: roleLabel(r) });
+                }),
+              ]),
+              editBtn,
+            ]),
+          );
+        }
+        card.appendChild(list);
+      }
+
+      wrap.appendChild(card);
+      return wrap;
+    }
+
+    function renderInvitesTab(perms) {
+      const wrap = el("div", { className: "stack-lg" });
       if (perms.canViewInvites) {
         const inviteCard = el("section", { className: "card" });
         inviteCard.appendChild(
           el("div", { className: "card-header" }, [
             el("div", null, [
-              el("h2", { className: "card-title" }, [iconEl("person-plus"), "Host Direct Invite Codes"]),
+              el("h2", { className: "card-title" }, [iconEl("person-plus"), "Community Invite Codes"]),
               el("p", {
                 className: "card-subtitle",
                 text: perms.canManageInvites
-                  ? "Mint role-scoped NIP-43 invite codes for cohorts, merchants, or educators (max 7 days / 168 h)."
-                  : "Read-only invite list. Creating or revoking invites requires Owner or Board Admin.",
+                  ? "Create temporary QR or text invite codes for new members, merchants, or educators."
+                  : "Active community invite codes (read-only).",
               }),
             ]),
           ]),
@@ -5107,7 +6431,9 @@
         { type: "button", className: "btn btn-secondary btn-sm", disabled: state.auditLoading },
         [iconEl("refresh", "icon-sm"), state.auditLoading ? "Refreshing\u2026" : "Refresh"],
       );
-      refreshBtn.addEventListener("click", loadAuditLog);
+      refreshBtn.addEventListener("click", function () {
+        loadAuditLog(false);
+      });
 
       card.appendChild(
         el("div", { className: "card-header" }, [
@@ -5297,6 +6623,46 @@
       return box;
     }
 
+    function findCourseBySlug(slug) {
+      for (let i = 0; i < state.classroomCourses.length; i += 1) {
+        if (state.classroomCourses[i].d_slug === slug) return state.classroomCourses[i];
+      }
+      return null;
+    }
+
+    function getLessonsForCourse(course) {
+      if (!course) return [];
+      const byRef = new Map();
+      const bySlug = new Map();
+      for (let i = 0; i < state.classroomLessons.length; i += 1) {
+        const l = state.classroomLessons[i];
+        const ref = "30023:" + l.author_pubkey + ":" + l.d_slug;
+        byRef.set(ref, l);
+        bySlug.set(l.d_slug, l);
+      }
+
+      const ordered = [];
+      const seen = new Set();
+      const refs = Array.isArray(course.lesson_refs) ? course.lesson_refs : [];
+      for (let i = 0; i < refs.length; i += 1) {
+        const ref = refs[i];
+        const slugPart = String(ref || "").split(":").slice(2).join(":");
+        const match = byRef.get(ref) || bySlug.get(slugPart) || null;
+        if (match && !seen.has(match.d_slug)) {
+          seen.add(match.d_slug);
+          ordered.push({ lesson: match, ref });
+        }
+      }
+      for (let i = 0; i < state.classroomLessons.length; i += 1) {
+        const l = state.classroomLessons[i];
+        if (l.course_slug === course.d_slug && !seen.has(l.d_slug)) {
+          seen.add(l.d_slug);
+          ordered.push({ lesson: l, ref: "30023:" + l.author_pubkey + ":" + l.d_slug });
+        }
+      }
+      return ordered;
+    }
+
     function ensureCoverDataUrl(sha256) {
       if (!HEX64_RE.test(sha256)) return Promise.resolve(null);
       if (state.coverPreviewCache.has(sha256)) {
@@ -5337,41 +6703,250 @@
       return job;
     }
 
-    function createSafeCoverImg(dataUrl, altText, className) {
-      if (!isSafeImageDataUrl(dataUrl)) return null;
-      const img = document.createElement("img");
-      img.className = className;
-      img.alt = String(altText || "Course cover preview");
-      img.src = dataUrl;
-      return img;
+    function cacheCoverPreviewDataUrl(sha256, dataUrl) {
+      if (!HEX64_RE.test(sha256) || !isSafeImageDataUrl(dataUrl)) return;
+      if (state.coverPreviewCache.size >= 64) {
+        const oldestKey = state.coverPreviewCache.keys().next().value;
+        if (oldestKey) state.coverPreviewCache.delete(oldestKey);
+      }
+      state.coverPreviewCache.set(sha256, dataUrl);
+      state.coverPreviewFailed.delete(sha256);
     }
 
-    function loadCourseIntoEditor(course) {
-      const parsedCover = parseBlossomCoverUrl(course.cover_image_url);
-      const cachedPreview =
-        parsedCover && state.coverPreviewCache.has(parsedCover.sha256)
-          ? state.coverPreviewCache.get(parsedCover.sha256)
-          : null;
-      state.courseDraft = {
-        editingSlug: course.d_slug,
-        title: course.title,
-        slug: course.d_slug,
-        slugTouched: true,
-        description: course.description,
-        coverImageUrl: parsedCover ? parsedCover.url : null,
-        coverPreviewDataUrl: cachedPreview,
-        coverUploading: false,
-        coverUploadedSuccess: false,
-        coverError: null,
-        coverUploadSeq: 0,
-        allowedRoles: new Set(course.allowed_roles.length > 0 ? course.allowed_roles : ["neighbor"]),
-        lessonRefs: course.lesson_refs.slice(),
-      };
-      state.classroomSubTab = "courses";
+    function hydrateCourseCoverImg(imgNode, course) {
+      if (!imgNode || !course) return;
+      const sha = extractBlossomCoverSha256(course.cover_image_url);
+      if (!sha) return;
+      const cached = state.coverPreviewCache.get(sha);
+      if (isSafeImageDataUrl(cached)) {
+        imgNode.src = cached;
+        return;
+      }
+      const epoch = state.coverSessionEpoch;
+      ensureCoverDataUrl(sha).then(function (dataUrl) {
+        if (!imgNode.isConnected || epoch !== state.coverSessionEpoch) return;
+        if (isSafeImageDataUrl(dataUrl)) {
+          imgNode.src = dataUrl;
+        }
+      });
+    }
+
+    async function uploadCustomCoverFileToBlossom(d, selectedFile) {
+      const mime =
+        typeof selectedFile.type === "string"
+          ? selectedFile.type.split(";")[0].trim().toLowerCase()
+          : "";
+      if (!ALLOWED_COVER_MIMES.has(mime)) {
+        d.coverError = "Cover image must be JPEG, PNG, or WebP.";
+        showToast(d.coverError, "danger");
+        render();
+        return;
+      }
+      const sizeNum = Number(selectedFile.size);
+      if (!Number.isFinite(sizeNum) || sizeNum <= 0 || sizeNum > MAX_COVER_BYTES) {
+        d.coverError = "Cover image must be between 1 byte and 2 MB.";
+        showToast(d.coverError, "danger");
+        render();
+        return;
+      }
+
+      const seq = (d.coverUploadSeq || 0) + 1;
+      d.coverUploadSeq = seq;
+      const epoch = state.coverSessionEpoch;
+      const prevCoverUrl = d.coverImageUrl;
+      const prevPreview = d.coverPreviewDataUrl;
+      const prevPreset = d.selectedPresetSrc;
+      const prevUploadedSuccess = d.coverUploadedSuccess;
+
+      d.selectedPresetSrc = null;
+      d.coverUploading = true;
+      d.coverUploadedSuccess = false;
+      d.coverError = null;
       render();
+
+      let localDataUrl = null;
+      try {
+        localDataUrl = await readCoverFileAsSafeDataUrl(selectedFile);
+      } catch (readErr) {
+        if (state.courseDraft !== d || d.coverUploadSeq !== seq || epoch !== state.coverSessionEpoch) return;
+        d.coverImageUrl = prevCoverUrl;
+        d.coverPreviewDataUrl = prevPreview;
+        d.selectedPresetSrc = prevPreset;
+        d.coverUploadedSuccess = prevUploadedSuccess;
+        d.coverUploading = false;
+        d.coverError = readErr ? readErr.message : "Could not preview selected cover image.";
+        showToast(d.coverError, "danger");
+        render();
+        return;
+      }
+
+      if (state.courseDraft !== d || d.coverUploadSeq !== seq || epoch !== state.coverSessionEpoch) return;
+      d.coverPreviewDataUrl = localDataUrl;
+      render();
+
+      try {
+        const uploaded = await api.uploadClassroomCover(selectedFile);
+        if (state.courseDraft !== d || d.coverUploadSeq !== seq || epoch !== state.coverSessionEpoch) return;
+        d.coverImageUrl = uploaded.url;
+        d.coverUploading = false;
+        d.coverUploadedSuccess = true;
+        d.coverError = null;
+        cacheCoverPreviewDataUrl(uploaded.sha256, localDataUrl);
+        showToast("Cover uploaded to community Blossom", "positive");
+      } catch (uploadErr) {
+        if (state.courseDraft !== d || d.coverUploadSeq !== seq || epoch !== state.coverSessionEpoch) return;
+        d.coverImageUrl = prevCoverUrl;
+        d.coverPreviewDataUrl = prevPreview;
+        d.selectedPresetSrc = prevPreset;
+        d.coverUploadedSuccess = prevUploadedSuccess;
+        d.coverUploading = false;
+        d.coverError = uploadErr ? uploadErr.message : "Could not upload cover image.";
+        showToast(d.coverError, "danger");
+      } finally {
+        if (state.courseDraft === d && d.coverUploadSeq === seq && epoch === state.coverSessionEpoch) {
+          render();
+        }
+      }
     }
 
-    function loadLessonIntoEditor(lesson) {
+    async function uploadPresetCoverToBlossom(d, preset) {
+      if (!preset || !SAFE_COVER_SRC_RE.test(String(preset.src || ""))) return;
+      const seq = (d.coverUploadSeq || 0) + 1;
+      d.coverUploadSeq = seq;
+      const epoch = state.coverSessionEpoch;
+      const prevCoverUrl = d.coverImageUrl;
+      const prevPreview = d.coverPreviewDataUrl;
+      const prevPreset = d.selectedPresetSrc;
+      const prevUploadedSuccess = d.coverUploadedSuccess;
+
+      d.selectedPresetSrc = preset.src;
+      d.coverPreviewDataUrl = null;
+      d.coverUploading = true;
+      d.coverUploadedSuccess = false;
+      d.coverError = null;
+      render();
+
+      try {
+        const resp = await root.fetch(preset.src, {
+          credentials: "same-origin",
+          cache: "force-cache",
+          referrerPolicy: "no-referrer",
+        });
+        if (!resp || !resp.ok) {
+          throw new Error("Could not load preset cover artwork from admin bundle.");
+        }
+        const respCt =
+          resp.headers && typeof resp.headers.get === "function"
+            ? resp.headers.get("content-type")
+            : null;
+        const headerMime = respCt ? respCt.split(";")[0].trim().toLowerCase() : "";
+        if (headerMime && !ALLOWED_COVER_MIMES.has(headerMime) && headerMime !== "application/octet-stream") {
+          throw new Error("Preset cover returned unsupported Content-Type: " + headerMime);
+        }
+        const rawBlob = await resp.blob();
+        const lowerSrc = preset.src.toLowerCase();
+        const inferredMime = lowerSrc.endsWith(".png")
+          ? "image/png"
+          : lowerSrc.endsWith(".webp")
+            ? "image/webp"
+            : "image/jpeg";
+        const blobMime =
+          rawBlob && typeof rawBlob.type === "string"
+            ? rawBlob.type.split(";")[0].trim().toLowerCase()
+            : "";
+        if (blobMime && !ALLOWED_COVER_MIMES.has(blobMime) && blobMime !== "application/octet-stream") {
+          throw new Error("Preset cover blob has unsupported MIME type: " + blobMime);
+        }
+        const effectiveMime = ALLOWED_COVER_MIMES.has(blobMime)
+          ? blobMime
+          : ALLOWED_COVER_MIMES.has(headerMime)
+            ? headerMime
+            : inferredMime;
+        const uploadBlob = ALLOWED_COVER_MIMES.has(blobMime)
+          ? rawBlob
+          : new Blob([rawBlob], { type: effectiveMime });
+
+        const localDataUrl = await readCoverFileAsSafeDataUrl(uploadBlob);
+        if (state.courseDraft !== d || d.coverUploadSeq !== seq || epoch !== state.coverSessionEpoch) return;
+        d.coverPreviewDataUrl = localDataUrl;
+        render();
+
+        const uploaded = await api.uploadClassroomCover(uploadBlob);
+        if (state.courseDraft !== d || d.coverUploadSeq !== seq || epoch !== state.coverSessionEpoch) return;
+        d.coverImageUrl = uploaded.url;
+        d.coverUploading = false;
+        d.coverUploadedSuccess = true;
+        d.coverError = null;
+        cacheCoverPreviewDataUrl(uploaded.sha256, localDataUrl);
+        showToast("Cover uploaded to community Blossom", "positive");
+      } catch (err) {
+        if (state.courseDraft !== d || d.coverUploadSeq !== seq || epoch !== state.coverSessionEpoch) return;
+        d.coverImageUrl = prevCoverUrl;
+        d.coverPreviewDataUrl = prevPreview;
+        d.selectedPresetSrc = prevPreset;
+        d.coverUploadedSuccess = prevUploadedSuccess;
+        d.coverUploading = false;
+        d.coverError = err ? err.message : "Could not upload preset cover to Blossom.";
+        showToast(d.coverError, "danger");
+      } finally {
+        if (state.courseDraft === d && d.coverUploadSeq === seq && epoch === state.coverSessionEpoch) {
+          render();
+        }
+      }
+    }
+
+    function startCourseWizard(course) {
+      if (course) {
+        const parsedCover = parseBlossomCoverUrl(course.cover_image_url);
+        const cachedPreview =
+          parsedCover && state.coverPreviewCache.has(parsedCover.sha256)
+            ? state.coverPreviewCache.get(parsedCover.sha256)
+            : null;
+        const overrideSrc =
+          course.d_slug &&
+          state.courseCoverOverrides &&
+          typeof state.courseCoverOverrides[course.d_slug] === "string" &&
+          SAFE_COVER_SRC_RE.test(state.courseCoverOverrides[course.d_slug])
+            ? state.courseCoverOverrides[course.d_slug]
+            : null;
+        state.courseDraft = {
+          editingSlug: course.d_slug,
+          title: course.title,
+          slug: course.d_slug,
+          slugTouched: true,
+          description: course.description,
+          coverImageUrl: parsedCover ? parsedCover.url : null,
+          coverPreviewDataUrl: cachedPreview,
+          selectedPresetSrc: !parsedCover ? overrideSrc : null,
+          coverUploading: false,
+          coverUploadedSuccess: false,
+          coverError: null,
+          coverUploadSeq: 0,
+          allowedRoles: new Set(course.allowed_roles.length > 0 ? course.allowed_roles : ["neighbor"]),
+          lessonRefs: course.lesson_refs.slice(),
+        };
+      } else {
+        state.courseDraft = makeBlankCourseDraft();
+      }
+      state.wizardStep = 1;
+      state.classroomView = "wizard";
+      state.classroomSubTab = "courses";
+    }
+
+    function loadLessonIntoStudio(lesson, courseSlug) {
+      if (!lesson) {
+        const blank = makeBlankLessonDraft();
+        blank.courseSlug = courseSlug || "";
+        state.lessonDraft = blank;
+        state.lessonBlocks = [
+          createNotionBlock("heading2", { text: "" }),
+          createNotionBlock("paragraph", { text: "" }),
+        ];
+        state.lessonEditorMode = "blocks";
+        state.blockPaletteOpen = false;
+        return;
+      }
+
       let attachQuiz = false;
       let passThresholdPct = 80;
       let questions = [makeBlankQuizQuestion(1)];
@@ -5381,33 +6956,38 @@
           if (parsed && Array.isArray(parsed.questions) && parsed.questions.length > 0) {
             attachQuiz = true;
             passThresholdPct = Number(parsed.pass_threshold_pct) || 80;
-            questions = parsed.questions.map((q, idx) => ({
-              id: String(q.id || "q" + String(idx + 1)),
-              prompt_plain_text: String(q.prompt_plain_text || ""),
-              choices: Array.isArray(q.choices)
-                ? q.choices.map((c, cIdx) => ({
-                    id: String(c.id || String.fromCharCode(97 + cIdx)),
-                    text_plain_text: String(c.text_plain_text || ""),
-                  }))
-                : [
-                    { id: "a", text_plain_text: "" },
-                    { id: "b", text_plain_text: "" },
-                  ],
-              correct_choice_id: String(q.correct_choice_id || "a"),
-              explanation_plain_text: String(q.explanation_plain_text || ""),
-            }));
+            questions = parsed.questions.map(function (q, idx) {
+              return {
+                id: String(q.id || "q" + String(idx + 1)),
+                prompt_plain_text: String(q.prompt_plain_text || ""),
+                choices: Array.isArray(q.choices)
+                  ? q.choices.map(function (c, cIdx) {
+                      return {
+                        id: String(c.id || String.fromCharCode(97 + cIdx)),
+                        text_plain_text: String(c.text_plain_text || ""),
+                      };
+                    })
+                  : [
+                      { id: "a", text_plain_text: "" },
+                      { id: "b", text_plain_text: "" },
+                    ],
+                correct_choice_id: String(q.correct_choice_id || "a"),
+                explanation_plain_text: String(q.explanation_plain_text || ""),
+              };
+            });
           }
         } catch {
           // Keep clean blank quiz if existing JSON cannot be parsed
         }
       }
+
       state.lessonDraft = {
         editingSlug: lesson.d_slug,
         title: lesson.title,
         slug: lesson.d_slug,
         slugTouched: true,
         summary: lesson.summary,
-        courseSlug: lesson.course_slug,
+        courseSlug: lesson.course_slug || courseSlug || "",
         duration: lesson.duration || "5 min",
         format: lesson.format || "Reading",
         content: lesson.content,
@@ -5415,1146 +6995,1520 @@
         passThresholdPct,
         questions,
       };
-      state.classroomSubTab = "lessons";
+      state.lessonBlocks = markdownToNotionBlocks(lesson.content);
+      state.lessonEditorMode = "blocks";
+      state.blockPaletteOpen = false;
+    }
+
+    function openCourseStudio(courseSlug) {
+      const course = findCourseBySlug(courseSlug);
+      if (!course) {
+        state.classroomView = "gallery";
+        render();
+        return;
+      }
+      state.activeCourseSlug = course.d_slug;
+      state.classroomView = "studio";
+      state.classroomSubTab = "courses";
+      state.studioOrderDirty = false;
+      const items = getLessonsForCourse(course);
+      if (items.length > 0) {
+        loadLessonIntoStudio(items[0].lesson, course.d_slug);
+      } else {
+        loadLessonIntoStudio(null, course.d_slug);
+      }
       render();
     }
 
-    function renderClassroomCoursesPanel(perms) {
-      const split = el("div", { className: "classroom-split" });
+    function syncLessonBlocksToDraft() {
+      state.lessonDraft.content = notionBlocksToMarkdown(state.lessonBlocks);
+    }
 
-      // Left Panel: Published Courses List
-      const listCard = el("section", { className: "card" });
-      const newCourseBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
-        iconEl("plus", "icon-sm"),
-        "New Course",
-      ]);
-      newCourseBtn.addEventListener("click", function () {
-        state.courseDraft = makeBlankCourseDraft();
-        render();
-      });
+    function renderClassroomGallery(perms) {
+      const wrap = el("div", { className: "stack-lg" });
 
-      listCard.appendChild(
-        el("div", { className: "card-header" }, [
-          el("div", null, [
-            el("h3", { className: "card-title" }, [
-              iconEl("graduation-cap"),
-              "Published Courses (" + String(state.classroomCourses.length) + ")",
-            ]),
-            el("p", {
-              className: "card-subtitle",
-              text: "Nostr kind:30004 syllabi with per-course role gating.",
+      const headerActions = [];
+      if (state.pendingSignRequests.length > 0) {
+        const queueBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
+          iconEl("phone", "icon-sm"),
+          "Phone Queue (" + String(state.pendingSignRequests.length) + ")",
+        ]);
+        queueBtn.addEventListener("click", function () {
+          state.classroomView = "pending";
+          state.classroomSubTab = "pending";
+          render();
+        });
+        headerActions.push(queueBtn);
+      }
+
+      if (perms.canWriteClassroom) {
+        const newCourseBtn = el("button", { type: "button", className: "btn btn-primary" }, [
+          iconEl("plus", "icon-sm"),
+          "New Course",
+        ]);
+        newCourseBtn.addEventListener("click", function () {
+          startCourseWizard(null);
+          render();
+        });
+        headerActions.push(newCourseBtn);
+      }
+
+      wrap.appendChild(
+        el("div", { className: "gallery-header" }, [
+          el("div", { className: "gallery-title-block" }, [
+            el("h3", { className: "gallery-title", text: "Courses" }),
+            el("span", {
+              className: "field-hint",
+              text:
+                String(state.classroomCourses.length) +
+                " course" +
+                (state.classroomCourses.length === 1 ? "" : "s"),
             }),
           ]),
-          perms.canWriteClassroom ? newCourseBtn : null,
+          el("div", { className: "btn-row" }, headerActions),
         ]),
       );
 
       if (state.classroomCourses.length === 0) {
-        listCard.appendChild(
-          el("div", { className: "empty-state" }, [
+        const emptyCta = perms.canWriteClassroom
+          ? el("button", { type: "button", className: "btn btn-primary" }, [
+              iconEl("plus", "icon-sm"),
+              "Create Your First Course",
+            ])
+          : null;
+        if (emptyCta) {
+          emptyCta.addEventListener("click", function () {
+            startCourseWizard(null);
+            render();
+          });
+        }
+        wrap.appendChild(
+          el("section", { className: "card empty-state" }, [
             iconEl("graduation-cap", "icon-xl"),
-            el("p", { text: "No published courses yet. Build your first course on the right." }),
+            el("p", { text: "No courses yet. Start a guided course with cover artwork and visual lessons." }),
+            emptyCta,
           ]),
         );
-      } else {
-        const list = el("div", { className: "classroom-list" });
-        for (let i = 0; i < state.classroomCourses.length; i += 1) {
-          const c = state.classroomCourses[i];
-          const isEditing = state.courseDraft.editingSlug === c.d_slug;
-          const card = el("article", { className: isEditing ? "course-card is-editing" : "course-card" });
-
-          const editBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
-            iconEl("edit", "icon-sm"),
-            isEditing ? "Editing" : "Edit",
-          ]);
-          editBtn.addEventListener("click", function () {
-            loadCourseIntoEditor(c);
-          });
-
-          const coverSha = extractBlossomCoverSha256(c.cover_image_url);
-          const headLeftChildren = [];
-          if (coverSha) {
-            const thumbBox = el("div", { className: "course-card-thumb" });
-            const cachedThumb = state.coverPreviewCache.get(coverSha);
-            if (isSafeImageDataUrl(cachedThumb)) {
-              thumbBox.appendChild(createSafeCoverImg(cachedThumb, c.title + " cover", "course-card-thumb-img"));
-            } else {
-              thumbBox.appendChild(iconEl("graduation-cap", "icon-sm"));
-              const epoch = state.coverSessionEpoch;
-              ensureCoverDataUrl(coverSha).then(function (dataUrl) {
-                if (!thumbBox.isConnected || epoch !== state.coverSessionEpoch) return;
-                const img = createSafeCoverImg(dataUrl, c.title + " cover", "course-card-thumb-img");
-                if (img) {
-                  thumbBox.replaceChildren(img);
-                }
-              });
-            }
-            headLeftChildren.push(thumbBox);
-          }
-          headLeftChildren.push(
-            el("div", { className: "course-card-head-text" }, [
-              el("h4", { className: "merchant-name", text: c.title }),
-              el("div", { className: "field-hint mono", text: "d:" + c.d_slug }),
-            ]),
-          );
-
-          card.appendChild(
-            el("div", { className: "merchant-head" }, [
-              el("div", { className: "course-card-head-main" }, headLeftChildren),
-              perms.canWriteClassroom ? editBtn : null,
-            ]),
-          );
-
-          if (c.description) {
-            card.appendChild(el("div", { className: "merchant-detail-line", text: c.description }));
-          }
-
-          const roleChips = c.allowed_roles.map((r) => {
-            if (r === "tourist") {
-              return el("span", { className: "pill pill-gold" }, [
-                iconEl("tourist", "icon-sm"),
-                "Tourist \u00B7 Visitors Welcome",
-              ]);
-            }
-            return el("span", { className: roleBadgeClass(r), text: roleLabel(r) });
-          });
-          card.appendChild(el("div", { className: "merchant-meta" }, roleChips));
-
-          card.appendChild(
-            el("div", {
-              className: "field-hint",
-              text:
-                String(c.lesson_refs.length) +
-                " lesson(s) attached \u00B7 Updated " +
-                formatUnixTime(c.created_at),
-            }),
-          );
-          list.appendChild(card);
-        }
-        listCard.appendChild(list);
+        return wrap;
       }
 
-      // Right Panel: Course Builder Form
-      const editorCard = el("section", { className: "card" });
-      const d = state.courseDraft;
-      const isDirectNip07 = canDirectNip07ClassroomSign();
+      const grid = el("div", { className: "course-gallery-grid" });
+      for (let i = 0; i < state.classroomCourses.length; i += 1) {
+        const c = state.classroomCourses[i];
+        const coverSrc = resolveCourseCover(c, state.courseCoverOverrides);
+        const allowsTourist = Array.isArray(c.allowed_roles) && c.allowed_roles.includes("tourist");
+        const courseLessons = getLessonsForCourse(c);
 
-      editorCard.appendChild(
-        el("div", { className: "card-header" }, [
-          el("div", null, [
-            el("h3", { className: "card-title" }, [
-              iconEl("edit"),
-              d.editingSlug ? "Edit Course (" + d.editingSlug + ")" : "Course Builder (kind:30004)",
-            ]),
+        const openCourse = function () {
+          openCourseStudio(c.d_slug);
+        };
+
+        const coverImg = createSafeImageEl(coverSrc, c.title, "course-cover-img");
+        hydrateCourseCoverImg(coverImg, c);
+        const media = el("div", { className: "course-cover-media" }, [
+          coverImg,
+          el(
+            "span",
+            {
+              className: allowsTourist
+                ? "course-cover-badge course-cover-badge-gold"
+                : "course-cover-badge",
+            },
+            [
+              iconEl(allowsTourist ? "tourist" : "people", "icon-sm"),
+              allowsTourist ? "Visitors Welcome" : "Members",
+            ],
+          ),
+        ]);
+        media.addEventListener("click", openCourse);
+
+        const titleEl = el("h4", { className: "course-cover-title", text: c.title });
+        titleEl.addEventListener("click", openCourse);
+
+        const footActions = [];
+        if (perms.canWriteClassroom) {
+          const settingsBtn = el(
+            "button",
+            {
+              type: "button",
+              className: "btn btn-ghost btn-sm",
+              title: "Edit course settings",
+              "aria-label": "Edit settings for " + c.title,
+            },
+            iconEl("gear", "icon-sm"),
+          );
+          settingsBtn.addEventListener("click", function (evt) {
+            evt.stopPropagation();
+            startCourseWizard(c);
+            render();
+          });
+          footActions.push(settingsBtn);
+        }
+
+        const openBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
+          "Open",
+          iconEl("arrow-right", "icon-sm"),
+        ]);
+        openBtn.addEventListener("click", openCourse);
+        footActions.push(openBtn);
+
+        const card = el("article", { className: "course-cover-card" }, [
+          media,
+          el("div", { className: "course-cover-body" }, [
+            titleEl,
             el("p", {
-              className: "card-subtitle",
-              text: d.editingSlug
-                ? "Publishing with the same slug cleanly replaces this course across the community relay."
-                : "Create a community course, select who can access it, and attach ordered lessons.",
+              className: "course-cover-desc",
+              text: c.description || "Open this course to write and organize visual lessons.",
             }),
+            el("div", { className: "course-cover-foot" }, [
+              el("span", { className: "course-cover-count" }, [
+                iconEl("book", "icon-sm"),
+                String(courseLessons.length) + " lesson" + (courseLessons.length === 1 ? "" : "s"),
+              ]),
+              el("div", { className: "btn-row" }, footActions),
+            ]),
           ]),
-          d.editingSlug
-            ? el("span", { className: "pill pill-bitcoin", text: "Replaceable Update" })
-            : el("span", { className: "pill pill-neutral", text: "New Course" }),
+        ]);
+        grid.appendChild(card);
+      }
+
+      wrap.appendChild(grid);
+      return wrap;
+    }
+
+    function renderCourseWizard(perms) {
+      const d = state.courseDraft;
+      const step = state.wizardStep;
+      const isDirectNip07 = canDirectNip07ClassroomSign();
+      const shell = el("div", { className: "wizard-shell" });
+
+      // Top back row
+      const backBtn = el("button", { type: "button", className: "btn btn-ghost btn-sm" }, [
+        iconEl("arrow-left", "icon-sm"),
+        "Back to Courses",
+      ]);
+      backBtn.addEventListener("click", function () {
+        state.classroomView = "gallery";
+        render();
+      });
+
+      shell.appendChild(
+        el("div", { className: "gallery-header" }, [
+          backBtn,
+          el("span", {
+            className: "pill pill-neutral",
+            text: d.editingSlug ? "Edit Course" : "New Course Guide",
+          }),
         ]),
       );
 
-      const form = el("form", { className: "form-stack" });
+      // 3-Step Visual Stepper
+      const stepsMeta = [
+        { num: 1, title: "Basics & Cover", sub: "Title, summary & image" },
+        { num: 2, title: "Audience", sub: "Who can view it" },
+        { num: 3, title: "Lessons & Publish", sub: "Order & sign" },
+      ];
+      const stepper = el("div", { className: "wizard-stepper" });
+      for (let i = 0; i < stepsMeta.length; i += 1) {
+        const sm = stepsMeta[i];
+        const isDone = sm.num < step;
+        const isActive = sm.num === step;
+        const btn = el(
+          "button",
+          {
+            type: "button",
+            className:
+              "wizard-step-pill" +
+              (isActive ? " is-active" : "") +
+              (isDone ? " is-done" : ""),
+          },
+          [
+            el("span", { className: "wizard-step-num", text: isDone ? "\u2713" : String(sm.num) }),
+            el("div", { className: "wizard-step-text" }, [
+              el("span", { className: "wizard-step-title", text: sm.title }),
+              el("span", { className: "wizard-step-sub", text: sm.sub }),
+            ]),
+          ],
+        );
+        btn.addEventListener("click", function () {
+          if (sm.num < step) {
+            state.wizardStep = sm.num;
+            render();
+          }
+        });
+        stepper.appendChild(btn);
+      }
+      shell.appendChild(stepper);
 
-      const htmlWarnSlot = el("div", { id: "course-html-warn-slot" });
-      function refreshCourseHtmlWarning() {
-        const tCheck = detectRawHtmlOrScript(d.title);
-        const dCheck = detectRawHtmlOrScript(d.description);
-        const msg = !tCheck.ok ? tCheck.reason : !dCheck.ok ? dCheck.reason : null;
-        if (msg) {
-          htmlWarnSlot.replaceChildren(
-            el("div", { className: "banner banner-danger", role: "alert" }, [
-              iconEl("warning", "icon-sm icon-danger"),
-              el("span", { text: msg }),
+      const card = el("section", { className: "card form-stack" });
+
+      if (step === 1) {
+        card.appendChild(
+          el("div", null, [
+            el("h3", { className: "card-title", text: "1. Name your course & pick a cover" }),
+            el("p", {
+              className: "card-subtitle",
+              text: "Learners browse courses visually by their cover picture and short description.",
+            }),
+          ]),
+        );
+
+        const titleInput = el("input", {
+          id: "course-title-input",
+          className: "input",
+          type: "text",
+          maxlength: "128",
+          required: true,
+          placeholder: "e.g. Community Walking Tour",
+          value: d.title,
+        });
+        const slugInput = el("input", {
+          id: "course-slug-input",
+          className: "input input-mono",
+          type: "text",
+          maxlength: "128",
+          readonly: Boolean(d.editingSlug),
+          placeholder: "e.g. community-walking-tour",
+          value: d.slug,
+        });
+        titleInput.addEventListener("input", function () {
+          d.title = titleInput.value;
+          if (!d.editingSlug && !d.slugTouched) {
+            d.slug = slugifyClassroomId(d.title);
+            slugInput.value = d.slug;
+          }
+        });
+        slugInput.addEventListener("input", function () {
+          d.slugTouched = true;
+          d.slug = slugInput.value.trim().toLowerCase();
+        });
+
+        const descInput = el("textarea", {
+          id: "course-desc-input",
+          className: "textarea",
+          rows: "3",
+          placeholder: "Write 1\u20132 friendly sentences explaining what members will learn.",
+        });
+        descInput.value = d.description;
+        descInput.addEventListener("input", function () {
+          d.description = descInput.value;
+        });
+
+        card.appendChild(
+          el("div", { className: "field" }, [
+            el("label", { for: "course-title-input", text: "Course Title" }),
+            titleInput,
+          ]),
+        );
+        card.appendChild(
+          el("div", { className: "field" }, [
+            el("label", { for: "course-desc-input", text: "Short Description" }),
+            descInput,
+          ]),
+        );
+
+        // Unified Course Cover Picker: 4 Kijiji Artwork Presets (auto-uploaded to Blossom) + Custom Upload (ADR-0006 §14.1)
+        const coverBox = el("div", { className: "course-cover-box" });
+        const customCoverInput = el("input", {
+          id: "course-cover-input",
+          className: "course-cover-file-input",
+          type: "file",
+          accept: "image/jpeg,image/png,image/webp",
+          disabled: !perms.canWriteClassroom || d.coverUploading,
+        });
+        customCoverInput.addEventListener("change", function () {
+          const file = customCoverInput.files && customCoverInput.files[0];
+          if (!file) return;
+          uploadCustomCoverFileToBlossom(d, file);
+        });
+
+        const coverStatusPills = [];
+        if (d.coverUploading) {
+          coverStatusPills.push(
+            el("span", { className: "pill pill-gold" }, [iconEl("clock", "icon-sm"), "Uploading cover\u2026"]),
+          );
+        } else if (d.coverUploadedSuccess && d.coverImageUrl) {
+          coverStatusPills.push(
+            el("span", { className: "pill pill-positive" }, [
+              iconEl("check-circle", "icon-sm icon-positive"),
+              "Cover uploaded to community Blossom",
             ]),
           );
-        } else {
-          htmlWarnSlot.replaceChildren();
+        } else if (d.coverImageUrl) {
+          const savedSha = extractBlossomCoverSha256(d.coverImageUrl);
+          coverStatusPills.push(
+            el("span", { className: "pill pill-neutral mono" }, [
+              iconEl("check-circle", "icon-sm"),
+              savedSha ? "Blossom " + shortHex(savedSha, 8, 6) : "Blossom cover attached",
+            ]),
+          );
         }
+
+        const coverControlChildren = [customCoverInput];
+        if ((d.coverImageUrl || d.coverPreviewDataUrl || d.selectedPresetSrc) && perms.canWriteClassroom) {
+          const removeCoverBtn = el("button", { type: "button", className: "btn btn-danger btn-sm" }, [
+            iconEl("trash", "icon-sm icon-danger"),
+            "Remove Cover",
+          ]);
+          removeCoverBtn.addEventListener("click", function () {
+            const targetSlug = String(d.editingSlug || d.slug || "").trim().toLowerCase();
+            if (targetSlug && state.courseCoverOverrides[targetSlug]) {
+              delete state.courseCoverOverrides[targetSlug];
+            }
+            d.coverUploadSeq = (d.coverUploadSeq || 0) + 1;
+            d.coverImageUrl = null;
+            d.coverPreviewDataUrl = null;
+            d.selectedPresetSrc = null;
+            d.coverUploading = false;
+            d.coverUploadedSuccess = false;
+            d.coverError = null;
+            render();
+          });
+          coverControlChildren.push(el("div", { className: "btn-row" }, [removeCoverBtn]));
+        }
+        if (coverStatusPills.length > 0) {
+          coverControlChildren.push(el("div", { className: "merchant-meta" }, coverStatusPills));
+        }
+        if (d.coverError) {
+          coverControlChildren.push(
+            el("div", { className: "banner banner-danger", role: "alert" }, [
+              iconEl("warning", "icon-sm icon-danger"),
+              el("span", { text: d.coverError }),
+            ]),
+          );
+        }
+
+        const coverPreviewRowChildren = [];
+        if (d.coverPreviewDataUrl || d.selectedPresetSrc || d.coverImageUrl) {
+          const previewFrame = el("div", { className: "course-cover-preview-frame" });
+          if (isSafeImageDataUrl(d.coverPreviewDataUrl)) {
+            previewFrame.appendChild(
+              createSafeImageEl(d.coverPreviewDataUrl, "Course cover preview", "course-cover-preview-img"),
+            );
+          } else if (d.selectedPresetSrc && SAFE_COVER_SRC_RE.test(d.selectedPresetSrc)) {
+            previewFrame.appendChild(
+              createSafeImageEl(d.selectedPresetSrc, "Course cover preview", "course-cover-preview-img"),
+            );
+          } else if (d.coverImageUrl) {
+            const existingSha = extractBlossomCoverSha256(d.coverImageUrl);
+            if (existingSha) {
+              const expectedCoverUrl = d.coverImageUrl;
+              const epoch = state.coverSessionEpoch;
+              previewFrame.appendChild(
+                el("span", {
+                  className: "course-cover-placeholder",
+                  text: state.coverPreviewFailed.has(existingSha) ? "Preview unavailable" : "Loading preview\u2026",
+                }),
+              );
+              ensureCoverDataUrl(existingSha).then(function (dataUrl) {
+                if (
+                  !previewFrame.isConnected ||
+                  epoch !== state.coverSessionEpoch ||
+                  state.courseDraft !== d ||
+                  d.coverImageUrl !== expectedCoverUrl
+                ) {
+                  return;
+                }
+                if (isSafeImageDataUrl(dataUrl)) {
+                  d.coverPreviewDataUrl = dataUrl;
+                  previewFrame.replaceChildren(
+                    createSafeImageEl(dataUrl, "Course cover preview", "course-cover-preview-img"),
+                  );
+                } else {
+                  previewFrame.replaceChildren(
+                    el("span", { className: "course-cover-placeholder", text: "Preview unavailable" }),
+                  );
+                }
+              });
+            }
+          }
+          coverPreviewRowChildren.push(previewFrame);
+        }
+        coverPreviewRowChildren.push(el("div", { className: "course-cover-controls" }, coverControlChildren));
+        coverBox.appendChild(el("div", { className: "course-cover-preview-wrap" }, coverPreviewRowChildren));
+
+        const coverGrid = el("div", { className: "cover-picker-grid" });
+        for (let i = 0; i < COURSE_COVER_PRESETS.length; i += 1) {
+          const preset = COURSE_COVER_PRESETS[i];
+          const selected = d.selectedPresetSrc === preset.src;
+          const presetBtn = el(
+            "button",
+            {
+              type: "button",
+              className: selected ? "cover-preset-btn is-selected" : "cover-preset-btn",
+              disabled: !perms.canWriteClassroom || d.coverUploading,
+            },
+            [
+              createSafeImageEl(preset.src, preset.label, "cover-preset-img"),
+              el("span", { className: "cover-preset-label", text: preset.label }),
+            ],
+          );
+          presetBtn.addEventListener("click", function () {
+            if (!perms.canWriteClassroom || d.coverUploading) return;
+            uploadPresetCoverToBlossom(d, preset);
+          });
+          coverGrid.appendChild(presetBtn);
+        }
+
+        card.appendChild(
+          el("div", { className: "field" }, [
+            el("label", { for: "course-cover-input", text: "Course Cover Image" }),
+            coverBox,
+            el("div", {
+              className: "field-hint",
+              text: "JPEG, PNG, or WebP up to 2 MB \u00B7 EXIF metadata stripped automatically",
+            }),
+            el("div", {
+              className: "field-hint",
+              text: "Or pick a Kijiji artwork preset below (uploads automatically to community Blossom):",
+            }),
+            coverGrid,
+          ]),
+        );
+
+        // Collapsible Advanced URL Slug
+        const adv = el("details", { className: "wizard-advanced" }, [
+          el("summary", { text: "Advanced: Course ID (" + (d.slug || "auto") + ")" }),
+          el("div", { className: "wizard-advanced-body field" }, [
+            el("label", { for: "course-slug-input", text: "URL-safe identifier" }),
+            slugInput,
+          ]),
+        ]);
+        card.appendChild(adv);
+
+        const nextBtn = el(
+          "button",
+          {
+            type: "button",
+            className: "btn btn-primary",
+            disabled: d.coverUploading,
+          },
+          [
+            d.coverUploading ? "Uploading cover\u2026" : "Next: Audience",
+            iconEl("arrow-right", "icon-sm"),
+          ],
+        );
+        nextBtn.addEventListener("click", function () {
+          const t = String(d.title || "").trim();
+          if (!t) {
+            showToast("Please enter a course title first", "danger");
+            return;
+          }
+          if (!d.slug) {
+            d.slug = slugifyClassroomId(t);
+          }
+          const tCheck = detectRawHtmlOrScript(t);
+          const dCheck = detectRawHtmlOrScript(d.description);
+          if (!tCheck.ok || !dCheck.ok) {
+            showToast((!tCheck.ok ? tCheck.reason : dCheck.reason) || "Plain text only", "danger");
+            return;
+          }
+          state.wizardStep = 2;
+          render();
+        });
+
+        card.appendChild(
+          el("div", { className: "wizard-footer" }, [
+            el("span", { className: "field-hint", text: "Step 1 of 3" }),
+            nextBtn,
+          ]),
+        );
+      } else if (step === 2) {
+        card.appendChild(
+          el("div", null, [
+            el("h3", { className: "card-title", text: "2. Choose who can see this course" }),
+            el("p", {
+              className: "card-subtitle",
+              text: "Pick a quick audience preset or adjust individual member roles below.",
+            }),
+          ]),
+        );
+
+        const presetRow = el("div", { className: "pill-group" });
+        const audiencePresets = [
+          {
+            label: "Everyone (incl. Visitors)",
+            roles: ["tourist", "probation_member", "neighbor", "program_member", "verified_merchant", "educator", "owner"],
+          },
+          {
+            label: "Community Members",
+            roles: ["neighbor", "program_member", "verified_merchant", "educator", "owner"],
+          },
+          {
+            label: "Merchants Only",
+            roles: ["verified_merchant", "educator", "owner"],
+          },
+        ];
+        for (let i = 0; i < audiencePresets.length; i += 1) {
+          const ap = audiencePresets[i];
+          const pBtn = el("button", { type: "button", className: "filter-pill", text: ap.label });
+          pBtn.addEventListener("click", function () {
+            d.allowedRoles = new Set(ap.roles);
+            render();
+          });
+          presetRow.appendChild(pBtn);
+        }
+        card.appendChild(presetRow);
+
+        const touristDef = CLASSROOM_ROLES[0];
+        const touristCb = el("input", {
+          type: "checkbox",
+          checked: d.allowedRoles.has(touristDef.id),
+        });
+        touristCb.addEventListener("change", function () {
+          if (touristCb.checked) d.allowedRoles.add(touristDef.id);
+          else d.allowedRoles.delete(touristDef.id);
+        });
+        card.appendChild(
+          el("label", { className: "role-check-tourist" }, [
+            touristCb,
+            iconEl("tourist", "icon-sm"),
+            el("span", { text: "Visitors Welcome \u2014 open to visiting tourists" }),
+          ]),
+        );
+
+        const otherRolesGrid = el("div", { className: "role-checkbox-grid" });
+        for (let i = 1; i < CLASSROOM_ROLES.length; i += 1) {
+          const rd = CLASSROOM_ROLES[i];
+          const cb = el("input", {
+            type: "checkbox",
+            checked: d.allowedRoles.has(rd.id),
+          });
+          cb.addEventListener("change", function () {
+            if (cb.checked) d.allowedRoles.add(rd.id);
+            else d.allowedRoles.delete(rd.id);
+          });
+          otherRolesGrid.appendChild(el("label", { className: "role-check-item" }, [cb, rd.label]));
+        }
+        card.appendChild(otherRolesGrid);
+
+        const prevBtn = el("button", { type: "button", className: "btn btn-ghost" }, [
+          iconEl("arrow-left", "icon-sm"),
+          "Back",
+        ]);
+        prevBtn.addEventListener("click", function () {
+          state.wizardStep = 1;
+          render();
+        });
+
+        const nextBtn = el("button", { type: "button", className: "btn btn-primary" }, [
+          "Next: Lessons & Publish",
+          iconEl("arrow-right", "icon-sm"),
+        ]);
+        nextBtn.addEventListener("click", function () {
+          if (d.allowedRoles.size === 0) {
+            showToast("Select at least one role for this course", "danger");
+            return;
+          }
+          state.wizardStep = 3;
+          render();
+        });
+
+        card.appendChild(el("div", { className: "wizard-footer" }, [prevBtn, nextBtn]));
+      } else {
+        card.appendChild(
+          el("div", null, [
+            el("h3", { className: "card-title", text: "3. Attach lessons & publish" }),
+            el("p", {
+              className: "card-subtitle",
+              text: "Include existing lessons now, or publish right away and write new lessons inside the Course Studio.",
+            }),
+          ]),
+        );
+
+        // Summary preview card
+        const roleCount = d.allowedRoles.size;
+        const openToVisitors = d.allowedRoles.has("tourist");
+        const summaryFallbackSrc = isSafeImageDataUrl(d.coverPreviewDataUrl)
+          ? d.coverPreviewDataUrl
+          : d.selectedPresetSrc && SAFE_COVER_SRC_RE.test(d.selectedPresetSrc)
+            ? d.selectedPresetSrc
+            : resolveCourseCover({ d_slug: d.slug, title: d.title }, state.courseCoverOverrides);
+        const summaryThumb = createSafeImageEl(
+          summaryFallbackSrc,
+          d.title || "Course cover",
+          "wizard-summary-thumb",
+        );
+        if (!isSafeImageDataUrl(d.coverPreviewDataUrl) && d.coverImageUrl) {
+          hydrateCourseCoverImg(summaryThumb, { cover_image_url: d.coverImageUrl });
+        }
+        card.appendChild(
+          el("div", { className: "wizard-summary" }, [
+            summaryThumb,
+            el("div", null, [
+              el("div", { className: "toggle-title", text: d.title || "Untitled Course" }),
+              el("div", {
+                className: "field-hint",
+                text:
+                  (openToVisitors ? "Visitors Welcome \u00B7 " : "") +
+                  String(roleCount) +
+                  " role(s) \u00B7 " +
+                  String(d.lessonRefs.length) +
+                  " lesson(s) attached",
+              }),
+            ]),
+          ]),
+        );
+
+        if (state.classroomLessons.length > 0) {
+          const lessonByRef = new Map();
+          const allRefs = [];
+          for (let i = 0; i < state.classroomLessons.length; i += 1) {
+            const l = state.classroomLessons[i];
+            if (!HEX64_RE.test(l.author_pubkey) || !isValidClassroomSlug(l.d_slug)) continue;
+            const ref = "30023:" + l.author_pubkey + ":" + l.d_slug;
+            lessonByRef.set(ref, l);
+            allRefs.push(ref);
+          }
+
+          const orderedDisplayRefs = d.lessonRefs.slice();
+          const selectedSet = new Set(d.lessonRefs);
+          for (let i = 0; i < allRefs.length; i += 1) {
+            if (!selectedSet.has(allRefs[i])) orderedDisplayRefs.push(allRefs[i]);
+          }
+
+          const pickerList = el("div", { className: "lesson-picker-list" });
+          for (let i = 0; i < orderedDisplayRefs.length; i += 1) {
+            const ref = orderedDisplayRefs[i];
+            const lessonObj = lessonByRef.get(ref);
+            const selIdx = d.lessonRefs.indexOf(ref);
+            const isSelected = selIdx !== -1;
+
+            const cb = el("input", { type: "checkbox", checked: isSelected });
+            cb.addEventListener("change", function () {
+              if (cb.checked) {
+                if (!d.lessonRefs.includes(ref)) d.lessonRefs.push(ref);
+              } else {
+                d.lessonRefs = d.lessonRefs.filter(function (r) {
+                  return r !== ref;
+                });
+              }
+              render();
+            });
+
+            const left = el("label", { className: "lesson-picker-left" }, [
+              cb,
+              isSelected ? el("span", { className: "lesson-order-badge", text: String(selIdx + 1) }) : null,
+              el("div", null, [
+                el("div", { className: "toggle-title", text: lessonObj ? lessonObj.title : ref }),
+                el("div", {
+                  className: "field-hint",
+                  text: lessonObj ? (lessonObj.duration || "Reading") : ref,
+                }),
+              ]),
+            ]);
+
+            const rowChildren = [left];
+            if (isSelected) {
+              const upBtn = el(
+                "button",
+                { type: "button", className: "btn btn-ghost btn-sm", disabled: selIdx === 0, "aria-label": "Move up" },
+                iconEl("arrow-up", "icon-sm"),
+              );
+              upBtn.addEventListener("click", function () {
+                if (selIdx <= 0) return;
+                const tmp = d.lessonRefs[selIdx - 1];
+                d.lessonRefs[selIdx - 1] = d.lessonRefs[selIdx];
+                d.lessonRefs[selIdx] = tmp;
+                render();
+              });
+              const downBtn = el(
+                "button",
+                {
+                  type: "button",
+                  className: "btn btn-ghost btn-sm",
+                  disabled: selIdx >= d.lessonRefs.length - 1,
+                  "aria-label": "Move down",
+                },
+                iconEl("arrow-down", "icon-sm"),
+              );
+              downBtn.addEventListener("click", function () {
+                if (selIdx >= d.lessonRefs.length - 1) return;
+                const tmp = d.lessonRefs[selIdx + 1];
+                d.lessonRefs[selIdx + 1] = d.lessonRefs[selIdx];
+                d.lessonRefs[selIdx] = tmp;
+                render();
+              });
+              rowChildren.push(el("div", { className: "btn-row" }, [upBtn, downBtn]));
+            }
+            pickerList.appendChild(
+              el("div", { className: isSelected ? "lesson-picker-row is-selected" : "lesson-picker-row" }, rowChildren),
+            );
+          }
+          card.appendChild(pickerList);
+        }
+
+        const prevBtn = el("button", { type: "button", className: "btn btn-ghost" }, [
+          iconEl("arrow-left", "icon-sm"),
+          "Back",
+        ]);
+        prevBtn.addEventListener("click", function () {
+          state.wizardStep = 2;
+          render();
+        });
+
+        const publishBtn = el(
+          "button",
+          {
+            type: "button",
+            className: isDirectNip07 ? "btn btn-primary" : "btn btn-espresso",
+            disabled: !perms.canWriteClassroom || state.classroomPublishing || d.coverUploading,
+          },
+          [
+            iconEl(isDirectNip07 ? "key" : "send", isDirectNip07 ? "icon-sm" : "icon-sm icon-on-dark"),
+            state.classroomPublishing
+              ? "Publishing\u2026"
+              : d.coverUploading
+                ? "Uploading cover\u2026"
+                : isDirectNip07
+                  ? "Sign & Publish Course"
+                  : "Send to Kijiji Phone to Sign",
+          ],
+        );
+        publishBtn.addEventListener("click", async function () {
+          if (!perms.canWriteClassroom || state.classroomPublishing || d.coverUploading) return;
+          let built;
+          try {
+            built = buildCourseEventDraft({
+              slug: d.slug,
+              title: d.title,
+              description: d.description,
+              cover_image_url: d.coverImageUrl,
+              allowedRoles: d.allowedRoles,
+              educatorPubkey: state.me ? state.me.pubkey : "",
+              lessonRefs: d.lessonRefs,
+            });
+          } catch (err) {
+            showToast(err ? err.message : "Check course details", "danger");
+            return;
+          }
+          if (built.d_slug) {
+            if (d.coverImageUrl && d.selectedPresetSrc && SAFE_COVER_SRC_RE.test(d.selectedPresetSrc)) {
+              state.courseCoverOverrides[built.d_slug] = d.selectedPresetSrc;
+            } else {
+              delete state.courseCoverOverrides[built.d_slug];
+            }
+          }
+          const ok = await publishOrQueueClassroomDraft(built, "Course");
+          if (ok) {
+            state.classroomView = "gallery";
+            render();
+          }
+        });
+
+        card.appendChild(el("div", { className: "wizard-footer" }, [prevBtn, publishBtn]));
       }
 
-      const titleInput = el("input", {
-        id: "course-title-input",
-        className: "input",
-        type: "text",
-        maxlength: "128",
-        required: true,
-        placeholder: "e.g. Community Tour & Local Bitcoin Basics",
-        value: d.title,
-      });
-      const slugInput = el("input", {
-        id: "course-slug-input",
-        className: "input input-mono",
-        type: "text",
-        maxlength: "128",
-        required: true,
-        readonly: Boolean(d.editingSlug),
-        placeholder: "e.g. community-tour-basics",
-        value: d.slug,
+      shell.appendChild(card);
+      return shell;
+    }
+
+    function renderNotionBlockItem(blk, idx, total) {
+      const box = el("div", { className: "notion-block" });
+
+      const typeSel = el("select", { className: "notion-type-select", "aria-label": "Block type" });
+      for (let i = 0; i < NOTION_BLOCK_TYPES.length; i += 1) {
+        const bt = NOTION_BLOCK_TYPES[i];
+        typeSel.appendChild(el("option", { value: bt.type, selected: blk.type === bt.type, text: bt.label }));
+      }
+      typeSel.addEventListener("change", function () {
+        const nextType = typeSel.value;
+        const textVal =
+          blk.type === "checklist"
+            ? (blk.items || []).map(function (it) { return it.text; }).filter(Boolean).join("\n")
+            : String(blk.text || "");
+        const nextBlock =
+          nextType === "checklist"
+            ? createNotionBlock("checklist", {
+                id: blk.id,
+                items: textVal
+                  ? textVal.split("\n").map(function (line) { return { checked: false, text: line }; })
+                  : [{ checked: false, text: "" }],
+              })
+            : createNotionBlock(nextType, { id: blk.id, text: textVal, tone: blk.tone });
+        state.lessonBlocks[idx] = nextBlock;
+        syncLessonBlocksToDraft();
+        render();
       });
 
+      const upBtn = el(
+        "button",
+        { type: "button", className: "notion-icon-btn", disabled: idx === 0, title: "Move block up", "aria-label": "Move block up" },
+        iconEl("arrow-up", "icon-sm"),
+      );
+      upBtn.addEventListener("click", function () {
+        if (idx <= 0) return;
+        const tmp = state.lessonBlocks[idx - 1];
+        state.lessonBlocks[idx - 1] = state.lessonBlocks[idx];
+        state.lessonBlocks[idx] = tmp;
+        syncLessonBlocksToDraft();
+        render();
+      });
+
+      const downBtn = el(
+        "button",
+        {
+          type: "button",
+          className: "notion-icon-btn",
+          disabled: idx >= total - 1,
+          title: "Move block down",
+          "aria-label": "Move block down",
+        },
+        iconEl("arrow-down", "icon-sm"),
+      );
+      downBtn.addEventListener("click", function () {
+        if (idx >= total - 1) return;
+        const tmp = state.lessonBlocks[idx + 1];
+        state.lessonBlocks[idx + 1] = state.lessonBlocks[idx];
+        state.lessonBlocks[idx] = tmp;
+        syncLessonBlocksToDraft();
+        render();
+      });
+
+      const delBtn = el(
+        "button",
+        { type: "button", className: "notion-icon-btn", title: "Remove block", "aria-label": "Remove block" },
+        iconEl("trash", "icon-sm icon-danger"),
+      );
+      delBtn.addEventListener("click", function () {
+        state.lessonBlocks.splice(idx, 1);
+        if (state.lessonBlocks.length === 0) {
+          state.lessonBlocks.push(createNotionBlock("paragraph", { text: "" }));
+        }
+        syncLessonBlocksToDraft();
+        render();
+      });
+
+      const toolbarLeft = [typeSel];
+      if (blk.type === "callout") {
+        const toneSel = el("select", { className: "notion-type-select", "aria-label": "Callout tone" }, [
+          el("option", { value: "tip", selected: blk.tone === "tip", text: "Tip" }),
+          el("option", { value: "note", selected: blk.tone === "note", text: "Note" }),
+          el("option", { value: "warning", selected: blk.tone === "warning", text: "Warning" }),
+        ]);
+        toneSel.addEventListener("change", function () {
+          blk.tone = toneSel.value;
+          syncLessonBlocksToDraft();
+          render();
+        });
+        toolbarLeft.push(toneSel);
+      }
+
+      box.appendChild(
+        el("div", { className: "notion-block-toolbar" }, [
+          el("div", { className: "notion-block-actions" }, toolbarLeft),
+          el("div", { className: "notion-block-actions" }, [upBtn, downBtn, delBtn]),
+        ]),
+      );
+
+      if (blk.type === "divider") {
+        box.appendChild(el("hr", { className: "notion-divider-line" }));
+        return box;
+      }
+
+      if (blk.type === "heading1" || blk.type === "heading2" || blk.type === "heading3") {
+        const cls =
+          blk.type === "heading1"
+            ? "notion-field notion-field-h1"
+            : blk.type === "heading2"
+              ? "notion-field notion-field-h2"
+              : "notion-field notion-field-h3";
+        const inp = el("input", {
+          type: "text",
+          className: cls,
+          placeholder: blk.type === "heading1" ? "Heading 1" : blk.type === "heading2" ? "Heading 2" : "Heading 3",
+          value: blk.text || "",
+        });
+        inp.addEventListener("input", function () {
+          blk.text = inp.value;
+          syncLessonBlocksToDraft();
+        });
+        box.appendChild(inp);
+        return box;
+      }
+
+      if (blk.type === "checklist") {
+        const rowsWrap = el("div", { className: "notion-checklist-rows" });
+        const items = Array.isArray(blk.items) ? blk.items : [];
+        for (let cIdx = 0; cIdx < items.length; cIdx += 1) {
+          const item = items[cIdx];
+          const cb = el("input", { type: "checkbox", checked: Boolean(item.checked) });
+          cb.addEventListener("change", function () {
+            item.checked = cb.checked;
+            syncLessonBlocksToDraft();
+          });
+          const itemIn = el("input", {
+            type: "text",
+            className: "notion-field notion-field-p",
+            placeholder: "Checklist item\u2026",
+            value: item.text || "",
+          });
+          itemIn.addEventListener("input", function () {
+            item.text = itemIn.value;
+            syncLessonBlocksToDraft();
+          });
+          const rmBtn =
+            items.length > 1
+              ? el("button", { type: "button", className: "notion-icon-btn", "aria-label": "Remove item" }, iconEl("close", "icon-sm"))
+              : null;
+          if (rmBtn) {
+            rmBtn.addEventListener("click", function () {
+              items.splice(cIdx, 1);
+              syncLessonBlocksToDraft();
+              render();
+            });
+          }
+          rowsWrap.appendChild(el("div", { className: "notion-check-row" }, [cb, itemIn, rmBtn]));
+        }
+        const addItemBtn = el("button", { type: "button", className: "btn btn-ghost btn-sm" }, [
+          iconEl("plus", "icon-sm"),
+          "Add checklist item",
+        ]);
+        addItemBtn.addEventListener("click", function () {
+          blk.items.push({ checked: false, text: "" });
+          syncLessonBlocksToDraft();
+          render();
+        });
+        box.appendChild(rowsWrap);
+        box.appendChild(addItemBtn);
+        return box;
+      }
+
+      const placeholderMap = {
+        paragraph: "Write text, use **bold** or *italic*, or type / to add a block\u2026",
+        callout: "Highlight a helpful tip, note, or safety reminder\u2026",
+        quote: "Write a memorable quote or takeaway\u2026",
+        bullet_list: "One bullet point per line\u2026",
+        numbered_list: "One numbered step per line\u2026",
+        code: "Paste a short snippet or command\u2026",
+      };
+      const ta = el("textarea", {
+        className: "notion-field notion-field-p",
+        rows: blk.type === "paragraph" ? "2" : "3",
+        placeholder: placeholderMap[blk.type] || "Write here\u2026",
+      });
+      ta.value = blk.text || "";
+      ta.addEventListener("input", function () {
+        blk.text = ta.value;
+        if (blk.type === "paragraph" && ta.value === "/") {
+          blk.text = "";
+          ta.value = "";
+          state.blockPaletteOpen = true;
+          syncLessonBlocksToDraft();
+          render();
+          return;
+        }
+        syncLessonBlocksToDraft();
+      });
+
+      if (blk.type === "callout") {
+        const toneCls =
+          blk.tone === "warning"
+            ? "notion-callout notion-callout-warning"
+            : blk.tone === "note"
+              ? "notion-callout notion-callout-note"
+              : "notion-callout notion-callout-tip";
+        box.appendChild(el("div", { className: toneCls }, ta));
+      } else if (blk.type === "quote") {
+        box.appendChild(el("div", { className: "notion-quote-wrap" }, ta));
+      } else if (blk.type === "code") {
+        box.appendChild(el("div", { className: "notion-code-wrap" }, ta));
+      } else {
+        box.appendChild(ta);
+      }
+
+      return box;
+    }
+
+    function renderCourseStudio(perms) {
+      const course = findCourseBySlug(state.activeCourseSlug);
+      if (!course) {
+        state.classroomView = "gallery";
+        return renderClassroomGallery(perms);
+      }
+
+      const wrap = el("div", { className: "stack-lg" });
+      const courseCover = resolveCourseCover(course, state.courseCoverOverrides);
+      const courseLessons = getLessonsForCourse(course);
+      const d = state.lessonDraft;
+      const isDirectNip07 = canDirectNip07ClassroomSign();
+
+      // Top Studio Bar
+      const backBtn = el("button", { type: "button", className: "btn btn-ghost btn-sm" }, [
+        iconEl("arrow-left", "icon-sm"),
+        "Courses",
+      ]);
+      backBtn.addEventListener("click", function () {
+        state.classroomView = "gallery";
+        state.activeCourseSlug = null;
+        render();
+      });
+
+      const barActions = [];
+      if (perms.canWriteClassroom) {
+        const mdFileInput = el("input", {
+          type: "file",
+          accept: ".md,.markdown,.txt,text/markdown,text/plain",
+          className: "hidden-file-input",
+        });
+        mdFileInput.addEventListener("change", function () {
+          const file = mdFileInput.files && mdFileInput.files[0];
+          mdFileInput.value = "";
+          if (!perms.canWriteClassroom || !file) return;
+          const sizeNum = Number(file.size);
+          if (!Number.isFinite(sizeNum) || sizeNum <= 0) {
+            showToast("Markdown file is empty.", "danger");
+            return;
+          }
+          if (sizeNum > MAX_MARKDOWN_IMPORT_BYTES) {
+            showToast("Markdown file must be 64 KB or smaller.", "danger");
+            return;
+          }
+          const onLoaded = function (rawText) {
+            let parsed;
+            try {
+              parsed = parseMarkdownImport(rawText, file.name || "imported.md");
+            } catch (parseErr) {
+              showToast(parseErr ? parseErr.message : "Could not safely import Markdown file.", "danger");
+              return;
+            }
+            const blank = makeBlankLessonDraft();
+            blank.title = parsed.title;
+            blank.slug = slugifyClassroomId(parsed.title);
+            blank.courseSlug = course.d_slug;
+            blank.content = parsed.markdown;
+            state.lessonDraft = blank;
+            state.lessonBlocks = parsed.blocks;
+            state.lessonEditorMode = "blocks";
+            render();
+            showToast(
+              parsed.hadUnsafeHtml
+                ? "Imported Markdown into visual blocks (raw HTML removed safely)"
+                : "Imported Markdown into visual blocks",
+              "positive",
+            );
+          };
+          if (typeof file.text === "function") {
+            file.text().then(onLoaded).catch(function () {
+              showToast("Could not read Markdown file", "danger");
+            });
+          } else if (typeof FileReader === "function") {
+            const reader = new FileReader();
+            reader.onload = function () {
+              onLoaded(String(reader.result || ""));
+            };
+            reader.onerror = function () {
+              showToast("Could not read Markdown file", "danger");
+            };
+            reader.readAsText(file);
+          }
+        });
+
+        const importMdBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
+          iconEl("upload", "icon-sm"),
+          "Import .md",
+        ]);
+        importMdBtn.addEventListener("click", function () {
+          mdFileInput.click();
+        });
+
+        const settingsBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
+          iconEl("gear", "icon-sm"),
+          "Course Settings",
+        ]);
+        settingsBtn.addEventListener("click", function () {
+          startCourseWizard(course);
+          render();
+        });
+
+        barActions.push(mdFileInput, importMdBtn, settingsBtn);
+      }
+      if (state.pendingSignRequests.length > 0) {
+        const qBtn = el("button", { type: "button", className: "btn btn-primary btn-sm" }, [
+          iconEl("phone", "icon-sm"),
+          "Phone Queue (" + String(state.pendingSignRequests.length) + ")",
+        ]);
+        qBtn.addEventListener("click", function () {
+          state.classroomView = "pending";
+          state.classroomSubTab = "pending";
+          render();
+        });
+        barActions.push(qBtn);
+      }
+
+      const studioThumb = createSafeImageEl(courseCover, course.title, "studio-course-thumb");
+      hydrateCourseCoverImg(studioThumb, course);
+      wrap.appendChild(
+        el("div", { className: "studio-bar" }, [
+          el("div", { className: "studio-bar-left" }, [
+            backBtn,
+            studioThumb,
+            el("h3", { className: "studio-course-title", text: course.title }),
+          ]),
+          el("div", { className: "btn-row" }, barActions),
+        ]),
+      );
+
+      // Left Pane: Lessons Outline for this course
+      const outline = el("aside", { className: "studio-outline" });
+      const addLessonBtn = perms.canWriteClassroom
+        ? el("button", { type: "button", className: "btn btn-primary btn-sm" }, [
+            iconEl("plus", "icon-sm"),
+            "New Lesson",
+          ])
+        : null;
+      if (addLessonBtn) {
+        addLessonBtn.addEventListener("click", function () {
+          loadLessonIntoStudio(null, course.d_slug);
+          render();
+        });
+      }
+
+      outline.appendChild(
+        el("div", { className: "studio-outline-head" }, [
+          el("h4", { className: "studio-outline-title", text: "Lessons (" + String(courseLessons.length) + ")" }),
+          addLessonBtn,
+        ]),
+      );
+
+      if (courseLessons.length === 0) {
+        outline.appendChild(
+          el("p", {
+            className: "field-hint",
+            text: "Write your first lesson on the right, or click Import .md above.",
+          }),
+        );
+      } else {
+        const list = el("div", { className: "studio-lesson-list" });
+        for (let i = 0; i < courseLessons.length; i += 1) {
+          const item = courseLessons[i];
+          const l = item.lesson;
+          const isActive = d.editingSlug === l.d_slug;
+          const row = el(
+            "div",
+            {
+              className: isActive ? "studio-lesson-item is-active" : "studio-lesson-item",
+              role: "button",
+              tabindex: "0",
+            },
+            [
+              el("span", { className: "studio-lesson-num", text: String(i + 1) }),
+              el("div", { className: "studio-lesson-info" }, [
+                el("span", { className: "studio-lesson-name", text: l.title }),
+                el("span", {
+                  className: "studio-lesson-sub",
+                  text: (l.duration || "5 min") + (l.has_quiz ? " \u00B7 Quiz" : ""),
+                }),
+              ]),
+            ],
+          );
+          row.addEventListener("click", function () {
+            loadLessonIntoStudio(l, course.d_slug);
+            render();
+          });
+          row.addEventListener("keydown", function (evt) {
+            if (evt.key === "Enter" || evt.key === " ") {
+              evt.preventDefault();
+              loadLessonIntoStudio(l, course.d_slug);
+              render();
+            }
+          });
+          list.appendChild(row);
+        }
+        outline.appendChild(list);
+      }
+
+      // Right Pane: Notion-Style Visual Writing Canvas
+      const canvas = el("section", { className: "studio-canvas" });
+
+      const modeTabs = el("div", { className: "studio-mode-tabs", role: "tablist" });
+      const modes = [
+        { id: "blocks", icon: "edit", label: "Blocks" },
+        { id: "preview", icon: "eye", label: "Preview" },
+        { id: "quiz", icon: "quiz", label: d.attachQuiz ? "Quiz (" + String(d.questions.length) + ")" : "Quiz" },
+      ];
+      for (let i = 0; i < modes.length; i += 1) {
+        const m = modes[i];
+        const mBtn = el(
+          "button",
+          {
+            type: "button",
+            role: "tab",
+            "aria-selected": state.lessonEditorMode === m.id ? "true" : "false",
+            className: state.lessonEditorMode === m.id ? "studio-mode-btn is-active" : "studio-mode-btn",
+          },
+          [iconEl(m.icon, "icon-sm"), m.label],
+        );
+        mBtn.addEventListener("click", function () {
+          syncLessonBlocksToDraft();
+          state.lessonEditorMode = m.id;
+          render();
+        });
+        modeTabs.appendChild(mBtn);
+      }
+
+      canvas.appendChild(
+        el("div", { className: "studio-canvas-top" }, [
+          el("span", {
+            className: "pill pill-neutral",
+            text: d.editingSlug ? "Editing Lesson" : "New Lesson in " + course.title,
+          }),
+          modeTabs,
+        ]),
+      );
+
+      // Clean Notion Title + Summary
+      const titleInput = el("input", {
+        id: "lesson-title-input",
+        className: "notion-title-input",
+        type: "text",
+        maxlength: "128",
+        placeholder: "Lesson title\u2026",
+        value: d.title,
+      });
       titleInput.addEventListener("input", function () {
         d.title = titleInput.value;
         if (!d.editingSlug && !d.slugTouched) {
           d.slug = slugifyClassroomId(d.title);
-          slugInput.value = d.slug;
-        }
-        refreshCourseHtmlWarning();
-      });
-      slugInput.addEventListener("input", function () {
-        d.slugTouched = true;
-        d.slug = slugInput.value.trim().toLowerCase();
-      });
-
-      const descInput = el("textarea", {
-        id: "course-desc-input",
-        className: "textarea",
-        rows: "3",
-        placeholder: "Plain-text summary of what learners will cover (no raw HTML).",
-        value: d.description,
-      });
-      descInput.value = d.description;
-      descInput.addEventListener("input", function () {
-        d.description = descInput.value;
-        refreshCourseHtmlWarning();
-      });
-
-      form.appendChild(
-        el("div", { className: "form-grid-2" }, [
-          el("div", { className: "field" }, [el("label", { for: "course-title-input", text: "Course Title" }), titleInput]),
-          el("div", { className: "field" }, [
-            el("label", { for: "course-slug-input", text: "URL-Safe Slug (d tag)" }),
-            slugInput,
-          ]),
-        ]),
-      );
-      form.appendChild(
-        el("div", { className: "field" }, [
-          el("label", { for: "course-desc-input", text: "Course Description (Plain Text)" }),
-          descInput,
-        ]),
-      );
-
-      // Course Cover Image Uploader (ADR-0006 §14.1 — CSP-safe data: preview, zero external img src)
-      const coverField = el("div", { className: "field" }, [
-        el("label", { for: "course-cover-input", text: "Course Cover Image" }),
-      ]);
-      const coverBox = el("div", { className: "course-cover-box" });
-      const coverInput = el("input", {
-        id: "course-cover-input",
-        className: "course-cover-file-input",
-        type: "file",
-        accept: "image/jpeg,image/png,image/webp",
-        disabled: !perms.canWriteClassroom || d.coverUploading,
-      });
-
-      coverInput.addEventListener("change", async function () {
-        const files = coverInput.files;
-        const selected = files && files.length > 0 ? files[0] : null;
-        if (!selected) return;
-
-        const mime = typeof selected.type === "string" ? selected.type.split(";")[0].trim().toLowerCase() : "";
-        if (!ALLOWED_COVER_MIMES.has(mime)) {
-          d.coverError = "Cover image must be JPEG, PNG, or WebP.";
-          coverInput.value = "";
-          showToast(d.coverError, "danger");
-          render();
-          return;
-        }
-        const sizeNum = Number(selected.size);
-        if (!Number.isFinite(sizeNum) || sizeNum <= 0 || sizeNum > MAX_COVER_BYTES) {
-          d.coverError = "Cover image must be between 1 byte and 2 MB.";
-          coverInput.value = "";
-          showToast(d.coverError, "danger");
-          render();
-          return;
-        }
-
-        const seq = (d.coverUploadSeq || 0) + 1;
-        d.coverUploadSeq = seq;
-        const epoch = state.coverSessionEpoch;
-        const prevCoverUrl = d.coverImageUrl;
-        const prevPreview = d.coverPreviewDataUrl;
-        const prevUploadedSuccess = d.coverUploadedSuccess;
-
-        d.coverUploading = true;
-        d.coverUploadedSuccess = false;
-        d.coverError = null;
-        render();
-
-        let localDataUrl = null;
-        try {
-          localDataUrl = await readCoverFileAsSafeDataUrl(selected);
-        } catch (readErr) {
-          if (state.courseDraft !== d || d.coverUploadSeq !== seq || epoch !== state.coverSessionEpoch) return;
-          d.coverUploading = false;
-          d.coverError = readErr ? readErr.message : "Could not preview selected cover image.";
-          showToast(d.coverError, "danger");
-          render();
-          return;
-        }
-
-        if (state.courseDraft !== d || d.coverUploadSeq !== seq || epoch !== state.coverSessionEpoch) return;
-        d.coverPreviewDataUrl = localDataUrl;
-        render();
-
-        try {
-          const uploaded = await api.uploadClassroomCover(selected);
-          if (state.courseDraft !== d || d.coverUploadSeq !== seq || epoch !== state.coverSessionEpoch) return;
-          d.coverImageUrl = uploaded.url;
-          d.coverUploading = false;
-          d.coverUploadedSuccess = true;
-          d.coverError = null;
-          if (isSafeImageDataUrl(localDataUrl)) {
-            if (state.coverPreviewCache.size >= 64) {
-              const oldestKey = state.coverPreviewCache.keys().next().value;
-              if (oldestKey) state.coverPreviewCache.delete(oldestKey);
-            }
-            state.coverPreviewCache.set(uploaded.sha256, localDataUrl);
-            state.coverPreviewFailed.delete(uploaded.sha256);
-          }
-          showToast("Cover uploaded to community Blossom", "positive");
-        } catch (uploadErr) {
-          if (state.courseDraft !== d || d.coverUploadSeq !== seq || epoch !== state.coverSessionEpoch) return;
-          d.coverImageUrl = prevCoverUrl;
-          d.coverPreviewDataUrl = prevPreview;
-          d.coverUploadedSuccess = prevUploadedSuccess;
-          d.coverUploading = false;
-          d.coverError = uploadErr ? uploadErr.message : "Could not upload cover image.";
-          showToast(d.coverError, "danger");
-        } finally {
-          if (state.courseDraft === d && d.coverUploadSeq === seq && epoch === state.coverSessionEpoch) {
-            render();
-          }
         }
       });
 
-      const coverStatusPills = [];
-      if (d.coverUploading) {
-        coverStatusPills.push(
-          el("span", { className: "pill pill-gold" }, [iconEl("clock", "icon-sm"), "Uploading cover\u2026"]),
-        );
-      } else if (d.coverUploadedSuccess && d.coverImageUrl) {
-        coverStatusPills.push(
-          el("span", { className: "pill pill-positive" }, [
-            iconEl("check-circle", "icon-sm icon-positive"),
-            "Cover uploaded to community Blossom",
-          ]),
-        );
-      } else if (d.coverImageUrl) {
-        const savedSha = extractBlossomCoverSha256(d.coverImageUrl);
-        coverStatusPills.push(
-          el("span", { className: "pill pill-neutral mono" }, [
-            iconEl("check-circle", "icon-sm"),
-            savedSha ? "Blossom " + shortHex(savedSha, 8, 6) : "Blossom cover attached",
-          ]),
-        );
-      }
-
-      const coverActionChildren = [coverInput];
-      if ((d.coverImageUrl || d.coverPreviewDataUrl) && perms.canWriteClassroom) {
-        const removeCoverBtn = el("button", { type: "button", className: "btn btn-danger btn-sm" }, [
-          iconEl("trash", "icon-sm icon-danger"),
-          "Remove Cover",
-        ]);
-        removeCoverBtn.addEventListener("click", function () {
-          d.coverUploadSeq = (d.coverUploadSeq || 0) + 1;
-          d.coverImageUrl = null;
-          d.coverPreviewDataUrl = null;
-          d.coverUploading = false;
-          d.coverUploadedSuccess = false;
-          d.coverError = null;
-          render();
-        });
-        coverActionChildren.push(el("div", { className: "btn-row" }, [removeCoverBtn]));
-      }
-      if (coverStatusPills.length > 0) {
-        coverActionChildren.push(el("div", { className: "merchant-meta" }, coverStatusPills));
-      }
-      if (d.coverError) {
-        coverActionChildren.push(
-          el("div", { className: "banner banner-danger", role: "alert" }, [
-            iconEl("warning", "icon-sm icon-danger"),
-            el("span", { text: d.coverError }),
-          ]),
-        );
-      }
-
-      const coverRowChildren = [];
-      if (d.coverPreviewDataUrl || d.coverImageUrl) {
-        const previewFrame = el("div", { className: "course-cover-preview-frame" });
-        if (isSafeImageDataUrl(d.coverPreviewDataUrl)) {
-          previewFrame.appendChild(
-            createSafeCoverImg(d.coverPreviewDataUrl, "Course cover preview", "course-cover-preview-img"),
-          );
-        } else if (d.coverImageUrl) {
-          const existingSha = extractBlossomCoverSha256(d.coverImageUrl);
-          if (existingSha) {
-            const expectedCoverUrl = d.coverImageUrl;
-            const epoch = state.coverSessionEpoch;
-            previewFrame.appendChild(
-              el("span", {
-                className: "course-cover-placeholder",
-                text: state.coverPreviewFailed.has(existingSha) ? "Preview unavailable" : "Loading preview\u2026",
-              }),
-            );
-            ensureCoverDataUrl(existingSha).then(function (dataUrl) {
-              if (
-                !previewFrame.isConnected ||
-                epoch !== state.coverSessionEpoch ||
-                state.courseDraft !== d ||
-                d.coverImageUrl !== expectedCoverUrl
-              ) {
-                return;
-              }
-              const img = createSafeCoverImg(dataUrl, "Course cover preview", "course-cover-preview-img");
-              if (img) {
-                d.coverPreviewDataUrl = dataUrl;
-                previewFrame.replaceChildren(img);
-              } else {
-                previewFrame.replaceChildren(
-                  el("span", { className: "course-cover-placeholder", text: "Preview unavailable" }),
-                );
-              }
-            });
-          }
-        }
-        coverRowChildren.push(previewFrame);
-      }
-      coverRowChildren.push(el("div", { className: "course-cover-controls" }, coverActionChildren));
-      coverBox.appendChild(el("div", { className: "course-cover-preview-wrap" }, coverRowChildren));
-      coverField.appendChild(coverBox);
-      coverField.appendChild(
-        el("div", {
-          className: "field-hint",
-          text: "Optional \u00B7 JPEG, PNG, or WebP up to 2 MB \u00B7 EXIF metadata stripped automatically",
-        }),
-      );
-      form.appendChild(coverField);
-
-      form.appendChild(htmlWarnSlot);
-      refreshCourseHtmlWarning();
-
-      // Per-Course Role Checkboxes (Tourist highlighted in warm Sun Gold!)
-      const rolesSection = el("div", { className: "field" }, [
-        el("label", { text: "Who Can Access This Course? (Select at least 1 role)" }),
-      ]);
-
-      const touristDef = CLASSROOM_ROLES[0];
-      const touristCb = el("input", {
-        type: "checkbox",
-        checked: d.allowedRoles.has(touristDef.id),
-      });
-      touristCb.addEventListener("change", function () {
-        if (touristCb.checked) {
-          d.allowedRoles.add(touristDef.id);
-        } else {
-          d.allowedRoles.delete(touristDef.id);
-        }
-      });
-      rolesSection.appendChild(
-        el("label", { className: "role-check-tourist" }, [
-          touristCb,
-          iconEl("tourist", "icon-sm"),
-          el("span", { text: touristDef.label }),
-        ]),
-      );
-
-      const otherRolesGrid = el("div", { className: "role-checkbox-grid" });
-      for (let i = 1; i < CLASSROOM_ROLES.length; i += 1) {
-        const rd = CLASSROOM_ROLES[i];
-        const cb = el("input", {
-          type: "checkbox",
-          checked: d.allowedRoles.has(rd.id),
-        });
-        cb.addEventListener("change", function () {
-          if (cb.checked) {
-            d.allowedRoles.add(rd.id);
-          } else {
-            d.allowedRoles.delete(rd.id);
-          }
-        });
-        otherRolesGrid.appendChild(el("label", { className: "role-check-item" }, [cb, rd.label]));
-      }
-      rolesSection.appendChild(otherRolesGrid);
-      form.appendChild(rolesSection);
-
-      // Ordered Lesson Picker (kind:30023 references)
-      const pickerField = el("div", { className: "field" }, [
-        el("label", { text: "Ordered Lessons (attaches [\"a\", \"30023:<author>:<slug>\"] tags)" }),
-      ]);
-
-      if (state.classroomLessons.length === 0) {
-        pickerField.appendChild(
-          el("div", {
-            className: "field-hint",
-            text: "Publish lessons in the Lessons sub-tab first, then attach and order them here.",
-          }),
-        );
-      } else {
-        const lessonByRef = new Map();
-        const allRefs = [];
-        for (let i = 0; i < state.classroomLessons.length; i += 1) {
-          const l = state.classroomLessons[i];
-          if (!HEX64_RE.test(l.author_pubkey) || !isValidClassroomSlug(l.d_slug)) continue;
-          const ref = "30023:" + l.author_pubkey + ":" + l.d_slug;
-          lessonByRef.set(ref, l);
-          allRefs.push(ref);
-        }
-
-        // Render selected lessons first in order, then unselected lessons
-        const orderedDisplayRefs = [];
-        const selectedSet = new Set(d.lessonRefs);
-        for (let i = 0; i < d.lessonRefs.length; i += 1) {
-          orderedDisplayRefs.push(d.lessonRefs[i]);
-        }
-        for (let i = 0; i < allRefs.length; i += 1) {
-          if (!selectedSet.has(allRefs[i])) orderedDisplayRefs.push(allRefs[i]);
-        }
-
-        const pickerList = el("div", { className: "lesson-picker-list" });
-        for (let i = 0; i < orderedDisplayRefs.length; i += 1) {
-          const ref = orderedDisplayRefs[i];
-          const lessonObj = lessonByRef.get(ref);
-          const selIdx = d.lessonRefs.indexOf(ref);
-          const isSelected = selIdx !== -1;
-
-          const cb = el("input", { type: "checkbox", checked: isSelected });
-          cb.addEventListener("change", function () {
-            if (cb.checked) {
-              if (!d.lessonRefs.includes(ref)) d.lessonRefs.push(ref);
-            } else {
-              d.lessonRefs = d.lessonRefs.filter((r) => r !== ref);
-            }
-            render();
-          });
-
-          const left = el("label", { className: "lesson-picker-left" }, [
-            cb,
-            isSelected ? el("span", { className: "lesson-order-badge", text: String(selIdx + 1) }) : null,
-            el("div", null, [
-              el("div", {
-                className: "toggle-title",
-                text: lessonObj ? lessonObj.title : ref,
-              }),
-              el("div", {
-                className: "field-hint mono",
-                text: lessonObj ? lessonObj.d_slug + (lessonObj.duration ? " \u00B7 " + lessonObj.duration : "") : ref,
-              }),
-            ]),
-          ]);
-
-          const rowChildren = [left];
-          if (isSelected) {
-            const upBtn = el(
-              "button",
-              {
-                type: "button",
-                className: "btn btn-ghost btn-sm",
-                disabled: selIdx === 0,
-                "aria-label": "Move lesson up",
-              },
-              iconEl("arrow-up", "icon-sm"),
-            );
-            upBtn.addEventListener("click", function () {
-              if (selIdx <= 0) return;
-              const tmp = d.lessonRefs[selIdx - 1];
-              d.lessonRefs[selIdx - 1] = d.lessonRefs[selIdx];
-              d.lessonRefs[selIdx] = tmp;
-              render();
-            });
-
-            const downBtn = el(
-              "button",
-              {
-                type: "button",
-                className: "btn btn-ghost btn-sm",
-                disabled: selIdx >= d.lessonRefs.length - 1,
-                "aria-label": "Move lesson down",
-              },
-              iconEl("arrow-down", "icon-sm"),
-            );
-            downBtn.addEventListener("click", function () {
-              if (selIdx >= d.lessonRefs.length - 1) return;
-              const tmp = d.lessonRefs[selIdx + 1];
-              d.lessonRefs[selIdx + 1] = d.lessonRefs[selIdx];
-              d.lessonRefs[selIdx] = tmp;
-              render();
-            });
-            rowChildren.push(el("div", { className: "btn-row" }, [upBtn, downBtn]));
-          }
-
-          pickerList.appendChild(
-            el("div", { className: isSelected ? "lesson-picker-row is-selected" : "lesson-picker-row" }, rowChildren),
-          );
-        }
-        pickerField.appendChild(pickerList);
-      }
-      form.appendChild(pickerField);
-
-      // Dual Zero-Custody Publish Action
-      const submitBtn = el(
-        "button",
-        {
-          type: "submit",
-          className: isDirectNip07 ? "btn btn-primary" : "btn btn-espresso",
-          disabled: !perms.canWriteClassroom || state.classroomPublishing || d.coverUploading,
-        },
-        [
-          iconEl(isDirectNip07 ? "key" : "send", isDirectNip07 ? "icon-sm" : "icon-sm icon-on-dark"),
-          state.classroomPublishing
-            ? "Publishing\u2026"
-            : isDirectNip07
-              ? "Sign & Publish Course (NIP-07)"
-              : "Send to Kijiji Phone to Sign & Publish",
-        ],
-      );
-
-      const resetBtn = el("button", { type: "button", className: "btn btn-ghost", text: "Reset Form" });
-      resetBtn.addEventListener("click", function () {
-        state.courseDraft = makeBlankCourseDraft();
-        render();
-      });
-
-      form.addEventListener("submit", async function (evt) {
-        evt.preventDefault();
-        if (!perms.canWriteClassroom || state.classroomPublishing || d.coverUploading) return;
-        let built;
-        try {
-          built = buildCourseEventDraft({
-            slug: d.slug,
-            title: d.title,
-            description: d.description,
-            cover_image_url: d.coverImageUrl,
-            allowedRoles: d.allowedRoles,
-            educatorPubkey: state.me ? state.me.pubkey : "",
-            lessonRefs: d.lessonRefs,
-          });
-        } catch (err) {
-          showToast(err ? err.message : "Invalid course fields", "danger");
-          return;
-        }
-        const ok = await publishOrQueueClassroomDraft(built, "Course");
-        if (ok && canDirectNip07ClassroomSign()) {
-          state.courseDraft = makeBlankCourseDraft();
-          render();
-        }
-      });
-
-      form.appendChild(
-        el("div", { className: "field-hint" }, [
-          isDirectNip07
-            ? "Zero server custody: your NIP-07 browser extension signs this kind:30004 course with your own key."
-            : "Zero server custody: your Kijiji phone (Workshop \u2192 Admin Dashboard Login) signs this kind:30004 course with your device key.",
-        ]),
-      );
-      form.appendChild(el("div", { className: "btn-row" }, [submitBtn, resetBtn]));
-      editorCard.appendChild(form);
-
-      split.appendChild(listCard);
-      split.appendChild(editorCard);
-      return split;
-    }
-
-    function renderClassroomLessonsPanel(perms) {
-      const split = el("div", { className: "classroom-split" });
-
-      // Left Panel: Published Lessons List
-      const listCard = el("section", { className: "card" });
-      const newLessonBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
-        iconEl("plus", "icon-sm"),
-        "New Lesson",
-      ]);
-      newLessonBtn.addEventListener("click", function () {
-        state.lessonDraft = makeBlankLessonDraft();
-        render();
-      });
-
-      listCard.appendChild(
-        el("div", { className: "card-header" }, [
-          el("div", null, [
-            el("h3", { className: "card-title" }, [
-              iconEl("book"),
-              "Published Lessons (" + String(state.classroomLessons.length) + ")",
-            ]),
-            el("p", {
-              className: "card-subtitle",
-              text: "Nostr kind:30023 Markdown lessons with optional QuizSchemaV1 checks.",
-            }),
-          ]),
-          perms.canWriteClassroom ? newLessonBtn : null,
-        ]),
-      );
-
-      if (state.classroomLessons.length === 0) {
-        listCard.appendChild(
-          el("div", { className: "empty-state" }, [
-            iconEl("book", "icon-xl"),
-            el("p", { text: "No published lessons yet. Write your first lesson on the right." }),
-          ]),
-        );
-      } else {
-        const list = el("div", { className: "classroom-list" });
-        for (let i = 0; i < state.classroomLessons.length; i += 1) {
-          const l = state.classroomLessons[i];
-          const isEditing = state.lessonDraft.editingSlug === l.d_slug;
-          const card = el("article", { className: isEditing ? "lesson-card is-editing" : "lesson-card" });
-
-          const editBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
-            iconEl("edit", "icon-sm"),
-            isEditing ? "Editing" : "Edit",
-          ]);
-          editBtn.addEventListener("click", function () {
-            loadLessonIntoEditor(l);
-          });
-
-          card.appendChild(
-            el("div", { className: "merchant-head" }, [
-              el("div", null, [
-                el("h4", { className: "merchant-name", text: l.title }),
-                el("div", { className: "field-hint mono", text: "d:" + l.d_slug }),
-              ]),
-              perms.canWriteClassroom ? editBtn : null,
-            ]),
-          );
-
-          if (l.summary) {
-            card.appendChild(el("div", { className: "merchant-detail-line", text: l.summary }));
-          }
-
-          const pills = [];
-          if (l.format) pills.push(el("span", { className: "pill pill-neutral", text: l.format }));
-          if (l.duration) {
-            pills.push(el("span", { className: "pill pill-neutral" }, [iconEl("clock", "icon-sm"), l.duration]));
-          }
-          if (l.course_slug) {
-            pills.push(el("span", { className: "pill pill-neutral mono", text: "course:" + l.course_slug }));
-          }
-          if (l.has_quiz) {
-            pills.push(el("span", { className: "pill pill-gold" }, [iconEl("quiz", "icon-sm"), "Quiz Attached"]));
-          }
-          card.appendChild(el("div", { className: "merchant-meta" }, pills));
-          card.appendChild(el("div", { className: "field-hint", text: "Updated " + formatUnixTime(l.created_at) }));
-          list.appendChild(card);
-        }
-        listCard.appendChild(list);
-      }
-
-      // Right Panel: Lesson Editor + Live Safe Markdown Preview + QuizSchemaV1 Builder
-      const editorCard = el("section", { className: "card" });
-      const d = state.lessonDraft;
-      const isDirectNip07 = canDirectNip07ClassroomSign();
-
-      editorCard.appendChild(
-        el("div", { className: "card-header" }, [
-          el("div", null, [
-            el("h3", { className: "card-title" }, [
-              iconEl("file"),
-              d.editingSlug ? "Edit Lesson (" + d.editingSlug + ")" : "Lesson Editor (kind:30023)",
-            ]),
-            el("p", {
-              className: "card-subtitle",
-              text: "Safe plain Markdown preview (zero HTML) with optional offline self-check quiz.",
-            }),
-          ]),
-          d.editingSlug
-            ? el("span", { className: "pill pill-bitcoin", text: "Replaceable Update" })
-            : el("span", { className: "pill pill-neutral", text: "New Lesson" }),
-        ]),
-      );
-
-      const form = el("form", { className: "form-stack" });
-
-      const htmlWarnSlot = el("div", { id: "lesson-html-warn-slot" });
-      function collectLessonHtmlWarning() {
-        const checks = [d.title, d.summary, d.duration, d.format, d.content];
-        if (d.attachQuiz) {
-          for (let i = 0; i < d.questions.length; i += 1) {
-            const q = d.questions[i];
-            checks.push(q.prompt_plain_text, q.explanation_plain_text);
-            for (let j = 0; j < q.choices.length; j += 1) {
-              checks.push(q.choices[j].text_plain_text);
-            }
-          }
-        }
-        for (let i = 0; i < checks.length; i += 1) {
-          const res = detectRawHtmlOrScript(checks[i]);
-          if (!res.ok) return res.reason;
-        }
-        return null;
-      }
-
-      let publishBtnRef = null;
-      function refreshLessonHtmlWarning() {
-        const msg = collectLessonHtmlWarning();
-        if (msg) {
-          htmlWarnSlot.replaceChildren(
-            el("div", { className: "banner banner-danger", role: "alert" }, [
-              iconEl("warning", "icon-sm icon-danger"),
-              el("span", { text: msg }),
-            ]),
-          );
-        } else {
-          htmlWarnSlot.replaceChildren();
-        }
-        if (publishBtnRef) {
-          publishBtnRef.disabled = !perms.canWriteClassroom || state.classroomPublishing || Boolean(msg);
-        }
-      }
-
-      const titleIn = el("input", {
-        id: "lesson-title-input",
-        className: "input",
-        type: "text",
-        maxlength: "128",
-        required: true,
-        placeholder: "e.g. Protecting Your 12-Word Backup",
-        value: d.title,
-      });
-      const slugIn = el("input", {
-        id: "lesson-slug-input",
-        className: "input input-mono",
-        type: "text",
-        maxlength: "128",
-        required: true,
-        readonly: Boolean(d.editingSlug),
-        placeholder: "e.g. protecting-12-word-backup",
-        value: d.slug,
-      });
-      titleIn.addEventListener("input", function () {
-        d.title = titleIn.value;
-        if (!d.editingSlug && !d.slugTouched) {
-          d.slug = slugifyClassroomId(d.title);
-          slugIn.value = d.slug;
-        }
-        refreshLessonHtmlWarning();
-      });
-      slugIn.addEventListener("input", function () {
-        d.slugTouched = true;
-        d.slug = slugIn.value.trim().toLowerCase();
-      });
-
-      const summaryIn = el("input", {
+      const summaryInput = el("input", {
         id: "lesson-summary-input",
-        className: "input",
+        className: "notion-summary-input",
         type: "text",
         maxlength: "240",
-        placeholder: "Short plain-text summary shown in lesson cards",
+        placeholder: "Add a short summary shown on lesson cards\u2026",
         value: d.summary,
       });
-      summaryIn.addEventListener("input", function () {
-        d.summary = summaryIn.value;
-        refreshLessonHtmlWarning();
+      summaryInput.addEventListener("input", function () {
+        d.summary = summaryInput.value;
       });
 
       const durationIn = el("input", {
-        id: "lesson-duration-input",
         className: "input",
         type: "text",
         maxlength: "32",
-        placeholder: "e.g. 5 min",
+        placeholder: "5 min",
         value: d.duration,
       });
       durationIn.addEventListener("input", function () {
         d.duration = durationIn.value;
-        refreshLessonHtmlWarning();
       });
 
-      const formatSel = el("select", { id: "lesson-format-select", className: "select" });
-      let foundFormat = false;
+      const formatSel = el("select", { className: "select" });
       for (let i = 0; i < LESSON_FORMATS.length; i += 1) {
         const fmt = LESSON_FORMATS[i];
-        if (fmt === d.format) foundFormat = true;
         formatSel.appendChild(el("option", { value: fmt, selected: fmt === d.format, text: fmt }));
-      }
-      if (!foundFormat && d.format) {
-        formatSel.appendChild(el("option", { value: d.format, selected: true, text: d.format }));
       }
       formatSel.addEventListener("change", function () {
         d.format = formatSel.value;
       });
 
-      const courseSlugIn = el("input", {
-        id: "lesson-course-slug-input",
-        className: "input input-mono",
-        type: "text",
-        maxlength: "128",
-        placeholder: "Optional course slug (e.g. community-tour)",
-        value: d.courseSlug,
-      });
-      courseSlugIn.addEventListener("input", function () {
-        d.courseSlug = courseSlugIn.value.trim().toLowerCase();
-      });
-
-      form.appendChild(
-        el("div", { className: "form-grid-2" }, [
-          el("div", { className: "field" }, [el("label", { for: "lesson-title-input", text: "Lesson Title" }), titleIn]),
-          el("div", { className: "field" }, [el("label", { for: "lesson-slug-input", text: "URL-Safe Slug (d tag)" }), slugIn]),
+      canvas.appendChild(titleInput);
+      canvas.appendChild(summaryInput);
+      canvas.appendChild(
+        el("div", { className: "notion-meta-strip" }, [
+          el("span", { className: "field-hint", text: "Duration" }),
+          durationIn,
+          el("span", { className: "field-hint", text: "Format" }),
+          formatSel,
         ]),
       );
 
-      form.appendChild(
-        el("div", { className: "field" }, [el("label", { for: "lesson-summary-input", text: "Summary" }), summaryIn]),
-      );
-
-      const courseFieldChildren = [
-        el("label", { for: "lesson-course-slug-input", text: "Course Tag (Optional)" }),
-        courseSlugIn,
-      ];
-      if (state.classroomCourses.length > 0) {
-        const courseSel = el("select", { className: "select", "aria-label": "Pick existing course slug" });
-        courseSel.appendChild(el("option", { value: "", text: "-- Pick existing course --" }));
-        for (let i = 0; i < state.classroomCourses.length; i += 1) {
-          const c = state.classroomCourses[i];
-          courseSel.appendChild(
-            el("option", {
-              value: c.d_slug,
-              selected: d.courseSlug === c.d_slug,
-              text: c.title + " (" + c.d_slug + ")",
-            }),
-          );
+      if (state.lessonEditorMode === "blocks") {
+        const blocksWrap = el("div", { className: "notion-blocks" });
+        for (let i = 0; i < state.lessonBlocks.length; i += 1) {
+          blocksWrap.appendChild(renderNotionBlockItem(state.lessonBlocks[i], i, state.lessonBlocks.length));
         }
-        courseSel.addEventListener("change", function () {
-          d.courseSlug = courseSel.value;
-          courseSlugIn.value = courseSel.value;
+        canvas.appendChild(blocksWrap);
+
+        const addBlockToggle = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
+          iconEl("plus", "icon-sm"),
+          state.blockPaletteOpen ? "Close Block Menu" : "Add Block",
+        ]);
+        addBlockToggle.addEventListener("click", function () {
+          state.blockPaletteOpen = !state.blockPaletteOpen;
+          render();
         });
-        courseFieldChildren.splice(1, 0, courseSel);
-      }
+        canvas.appendChild(el("div", { className: "btn-row" }, [addBlockToggle]));
 
-      form.appendChild(
-        el("div", { className: "form-grid-3" }, [
-          el("div", { className: "field" }, [el("label", { for: "lesson-duration-input", text: "Duration" }), durationIn]),
-          el("div", { className: "field" }, [el("label", { for: "lesson-format-select", text: "Format" }), formatSel]),
-          el("div", { className: "field" }, courseFieldChildren),
-        ]),
-      );
-
-      // Markdown Editor + 100% DOM-Safe Live Preview
-      const previewPane = el("div", { id: "lesson-md-preview", className: "md-preview" });
-      const mdTextarea = el("textarea", {
-        id: "lesson-content-md",
-        className: "textarea textarea-md",
-        rows: "10",
-        required: true,
-        placeholder: "# Heading\n\n## Key Steps\n- Write plain Markdown\n- Raw HTML tags (<...>) are blocked automatically",
-      });
-      mdTextarea.value = d.content;
-      mdTextarea.addEventListener("input", function () {
-        d.content = mdTextarea.value;
-        renderSafeMarkdownPreview(previewPane, d.content);
-        refreshLessonHtmlWarning();
-      });
-      renderSafeMarkdownPreview(previewPane, d.content);
-
-      form.appendChild(
-        el("div", { className: "md-editor-grid" }, [
-          el("div", { className: "field" }, [
-            el("label", { for: "lesson-content-md", text: "Markdown Content (Zero Raw HTML)" }),
-            mdTextarea,
-          ]),
-          el("div", { className: "field" }, [
-            el("label", null, [iconEl("eye", "icon-sm"), " Safe Live Preview (DOM-Only)"]),
-            previewPane,
-          ]),
-        ]),
-      );
-
-      form.appendChild(htmlWarnSlot);
-
-      // Optional Quiz Builder (QuizSchemaV1)
-      const quizToggle = el("input", {
-        id: "lesson-attach-quiz",
-        type: "checkbox",
-        checked: d.attachQuiz,
-      });
-      quizToggle.addEventListener("change", function () {
-        d.attachQuiz = quizToggle.checked;
-        if (d.attachQuiz && d.format === "Reading") {
-          d.format = "Quiz";
+        if (state.blockPaletteOpen) {
+          const palette = el("div", { className: "block-palette" });
+          for (let i = 0; i < NOTION_BLOCK_TYPES.length; i += 1) {
+            const bt = NOTION_BLOCK_TYPES[i];
+            const pBtn = el("button", { type: "button", className: "block-palette-btn" }, [
+              iconEl(bt.icon, "icon-sm"),
+              bt.label,
+            ]);
+            pBtn.addEventListener("click", function () {
+              state.lessonBlocks.push(createNotionBlock(bt.type));
+              state.blockPaletteOpen = false;
+              syncLessonBlocksToDraft();
+              render();
+            });
+            palette.appendChild(pBtn);
+          }
+          canvas.appendChild(palette);
         }
-        if (d.attachQuiz && d.questions.length === 0) {
-          d.questions = [makeBlankQuizQuestion(1)];
-        }
-        render();
-      });
-
-      form.appendChild(
-        el("label", { className: "toggle-row", for: "lesson-attach-quiz" }, [
-          el("div", null, [
-            el("div", { className: "toggle-title" }, [iconEl("quiz", "icon-sm"), " Attach Self-Check Quiz (QuizSchemaV1)"]),
-            el("div", {
-              className: "toggle-desc",
-              text: "Adds a structured offline multiple-choice quiz in the lesson's quiz_json tag.",
-            }),
-          ]),
-          quizToggle,
-        ]),
-      );
-
-      if (d.attachQuiz) {
-        const qb = el("div", { className: "quiz-builder" });
-        const pctInput = el("input", {
-          id: "quiz-pass-threshold",
-          className: "input",
-          type: "number",
-          min: "1",
-          max: "100",
-          value: String(d.passThresholdPct),
+      } else if (state.lessonEditorMode === "preview") {
+        const previewBox = el("div", { className: "notion-preview" });
+        renderNotionBlocksPreview(previewBox, state.lessonBlocks);
+        canvas.appendChild(previewBox);
+      } else {
+        // Quiz Mode (QuizSchemaV1)
+        const quizToggle = el("input", {
+          id: "lesson-attach-quiz",
+          type: "checkbox",
+          checked: d.attachQuiz,
         });
-        pctInput.addEventListener("input", function () {
-          const v = Number.parseInt(pctInput.value, 10);
-          if (Number.isFinite(v)) d.passThresholdPct = Math.min(100, Math.max(1, v));
+        quizToggle.addEventListener("change", function () {
+          d.attachQuiz = quizToggle.checked;
+          if (d.attachQuiz && d.format === "Reading") d.format = "Quiz";
+          if (d.attachQuiz && d.questions.length === 0) d.questions = [makeBlankQuizQuestion(1)];
+          render();
         });
-        qb.appendChild(
-          el("div", { className: "form-grid-2" }, [
-            el("div", { className: "field" }, [
-              el("label", { for: "quiz-pass-threshold", text: "Pass Threshold (%)" }),
-              pctInput,
+
+        canvas.appendChild(
+          el("label", { className: "toggle-row", for: "lesson-attach-quiz" }, [
+            el("div", null, [
+              el("div", { className: "toggle-title" }, [iconEl("quiz", "icon-sm"), "Include Self-Check Quiz"]),
+              el("div", { className: "toggle-desc", text: "Add multiple-choice questions learners answer offline." }),
             ]),
-            el("div", { className: "field" }, [
-              el("label", { text: "Schema Version" }),
-              el("div", { className: "field-hint mono", text: "QuizSchemaV1 (schema_version: \"1\")" }),
-            ]),
+            quizToggle,
           ]),
         );
 
-        for (let qIdx = 0; qIdx < d.questions.length; qIdx += 1) {
-          const q = d.questions[qIdx];
-          const qCard = el("div", { className: "quiz-question-card" });
-
-          const qHeaderRight = [];
-          if (d.questions.length > 1) {
-            const rmQBtn = el("button", { type: "button", className: "btn btn-danger btn-sm" }, [
-              iconEl("trash", "icon-sm icon-danger"),
-              "Remove",
-            ]);
-            rmQBtn.addEventListener("click", function () {
-              d.questions.splice(qIdx, 1);
-              render();
-            });
-            qHeaderRight.push(rmQBtn);
-          }
-
-          qCard.appendChild(
-            el("div", { className: "merchant-head" }, [
-              el("strong", { text: "Question " + String(qIdx + 1) }),
-              ...qHeaderRight,
+        if (d.attachQuiz) {
+          const qb = el("div", { className: "quiz-builder" });
+          const pctInput = el("input", {
+            id: "quiz-pass-threshold",
+            className: "input",
+            type: "number",
+            min: "1",
+            max: "100",
+            value: String(d.passThresholdPct),
+          });
+          pctInput.addEventListener("input", function () {
+            const v = Number.parseInt(pctInput.value, 10);
+            if (Number.isFinite(v)) d.passThresholdPct = Math.min(100, Math.max(1, v));
+          });
+          qb.appendChild(
+            el("div", { className: "field" }, [
+              el("label", { for: "quiz-pass-threshold", text: "Pass Score (%)" }),
+              pctInput,
             ]),
           );
 
-          const promptIn = el("input", {
-            className: "input",
-            type: "text",
-            placeholder: "Question prompt (plain text)",
-            value: q.prompt_plain_text,
-          });
-          promptIn.addEventListener("input", function () {
-            q.prompt_plain_text = promptIn.value;
-            refreshLessonHtmlWarning();
-          });
-          qCard.appendChild(promptIn);
-
-          const radioGroupName = "quiz-correct-q-" + String(qIdx);
-          for (let cIdx = 0; cIdx < q.choices.length; cIdx += 1) {
-            const ch = q.choices[cIdx];
-            const radio = el("input", {
-              type: "radio",
-              name: radioGroupName,
-              checked: q.correct_choice_id === ch.id,
-              title: "Mark as correct answer",
-              "aria-label": "Mark choice " + ch.id.toUpperCase() + " as correct",
-            });
-            radio.addEventListener("change", function () {
-              if (radio.checked) {
-                q.correct_choice_id = ch.id;
-              }
-            });
-
-            const chInput = el("input", {
-              className: "input",
-              type: "text",
-              placeholder: "Choice " + ch.id.toUpperCase() + " text (plain text)",
-              value: ch.text_plain_text,
-            });
-            chInput.addEventListener("input", function () {
-              ch.text_plain_text = chInput.value;
-              refreshLessonHtmlWarning();
-            });
-
-            const choiceRowChildren = [
-              radio,
-              el("span", { className: "pill pill-neutral mono", text: ch.id.toUpperCase() }),
-              chInput,
-            ];
-            if (q.choices.length > 2) {
-              const rmChBtn = el(
-                "button",
-                { type: "button", className: "btn btn-ghost btn-sm", "aria-label": "Remove choice" },
-                iconEl("close", "icon-sm"),
-              );
-              rmChBtn.addEventListener("click", function () {
-                const removedId = ch.id;
-                q.choices.splice(cIdx, 1);
-                if (q.correct_choice_id === removedId && q.choices.length > 0) {
-                  q.correct_choice_id = q.choices[0].id;
-                }
+          for (let qIdx = 0; qIdx < d.questions.length; qIdx += 1) {
+            const q = d.questions[qIdx];
+            const qCard = el("div", { className: "quiz-question-card" });
+            const rmQBtn =
+              d.questions.length > 1
+                ? el("button", { type: "button", className: "btn btn-danger btn-sm" }, [
+                    iconEl("trash", "icon-sm icon-danger"),
+                    "Remove",
+                  ])
+                : null;
+            if (rmQBtn) {
+              rmQBtn.addEventListener("click", function () {
+                d.questions.splice(qIdx, 1);
                 render();
               });
-              choiceRowChildren.push(rmChBtn);
             }
-            qCard.appendChild(el("div", { className: "quiz-choice-row" }, choiceRowChildren));
-          }
+            qCard.appendChild(
+              el("div", { className: "merchant-head" }, [
+                el("strong", { text: "Question " + String(qIdx + 1) }),
+                rmQBtn,
+              ]),
+            );
 
-          if (q.choices.length < 4) {
-            const addChBtn = el("button", { type: "button", className: "btn btn-ghost btn-sm" }, [
-              iconEl("plus", "icon-sm"),
-              "Add Choice",
-            ]);
-            addChBtn.addEventListener("click", function () {
-              const used = new Set(q.choices.map((x) => x.id));
-              const nextId = ["a", "b", "c", "d"].find((id) => !used.has(id)) || "c" + String(q.choices.length + 1);
-              q.choices.push({ id: nextId, text_plain_text: "" });
-              render();
+            const promptIn = el("input", {
+              className: "input",
+              type: "text",
+              placeholder: "Question prompt",
+              value: q.prompt_plain_text,
             });
-            qCard.appendChild(el("div", { className: "btn-row" }, [addChBtn]));
+            promptIn.addEventListener("input", function () {
+              q.prompt_plain_text = promptIn.value;
+            });
+            qCard.appendChild(promptIn);
+
+            const radioName = "quiz-correct-q-" + String(qIdx);
+            for (let cIdx = 0; cIdx < q.choices.length; cIdx += 1) {
+              const ch = q.choices[cIdx];
+              const radio = el("input", {
+                type: "radio",
+                name: radioName,
+                checked: q.correct_choice_id === ch.id,
+                title: "Mark as correct answer",
+              });
+              radio.addEventListener("change", function () {
+                if (radio.checked) q.correct_choice_id = ch.id;
+              });
+              const chInput = el("input", {
+                className: "input",
+                type: "text",
+                placeholder: "Choice " + ch.id.toUpperCase(),
+                value: ch.text_plain_text,
+              });
+              chInput.addEventListener("input", function () {
+                ch.text_plain_text = chInput.value;
+              });
+              qCard.appendChild(
+                el("div", { className: "quiz-choice-row" }, [
+                  radio,
+                  el("span", { className: "pill pill-neutral mono", text: ch.id.toUpperCase() }),
+                  chInput,
+                ]),
+              );
+            }
+
+            if (q.choices.length < 4) {
+              const addChBtn = el("button", { type: "button", className: "btn btn-ghost btn-sm" }, [
+                iconEl("plus", "icon-sm"),
+                "Add Choice",
+              ]);
+              addChBtn.addEventListener("click", function () {
+                const used = new Set(q.choices.map(function (x) { return x.id; }));
+                const nextId = ["a", "b", "c", "d"].find(function (id) { return !used.has(id); }) || "c" + String(q.choices.length + 1);
+                q.choices.push({ id: nextId, text_plain_text: "" });
+                render();
+              });
+              qCard.appendChild(el("div", { className: "btn-row" }, [addChBtn]));
+            }
+
+            const expIn = el("input", {
+              className: "input",
+              type: "text",
+              placeholder: "Optional explanation shown after answering",
+              value: q.explanation_plain_text || "",
+            });
+            expIn.addEventListener("input", function () {
+              q.explanation_plain_text = expIn.value;
+            });
+            qCard.appendChild(expIn);
+            qb.appendChild(qCard);
           }
 
-          const expIn = el("input", {
-            className: "input",
-            type: "text",
-            placeholder: "Optional explanation shown after answering (plain text)",
-            value: q.explanation_plain_text || "",
+          const addQBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
+            iconEl("plus", "icon-sm"),
+            "Add Question",
+          ]);
+          addQBtn.addEventListener("click", function () {
+            d.questions.push(makeBlankQuizQuestion(d.questions.length + 1));
+            render();
           });
-          expIn.addEventListener("input", function () {
-            q.explanation_plain_text = expIn.value;
-            refreshLessonHtmlWarning();
-          });
-          qCard.appendChild(expIn);
-
-          qb.appendChild(qCard);
+          qb.appendChild(el("div", { className: "btn-row" }, [addQBtn]));
+          canvas.appendChild(qb);
         }
-
-        const addQBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
-          iconEl("plus", "icon-sm"),
-          "Add Question",
-        ]);
-        addQBtn.addEventListener("click", function () {
-          d.questions.push(makeBlankQuizQuestion(d.questions.length + 1));
-          render();
-        });
-        qb.appendChild(el("div", { className: "btn-row" }, [addQBtn]));
-        form.appendChild(qb);
       }
 
+      // Publish Bar
       const publishBtn = el(
         "button",
         {
-          type: "submit",
+          type: "button",
           className: isDirectNip07 ? "btn btn-primary" : "btn btn-espresso",
           disabled: !perms.canWriteClassroom || state.classroomPublishing,
         },
@@ -6563,22 +8517,15 @@
           state.classroomPublishing
             ? "Publishing\u2026"
             : isDirectNip07
-              ? "Sign & Publish Lesson (NIP-07)"
-              : "Send to Kijiji Phone to Sign & Publish",
+              ? "Sign & Publish Lesson"
+              : "Send to Kijiji Phone to Sign",
         ],
       );
-      publishBtnRef = publishBtn;
-      refreshLessonHtmlWarning();
-
-      const resetBtn = el("button", { type: "button", className: "btn btn-ghost", text: "Reset Form" });
-      resetBtn.addEventListener("click", function () {
-        state.lessonDraft = makeBlankLessonDraft();
-        render();
-      });
-
-      form.addEventListener("submit", async function (evt) {
-        evt.preventDefault();
+      publishBtn.addEventListener("click", async function () {
         if (!perms.canWriteClassroom || state.classroomPublishing) return;
+        syncLessonBlocksToDraft();
+        if (!d.slug) d.slug = slugifyClassroomId(d.title);
+        d.courseSlug = course.d_slug;
         let built;
         try {
           built = buildLessonEventDraft({
@@ -6594,29 +8541,45 @@
             questions: d.questions,
           });
         } catch (err) {
-          showToast(err ? err.message : "Invalid lesson fields", "danger");
+          showToast(err ? err.message : "Check lesson title and content", "danger");
           return;
         }
-        const ok = await publishOrQueueClassroomDraft(built, "Lesson");
-        if (ok && canDirectNip07ClassroomSign()) {
-          state.lessonDraft = makeBlankLessonDraft();
-          render();
-        }
+        await publishOrQueueClassroomDraft(built, "Lesson");
       });
 
-      form.appendChild(el("div", { className: "btn-row" }, [publishBtn, resetBtn]));
-      editorCard.appendChild(form);
+      canvas.appendChild(
+        el("div", { className: "studio-publish-bar" }, [
+          el("span", {
+            className: "field-hint",
+            text: isDirectNip07
+              ? "Signed directly by your browser key."
+              : "Sent to your Kijiji phone for approval & signing.",
+          }),
+          publishBtn,
+        ]),
+      );
 
-      split.appendChild(listCard);
-      split.appendChild(editorCard);
-      return split;
+      wrap.appendChild(el("div", { className: "studio-layout" }, [outline, canvas]));
+      return wrap;
     }
 
     function renderClassroomPendingPanel() {
+      const wrap = el("div", { className: "stack-lg" });
+      const backBtn = el("button", { type: "button", className: "btn btn-ghost btn-sm" }, [
+        iconEl("arrow-left", "icon-sm"),
+        "Back to Courses",
+      ]);
+      backBtn.addEventListener("click", function () {
+        state.classroomView = "gallery";
+        state.classroomSubTab = "courses";
+        render();
+      });
+      wrap.appendChild(el("div", { className: "btn-row" }, [backBtn]));
+
       const card = el("section", { className: "card" });
       const refreshBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
         iconEl("refresh", "icon-sm"),
-        "Refresh Queue",
+        "Check Now",
       ]);
       refreshBtn.addEventListener("click", function () {
         loadClassroom(false).then(render);
@@ -6627,11 +8590,11 @@
           el("div", null, [
             el("h3", { className: "card-title" }, [
               iconEl("phone"),
-              "Pending Phone Signatures (" + String(state.pendingSignRequests.length) + ")",
+              "Phone Signing Queue (" + String(state.pendingSignRequests.length) + ")",
             ]),
             el("p", {
               className: "card-subtitle",
-              text: "Unsigned drafts queued strictly for your pubkey. Open Kijiji App \u2192 Workshop \u2192 Admin Dashboard Login to approve and sign on your phone.",
+              text: "Open Workshop \u2192 Admin Dashboard Login on your Kijiji phone to approve and publish.",
             }),
           ]),
           refreshBtn,
@@ -6642,115 +8605,56 @@
         card.appendChild(
           el("div", { className: "empty-state" }, [
             iconEl("check-circle", "icon-xl icon-positive"),
-            el("p", { text: "No pending drafts awaiting phone signature." }),
+            el("p", { text: "All drafts signed. Queue is clear." }),
           ]),
         );
-        return card;
-      }
+      } else {
+        const list = el("div", { className: "stack-md" });
+        for (let i = 0; i < state.pendingSignRequests.length; i += 1) {
+          const req = state.pendingSignRequests[i];
+          const kindLabel = req.kind === 30004 ? "Course" : "Lesson";
+          const cancelBtn = el("button", { type: "button", className: "btn btn-danger btn-sm" }, [
+            iconEl("trash", "icon-sm icon-danger"),
+            "Cancel",
+          ]);
+          cancelBtn.addEventListener("click", function () {
+            cancelPendingSignReq(req.req_id);
+          });
 
-      const list = el("div", { className: "stack-md" });
-      for (let i = 0; i < state.pendingSignRequests.length; i += 1) {
-        const req = state.pendingSignRequests[i];
-        const kindLabel = req.kind === 30004 ? "Course (kind:30004)" : "Lesson (kind:30023)";
-        const cancelBtn = el("button", { type: "button", className: "btn btn-danger btn-sm" }, [
-          iconEl("trash", "icon-sm icon-danger"),
-          "Cancel Draft",
-        ]);
-        cancelBtn.addEventListener("click", function () {
-          cancelPendingSignReq(req.req_id);
-        });
-
-        list.appendChild(
-          el("div", { className: "pending-sign-item" }, [
-            el("div", null, [
-              el("div", { className: "merchant-meta" }, [
-                el("span", { className: "pill pill-gold", text: kindLabel }),
-                el("strong", { text: req.summary_label || req.d_slug }),
-                el("span", { className: "pill pill-neutral mono", text: "d:" + req.d_slug }),
+          list.appendChild(
+            el("div", { className: "pending-sign-item" }, [
+              el("div", null, [
+                el("div", { className: "merchant-meta" }, [
+                  el("span", { className: "pill pill-gold", text: kindLabel }),
+                  el("strong", { text: req.summary_label || req.d_slug }),
+                ]),
+                el("div", {
+                  className: "field-hint mono",
+                  "data-sign-expires": String(req.expires_at_unix),
+                  text: "Expires in " + formatCountdownSeconds(req.expires_at_unix),
+                }),
               ]),
-              el("div", {
-                className: "field-hint mono",
-                text: "Request " + shortHex(req.req_id, 10, 6) + " \u00B7 Created " + formatUnixTime(req.created_at_unix),
-              }),
-              el("div", {
-                className: "field-hint mono",
-                "data-sign-expires": String(req.expires_at_unix),
-                text: "Expires in " + formatCountdownSeconds(req.expires_at_unix),
-              }),
+              cancelBtn,
             ]),
-            cancelBtn,
-          ]),
-        );
+          );
+        }
+        card.appendChild(list);
       }
-      card.appendChild(list);
-      return card;
+      wrap.appendChild(card);
+      return wrap;
     }
 
     function renderClassroomTab(perms) {
       const wrap = el("div", { className: "stack-lg" });
 
-      // Live Pending Phone Signatures Banner slot (auto-updated every 3 s)
-      const pendingSlot = el("div", { id: "classroom-pending-banner-slot" });
-      const pendingBanner = renderPendingSignBanner();
-      if (pendingBanner) {
-        pendingSlot.appendChild(pendingBanner);
-      }
-      wrap.appendChild(pendingSlot);
-
-      // Sub-tab Toolbar
-      const subPills = el("div", { className: "pill-group", role: "tablist", "aria-label": "Classroom sections" });
-      const subTabs = [
-        {
-          id: "courses",
-          icon: "graduation-cap",
-          label: "Courses (" + String(state.classroomCourses.length) + ")",
-        },
-        {
-          id: "lessons",
-          icon: "book",
-          label: "Lessons (" + String(state.classroomLessons.length) + ")",
-        },
-        {
-          id: "pending",
-          icon: "phone",
-          label: "Pending Phone Signatures (" + String(state.pendingSignRequests.length) + ")",
-        },
-      ];
-      for (let i = 0; i < subTabs.length; i += 1) {
-        const st = subTabs[i];
-        const btn = el(
-          "button",
-          {
-            type: "button",
-            role: "tab",
-            "aria-selected": state.classroomSubTab === st.id ? "true" : "false",
-            className: state.classroomSubTab === st.id ? "filter-pill is-active" : "filter-pill",
-          },
-          [iconEl(st.icon, "icon-sm"), st.label],
-        );
-        btn.addEventListener("click", function () {
-          state.classroomSubTab = st.id;
-          render();
-        });
-        subPills.appendChild(btn);
-      }
-
-      const refreshBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
-        iconEl("refresh", "icon-sm"),
-        state.classroomLoading ? "Refreshing\u2026" : "Refresh Classroom",
-      ]);
-      refreshBtn.addEventListener("click", function () {
-        loadClassroom(false).then(render);
-      });
-
-      wrap.appendChild(el("div", { className: "toolbar" }, [subPills, refreshBtn]));
-
-      if (state.classroomSubTab === "courses") {
-        wrap.appendChild(renderClassroomCoursesPanel(perms));
-      } else if (state.classroomSubTab === "lessons") {
-        wrap.appendChild(renderClassroomLessonsPanel(perms));
-      } else {
+      if (state.classroomView === "wizard") {
+        wrap.appendChild(renderCourseWizard(perms));
+      } else if (state.classroomView === "studio") {
+        wrap.appendChild(renderCourseStudio(perms));
+      } else if (state.classroomView === "pending") {
         wrap.appendChild(renderClassroomPendingPanel());
+      } else {
+        wrap.appendChild(renderClassroomGallery(perms));
       }
 
       return wrap;
@@ -6767,26 +8671,39 @@
       }
 
       const perms = getPermissions();
-      const shell = el("div", { className: "app-root" });
-      shell.appendChild(renderTopBar(perms));
-      shell.appendChild(renderNavBar(perms));
+      const shell = el("div", { className: "shell" });
+      shell.appendChild(renderSidebar(perms));
 
-      const main = el("main", { className: "main-content" });
-      if (state.activeTab === "map") {
+      const mainCol = el("div", { className: "shell-main" });
+      mainCol.appendChild(renderWorkspaceTopBar(perms));
+
+      const isStudioWide = state.activeTab === "classroom" && state.classroomView === "studio";
+      const main = el("main", { className: isStudioWide ? "main-content is-studio-wide" : "main-content" });
+
+      if (state.activeTab === "home") {
+        main.appendChild(renderHomeTab(perms));
+      } else if (state.activeTab === "map") {
         main.appendChild(renderMapTab(perms));
       } else if (state.activeTab === "merchants") {
         main.appendChild(renderMerchantsTab(perms));
       } else if (state.activeTab === "classroom" && perms.canReadClassroom) {
         main.appendChild(renderClassroomTab(perms));
-      } else if (state.activeTab === "members" && perms.canViewMembers) {
-        main.appendChild(renderMembersTab(perms));
+      } else if ((state.activeTab === "users" || state.activeTab === "members") && perms.canViewMembers) {
+        main.appendChild(renderUsersTab(perms));
+      } else if (state.activeTab === "invites" && perms.canViewInvites) {
+        main.appendChild(renderInvitesTab(perms));
+      } else if (state.activeTab === "admins" && perms.canViewMembers) {
+        main.appendChild(renderAdminsTab(perms));
       } else if (state.activeTab === "audit" && perms.canViewAudit) {
         main.appendChild(renderAuditTab());
+      } else if (PLANNED_MODULES[state.activeTab]) {
+        main.appendChild(renderPlannedTab(state.activeTab));
       } else {
-        main.appendChild(renderMapTab(perms));
+        main.appendChild(renderHomeTab(perms));
       }
 
-      shell.appendChild(main);
+      mainCol.appendChild(main);
+      shell.appendChild(mainCol);
 
       const shopModal = renderShopInviteModal(perms);
       if (shopModal) shell.appendChild(shopModal);
@@ -6805,6 +8722,8 @@
   root.KijijiAdminNormalizers = Object.freeze({
     INVITE_ROLES,
     CLASSROOM_ROLES,
+    COURSE_COVER_PRESETS,
+    NOTION_BLOCK_TYPES,
     normalizeMapConfig,
     normalizeVerifiedMerchant,
     normalizeOsmMerchant,
@@ -6823,6 +8742,11 @@
     detectRawHtmlOrScript,
     parseSafeMarkdownBlocks,
     renderSafeMarkdownPreview,
+    sanitizeImportedMarkdown,
+    markdownToNotionBlocks,
+    notionBlocksToMarkdown,
+    parseMarkdownImport,
+    resolveCourseCover,
     buildQuizSchemaV1,
     buildCourseEventDraft,
     buildLessonEventDraft,
@@ -6830,6 +8754,11 @@
     isValidBlossomCoverUrl,
     extractBlossomCoverSha256,
     isSafeImageDataUrl,
+    isSafeDisplayCoverSrc,
+    pubkeyHexToNpub,
+    formatNpubShort,
+    formatRelayHost,
+    computeProfileInitials,
   });
 
   if (typeof document !== "undefined") {

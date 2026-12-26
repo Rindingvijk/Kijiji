@@ -1916,3 +1916,206 @@ test("ADR-0006 §14.1: buildCourseEventDraft emits ['image', blossomUrl] and rej
   });
   assert.equal(normalizedBad.cover_image_url, null);
 });
+
+// ==================== MASTER-SHELL & CLASSROOM STUDIO (UNIFIED UX) ====================
+
+test("Master-Shell helpers: NIP-19 pubkeyHexToNpub (canonical test vector), formatNpubShort, formatRelayHost, and computeProfileInitials", () => {
+  const { KijijiAdminNormalizers: N } = loadScriptInSandbox("js/app.js");
+
+  // Official NIP-19 specification vector
+  const npub = N.pubkeyHexToNpub("3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d");
+  assert.equal(npub, "npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6");
+
+  // Non-hex inputs pass through safely without throwing
+  assert.equal(N.pubkeyHexToNpub("not-hex"), "not-hex");
+
+  // Short formatting for bottom-left sidebar profile card
+  const shortNpub = N.formatNpubShort("3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d");
+  assert.equal(shortNpub, "npub180cvv0\u2026yjh6w6");
+
+  // Relay host formatting strips scheme and trailing slash
+  assert.equal(N.formatRelayHost("https://relay.example.community/"), "relay.example.community");
+  assert.equal(N.formatRelayHost("wss://relay.local:8080"), "relay.local:8080");
+  assert.equal(N.formatRelayHost(""), "local-relay");
+
+  // Avatar initials computation from handle or primary role
+  assert.equal(N.computeProfileInitials("@mama_asha", "owner"), "MA");
+  assert.equal(N.computeProfileInitials("juma", "board_admin"), "JU");
+  assert.equal(N.computeProfileInitials("", "board_admin"), "BA");
+  assert.equal(N.computeProfileInitials("", "owner"), "OW");
+});
+
+test("Classroom Studio helpers: Course cover presets, Notion-style Markdown <-> Blocks round-trip, and .md HTML sanitizer", () => {
+  const { KijijiAdminNormalizers: N } = loadScriptInSandbox("js/app.js");
+
+  // 1. Course cover presets exist on disk & deterministic fallback matching
+  assert.equal(N.COURSE_COVER_PRESETS.length, 4);
+  for (const preset of N.COURSE_COVER_PRESETS) {
+    assert.ok(
+      fs.existsSync(path.join(ADMIN_WEB_DIR, preset.src)),
+      `Missing cover preset asset on disk: apps/admin_web/${preset.src}`,
+    );
+  }
+  assert.equal(N.resolveCourseCover({ d_slug: "community-tour", title: "Community Tour" }), "assets/cover_village.png");
+  assert.equal(N.resolveCourseCover({ d_slug: "merchant-pos", title: "Merchant POS" }), "assets/cover_market.png");
+  assert.equal(N.resolveCourseCover({ d_slug: "family-savings", title: "Bitcoin Savings" }), "assets/cover_savings.jpg");
+  assert.equal(
+    N.resolveCourseCover({ d_slug: "custom-course", title: "Custom" }, { "custom-course": "assets/cover_market.png" }),
+    "assets/cover_market.png",
+  );
+
+  // Relative preset path is strictly rejected as kind:30004 ["image", ...] tag (must upload to Blossom per ADR-0006 §14.1)
+  assert.throws(
+    () =>
+      N.buildCourseEventDraft({
+        slug: "market-guide",
+        title: "Market Guide",
+        description: "Local market tips",
+        coverImage: "assets/cover_market.png",
+        allowedRoles: ["neighbor"],
+        createdAt: 1735130500,
+      }),
+    /Blossom HTTPS URL/i,
+  );
+
+  // Canonical Blossom URL emitted cleanly on kind:30004
+  const blossomPresetUrl = `https://media.example/blossom/${"aa".repeat(32)}`;
+  const withBlossomCover = N.buildCourseEventDraft({
+    slug: "market-guide",
+    title: "Market Guide",
+    description: "Local market tips",
+    cover_image_url: blossomPresetUrl,
+    allowedRoles: ["neighbor"],
+    createdAt: 1735130500,
+  });
+  const tags = Array.from(withBlossomCover.event.tags, (t) => Array.from(t));
+  assert.ok(tags.some((t) => t[0] === "image" && t[1] === blossomPresetUrl));
+
+  // 2. Bidirectional Notion Markdown <-> Blocks conversion (headings, callouts, quotes, lists, checklists, code, divider)
+  const sampleMd = [
+    "# Welcome",
+    "",
+    "> [!TIP]",
+    "> Always back up your 12 words on paper.",
+    "",
+    "> Community trust grows locally.",
+    "",
+    "- [x] Verify merchant name",
+    "- [ ] Confirm satoshi amount",
+    "",
+    "- Scan QR",
+    "- Tap Pay",
+    "",
+    "1. Open app",
+    "2. Tap Send",
+    "",
+    "```txt",
+    "lnbc100n1...",
+    "```",
+    "",
+    "---",
+  ].join("\n");
+
+  const blocks = N.markdownToNotionBlocks(sampleMd);
+  assert.deepEqual(
+    Array.from(blocks, (b) => b.type),
+    ["heading1", "callout", "quote", "checklist", "bullet_list", "numbered_list", "code", "divider"],
+  );
+  assert.equal(blocks[1].tone, "tip");
+  assert.equal(blocks[3].items.length, 2);
+  assert.equal(blocks[3].items[0].checked, true);
+
+  const roundTripped = N.notionBlocksToMarkdown(blocks);
+  assert.ok(roundTripped.includes("# Welcome"));
+  assert.ok(roundTripped.includes("> [!TIP]"));
+  assert.ok(roundTripped.includes("- [x] Verify merchant name"));
+  assert.ok(roundTripped.includes("---"));
+
+  // 3. Imported .md sanitizer removes raw HTML/scripts and extracts title
+  const cleanedRaw = N.sanitizeImportedMarkdown("<script>alert(1)</script>Safe <b>text</b>");
+  assert.equal(N.detectRawHtmlOrScript(cleanedRaw).ok, true);
+
+  const imported = N.parseMarkdownImport(
+    "# Safe Guide\n\n<script>alert(1)</script>Hello <b>world</b>!\n\n- Step one",
+    "guide.md",
+  );
+  assert.equal(imported.title, "Safe Guide");
+  assert.equal(imported.hadUnsafeHtml, true);
+  assert.equal(N.detectRawHtmlOrScript(imported.markdown).ok, true);
+});
+
+test("SEC-ADM-01 / SEC-ADM-02 / SEC-ADM-03: adversarial .md import size cap, fixed-point HTML/script sanitizer, and strict cover src validation", () => {
+  const { KijijiAdminNormalizers: N } = loadScriptInSandbox("js/app.js");
+
+  // 1. SEC-ADM-01: Rejects > 64 KiB Markdown imports fail-closed
+  const oversizedMd = "# Big\n\n" + "a".repeat(64 * 1024 + 1);
+  assert.throws(
+    () => N.parseMarkdownImport(oversizedMd, "huge.md"),
+    /64 KB/i,
+    "Expected parseMarkdownImport to reject payloads > 64 KiB",
+  );
+
+  // 2. SEC-ADM-02: Adversarial nested/obfuscated/unclosed HTML, whitespace closing tags, bare script/data URIs & inline handlers
+  const adversarialPayloads = [
+    "<<img >img src=x onerror=alert(1)>Safe paragraph",
+    "<<script>script>alert(1)</script >\nSafe line after script",
+    "<<script>script>alert(1)\nSafe line after unclosed nested script",
+    "<script>evil()</script\n>\nSafe after newline close tag",
+    "Before\n<img src=x onerror=alert(1)\nAfter unclosed img",
+    "Click javascript:alert(1) or vbscript:msgbox(1) or data:text/html;base64,PHNjcmlwdD4= or data:image/svg+xml,<svg/> now",
+    "Inline onclick=alert(1) and onmouseover = steal() text",
+    "Nested <scr<script>ipt>boom()</scr</script>ipt> ok",
+  ];
+  for (const payload of adversarialPayloads) {
+    const res = N.parseMarkdownImport(payload, "adversarial.md");
+    assert.equal(
+      N.detectRawHtmlOrScript(res.markdown).ok,
+      true,
+      `Sanitized markdown failed detectRawHtmlOrScript for payload: ${payload} -> got: ${res.markdown}`,
+    );
+    assert.equal(
+      N.detectRawHtmlOrScript(res.title).ok,
+      true,
+      `Sanitized title failed detectRawHtmlOrScript for payload: ${payload}`,
+    );
+  }
+
+  // Adversarial filename fallback is sanitized and capped at <= 128 chars
+  const evilFileRes = N.parseMarkdownImport(
+    "Plain lesson body without h1 heading.",
+    "<img src=x onerror=alert(1)>_" + "x".repeat(160) + ".md",
+  );
+  assert.equal(N.detectRawHtmlOrScript(evilFileRes.title).ok, true);
+  assert.ok(evilFileRes.title.length <= 128);
+
+  // 3. SEC-ADM-03: isSafeDisplayCoverSrc strict allowlist
+  assert.equal(N.isSafeDisplayCoverSrc("assets/cover_village.png"), true);
+  assert.equal(N.isSafeDisplayCoverSrc("assets/cover_savings.jpg"), true);
+  assert.equal(N.isSafeDisplayCoverSrc("data:image/png;base64,iVBORw0KGgo="), true);
+  assert.equal(N.isSafeDisplayCoverSrc("data:image/jpeg;base64,/9j/4AAQ"), true);
+  assert.equal(N.isSafeDisplayCoverSrc("data:image/webp;base64,UklGRh4="), true);
+
+  const rejectedCoverSrcs = [
+    "assets/icon.svg",
+    "data:image/svg+xml;base64,PHN2Zz4=",
+    "javascript:alert(1)",
+    "https://evil.example/cover.png",
+    "blob:https://relay.example/1234",
+    "../secret.png",
+    "assets/../secret.png",
+    "assets/..png",
+    "assets/.png",
+    "ASSETS/COVER.PNG",
+    "assets/cover.PNG",
+    "assets/cover.v1.png",
+    "",
+    null,
+  ];
+  for (const badSrc of rejectedCoverSrcs) {
+    assert.equal(
+      N.isSafeDisplayCoverSrc(badSrc),
+      false,
+      `Expected isSafeDisplayCoverSrc to reject "${String(badSrc)}"`,
+    );
+  }
+});
