@@ -11,6 +11,7 @@
 
 use super::{
     admin_json_err, admin_json_ok, authenticate_admin_mutation, authenticate_admin_read,
+    avatars::{load_admin_handles_for_pubkeys, load_admin_profiles_for_pubkeys},
     classroom::canonicalize_pinned_classroom_cover_url,
     governance_sign::load_pending_governance_sign_requests_for_author,
     is_owner_or_board,
@@ -212,13 +213,19 @@ struct OfficialChannelDto {
     message_count: u64,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct AdminCommunityGroupDto {
     slug: String,
     name: String,
     description: String,
-    access_mode: &'static str,
+    access_mode: String,
     creator_pubkey: String,
+    #[serde(default)]
+    creator_display_name: Option<String>,
+    #[serde(default)]
+    creator_handle: Option<String>,
+    #[serde(default)]
+    creator_avatar_sha256: Option<String>,
     member_count: u64,
     message_count: u64,
     is_archived: bool,
@@ -320,8 +327,11 @@ pub(super) async fn admin_chats_get_handler(
                 slug: g.slug,
                 name: g.name,
                 description: g.description,
-                access_mode: g.access_mode,
+                access_mode: g.access_mode.to_string(),
                 creator_pubkey: g.creator_pubkey,
+                creator_display_name: None,
+                creator_handle: None,
+                creator_avatar_sha256: None,
                 member_count: g.member_count,
                 message_count: msg_count,
                 is_archived: g.is_archived,
@@ -337,6 +347,26 @@ pub(super) async fn admin_chats_get_handler(
             .then_with(|| b.updated_at_unix.cmp(&a.updated_at_unix))
             .then_with(|| a.slug.cmp(&b.slug))
     });
+
+    let creator_pubkeys: Vec<String> = community_groups
+        .iter()
+        .map(|g| g.creator_pubkey.clone())
+        .collect();
+    let profiles = match load_admin_profiles_for_pubkeys(&state, &creator_pubkeys).await {
+        Ok(m) => m,
+        Err(_) => return admin_json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE"),
+    };
+    let handles = match load_admin_handles_for_pubkeys(&state, &creator_pubkeys).await {
+        Ok(m) => m,
+        Err(_) => return admin_json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE"),
+    };
+    for g in &mut community_groups {
+        if let Some(prof) = profiles.get(&g.creator_pubkey) {
+            g.creator_display_name = prof.display_name.clone();
+            g.creator_avatar_sha256 = prof.avatar_sha256.clone();
+        }
+        g.creator_handle = handles.get(&g.creator_pubkey).cloned();
+    }
 
     let pending_sign_requests = if admin.capabilities.chats_manage {
         match load_pending_governance_sign_requests_for_author(
@@ -719,13 +749,19 @@ fn extract_pinned_imeta_image_url(
     None
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct AdminGroupMessageDto {
     event_id: String,
     pubkey: String,
     created_at: i64,
     content: String,
     image_url: Option<String>,
+    #[serde(default)]
+    author_display_name: Option<String>,
+    #[serde(default)]
+    author_handle: Option<String>,
+    #[serde(default)]
+    author_avatar_sha256: Option<String>,
 }
 
 /// `GET /api/v1/admin/chats/groups/{slug}/messages` (`Owner | BoardAdmin | Moderator`; `ADR-0006` §15.4 #4).
@@ -776,6 +812,7 @@ pub(super) async fn admin_chats_group_messages_get_handler(
     };
 
     let mut messages = Vec::with_capacity(rows.len());
+    let mut author_pubkeys = Vec::with_capacity(rows.len());
     for row in rows {
         let (Ok(id), Ok(pubkey), Ok(created_at), Ok(tags_json), Ok(content)) = (
             row.try_get_string("id"),
@@ -789,13 +826,33 @@ pub(super) async fn admin_chats_group_messages_get_handler(
         let image_url = serde_json::from_str::<Vec<Vec<String>>>(&tags_json)
             .ok()
             .and_then(|tags| extract_pinned_imeta_image_url(&tags, &state.blossom_host));
+        author_pubkeys.push(pubkey.clone());
         messages.push(AdminGroupMessageDto {
             event_id: id,
             pubkey,
             created_at,
             content,
             image_url,
+            author_display_name: None,
+            author_handle: None,
+            author_avatar_sha256: None,
         });
+    }
+
+    let profiles = match load_admin_profiles_for_pubkeys(&state, &author_pubkeys).await {
+        Ok(m) => m,
+        Err(_) => return admin_json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE"),
+    };
+    let handles = match load_admin_handles_for_pubkeys(&state, &author_pubkeys).await {
+        Ok(m) => m,
+        Err(_) => return admin_json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE"),
+    };
+    for msg in &mut messages {
+        if let Some(prof) = profiles.get(&msg.pubkey) {
+            msg.author_display_name = prof.display_name.clone();
+            msg.author_avatar_sha256 = prof.avatar_sha256.clone();
+        }
+        msg.author_handle = handles.get(&msg.pubkey).cloned();
     }
 
     admin_json_ok(

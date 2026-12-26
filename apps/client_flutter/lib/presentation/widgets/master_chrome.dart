@@ -317,7 +317,7 @@ class EspressoMasterHeader extends StatelessWidget {
         ? snapshot.communityName
         : AppStrings.tabLabel(language, activeTab.name);
     final VoidCallback? effectiveSyncTap = onTapSyncStatus ?? onSyncPressed;
-    final Color headerBg = isShopWalletTheme
+    final Color baseHeaderBg = isShopWalletTheme
         ? KijijiTokens.surfaceSunGold
         : KijijiTokens.surfaceEspresso;
     final Color headerFg = isShopWalletTheme
@@ -328,6 +328,11 @@ class EspressoMasterHeader extends StatelessWidget {
         : KijijiTokens.accentBitcoin;
 
     final double clampedCollapse = collapseProgress.clamp(0.0, 1.0);
+    final bool enableCollapseWrapper =
+        collapsibleBodyKey != null || clampedCollapse > 0.0;
+    final Color chromeBackdropBg = enableCollapseWrapper
+        ? Color.lerp(baseHeaderBg, KijijiTokens.surfacePaper, clampedCollapse)!
+        : baseHeaderBg;
     final Widget headerBody = Padding(
       key: collapsibleBodyKey,
       padding: const EdgeInsetsDirectional.fromSTEB(16, 6, 12, 14),
@@ -406,7 +411,7 @@ class EspressoMasterHeader extends StatelessWidget {
                                 color: KijijiTokens.accentBitcoin,
                                 borderRadius: BorderRadius.circular(999),
                                 border: Border.all(
-                                  color: headerBg,
+                                  color: baseHeaderBg,
                                   width: 1.5,
                                 ),
                               ),
@@ -444,8 +449,6 @@ class EspressoMasterHeader extends StatelessWidget {
       ),
     );
 
-    final bool enableCollapseWrapper =
-        collapsibleBodyKey != null || clampedCollapse > 0.0;
     final Widget safeBody = enableCollapseWrapper
         ? ClipRect(
             child: Align(
@@ -456,9 +459,13 @@ class EspressoMasterHeader extends StatelessWidget {
                 excluding: clampedCollapse >= 0.99,
                 child: IgnorePointer(
                   ignoring: clampedCollapse >= 0.99,
-                  child: Opacity(
-                    opacity: (1.0 - (clampedCollapse * 0.92)).clamp(0.0, 1.0),
-                    child: headerBody,
+                  child: ColoredBox(
+                    key: const Key('espresso_header_sliding_surface'),
+                    color: baseHeaderBg,
+                    child: Opacity(
+                      opacity: (1.0 - (clampedCollapse * 0.92)).clamp(0.0, 1.0),
+                      child: headerBody,
+                    ),
                   ),
                 ),
               ),
@@ -468,7 +475,7 @@ class EspressoMasterHeader extends StatelessWidget {
 
     return ColoredBox(
       key: const Key('espresso_master_header'),
-      color: headerBg,
+      color: chromeBackdropBg,
       child: SafeArea(
         bottom: false,
         child: safeBody,

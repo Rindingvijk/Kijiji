@@ -113,11 +113,23 @@ test("Zero external CDN URLs, external fonts, or remote asset links in apps/admi
 
   for (const full of files) {
     const rel = path.relative(REPO_ROOT, full).replace(/\\/g, "/");
+    if (/\.(?:woff2|png|jpg|jpeg|webp)$/i.test(full)) {
+      continue;
+    }
     const content = fs.readFileSync(full, "utf8");
     if (full.endsWith(".svg")) {
       // Allow ONLY canonical XML namespace URI http://www.w3.org/2000/svg inside verbatim SVG icons
       const stripped = content.replace(/http:\/\/www\.w3\.org\/2000\/svg/g, "");
       assert.equal(cdnRe.test(stripped), false, `Unexpected external URL in SVG ${rel}`);
+      cdnRe.lastIndex = 0;
+      continue;
+    }
+    if (rel === "apps/admin_web/fonts/LICENSE-Public-Sans.txt") {
+      // SIL OFL-1.1 license text requires upstream attribution URLs (not loaded by browser)
+      const strippedLicense = content
+        .replace(/https:\/\/github\.com\/uswds\/public-sans/g, "")
+        .replace(/https:\/\/scripts\.sil\.org\/OFL/g, "");
+      assert.equal(cdnRe.test(strippedLicense), false, `Unexpected external URL in ${rel}`);
       cdnRe.lastIndex = 0;
       continue;
     }
@@ -2764,6 +2776,7 @@ test("ADR-0006 §15.6: Slice 3 sidebar wiring, RBAC capabilities & volatile cach
   const wipeBody = wipeMatch[1];
   for (const mustClear of [
     "stopGovSignPollTimers()",
+    "state.avatarDataUrlCache.clear()",
     "state.communityProfile = null",
     "state.profileDraft = null",
     "state.profileMediaCache.clear()",
@@ -2776,17 +2789,19 @@ test("ADR-0006 §15.6: Slice 3 sidebar wiring, RBAC capabilities & volatile cach
     assert.ok(wipeBody.includes(mustClear), `Expected clearDashboardVolatileData() to execute "${mustClear}"`);
   }
 
-  // 4. SEC-H-01 / CR-SH-B1 regression: addActionTile( must appear ONLY inside renderHomeTab (never Classroom)
+  // 4. SEC-H-01 / CR-SH-B1 regression: Home inbox/shortcut helpers appear ONLY inside renderHomeTab (never Classroom)
   const homeStart = appJs.indexOf("function renderHomeTab(perms)");
   const mapStart = appJs.indexOf("function renderMapTab(perms)");
   assert.ok(homeStart > 0 && mapStart > homeStart, "Expected renderHomeTab before renderMapTab in js/app.js");
-  const allAddActionTileMatches = [...appJs.matchAll(/\baddActionTile\s*\(/g)];
-  assert.ok(allAddActionTileMatches.length >= 4, "Expected addActionTile(...) calls inside renderHomeTab");
-  for (const m of allAddActionTileMatches) {
-    assert.ok(
-      m.index > homeStart && m.index < mapStart,
-      `Forbidden addActionTile(...) call outside renderHomeTab at char offset ${m.index} (SEC-H-01 / CR-SH-B1)`,
-    );
+  for (const helperRe of [/\baddHomeShortcut\s*\(/g, /\baddInboxRow\s*\(/g]) {
+    const matches = [...appJs.matchAll(helperRe)];
+    assert.ok(matches.length >= 3, `Expected ${helperRe.source} calls inside renderHomeTab`);
+    for (const m of matches) {
+      assert.ok(
+        m.index > homeStart && m.index < mapStart,
+        `Forbidden ${helperRe.source} call outside renderHomeTab at char offset ${m.index} (SEC-H-01 / CR-SH-B1)`,
+      );
+    }
   }
 
   // 5. CR-SH-L2 & CR-SH-L3 regression: tab-filtered governance sign strip & no duplicate '#' on official channels
@@ -2802,4 +2817,692 @@ test("ADR-0006 §15.6: Slice 3 sidebar wiring, RBAC capabilities & volatile cach
     appJs.includes("showSecondaryLabel"),
     "Expected Official Role Channels renderer to deduplicate '#slug' vs ch.label (CR-SH-L3)",
   );
+});
+
+// ==================== SPRINT I-1B: OPERATIONS DESK, 2× TIMER FIX, AVATARS & MERCHANTS (ADR-0006 §16) ====================
+
+test("ADR-0006 §16.4: Self-hosted Public Sans variable WOFF2 (wOF2 magic bytes), SIL OFL-1.1 license & @font-face", () => {
+  const fontPath = path.join(ADMIN_WEB_DIR, "fonts", "public-sans-latin-var.woff2");
+  const licensePath = path.join(ADMIN_WEB_DIR, "fonts", "LICENSE-Public-Sans.txt");
+  const tokensCss = fs.readFileSync(path.join(ADMIN_WEB_DIR, "styles", "tokens.css"), "utf8");
+
+  assert.ok(fs.existsSync(fontPath), "Expected apps/admin_web/fonts/public-sans-latin-var.woff2");
+  const fontBytes = fs.readFileSync(fontPath);
+  assert.ok(fontBytes.length > 10000, "Expected non-trivial Public Sans variable WOFF2 font payload");
+  // Strict WOFF2 signature: 'wOF2' = 0x77 0x4F 0x46 0x32
+  assert.equal(fontBytes[0], 0x77);
+  assert.equal(fontBytes[1], 0x4f);
+  assert.equal(fontBytes[2], 0x46);
+  assert.equal(fontBytes[3], 0x32);
+
+  assert.ok(fs.existsSync(licensePath), "Expected apps/admin_web/fonts/LICENSE-Public-Sans.txt");
+  const licenseText = fs.readFileSync(licensePath, "utf8");
+  assert.ok(licenseText.includes("SIL OPEN FONT LICENSE Version 1.1"));
+  assert.equal(licenseText.includes("\r\n"), false, "LICENSE-Public-Sans.txt must use strict LF line endings");
+
+  assert.match(
+    tokensCss,
+    /@font-face\s*\{[\s\S]*font-family:\s*'Public Sans'[\s\S]*font-weight:\s*100\s+900[\s\S]*font-display:\s*swap[\s\S]*url\('\.\.\/fonts\/public-sans-latin-var\.woff2'\)\s*format\('woff2'\)/,
+  );
+  assert.ok(tokensCss.includes("'Public Sans'"));
+});
+
+test("ADR-0006 §16.4: Multi-401 single-fire onSessionExpired guard across all 3 api.js 401 paths", async () => {
+  let expiredCalls = 0;
+  let lastExpiredReason = null;
+  let return401 = false;
+
+  const sandbox = loadScriptInSandbox("js/api.js", {
+    location: { origin: "https://relay.example.community" },
+    addEventListener() {},
+    FileReader: class MockFileReader {},
+    async fetch(url) {
+      if (url === "/api/v1/admin/auth/qr-poll") {
+        return {
+          ok: true,
+          status: 200,
+          async text() {
+            return JSON.stringify({
+              status: "approved",
+              session_token: "adm_multi401_token",
+              csrf_token: "csrf_multi401_token",
+              expires_at_unix: 1900000000,
+            });
+          },
+        };
+      }
+      if (return401) {
+        return {
+          ok: false,
+          status: 401,
+          headers: { get: () => "application/json" },
+          async text() {
+            return JSON.stringify({ code: "SESSION_EXPIRED", error: "Session expired" });
+          },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => "application/json" },
+        async text() {
+          return JSON.stringify({ ok: true });
+        },
+      };
+    },
+  });
+
+  const api = sandbox.KijijiApi.createAdminApi({
+    onSessionExpired(reason) {
+      expiredCalls += 1;
+      lastExpiredReason = reason;
+    },
+  });
+
+  // 1. Concurrent 401s on standard JSON requests trigger onSessionExpired EXACTLY ONCE
+  await api.pollQrChallenge("ch_1", "sec_1");
+  assert.equal(api.isAuthenticated(), true);
+  return401 = true;
+
+  const jsonResults = await Promise.allSettled([
+    api.getMe(),
+    api.getMembers(),
+    api.getMapConfig(),
+    api.getMerchants(),
+    api.getAuditLog(),
+  ]);
+  assert.ok(jsonResults.every((r) => r.status === "rejected" && r.reason.status === 401));
+  assert.equal(expiredCalls, 1, "5 concurrent 401 JSON calls must invoke onSessionExpired exactly once");
+  assert.equal(lastExpiredReason, "Session expired");
+  assert.equal(api.isAuthenticated(), false);
+
+  // 2. Subsequent 401 while already signed out must NOT trigger onSessionExpired again
+  await assert.rejects(() => api.getMe(), (err) => err.status === 401);
+  assert.equal(expiredCalls, 1, "401 while unauthenticated must not re-fire onSessionExpired");
+
+  // 3. Re-authenticate and hit ALL 3 401 paths concurrently (JSON + binary upload + avatar blob fetch)
+  return401 = false;
+  await api.pollQrChallenge("ch_2", "sec_2");
+  assert.equal(api.isAuthenticated(), true);
+  return401 = true;
+
+  const validJpegFile = {
+    type: "image/jpeg",
+    size: 4,
+    async arrayBuffer() {
+      return Uint8Array.from([0xff, 0xd8, 0xff, 0xd9]).buffer;
+    },
+  };
+  const validPubkey = "ab".repeat(32);
+
+  const mixedResults = await Promise.allSettled([
+    api.getMe(),
+    api.uploadClassroomCover(validJpegFile),
+    api.fetchAdminAvatarDataUrl(validPubkey),
+  ]);
+  assert.ok(mixedResults.every((r) => r.status === "rejected" && r.reason.status === 401));
+  assert.equal(expiredCalls, 2, "Concurrent 401s across JSON, upload, and avatar fetch must fire onSessionExpired once");
+});
+
+test("ADR-0006 §16.4: Wall-clock QR countdown timer & monotonic qrRequestSeq prevent 2× speed", () => {
+  const sandbox = loadScriptInSandbox("js/app.js");
+  const N = sandbox.KijijiAdminNormalizers;
+
+  const baseNow = 1_750_000_000_000;
+  assert.equal(N.computeWallClockSecondsLeft(baseNow + 90_000, baseNow), 90);
+  assert.equal(N.computeWallClockSecondsLeft(baseNow + 45_200, baseNow), 46);
+  assert.equal(N.computeWallClockSecondsLeft(baseNow + 100, baseNow), 1);
+  assert.equal(N.computeWallClockSecondsLeft(baseNow, baseNow), 0);
+  assert.equal(N.computeWallClockSecondsLeft(baseNow - 5_000, baseNow), 0);
+  assert.equal(N.computeWallClockSecondsLeft(NaN, baseNow), 0);
+
+  const appJs = fs.readFileSync(path.join(ADMIN_WEB_DIR, "js", "app.js"), "utf8");
+  assert.equal(appJs.includes("qrSecondsLeft -= 1"), false, "Mutable qrSecondsLeft -= 1 must be removed");
+  assert.ok(appJs.includes("state.qrRequestSeq += 1"), "stopQrTimers() must increment monotonic qrRequestSeq");
+  assert.ok(
+    appJs.includes('if (seq !== state.qrRequestSeq || state.view !== "login")'),
+    "startQrChallenge() must abort stale responses after await",
+  );
+  assert.ok(
+    appJs.includes("computeWallClockSecondsLeft(deadlineMs, Date.now())"),
+    "qrTickTimer must compute remaining seconds strictly from wall-clock deadlineMs",
+  );
+  assert.ok(
+    appJs.includes('if (activeSeq !== state.qrRequestSeq || state.view !== "login" || !state.qrChallenge)'),
+    "qrTickTimer must check activeSeq & state.view !== 'login'",
+  );
+  assert.ok(
+    appJs.includes("disabled: state.qrLoading"),
+    "Refresh QR button must be disabled while state.qrLoading === true",
+  );
+});
+
+test("ADR-0006 §16.1–§16.2: fetchAdminAvatarDataUrl & volatile RAM avatar cache (dedup, 256 cap, wipe)", async () => {
+  const validPubkey = "1a2b3c4d".repeat(8);
+  const pngBytes = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const expectedDataUrl = "data:image/png;base64," + Buffer.from(pngBytes).toString("base64");
+  const captured = [];
+
+  class MockFileReader {
+    readAsDataURL(blob) {
+      Promise.resolve().then(async () => {
+        const ab = typeof blob.arrayBuffer === "function" ? await blob.arrayBuffer() : new ArrayBuffer(0);
+        const b64 = Buffer.from(new Uint8Array(ab)).toString("base64");
+        this.result = `data:${blob.type};base64,${b64}`;
+        if (typeof this.onload === "function") this.onload();
+      });
+    }
+  }
+
+  let overrideMime = "image/png";
+  let overrideSize = pngBytes.byteLength;
+  const sandbox = loadScriptInSandbox("js/api.js", {
+    location: { origin: "https://relay.example.community" },
+    addEventListener() {},
+    FileReader: MockFileReader,
+    async fetch(url, opts) {
+      captured.push({ url, opts });
+      if (url === "/api/v1/admin/auth/qr-poll") {
+        return {
+          ok: true,
+          status: 200,
+          async text() {
+            return JSON.stringify({ status: "approved", session_token: "adm_av_tok", csrf_token: "csrf_av" });
+          },
+        };
+      }
+      if (url === "/api/v1/admin/auth/challenge") {
+        return {
+          ok: true,
+          status: 200,
+          async text() {
+            return JSON.stringify({ challenge_id: "ch_nip07_av", nonce: "nonce_nip07_av" });
+          },
+        };
+      }
+      if (url === "/api/v1/admin/auth/login") {
+        return {
+          ok: true,
+          status: 200,
+          async text() {
+            return JSON.stringify({
+              session_token: "adm_nip07_av_tok",
+              csrf_token: "csrf_nip07_av",
+              auth_method: "nip07",
+            });
+          },
+        };
+      }
+      if (url === "/api/v1/admin/me") {
+        return {
+          ok: true,
+          status: 200,
+          async text() {
+            return JSON.stringify({ pubkey: validPubkey, roles: ["owner"] });
+          },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: (k) => (k.toLowerCase() === "content-type" ? overrideMime : null) },
+        async blob() {
+          return {
+            type: overrideMime,
+            size: overrideSize,
+            async arrayBuffer() {
+              return pngBytes.buffer.slice(pngBytes.byteOffset, pngBytes.byteOffset + pngBytes.byteLength);
+            },
+          };
+        },
+      };
+    },
+  });
+
+  const api = sandbox.KijijiApi.createAdminApi();
+  await api.pollQrChallenge("c1", "s1");
+
+  // 1. Valid QR Bearer fetch
+  const dataUrl = await api.fetchAdminAvatarDataUrl(validPubkey);
+  assert.equal(dataUrl, expectedDataUrl);
+  assert.equal(dataUrl.startsWith("blob:"), false);
+  const qrCall = captured.at(-1);
+  assert.equal(qrCall.url, "/api/v1/admin/avatars/" + validPubkey);
+  assert.equal(qrCall.opts.headers.Authorization, "Bearer adm_av_tok");
+
+  // 2. Rejects invalid/uppercase/traversal pubkeys BEFORE calling fetch
+  const countBeforeBad = captured.length;
+  for (const bad of ["", "short", validPubkey.toUpperCase(), "../etc/passwd", "zz".repeat(32)]) {
+    await assert.rejects(() => api.fetchAdminAvatarDataUrl(bad), (err) => err.code === "INVALID_HEX64");
+  }
+  assert.equal(captured.length, countBeforeBad, "Invalid pubkeys must fail closed before fetch");
+
+  // 3. Rejects SVG MIME & > 2 MiB fail-closed
+  overrideMime = "image/svg+xml";
+  await assert.rejects(() => api.fetchAdminAvatarDataUrl(validPubkey), (err) => err.code === "INVALID_COVER_MIME");
+  overrideMime = "image/png";
+  overrideSize = 2 * 1024 * 1024 + 1;
+  await assert.rejects(() => api.fetchAdminAvatarDataUrl(validPubkey), (err) => err.code === "COVER_TOO_LARGE");
+  overrideSize = pngBytes.byteLength;
+
+  // 4. NIP-07 session reuses RAM Bearer token (zero NIP-07 signing popup spam while scrolling avatars)
+  let nip07SignCalls = 0;
+  sandbox.nostr = {
+    async signEvent(ev) {
+      nip07SignCalls += 1;
+      return { ...ev, pubkey: validPubkey, id: "44".repeat(32), sig: "55".repeat(64) };
+    },
+  };
+  await api.loginWithNip07();
+  const signCallsAfterLogin = nip07SignCalls;
+  const nipSessionAvatar = await api.fetchAdminAvatarDataUrl(validPubkey);
+  assert.equal(nipSessionAvatar, expectedDataUrl);
+  assert.equal(nip07SignCalls, signCallsAfterLogin, "Avatar GET must use RAM Bearer token without NIP-07 popup spam");
+  assert.equal(captured.at(-1).opts.headers.Authorization, "Bearer adm_nip07_av_tok");
+
+  // 4b. When no Bearer session token is active, NIP-07 fallback signs a NIP-98 GET header
+  await api.logout();
+  const nipFallbackAvatar = await api.fetchAdminAvatarDataUrl(validPubkey);
+  assert.equal(nipFallbackAvatar, expectedDataUrl);
+  const nipCall = captured.at(-1);
+  assert.ok(nipCall.opts.headers.Authorization.startsWith("Nostr "));
+  const nip98Ev = JSON.parse(Buffer.from(nipCall.opts.headers.Authorization.slice(6), "base64").toString("utf8"));
+  assert.deepEqual(nip98Ev.tags[0], ["u", "https://relay.example.community/api/v1/admin/avatars/" + validPubkey]);
+  assert.deepEqual(nip98Ev.tags[1], ["method", "GET"]);
+
+  // 5. Volatile RAM avatar cache: dedup, cap eviction, hash rotation & session wipe
+  const appSandbox = loadScriptInSandbox("js/app.js");
+  const N = appSandbox.KijijiAdminNormalizers;
+  assert.equal(N.AVATAR_CACHE_MAX_ENTRIES, 256);
+
+  let fetchCalls = 0;
+  let resolveSlowFetch = null;
+  const cache = N.createVolatileAvatarCache((pk) => {
+    fetchCalls += 1;
+    if (pk === "ee".repeat(32)) {
+      return new Promise((res) => {
+        resolveSlowFetch = () => res(expectedDataUrl);
+      });
+    }
+    return Promise.resolve(expectedDataUrl);
+  }, 3);
+
+  const pkA = "aa".repeat(32);
+  const pkB = "bb".repeat(32);
+  const pkC = "cc".repeat(32);
+  const pkD = "dd".repeat(32);
+  const sha1 = "11".repeat(32);
+  const sha2 = "22".repeat(32);
+
+  // Concurrent dedup
+  const [r1, r2] = await Promise.all([cache.ensure(pkA, sha1), cache.ensure(pkA, sha1)]);
+  assert.equal(r1, expectedDataUrl);
+  assert.equal(r2, expectedDataUrl);
+  assert.equal(fetchCalls, 1, "Concurrent requests for same (pubkey, sha) must deduplicate");
+  assert.equal(cache.getCached(pkA, sha1), expectedDataUrl);
+
+  // Hash rotation refetches
+  await cache.ensure(pkA, sha2);
+  assert.equal(fetchCalls, 2);
+
+  // Eviction cap (maxEntries = 3)
+  await cache.ensure(pkB, sha1);
+  await cache.ensure(pkC, sha1);
+  assert.equal(cache.size(), 3);
+  await cache.ensure(pkD, sha1);
+  assert.equal(cache.size(), 3, "Avatar cache must never exceed configured cap");
+
+  // Clear wipes RAM AND drops stale in-flight fetches from earlier epoch
+  const stalePromise = cache.ensure("ee".repeat(32), sha1);
+  await Promise.resolve();
+  cache.clear();
+  assert.equal(cache.size(), 0);
+  assert.equal(typeof resolveSlowFetch, "function");
+  resolveSlowFetch();
+  const staleRes = await stalePromise;
+  assert.equal(staleRes, null, "In-flight avatar fetch from cleared epoch must be ignored");
+  assert.equal(cache.size(), 0);
+});
+
+test("ADR-0006 §16.1–§16.2: IdentityLockup 6 AAA monograms (>= 7:1 WCAG), .sas-box/.nav-tab-badge contrast & 7 kind:0 normalizers", () => {
+  const sandbox = loadScriptInSandbox("js/app.js");
+  const N = sandbox.KijijiAdminNormalizers;
+
+  // WCAG 2.1 exact relative luminance & contrast ratio calculator
+  function hexToLuminance(hex) {
+    const clean = hex.replace("#", "");
+    const rgb = [0, 2, 4].map((i) => {
+      const srgb = parseInt(clean.slice(i, i + 2), 16) / 255;
+      return srgb <= 0.03928 ? srgb / 12.92 : Math.pow((srgb + 0.055) / 1.055, 2.4);
+    });
+    return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+  }
+  function contrastRatio(hex1, hex2) {
+    const l1 = hexToLuminance(hex1);
+    const l2 = hexToLuminance(hex2);
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  }
+
+  // 1. All 6 Kijiji earth-tone monogram palettes meet WCAG AAA (>= 7.0:1)
+  assert.equal(N.AVATAR_MONOGRAM_PALETTES.length, 6);
+  for (const pal of N.AVATAR_MONOGRAM_PALETTES) {
+    const ratio = contrastRatio(pal.bg, pal.ink);
+    assert.ok(
+      ratio >= 7.0,
+      `Avatar palette "${pal.id}" (${pal.ink} on ${pal.bg}) contrast ${ratio.toFixed(2)}:1 must be >= 7.0:1 AAA`,
+    );
+  }
+
+  // Deterministic hashing covers all 6 tones
+  const seenTones = new Set();
+  for (let i = 0; i < 64; i += 1) {
+    const pk = i.toString(16).padStart(2, "0").repeat(32);
+    const p1 = N.pickAvatarMonogramPalette(pk);
+    const p2 = N.pickAvatarMonogramPalette(pk);
+    assert.equal(p1.id, p2.id);
+    seenTones.add(p1.id);
+  }
+  assert.equal(seenTones.size, 6, "Monogram hash must distribute across all 6 Kijiji earth tones");
+
+  // 2. WCAG AAA verification on .sas-box & .nav-tab-badge (#1E1512 on #F9C53D >= 11:1)
+  const espressoOnGold = contrastRatio("#1E1512", "#F9C53D");
+  assert.ok(espressoOnGold >= 11.0, `Expected #1E1512 on #F9C53D >= 11:1, got ${espressoOnGold.toFixed(2)}:1`);
+  const adminCss = fs.readFileSync(path.join(ADMIN_WEB_DIR, "styles", "admin.css"), "utf8");
+  assert.match(adminCss, /\.sas-box\s*\{[^}]*background-color:\s*var\(--kijiji-sun-gold\)[^}]*color:\s*var\(--kijiji-espresso\)/);
+  assert.match(adminCss, /\.nav-tab-badge\s*\{[^}]*background-color:\s*var\(--kijiji-sun-gold\)[^}]*color:\s*var\(--kijiji-espresso\)/);
+  assert.match(adminCss, /\.sidebar-nav-badge\s*\{[^}]*background-color:\s*var\(--kijiji-sun-gold\)[^}]*color:\s*var\(--kijiji-espresso\)/);
+
+  // 3. Display name fallback order: display_name -> @handle -> "Community Member"
+  assert.equal(N.resolveIdentityDisplayName({ displayName: "Amina K.", handle: "amina" }), "Amina K.");
+  assert.equal(N.resolveIdentityDisplayName({ displayName: null, handle: "amina" }), "@amina");
+  assert.equal(N.resolveIdentityDisplayName({ displayName: "", handle: "" }), "Community Member");
+
+  // 4. All 7 ADR-0006 §16.1 kind:0 enriched normalizers preserve valid fields & null out absent/invalid ones
+  const sha = "9a".repeat(32);
+  const pk = "bc".repeat(32);
+  const me = N.normalizeAdminMe({
+    pubkey: pk,
+    roles: ["owner"],
+    display_name: "Steward Juma",
+    primary_handle: "juma",
+    nip05: "juma@community.example",
+    avatar_sha256: sha,
+  });
+  assert.equal(me.display_name, "Steward Juma");
+  assert.equal(me.primary_handle, "juma");
+  assert.equal(me.nip05, "juma@community.example");
+  assert.equal(me.avatar_sha256, sha);
+  assert.equal(N.normalizeAdminMe({ pubkey: pk, avatar_sha256: "not-hex" }).avatar_sha256, null);
+
+  const mem = N.normalizeMember({
+    pubkey: pk,
+    roles: ["neighbor"],
+    display_name: "Grace W.",
+    nip05: "grace@example.org",
+    avatar_sha256: sha,
+  });
+  assert.equal(mem.display_name, "Grace W.");
+  assert.equal(mem.nip05, "grace@example.org");
+  assert.equal(mem.avatar_sha256, sha);
+
+  const merch = N.normalizeVerifiedMerchant({
+    shop_pubkey: pk,
+    shop_name: "Asha Bakery",
+    display_name: "Mama Asha",
+    primary_handle: "asha",
+    nip05: "asha@example.org",
+    avatar_sha256: sha,
+  });
+  assert.equal(merch.display_name, "Mama Asha");
+  assert.equal(merch.primary_handle, "asha");
+  assert.equal(merch.avatar_sha256, sha);
+
+  const claim = N.normalizeMerchantClaim({
+    claim_id: "clm_1",
+    claimant_pubkey: pk,
+    claimant_display_name: "Samuel N.",
+    claimant_nip05: "sam@example.org",
+    claimant_avatar_sha256: sha,
+    reviewed_by_display_name: "Steward Juma",
+    reviewed_by_handle: "juma",
+    reviewed_by_avatar_sha256: sha,
+  });
+  assert.equal(claim.claimant_display_name, "Samuel N.");
+  assert.equal(claim.claimant_avatar_sha256, sha);
+  assert.equal(claim.reviewed_by_display_name, "Steward Juma");
+  assert.equal(claim.reviewed_by_handle, "juma");
+
+  const ts = N.normalizeAdminTownsquare({
+    announcements: [{ event_id: "11".repeat(32), pubkey: pk, author_display_name: "Juma", author_handle: "juma", author_avatar_sha256: sha }],
+    reported_posts: [{ event_id: "22".repeat(32), pubkey: pk, author_display_name: "Grace", author_handle: "grace", author_avatar_sha256: sha }],
+    recent_posts: [{ event_id: "33".repeat(32), pubkey: pk, author_display_name: "Asha", author_handle: "asha", author_avatar_sha256: sha }],
+  });
+  assert.equal(ts.announcements[0].author_display_name, "Juma");
+  assert.equal(ts.reported_posts[0].author_handle, "grace");
+  assert.equal(ts.recent_posts[0].author_avatar_sha256, sha);
+
+  const chats = N.normalizeAdminChats({
+    community_groups: [{ slug: "group-coffee-1234", name: "Coffee", creator_pubkey: pk, creator_display_name: "Asha", creator_handle: "asha", creator_avatar_sha256: sha }],
+  });
+  assert.equal(chats.community_groups[0].creator_display_name, "Asha");
+  assert.equal(chats.community_groups[0].creator_avatar_sha256, sha);
+
+  const msg = N.normalizeGroupMessage({
+    event_id: "44".repeat(32),
+    pubkey: pk,
+    content: "Hello",
+    author_display_name: "Grace",
+    author_handle: "grace",
+    author_avatar_sha256: sha,
+  });
+  assert.equal(msg.author_display_name, "Grace");
+  assert.equal(msg.author_avatar_sha256, sha);
+
+  const audit = N.normalizeAuditEntry({
+    seq: 7,
+    steward_pubkey: pk,
+    steward_display_name: "Juma",
+    steward_handle: "juma",
+    steward_avatar_sha256: sha,
+    action: "merchant_claim_approve",
+  });
+  assert.equal(audit.steward_display_name, "Juma");
+  assert.equal(audit.steward_handle, "juma");
+  assert.equal(audit.steward_avatar_sha256, sha);
+  assert.equal(N.formatAuditActionLabel(audit.action), "Merchant Claim Approve");
+});
+
+test("ADR-0006 §16.4: Merchants 3 sub-tabs, 460px Inspector Drawer, Human Member Picker, Anti-Hijack gate & Flat CSS craft", () => {
+  const appJs = fs.readFileSync(path.join(ADMIN_WEB_DIR, "js", "app.js"), "utf8");
+  const adminCss = fs.readFileSync(path.join(ADMIN_WEB_DIR, "styles", "admin.css"), "utf8");
+  const tokensCss = fs.readFileSync(path.join(ADMIN_WEB_DIR, "styles", "tokens.css"), "utf8");
+
+  // 1. Merchants 3 calm underline sub-tabs + 460px Inspector Drawer + Human Member Picker + Anti-Hijack checkbox
+  assert.ok(appJs.includes('label: "Claims Queue"'));
+  assert.ok(appJs.includes('label: "Verified Shops ("'));
+  assert.ok(appJs.includes('label: "Nearby Map Shops ("'));
+  assert.ok(appJs.includes("function renderMerchantInspectorDrawer(perms)"));
+  assert.ok(appJs.includes("function renderHumanMemberPicker(opts)"));
+  assert.ok(appJs.includes('id: "claim-anti-hijack-check"'));
+  assert.ok(
+    appJs.includes("I verified in person or via a trusted steward that this member truly owns this shop"),
+    "Mandatory Anti-Hijack confirmation copy must be present",
+  );
+  assert.ok(
+    appJs.includes("disabled: d.saving || !d.antiHijackConfirmed"),
+    "Approve & Publish Pin must stay disabled until Anti-Hijack checkbox is checked",
+  );
+  assert.ok(appJs.includes('"Approve & Publish Pin"'));
+  assert.ok(appJs.includes('el("details", { className: "tech-details" }'));
+
+  // 2. Flat Operations Desk CSS: 460px drawer, zero 4px border-left stripes, tightened radii, reduced motion
+  assert.match(adminCss, /\.inspector-drawer\s*\{[^}]*width:\s*min\(460px,\s*100vw\)/);
+  assert.equal(/border-left:\s*4px/i.test(adminCss), false, "All 4px colored left-border stripes must be removed");
+  assert.ok(tokensCss.includes("--kijiji-radius-card: 12px;"));
+  assert.ok(tokensCss.includes("--kijiji-radius-input: 8px;"));
+  assert.ok(tokensCss.includes("--kijiji-radius-tag: 6px;"));
+  assert.match(adminCss, /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*\.inspector-drawer[\s\S]*transition:\s*none\s*!important/);
+});
+
+test("ADR-0006 §16.4: Operations Desk Home, WCAG dialog focus-trap, semantic buttons, icon-on-dark & plain-language copy", () => {
+  const appJs = fs.readFileSync(path.join(ADMIN_WEB_DIR, "js", "app.js"), "utf8");
+
+  // 1. Home Pulse Bar + Needs Attention Inbox + 2-col Desk Grid + 4 roadmap tabs preserved
+  assert.ok(appJs.includes('className: "pulse-bar"'));
+  assert.ok(appJs.includes('"Needs Attention"'));
+  assert.ok(appJs.includes("Everything is caught up"));
+  assert.ok(appJs.includes('"home-desk-grid"'));
+  assert.ok(appJs.includes('"Community Status"'));
+
+  // 2. Members table renamed "Member" (never "Member Pubkey") + IdentityLockup rolled out
+  assert.ok(appJs.includes('el("th", { text: "Member" })'));
+  assert.equal(appJs.includes('el("th", { text: "Member Pubkey" })'), false);
+  assert.equal(appJs.includes("function renderAuthorChip("), false, "Legacy renderAuthorChip must be replaced by renderIdentityLockup");
+
+  // 3. Accessibility: Focus-trap + Esc + focus restore + semantic buttons + styled file upload + icon-on-dark
+  assert.ok(appJs.includes("function captureDialogTrigger("));
+  assert.ok(appJs.includes("function restoreDialogFocus("));
+  assert.ok(appJs.includes('evt.key === "Tab"'));
+  assert.ok(appJs.includes('evt.key === "Escape"'));
+  assert.ok(appJs.includes('className: "course-cover-media-btn"'));
+  assert.ok(appJs.includes('className: "course-cover-title-btn"'));
+  assert.ok(appJs.includes("file-upload-trigger"));
+  assert.equal(
+    appJs.includes('el("div", { className: "course-cover-media" }'),
+    false,
+    "Clickable <div> on course cover must be replaced with semantic <button>",
+  );
+  assert.ok(
+    appJs.includes('iconEl(isRemove ? "trash" : "check-circle", isRemove ? "icon-sm icon-on-dark" : "icon-sm")'),
+    "Confirm Remove Post red button must apply icon-on-dark",
+  );
+  assert.ok(
+    appJs.includes('isRestore ? "icon-sm" : "icon-sm icon-on-dark"'),
+    "Confirm Emergency Archive / Confirm Remove Message red buttons must apply icon-on-dark",
+  );
+
+  // 4. Uniform single context-aware signing CTA (no competing disabled Sign & Publish (NIP-07) button)
+  assert.equal(appJs.includes("Sign & Publish (NIP-07)"), false);
+
+  // 5. Plain-language Steward copy (protocol jargon scrubbed from UI strings)
+  for (const forbiddenUiCopy of [
+    "DB Config Active",
+    "Default .env Config",
+    "OpenStreetMap Overpass",
+    "Live NIP-43 member roster",
+    "Append-only SHA-256 hash-chained log",
+    "Community Identity & NIP-11 Discovery",
+    "NIP-29 Community Groups",
+    "SEC-SB-02A creator-bound",
+    "Signed in with Nostr Extension (NIP-07)",
+    "Course (30004)",
+    "Lesson (30023)",
+    "Official Group (30078)",
+    "Announcement (kind:1)",
+  ]) {
+    assert.equal(
+      appJs.includes(forbiddenUiCopy),
+      false,
+      `Expected steward-facing UI jargon "${forbiddenUiCopy}" to be scrubbed from apps/admin_web/js/app.js`,
+    );
+  }
+  assert.equal(
+    /["'`][^"'`\n]*\bVerifiedMerchant\b/.test(appJs),
+    false,
+    'Expected PascalCase "VerifiedMerchant" to be scrubbed from all UI string literals in apps/admin_web/js/app.js',
+  );
+});
+
+test("Sprint I-1B Round 2 Remediation: CR-I1-01, CR-I1-02, CR-I1-04, CR-I1-05/06/08 & SEC-I1-L2/A1/A2", async () => {
+  const sandbox = loadScriptInSandbox("js/app.js");
+  const N = sandbox.KijijiAdminNormalizers;
+  const appJs = fs.readFileSync(path.join(ADMIN_WEB_DIR, "js", "app.js"), "utf8");
+  const adminCss = fs.readFileSync(path.join(ADMIN_WEB_DIR, "styles", "admin.css"), "utf8");
+
+  // 1. CR-I1-01: Nearby drawer declares mergeBtn before picker and directly updates mergeBtn.disabled in onSelectPubkey
+  const nearbyIdx = appJs.indexOf('else if (d.kind === "nearby")');
+  const claimIdx = appJs.indexOf('else if (d.kind === "claim")');
+  assert.ok(nearbyIdx > 0 && claimIdx > nearbyIdx);
+  const nearbySlice = appJs.slice(nearbyIdx, claimIdx);
+  const mergeDeclIdx = nearbySlice.indexOf("const mergeBtn = el(");
+  const pickerCallIdx = nearbySlice.indexOf("renderHumanMemberPicker(");
+  assert.ok(mergeDeclIdx > 0 && pickerCallIdx > mergeDeclIdx, "mergeBtn must be declared before renderHumanMemberPicker");
+  assert.ok(
+    nearbySlice.includes('mergeBtn.disabled = d.saving || !HEX64_RE.test(String(pk || "").toLowerCase());'),
+    "onSelectPubkey must directly toggle mergeBtn.disabled for manual 64-hex paste/clear (CR-I1-01)",
+  );
+
+  // 2. CR-I1-02: hasMemberStorefront cross-joins against verifiedMerchants when GET /members omits has_storefront
+  const pkShop = "aa".repeat(32);
+  const pkNoShop = "bb".repeat(32);
+  const verifiedList = [
+    { shop_pubkey: pkShop, has_storefront: true },
+    { shop_pubkey: pkNoShop, has_storefront: false },
+  ];
+  assert.equal(N.hasMemberStorefront({ pubkey: pkShop, has_storefront: false }, verifiedList), true);
+  assert.equal(N.hasMemberStorefront({ pubkey: pkNoShop, has_storefront: false }, verifiedList), false);
+  assert.equal(N.hasMemberStorefront({ pubkey: pkNoShop, has_storefront: true }, verifiedList), true);
+  assert.equal(N.hasMemberStorefront(null, verifiedList), false);
+  assert.ok(appJs.includes("memberHasStorefront(vm)"), "Picker must use memberHasStorefront(vm)");
+  assert.ok(appJs.includes("if (memberHasStorefront(m))"), "Members table must use memberHasStorefront(m)");
+
+  // 3. CR-I1-04: renderHumanMemberPicker updates ONLY resultsHost in-place (zero full render()) & antiHijackCb toggles approveBtn.disabled directly
+  const pickerFnMatch = appJs.match(/function renderHumanMemberPicker\(opts\)\s*\{([\s\S]*?)\n    \}/);
+  assert.ok(pickerFnMatch, "Expected renderHumanMemberPicker(opts) in js/app.js");
+  assert.equal(
+    /\brender\s*\(\s*\)/.test(pickerFnMatch[1]),
+    false,
+    "renderHumanMemberPicker must update resultsHost in-place without calling full render() (CR-I1-04)",
+  );
+  assert.ok(pickerFnMatch[1].includes("resultsHost.replaceChildren("));
+
+  const claimSlice = appJs.slice(claimIdx, appJs.indexOf("function renderMerchantsTab(perms)"));
+  const antiHijackHandlerMatch = claimSlice.match(/antiHijackCb\.addEventListener\("change",\s*function\s*\(\)\s*\{([\s\S]*?)\}\);/);
+  assert.ok(antiHijackHandlerMatch, "Expected antiHijackCb change listener in Claim Drawer");
+  assert.equal(
+    /\brender\s*\(\s*\)/.test(antiHijackHandlerMatch[1]),
+    false,
+    "antiHijackCb change handler must toggle approveBtn.disabled without full render() (CR-I1-04)",
+  );
+  assert.ok(antiHijackHandlerMatch[1].includes("approveBtn.disabled = d.saving || !d.antiHijackConfirmed;"));
+
+  // 4. CR-I1-05 & CR-I1-06: claimant handle fallback, priorTrigger handoff, live claim coords update
+  assert.ok(nearbySlice.includes("const priorTrigger = state.lastDialogTriggerEl;"));
+  assert.ok(nearbySlice.includes("openShopInviteModal(osm, priorTrigger);"));
+  assert.ok(claimSlice.includes("const claimantMember = findMemberByPubkey(claim.claimant_pubkey);"));
+  assert.ok(claimSlice.includes("claimCoordsEl.textContent ="));
+
+  // 5. CR-I1-08: .btn-positive:hover icon contrast
+  assert.ok(adminCss.includes(".btn-positive:hover:not(:disabled) .icon"));
+
+  // 6. SEC-I1-L2: Avatar cache failed Set capped at <= 512 (FIFO eviction)
+  assert.equal(N.AVATAR_FAILED_MAX_ENTRIES, 512);
+  let attempts = 0;
+  const failingCache = N.createVolatileAvatarCache(
+    () => {
+      attempts += 1;
+      return Promise.reject(new Error("404"));
+    },
+    8,
+    3,
+  );
+  const sha = "12".repeat(32);
+  const pk1 = "01".repeat(32);
+  const pk2 = "02".repeat(32);
+  const pk3 = "03".repeat(32);
+  const pk4 = "04".repeat(32);
+  await failingCache.ensure(pk1, sha);
+  await failingCache.ensure(pk2, sha);
+  await failingCache.ensure(pk3, sha);
+  assert.equal(failingCache.failed.size, 3);
+  await failingCache.ensure(pk4, sha);
+  assert.equal(failingCache.failed.size, 3, "failed Set must never exceed configured cap (SEC-I1-L2)");
+  assert.equal(failingCache.failed.has(pk1 + ":" + sha), false, "Oldest failed key must be evicted FIFO");
+  assert.equal(failingCache.failed.has(pk4 + ":" + sha), true);
+  assert.equal(attempts, 4);
+
+  // 7. SEC-I1-A1 & SEC-I1-A2: dashboard gate on avatarCache.ensure & poll_secret wiped on QR expiry
+  assert.ok(appJs.includes('else if (state.view === "dashboard") {\n          avatarCache.ensure('));
+  const pollSecretWipes = [...appJs.matchAll(/if \(state\.qrChallenge\) state\.qrChallenge\.poll_secret = null;/g)];
+  assert.ok(pollSecretWipes.length >= 3, "All 3 QR expiry paths must wipe state.qrChallenge.poll_secret (SEC-I1-A2)");
 });

@@ -1,4 +1,14 @@
-/* Kijiji Admin Design Tokens — aligned with design/tokens.css (v2.2) */
+/* Kijiji Admin Design Tokens — Operations Desk (ADR-0006 §16.4) */
+
+@font-face {
+  font-family: 'Public Sans';
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url('../fonts/public-sans-latin-var.woff2') format('woff2-variations'),
+       url('../fonts/public-sans-latin-var.woff2') format('woff2');
+}
+
 :root {
   /* Canonical Surface, Brand, Status & Ink Colors */
   --kijiji-color-surface-espresso: #1E1512;
@@ -22,6 +32,7 @@
   --kijiji-color-status-paid-celebration: #15803D;
   --kijiji-color-status-paid-celebration-sub: #DCFCE7;
   --kijiji-color-hairline-warm: #EDE4D7;
+  --kijiji-color-border-sheet: #E6DACB;
   --kijiji-color-ink-primary: #1E1512;
   --kijiji-color-ink-secondary: #5D4B43;
   --kijiji-color-ink-muted: #75635A;
@@ -30,6 +41,20 @@
   --kijiji-color-dock-icon-inactive: #261A16;
   --kijiji-color-qr-quiet-zone-background: #FFFFFF;
   --kijiji-color-qr-quiet-zone-modules: #1E1512;
+
+  /* 6 Warm Kijiji Earth-Tone Avatar Monogram Palettes (>= 7:1 AAA contrast) */
+  --kijiji-avatar-terracotta-bg: #FBECE6;
+  --kijiji-avatar-terracotta-ink: #7C2D12;
+  --kijiji-avatar-ochre-bg: #FEF5D4;
+  --kijiji-avatar-ochre-ink: #1E1512;
+  --kijiji-avatar-sage-bg: #E6F4EC;
+  --kijiji-avatar-sage-ink: #134E31;
+  --kijiji-avatar-cappuccino-bg: #F2E7DC;
+  --kijiji-avatar-cappuccino-ink: #3F2A1D;
+  --kijiji-avatar-espresso-bg: #33251F;
+  --kijiji-avatar-espresso-ink: #F7F1E8;
+  --kijiji-avatar-teal-bg: #E4F5F3;
+  --kijiji-avatar-teal-ink: #114E4A;
 
   /* Short Semantic Aliases */
   --kijiji-espresso: var(--kijiji-color-surface-espresso);
@@ -44,17 +69,18 @@
   --kijiji-danger: var(--kijiji-color-status-danger);
   --kijiji-ink: var(--kijiji-color-ink-primary);
 
-  /* Border Radii */
-  --kijiji-radius-card: 22px;
-  --kijiji-radius-panel: 16px;
-  --kijiji-radius-input: 12px;
+  /* Operations Desk Desktop Radii */
+  --kijiji-radius-card: 12px;
+  --kijiji-radius-panel: 10px;
+  --kijiji-radius-input: 8px;
+  --kijiji-radius-tag: 6px;
   --kijiji-radius-pill: 999px;
-  --kijiji-radius-sticker: 16px;
+  --kijiji-radius-sticker: 12px;
 
-  /* Borderless Warm Elevation Shadows */
-  --kijiji-shadow-card: 0 2px 10px rgba(30, 21, 18, 0.05);
-  --kijiji-shadow-elevated: 0 8px 24px rgba(30, 21, 18, 0.12);
-  --kijiji-shadow-medallion: 0 4px 12px rgba(30, 21, 18, 0.21);
+  /* Flat Warm Paper Elevation Shadows */
+  --kijiji-shadow-card: 0 1px 2px rgba(30, 21, 18, 0.04);
+  --kijiji-shadow-elevated: 0 8px 24px rgba(30, 21, 18, 0.14);
+  --kijiji-shadow-medallion: 0 2px 6px rgba(30, 21, 18, 0.18);
 
   /* Typography & Accessibility Geometry */
   --kijiji-font-family: 'Public Sans', system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;

@@ -13,6 +13,7 @@
 
 use super::{
     admin_json_err, admin_json_ok, authenticate_admin_mutation, authenticate_admin_read,
+    avatars::{load_admin_handles_for_pubkeys, load_admin_profiles_for_pubkeys},
     governance_sign::load_pending_governance_sign_requests_for_author,
     is_owner_or_board,
     profile::{
@@ -430,16 +431,22 @@ pub async fn townsquare_report_signal_post_handler(
     )
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct AdminAnnouncementItemDto {
     event_id: String,
     pubkey: String,
     created_at: i64,
     content: String,
     is_pinned: bool,
+    #[serde(default)]
+    author_display_name: Option<String>,
+    #[serde(default)]
+    author_handle: Option<String>,
+    #[serde(default)]
+    author_avatar_sha256: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct AdminReportedPostDto {
     event_id: String,
     kind: u16,
@@ -450,9 +457,15 @@ struct AdminReportedPostDto {
     report_count: u64,
     categories: Vec<String>,
     latest_report_at_unix: i64,
+    #[serde(default)]
+    author_display_name: Option<String>,
+    #[serde(default)]
+    author_handle: Option<String>,
+    #[serde(default)]
+    author_avatar_sha256: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct AdminRecentPostDto {
     event_id: String,
     kind: u16,
@@ -461,6 +474,12 @@ struct AdminRecentPostDto {
     channel_scope: Option<String>,
     content_preview: String,
     report_count: u64,
+    #[serde(default)]
+    author_display_name: Option<String>,
+    #[serde(default)]
+    author_handle: Option<String>,
+    #[serde(default)]
+    author_avatar_sha256: Option<String>,
 }
 
 /// `GET /api/v1/admin/townsquare` (`Owner | BoardAdmin | Moderator`; `Educator` `403`; `ADR-0006` §15.3 #2).
@@ -597,6 +616,9 @@ pub(super) async fn admin_townsquare_get_handler(
                 created_at,
                 content: content.clone(),
                 is_pinned: pinned_set.contains(id.as_str()),
+                author_display_name: None,
+                author_handle: None,
+                author_avatar_sha256: None,
             });
         }
 
@@ -613,6 +635,9 @@ pub(super) async fn admin_townsquare_get_handler(
                 report_count: agg.count,
                 categories: agg.categories.iter().cloned().collect(),
                 latest_report_at_unix: agg.latest_at,
+                author_display_name: None,
+                author_handle: None,
+                author_avatar_sha256: None,
             });
         }
 
@@ -625,6 +650,9 @@ pub(super) async fn admin_townsquare_get_handler(
                 channel_scope,
                 content_preview: truncate_preview(&content, 240),
                 report_count,
+                author_display_name: None,
+                author_handle: None,
+                author_avatar_sha256: None,
             });
         }
     }
@@ -689,6 +717,9 @@ pub(super) async fn admin_townsquare_get_handler(
             report_count: agg.count,
             categories: agg.categories.iter().cloned().collect(),
             latest_report_at_unix: agg.latest_at,
+            author_display_name: None,
+            author_handle: None,
+            author_avatar_sha256: None,
         });
     }
 
@@ -698,6 +729,49 @@ pub(super) async fn admin_townsquare_get_handler(
             .then_with(|| b.report_count.cmp(&a.report_count))
             .then_with(|| a.event_id.cmp(&b.event_id))
     });
+
+    // Batch-enrich author display_name, handle, and avatar_sha256 across all 3 lists (zero N+1)
+    let mut author_pubkeys: Vec<String> = Vec::with_capacity(
+        announcements.len() + reported_posts.len() + recent_posts.len(),
+    );
+    for a in &announcements {
+        author_pubkeys.push(a.pubkey.clone());
+    }
+    for r in &reported_posts {
+        author_pubkeys.push(r.pubkey.clone());
+    }
+    for p in &recent_posts {
+        author_pubkeys.push(p.pubkey.clone());
+    }
+    let profiles = match load_admin_profiles_for_pubkeys(&state, &author_pubkeys).await {
+        Ok(m) => m,
+        Err(_) => return admin_json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE"),
+    };
+    let handles = match load_admin_handles_for_pubkeys(&state, &author_pubkeys).await {
+        Ok(m) => m,
+        Err(_) => return admin_json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE"),
+    };
+    for a in &mut announcements {
+        if let Some(prof) = profiles.get(&a.pubkey) {
+            a.author_display_name = prof.display_name.clone();
+            a.author_avatar_sha256 = prof.avatar_sha256.clone();
+        }
+        a.author_handle = handles.get(&a.pubkey).cloned();
+    }
+    for r in &mut reported_posts {
+        if let Some(prof) = profiles.get(&r.pubkey) {
+            r.author_display_name = prof.display_name.clone();
+            r.author_avatar_sha256 = prof.avatar_sha256.clone();
+        }
+        r.author_handle = handles.get(&r.pubkey).cloned();
+    }
+    for p in &mut recent_posts {
+        if let Some(prof) = profiles.get(&p.pubkey) {
+            p.author_display_name = prof.display_name.clone();
+            p.author_avatar_sha256 = prof.avatar_sha256.clone();
+        }
+        p.author_handle = handles.get(&p.pubkey).cloned();
+    }
 
     let pending_sign_requests = if admin.capabilities.townsquare_announcements {
         match load_pending_governance_sign_requests_for_author(&state, &admin.pubkey, Some(1), now)

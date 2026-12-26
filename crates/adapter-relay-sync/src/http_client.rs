@@ -23,7 +23,10 @@ use core_protocol_engine::{
         validate_nip11_compliance_for_relay_host,
     },
     handles_and_profiles::{has_forbidden_control_or_bidi, is_canonical_hex64},
-    ssrf::{is_valid_public_fqdn, validate_resolved_dial_ips_with_code, REQUIRED_HTTPS_PORT},
+    ssrf::{
+        is_valid_public_fqdn, validate_lnurl_https_url, validate_resolved_dial_ips_with_code,
+        ValidatedHttpsUrl, REQUIRED_HTTPS_PORT,
+    },
 };
 use core_types::{
     CircularEconomyNip11V1, CommunityRole, DomainError, ErrorCode, MediaClass,
@@ -158,6 +161,24 @@ pub struct BlossomUploadWireResult {
 
 /// Hard per-image byte ceiling for `BUD-02` Public International Blossom uploads (`2 MiB`, `ADR-0006` §10.6 #5).
 pub const PUBLIC_BLOSSOM_IMAGE_MAX_BYTES: u64 = 2 * 1024 * 1024;
+/// Hard streaming byte cap for external avatar mirroring (`2 MiB`, `ADR-0006` §16.3).
+pub const EXTERNAL_AVATAR_MAX_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum HTTP redirect hops permitted for external avatar fetch (`2`, `ADR-0006` §16.3).
+pub const EXTERNAL_AVATAR_MAX_REDIRECTS: usize = 2;
+/// Default total timeout across all hops for external avatar fetch (`10 s`, `ADR-0006` §16.3).
+pub const EXTERNAL_AVATAR_DEFAULT_TIMEOUT_SECS: u64 = 10;
+/// Hard upper bound on total timeout across all hops for external avatar fetch (`10 s`, `ADR-0006` §16.3).
+pub const EXTERNAL_AVATAR_MAX_TIMEOUT_SECS: u64 = 10;
+#[cfg(feature = "live-relay-tls")]
+const EXTERNAL_AVATAR_USER_AGENT: &str = "Kijiji-Avatar-Mirror/1.0";
+
+/// Verified external avatar download result (`ADR-0006` §16.3):
+/// `bytes` is strictly `1..=2_097_152` bytes and `mime` is magic-byte verified (`image/jpeg | image/png | image/webp`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalAvatarFetchResult {
+    pub mime: String,
+    pub bytes: Vec<u8>,
+}
 
 /// Validated `BUD-02` `PUT /upload` `200 OK` / `201 Created` Blob Descriptor wire response.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -799,6 +820,113 @@ pub fn select_pinned_https_dial_addr(
     let validated_ip =
         validate_resolved_dial_ips_with_code(resolved_ips, error_code, MODULE_BOUNDARY, trace_id)?;
     Ok(SocketAddr::new(validated_ip, REQUIRED_HTTPS_PORT))
+}
+
+fn normalize_blocked_host_entry(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let after_scheme = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
+    let authority = after_scheme.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    let host = if host_port.starts_with('[') {
+        host_port
+    } else {
+        host_port.split_once(':').map_or(host_port, |(h, _)| h)
+    };
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    (!lower.is_empty()).then_some(lower)
+}
+
+/// Validates an external avatar HTTPS URL (`ADR-0006` §16.3):
+/// - Enforces strict `https://`, port `443`, public lowercase FQDN, zero userinfo/control/BiDi/backslash/fragment
+///   via `core_protocol_engine::ssrf::validate_lnurl_https_url`.
+/// - Fails closed with `ErrorCode::BlossomSsrfBlocked` if host matches any entry in `blocked_hosts`
+///   (`known_private_hosts` or `active_blossom_host`).
+pub fn validate_external_avatar_https_url(
+    raw_url: &str,
+    blocked_hosts: &[String],
+    trace_id: &str,
+) -> Result<ValidatedHttpsUrl, DomainError> {
+    let validated = validate_lnurl_https_url(raw_url, trace_id).map_err(|_| {
+        DomainError::new(ErrorCode::BlossomSsrfBlocked, MODULE_BOUNDARY, trace_id)
+            .with_detail("external avatar URL failed strict https:// port-443 public-FQDN validation")
+    })?;
+    let fqdn_norm = validated.fqdn.trim_end_matches('.');
+    for blocked in blocked_hosts {
+        if let Some(norm_blocked) = normalize_blocked_host_entry(blocked) {
+            if norm_blocked == fqdn_norm {
+                return Err(DomainError::new(
+                    ErrorCode::BlossomSsrfBlocked,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail(
+                    "external avatar host collides with blocked private or active Blossom host",
+                ));
+            }
+        }
+    }
+    Ok(validated)
+}
+
+/// Resolves a `301`/`302`/`303`/`307`/`308` HTTP `Location` header relative to `current_url` and
+/// independently re-validates the resulting target via [`validate_external_avatar_https_url`] (`ADR-0006` §16.3).
+pub fn resolve_external_avatar_redirect_location(
+    current_url: &ValidatedHttpsUrl,
+    raw_location: &str,
+    blocked_hosts: &[String],
+    trace_id: &str,
+) -> Result<ValidatedHttpsUrl, DomainError> {
+    let trimmed = raw_location.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 4_096
+        || has_forbidden_control_or_bidi(trimmed, false)
+        || trimmed
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || b == b'\\' || b == b'#')
+    {
+        return Err(
+            DomainError::new(ErrorCode::BlossomSsrfBlocked, MODULE_BOUNDARY, trace_id)
+                .with_detail("redirect Location header failed strict URI hygiene"),
+        );
+    }
+
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else if trimmed.starts_with("//") {
+        format!("https:{trimmed}")
+    } else if trimmed.starts_with('/') {
+        format!("https://{}{}", current_url.fqdn, trimmed)
+    } else if trimmed.starts_with('?') {
+        let base_path = current_url
+            .path_and_query
+            .split('?')
+            .next()
+            .unwrap_or("/");
+        format!("https://{}{}{}", current_url.fqdn, base_path, trimmed)
+    } else {
+        let before_slash = trimmed.split('/').next().unwrap_or(trimmed);
+        if before_slash.contains(':') {
+            return Err(
+                DomainError::new(ErrorCode::BlossomSsrfBlocked, MODULE_BOUNDARY, trace_id)
+                    .with_detail("redirect Location uses unsupported non-HTTPS URI scheme"),
+            );
+        }
+        let base_path = current_url
+            .path_and_query
+            .split('?')
+            .next()
+            .unwrap_or("/");
+        let dir_prefix = match base_path.rfind('/') {
+            Some(idx) => &base_path[..=idx],
+            None => "/",
+        };
+        format!("https://{}{}{}", current_url.fqdn, dir_prefix, trimmed)
+    };
+
+    validate_external_avatar_https_url(&candidate, blocked_hosts, trace_id)
 }
 
 /// Parses and validates raw NIP-11 HTTP response bytes bound strictly to `relay_host` (`SEC-M22-02`).
@@ -4885,6 +5013,129 @@ impl PinnedRelayHttpsClient {
         }
     }
 
+    /// SSRF-hardened pure-Rust external avatar image downloader (`ADR-0006` §16.3):
+    /// strict `https://` port-443 public FQDN, post-DNS IP pinning, explicit `max_redirects = 2`
+    /// with independent per-hop validation + DNS pinning, `<= 10 s` total deadline across all hops,
+    /// streaming `<= 2 MiB` cap, generic `User-Agent`, zero auth/cookie/referer headers, and strict
+    /// `image/jpeg | image/png | image/webp` magic-byte check.
+    pub async fn fetch_external_avatar_image_bytes(
+        &self,
+        url: &str,
+        timeout_secs: u64,
+        trace_id: &str,
+    ) -> Result<ExternalAvatarFetchResult, DomainError> {
+        self.fetch_external_avatar_image_bytes_excluding_hosts(url, &[], timeout_secs, trace_id)
+            .await
+    }
+
+    /// SSRF-hardened external avatar image downloader additionally rejecting `blocked_hosts`
+    /// (`known_private_hosts` + `active_blossom_host`) on the initial URL and every redirect hop (`ADR-0006` §16.3).
+    pub async fn fetch_external_avatar_image_bytes_excluding_hosts(
+        &self,
+        url: &str,
+        blocked_hosts: &[String],
+        timeout_secs: u64,
+        trace_id: &str,
+    ) -> Result<ExternalAvatarFetchResult, DomainError> {
+        let _initial = validate_external_avatar_https_url(url, blocked_hosts, trace_id)?;
+        #[cfg(not(feature = "live-relay-tls"))]
+        {
+            let _ = timeout_secs;
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-relay-tls feature not enabled"),
+            )
+        }
+        #[cfg(feature = "live-relay-tls")]
+        {
+            let timeout = Duration::from_secs(timeout_secs.clamp(1, EXTERNAL_AVATAR_MAX_TIMEOUT_SECS));
+            let tid = trace_id.to_string();
+            fetch_external_avatar_loop(
+                url,
+                blocked_hosts,
+                timeout,
+                trace_id,
+                |host| {
+                    let tid = tid.clone();
+                    async move { resolve_host_ips(&host, REQUIRED_HTTPS_PORT, &tid).await }
+                },
+                |pinned_addr, host| {
+                    let tid = tid.clone();
+                    async move { self.connect_tls_pinned(pinned_addr, &host, &tid).await }
+                },
+            )
+            .await
+        }
+    }
+
+    /// Deterministic offline post-DNS IP-pinning seam for external avatar SSRF & redirect tests (`ADR-0006` §16.3).
+    pub async fn fetch_external_avatar_image_bytes_with_resolved_ips(
+        &self,
+        url: &str,
+        resolved_ips: &[IpAddr],
+        blocked_hosts: &[String],
+        timeout_secs: u64,
+        trace_id: &str,
+    ) -> Result<ExternalAvatarFetchResult, DomainError> {
+        let validated = validate_external_avatar_https_url(url, blocked_hosts, trace_id)?;
+        let _pinned = select_pinned_https_dial_addr(
+            &validated.fqdn,
+            resolved_ips,
+            ErrorCode::BlossomSsrfBlocked,
+            trace_id,
+        )?;
+        #[cfg(not(feature = "live-relay-tls"))]
+        {
+            let _ = timeout_secs;
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-relay-tls feature not enabled"),
+            )
+        }
+        #[cfg(feature = "live-relay-tls")]
+        {
+            let timeout = Duration::from_secs(timeout_secs.clamp(1, EXTERNAL_AVATAR_MAX_TIMEOUT_SECS));
+            let ips_owned = resolved_ips.to_vec();
+            let tid = trace_id.to_string();
+            fetch_external_avatar_loop(
+                url,
+                blocked_hosts,
+                timeout,
+                trace_id,
+                |_host| {
+                    let ips = ips_owned.clone();
+                    async move { Ok(ips) }
+                },
+                |pinned_addr, host| {
+                    let tid = tid.clone();
+                    async move { self.connect_tls_pinned(pinned_addr, &host, &tid).await }
+                },
+            )
+            .await
+        }
+    }
+
+    #[cfg(all(test, feature = "live-relay-tls"))]
+    async fn fetch_external_avatar_image_bytes_with_test_resolver_and_dialer<R, RFut, D, DFut, S>(
+        url: &str,
+        blocked_hosts: &[String],
+        timeout_secs: u64,
+        trace_id: &str,
+        resolve_ips: R,
+        dial_pinned: D,
+    ) -> Result<ExternalAvatarFetchResult, DomainError>
+    where
+        R: FnMut(String) -> RFut,
+        RFut: std::future::Future<Output = Result<Vec<IpAddr>, DomainError>>,
+        D: FnMut(SocketAddr, String) -> DFut,
+        DFut: std::future::Future<Output = Result<S, DomainError>>,
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let timeout = Duration::from_secs(timeout_secs.clamp(1, EXTERNAL_AVATAR_MAX_TIMEOUT_SECS));
+        fetch_external_avatar_loop(url, blocked_hosts, timeout, trace_id, resolve_ips, dial_pinned)
+            .await
+    }
+
     #[cfg(feature = "live-relay-tls")]
     async fn connect_tls_pinned(
         &self,
@@ -6195,6 +6446,7 @@ async fn resolve_host_ips(
 struct RawHttp11Response {
     status: u16,
     content_type: Option<String>,
+    location: Option<String>,
     body: Vec<u8>,
 }
 
@@ -6210,6 +6462,67 @@ async fn send_http11_request_over_stream<S: AsyncRead + AsyncWrite + Unpin>(
     max_response_bytes: usize,
     ssrf_err_code: ErrorCode,
     overflow_err_code: ErrorCode,
+    trace_id: &str,
+) -> Result<RawHttp11Response, DomainError> {
+    send_http11_request_over_stream_inner(
+        stream,
+        method,
+        host_header,
+        path,
+        extra_headers,
+        body,
+        max_response_bytes,
+        ssrf_err_code,
+        overflow_err_code,
+        false,
+        trace_id,
+    )
+    .await
+}
+
+#[cfg(feature = "live-relay-tls")]
+#[allow(clippy::too_many_arguments)]
+async fn send_http11_request_over_stream_with_redirect_capture<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    method: &str,
+    host_header: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+    max_response_bytes: usize,
+    ssrf_err_code: ErrorCode,
+    overflow_err_code: ErrorCode,
+    trace_id: &str,
+) -> Result<RawHttp11Response, DomainError> {
+    send_http11_request_over_stream_inner(
+        stream,
+        method,
+        host_header,
+        path,
+        extra_headers,
+        body,
+        max_response_bytes,
+        ssrf_err_code,
+        overflow_err_code,
+        true,
+        trace_id,
+    )
+    .await
+}
+
+#[cfg(feature = "live-relay-tls")]
+#[allow(clippy::too_many_arguments)]
+async fn send_http11_request_over_stream_inner<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    method: &str,
+    host_header: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+    max_response_bytes: usize,
+    ssrf_err_code: ErrorCode,
+    overflow_err_code: ErrorCode,
+    allow_redirect_capture: bool,
     trace_id: &str,
 ) -> Result<RawHttp11Response, DomainError> {
     validate_http_header_value_strict(host_header, ssrf_err_code, trace_id)?;
@@ -6292,10 +6605,45 @@ async fn send_http11_request_over_stream<S: AsyncRead + AsyncWrite + Unpin>(
         }
     };
 
-    // Enforce `max_redirects = 0` strictly BEFORE reading any body!
-    if (300..400).contains(&status) {
+    // Enforce `max_redirects = 0` strictly BEFORE reading any body unless the caller explicitly
+    // opted into bounded redirect-Location capture (`fetch_external_avatar_loop`, `max_redirects = 2`).
+    let is_supported_redirect = matches!(status, 301 | 302 | 303 | 307 | 308);
+    if (300..400).contains(&status) && !(allow_redirect_capture && is_supported_redirect) {
         return Err(DomainError::new(ssrf_err_code, MODULE_BOUNDARY, trace_id)
             .with_detail("HTTP redirects are strictly blocked (max_redirects=0)"));
+    }
+
+    if allow_redirect_capture && is_supported_redirect {
+        let mut location: Option<String> = None;
+        for hdr in parsed.headers.iter() {
+            if hdr.name.eq_ignore_ascii_case("location") {
+                if location.is_some() {
+                    return Err(DomainError::new(ssrf_err_code, MODULE_BOUNDARY, trace_id)
+                        .with_detail("duplicate Location header rejected"));
+                }
+                let loc = std::str::from_utf8(hdr.value)
+                    .map_err(|_| {
+                        DomainError::new(ssrf_err_code, MODULE_BOUNDARY, trace_id)
+                            .with_detail("non-UTF-8 Location header rejected")
+                    })?
+                    .trim();
+                if loc.is_empty() {
+                    return Err(DomainError::new(ssrf_err_code, MODULE_BOUNDARY, trace_id)
+                        .with_detail("empty Location header rejected"));
+                }
+                location = Some(loc.to_string());
+            }
+        }
+        let Some(location_val) = location else {
+            return Err(DomainError::new(ssrf_err_code, MODULE_BOUNDARY, trace_id)
+                .with_detail("redirect response missing Location header"));
+        };
+        return Ok(RawHttp11Response {
+            status,
+            content_type: None,
+            location: Some(location_val),
+            body: Vec::new(),
+        });
     }
 
     let mut content_type: Option<String> = None;
@@ -6309,6 +6657,16 @@ async fn send_http11_request_over_stream<S: AsyncRead + AsyncWrite + Unpin>(
                     .with_detail("duplicate Content-Type header rejected"));
             }
             content_type = std::str::from_utf8(hdr.value).ok().map(ToString::to_string);
+        } else if hdr.name.eq_ignore_ascii_case("content-encoding") && allow_redirect_capture {
+            let ce = std::str::from_utf8(hdr.value).unwrap_or("").trim();
+            if !ce.is_empty() && !ce.eq_ignore_ascii_case("identity") {
+                return Err(DomainError::new(
+                    ErrorCode::BlossomMimeRejected,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("unsupported Content-Encoding on external avatar image response"));
+            }
         } else if hdr.name.eq_ignore_ascii_case("content-length") {
             if content_length.is_some() {
                 return Err(DomainError::new(ssrf_err_code, MODULE_BOUNDARY, trace_id)
@@ -6376,8 +6734,117 @@ async fn send_http11_request_over_stream<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(RawHttp11Response {
         status,
         content_type,
+        location: None,
         body: resp_body,
     })
+}
+
+#[cfg(feature = "live-relay-tls")]
+async fn fetch_external_avatar_loop<R, RFut, D, DFut, S>(
+    initial_url: &str,
+    blocked_hosts: &[String],
+    timeout: Duration,
+    trace_id: &str,
+    mut resolve_ips: R,
+    mut dial_pinned: D,
+) -> Result<ExternalAvatarFetchResult, DomainError>
+where
+    R: FnMut(String) -> RFut,
+    RFut: std::future::Future<Output = Result<Vec<IpAddr>, DomainError>>,
+    D: FnMut(SocketAddr, String) -> DFut,
+    DFut: std::future::Future<Output = Result<S, DomainError>>,
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let initial = validate_external_avatar_https_url(initial_url, blocked_hosts, trace_id)?;
+    let fut = async move {
+        let mut current = initial;
+        for hop in 0..=EXTERNAL_AVATAR_MAX_REDIRECTS {
+            let ips = resolve_ips(current.fqdn.clone()).await?;
+            let pinned_addr = select_pinned_https_dial_addr(
+                &current.fqdn,
+                &ips,
+                ErrorCode::BlossomSsrfBlocked,
+                trace_id,
+            )?;
+            let mut stream = dial_pinned(pinned_addr, current.fqdn.clone()).await?;
+            let resp = send_http11_request_over_stream_with_redirect_capture(
+                &mut stream,
+                "GET",
+                &current.fqdn,
+                &current.path_and_query,
+                &[
+                    ("User-Agent", EXTERNAL_AVATAR_USER_AGENT),
+                    ("Accept", "image/jpeg, image/png, image/webp"),
+                ],
+                &[],
+                EXTERNAL_AVATAR_MAX_BYTES,
+                ErrorCode::BlossomSsrfBlocked,
+                ErrorCode::BlossomQuotaExceeded,
+                trace_id,
+            )
+            .await?;
+
+            if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
+                if hop >= EXTERNAL_AVATAR_MAX_REDIRECTS {
+                    return Err(DomainError::new(
+                        ErrorCode::BlossomSsrfBlocked,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail("external avatar exceeded maximum 2 HTTP redirects"));
+                }
+                let loc = resp.location.as_deref().ok_or_else(|| {
+                    DomainError::new(ErrorCode::BlossomSsrfBlocked, MODULE_BOUNDARY, trace_id)
+                        .with_detail("external avatar redirect missing Location header")
+                })?;
+                current = resolve_external_avatar_redirect_location(
+                    &current,
+                    loc,
+                    blocked_hosts,
+                    trace_id,
+                )?;
+                continue;
+            }
+
+            if resp.status != 200 {
+                return Err(
+                    DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                        .with_detail("external avatar host returned non-200 HTTP status"),
+                );
+            }
+            if resp.body.is_empty() {
+                return Err(DomainError::new(
+                    ErrorCode::BlossomMimeRejected,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("external avatar response body is empty"));
+            }
+            if resp.body.len() > EXTERNAL_AVATAR_MAX_BYTES {
+                return Err(DomainError::new(
+                    ErrorCode::BlossomQuotaExceeded,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("external avatar response exceeded 2 MiB cap"));
+            }
+            let magic_mime = detect_image_magic_mime(&resp.body, trace_id)?;
+            return Ok(ExternalAvatarFetchResult {
+                mime: magic_mime.to_string(),
+                bytes: resp.body,
+            });
+        }
+
+        Err(
+            DomainError::new(ErrorCode::BlossomSsrfBlocked, MODULE_BOUNDARY, trace_id)
+                .with_detail("external avatar exceeded maximum 2 HTTP redirects"),
+        )
+    };
+
+    tokio::time::timeout(timeout, fut).await.map_err(|_| {
+        DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+            .with_detail("external avatar HTTPS fetch exceeded 10s deadline")
+    })?
 }
 
 #[cfg(feature = "live-relay-tls")]
@@ -9349,6 +9816,323 @@ mod tests {
 
             srv_task.abort();
         }
+
+        #[tokio::test]
+        async fn tls13_external_avatar_fetch_magic_bytes_size_cap_headers_and_bounded_redirects() {
+            use std::collections::HashMap;
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use std::sync::Mutex as StdMutex;
+
+            let (roots_a, acc_a) = make_ephemeral_pki("cdn1.avatar.example", 0xA1, 0xA2);
+            let (roots_b, acc_b) = make_ephemeral_pki("cdn2.avatar.example", 0xA1, 0xA4);
+            let (roots_c, acc_c) = make_ephemeral_pki("cdn3.avatar.example", 0xA1, 0xA6);
+            // Both leaf certs share CA seed 0xA1 -> single client root store trusts all 3 public CDNs
+            let _ = (roots_b, roots_c);
+            let client = Arc::new(PinnedRelayHttpsClient::with_root_store(roots_a).unwrap());
+
+            let jpeg_bytes = minimal_jpeg_with_gps_exif();
+            let png_bytes: Vec<u8> = vec![
+                0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I',
+                b'H', b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02,
+                0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xDE,
+            ];
+            let webp_bytes: Vec<u8> = b"RIFF\x14\x00\x00\x00WEBPVP8 \x08\x00\x00\x00\x00\x00\x00\x00".to_vec();
+
+            let observed_headers: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+
+            type AvatarTestHandler = Arc<dyn Fn(&str) -> Vec<u8> + Send + Sync>;
+
+            async fn spawn_avatar_tls_server(
+                acceptor: tokio_rustls::TlsAcceptor,
+                observed_headers: Arc<StdMutex<Vec<String>>>,
+                handler: AvatarTestHandler,
+            ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let task = tokio::spawn(async move {
+                    while let Ok((tcp, _)) = listener.accept().await {
+                        let acc = acceptor.clone();
+                        let obs = Arc::clone(&observed_headers);
+                        let h = Arc::clone(&handler);
+                        tokio::spawn(async move {
+                            if let Ok(mut tls) = acc.accept(tcp).await {
+                                let mut buf = vec![0u8; 4096];
+                                if let Ok(n) = tls.read(&mut buf).await {
+                                    let req_text =
+                                        String::from_utf8_lossy(&buf[..n]).into_owned();
+                                    obs.lock().unwrap().push(req_text.clone());
+                                    let path = req_text
+                                        .lines()
+                                        .next()
+                                        .and_then(|l| l.split_whitespace().nth(1))
+                                        .unwrap_or("/");
+                                    let resp = h(path);
+                                    let _ = tls.write_all(&resp).await;
+                                    let _ = tls.shutdown().await;
+                                }
+                            }
+                        });
+                    }
+                });
+                (addr, task)
+            }
+
+            let jpg_clone = jpeg_bytes.clone();
+            let png_clone = png_bytes.clone();
+            let webp_clone = webp_bytes.clone();
+            let (addr_a, task_a) = spawn_avatar_tls_server(
+                acc_a,
+                Arc::clone(&observed_headers),
+                Arc::new(move |path: &str| match path {
+                    "/pic.jpg" => {
+                        let mut r = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            jpg_clone.len()
+                        )
+                        .into_bytes();
+                        r.extend_from_slice(&jpg_clone);
+                        r
+                    }
+                    "/pic.png" => {
+                        let mut r = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            png_clone.len()
+                        )
+                        .into_bytes();
+                        r.extend_from_slice(&png_clone);
+                        r
+                    }
+                    "/pic.webp" => {
+                        let mut r = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/webp\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            webp_clone.len()
+                        )
+                        .into_bytes();
+                        r.extend_from_slice(&webp_clone);
+                        r
+                    }
+                    "/oversize-cl" => format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        EXTERNAL_AVATAR_MAX_BYTES + 1
+                    )
+                    .into_bytes(),
+                    "/oversize-chunked" => {
+                        let mut r = b"HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+                        let chunk = vec![0xFFu8; 64 * 1024];
+                        let chunk_hdr = format!("{:x}\r\n", chunk.len());
+                        // 33 * 64 KiB = 2_162_688 > 2 MiB
+                        for _ in 0..33 {
+                            r.extend_from_slice(chunk_hdr.as_bytes());
+                            r.extend_from_slice(&chunk);
+                            r.extend_from_slice(b"\r\n");
+                        }
+                        r.extend_from_slice(b"0\r\n\r\n");
+                        r
+                    }
+                    "/spoofed-svg" => {
+                        let body = b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>";
+                        let mut r = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .into_bytes();
+                        r.extend_from_slice(body);
+                        r
+                    }
+                    "/spoofed-html" => {
+                        let body = b"<!DOCTYPE html><html><body>not image</body></html>";
+                        let mut r = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .into_bytes();
+                        r.extend_from_slice(body);
+                        r
+                    }
+                    "/redir-2-hops" => b"HTTP/1.1 301 Moved Permanently\r\nLocation: https://cdn2.avatar.example/step1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                    "/redir-3-hops" => b"HTTP/1.1 302 Found\r\nLocation: https://cdn2.avatar.example/to-cdn3\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                    "/redir-http" => b"HTTP/1.1 302 Found\r\nLocation: http://cdn2.avatar.example/pic.jpg\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                    "/redir-private-ip-literal" => b"HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1/secret.jpg\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                    "/redir-rebind-private" => b"HTTP/1.1 302 Found\r\nLocation: https://rebind.evil.example/secret.jpg\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                    "/redir-blocked-community" => b"HTTP/1.1 307 Temporary Redirect\r\nLocation: https://media.privatehub.org/blossom/aaaa\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                    _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                }),
+            )
+            .await;
+
+            let webp_b = webp_bytes.clone();
+            let (addr_b, task_b) = spawn_avatar_tls_server(
+                acc_b,
+                Arc::clone(&observed_headers),
+                Arc::new(move |path: &str| match path {
+                    "/step1" => b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /final.webp\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                    "/final.webp" => {
+                        let mut r = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/webp\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            webp_b.len()
+                        )
+                        .into_bytes();
+                        r.extend_from_slice(&webp_b);
+                        r
+                    }
+                    "/to-cdn3" => b"HTTP/1.1 302 Found\r\nLocation: https://cdn3.avatar.example/hop3-again\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                    _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                }),
+            )
+            .await;
+
+            let (addr_c, task_c) = spawn_avatar_tls_server(
+                acc_c,
+                Arc::clone(&observed_headers),
+                Arc::new(|_path: &str| {
+                    b"HTTP/1.1 302 Found\r\nLocation: https://cdn1.avatar.example/pic.jpg\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                }),
+            )
+            .await;
+
+            let mut host_addrs: HashMap<String, SocketAddr> = HashMap::new();
+            host_addrs.insert("cdn1.avatar.example".to_string(), addr_a);
+            host_addrs.insert("cdn2.avatar.example".to_string(), addr_b);
+            host_addrs.insert("cdn3.avatar.example".to_string(), addr_c);
+            let host_addrs = Arc::new(host_addrs);
+
+            let dial_counter = Arc::new(AtomicUsize::new(0));
+            let blocked_hosts = vec!["media.privatehub.org".to_string()];
+
+            let run_fetch = |url: &'static str| {
+                let client = Arc::clone(&client);
+                let host_addrs = Arc::clone(&host_addrs);
+                let dial_counter = Arc::clone(&dial_counter);
+                let blocked_hosts = blocked_hosts.clone();
+                async move {
+                    PinnedRelayHttpsClient::fetch_external_avatar_image_bytes_with_test_resolver_and_dialer(
+                        url,
+                        &blocked_hosts,
+                        10,
+                        "t-ext-avatar",
+                        |host| async move {
+                            match host.as_str() {
+                                "cdn1.avatar.example" => Ok(vec!["93.184.216.34".parse().unwrap()]),
+                                "cdn2.avatar.example" => Ok(vec!["93.184.216.35".parse().unwrap()]),
+                                "cdn3.avatar.example" => Ok(vec!["93.184.216.36".parse().unwrap()]),
+                                "rebind.evil.example" => Ok(vec!["169.254.169.254".parse().unwrap()]),
+                                _ => Ok(vec!["127.0.0.1".parse().unwrap()]),
+                            }
+                        },
+                        move |pinned_addr, host| {
+                            let client = Arc::clone(&client);
+                            let host_addrs = Arc::clone(&host_addrs);
+                            let dial_counter = Arc::clone(&dial_counter);
+                            async move {
+                                assert_eq!(pinned_addr.port(), REQUIRED_HTTPS_PORT);
+                                dial_counter.fetch_add(1, Ordering::SeqCst);
+                                let local_addr = *host_addrs
+                                    .get(&host)
+                                    .expect("unexpected host dialed in test");
+                                client.connect_tls_pinned(local_addr, &host, "t-ext-dial").await
+                            }
+                        },
+                    )
+                    .await
+                }
+            };
+
+            // 1. Valid JPEG, PNG, and WebP succeed with exact magic-byte MIME
+            let r_jpg = run_fetch("https://cdn1.avatar.example/pic.jpg").await.unwrap();
+            assert_eq!(r_jpg.mime, "image/jpeg");
+            assert_eq!(r_jpg.bytes, jpeg_bytes);
+
+            let r_png = run_fetch("https://cdn1.avatar.example/pic.png").await.unwrap();
+            assert_eq!(r_png.mime, "image/png");
+            assert_eq!(r_png.bytes, png_bytes);
+
+            let r_webp = run_fetch("https://cdn1.avatar.example/pic.webp").await.unwrap();
+            assert_eq!(r_webp.mime, "image/webp");
+            assert_eq!(r_webp.bytes, webp_bytes);
+
+            // Verify zero auth/cookie/referer/origin headers and generic User-Agent
+            {
+                let reqs = observed_headers.lock().unwrap();
+                let first_lower = reqs[0].to_ascii_lowercase();
+                assert!(first_lower.contains("user-agent: kijiji-avatar-mirror/1.0"));
+                assert!(!first_lower.contains("authorization:"));
+                assert!(!first_lower.contains("cookie:"));
+                assert!(!first_lower.contains("referer:"));
+                assert!(!first_lower.contains("origin:"));
+                assert!(!first_lower.contains("x-nostr-auth:"));
+            }
+
+            // 2. > 2 MiB rejected (Content-Length AND streaming chunked)
+            assert_eq!(
+                run_fetch("https://cdn1.avatar.example/oversize-cl")
+                    .await
+                    .unwrap_err()
+                    .code,
+                ErrorCode::BlossomQuotaExceeded
+            );
+            assert_eq!(
+                run_fetch("https://cdn1.avatar.example/oversize-chunked")
+                    .await
+                    .unwrap_err()
+                    .code,
+                ErrorCode::BlossomQuotaExceeded
+            );
+
+            // 3. SVG and HTML rejected even with spoofed image/* Content-Type
+            assert_eq!(
+                run_fetch("https://cdn1.avatar.example/spoofed-svg")
+                    .await
+                    .unwrap_err()
+                    .code,
+                ErrorCode::BlossomMimeRejected
+            );
+            assert_eq!(
+                run_fetch("https://cdn1.avatar.example/spoofed-html")
+                    .await
+                    .unwrap_err()
+                    .code,
+                ErrorCode::BlossomMimeRejected
+            );
+
+            // 4. Up to 2 valid public HTTPS redirects (cross-host + relative) SUCCEED
+            let r_redir2 = run_fetch("https://cdn1.avatar.example/redir-2-hops")
+                .await
+                .unwrap();
+            assert_eq!(r_redir2.mime, "image/webp");
+            assert_eq!(r_redir2.bytes, webp_bytes);
+
+            // 5. 3rd redirect hop fails closed (max_redirects = 2)
+            assert_eq!(
+                run_fetch("https://cdn1.avatar.example/redir-3-hops")
+                    .await
+                    .unwrap_err()
+                    .code,
+                ErrorCode::BlossomSsrfBlocked
+            );
+
+            // 6. Redirect to http://, private IP literal, DNS-rebinding private IP, or blocked community host
+            //    ALL fail closed BEFORE dialing the adversarial target!
+            for bad_redir_url in [
+                "https://cdn1.avatar.example/redir-http",
+                "https://cdn1.avatar.example/redir-private-ip-literal",
+                "https://cdn1.avatar.example/redir-rebind-private",
+                "https://cdn1.avatar.example/redir-blocked-community",
+            ] {
+                let before_dials = dial_counter.load(Ordering::SeqCst);
+                let err = run_fetch(bad_redir_url).await.unwrap_err();
+                assert_eq!(
+                    err.code,
+                    ErrorCode::BlossomSsrfBlocked,
+                    "expected BlossomSsrfBlocked for {bad_redir_url}, got {err:?}"
+                );
+                // Exactly 1 dial (to cdn1.avatar.example to receive the 302/307), ZERO dial to target!
+                assert_eq!(dial_counter.load(Ordering::SeqCst), before_dials + 1);
+            }
+
+            task_a.abort();
+            task_b.abort();
+            task_c.abort();
+        }
     }
 
     #[test]
@@ -9723,5 +10507,140 @@ mod tests {
             .code,
             ErrorCode::RelayFailClosedMisconfigured
         );
+    }
+
+    #[tokio::test]
+    async fn sprint_i1_external_avatar_ssrf_url_private_ips_and_redirect_resolver_fail_closed() {
+        let client = PinnedRelayHttpsClient::new().unwrap();
+        let blocked = vec![
+            "media.privatehub.org".to_string(),
+            "wss://relay.privatehub.org".to_string(),
+        ];
+
+        // 1. Disallowed initial URLs fail closed BEFORE any DNS/TLS
+        for bad_url in [
+            "",
+            "http://cdn.example.org/avatar.jpg",
+            "https://cdn.example.org:8443/avatar.jpg",
+            "https://127.0.0.1/avatar.jpg",
+            "https://10.0.0.1/avatar.jpg",
+            "https://169.254.169.254/latest/meta-data",
+            "https://[::1]/avatar.jpg",
+            "https://avatar.localhost/a.png",
+            "https://avatar.local/a.png",
+            "https://hidden.onion/a.png",
+            "https://user:pass@cdn.example.org/a.png",
+            "https://cdn.example.org/a.png#frag",
+            "https://cdn.example.org/a\\b.png",
+            "https://cdn.example.org/a\u{202E}png",
+            "https://media.privatehub.org/blossom/abcd",
+            "https://relay.privatehub.org/avatar.png",
+        ] {
+            let err = client
+                .fetch_external_avatar_image_bytes_with_resolved_ips(
+                    bad_url,
+                    &["93.184.216.34".parse().unwrap()],
+                    &blocked,
+                    10,
+                    "t-ext-bad-url",
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.code,
+                ErrorCode::BlossomSsrfBlocked,
+                "expected BlossomSsrfBlocked for {bad_url:?}, got {err:?}"
+            );
+        }
+
+        // 2. Post-DNS private / loopback / link-local / CGNAT / ULA / mixed / empty RRsets fail closed!
+        for bad_ips in [
+            vec!["127.0.0.1".parse::<IpAddr>().unwrap()],
+            vec!["10.0.0.1".parse::<IpAddr>().unwrap()],
+            vec!["169.254.169.254".parse::<IpAddr>().unwrap()],
+            vec!["100.64.0.1".parse::<IpAddr>().unwrap()],
+            vec!["172.16.0.1".parse::<IpAddr>().unwrap()],
+            vec!["192.168.1.1".parse::<IpAddr>().unwrap()],
+            vec!["::1".parse::<IpAddr>().unwrap()],
+            vec!["fc00::1".parse::<IpAddr>().unwrap()],
+            vec![
+                "93.184.216.34".parse::<IpAddr>().unwrap(),
+                "10.0.0.1".parse::<IpAddr>().unwrap(),
+            ],
+            vec![],
+        ] {
+            let err = client
+                .fetch_external_avatar_image_bytes_with_resolved_ips(
+                    "https://blossom.primal.net/avatar123.jpg",
+                    &bad_ips,
+                    &blocked,
+                    10,
+                    "t-ext-bad-ip",
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.code,
+                ErrorCode::BlossomSsrfBlocked,
+                "expected BlossomSsrfBlocked for {bad_ips:?}, got {err:?}"
+            );
+        }
+
+        // 3. Redirect Location resolution validates relative, scheme-relative, and absolute hops fail-closed
+        let base = validate_external_avatar_https_url(
+            "https://cdn1.example.org/users/42/avatar.jpg?v=1",
+            &blocked,
+            "t-ext-base",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_external_avatar_redirect_location(&base, "/img/new.png", &blocked, "t-r1")
+                .unwrap()
+                .canonical_url(),
+            "https://cdn1.example.org/img/new.png"
+        );
+        assert_eq!(
+            resolve_external_avatar_redirect_location(&base, "next.webp", &blocked, "t-r2")
+                .unwrap()
+                .canonical_url(),
+            "https://cdn1.example.org/users/42/next.webp"
+        );
+        assert_eq!(
+            resolve_external_avatar_redirect_location(&base, "?size=256", &blocked, "t-r3")
+                .unwrap()
+                .canonical_url(),
+            "https://cdn1.example.org/users/42/avatar.jpg?size=256"
+        );
+        assert_eq!(
+            resolve_external_avatar_redirect_location(
+                &base,
+                "//cdn2.example.org/p.jpg",
+                &blocked,
+                "t-r4"
+            )
+            .unwrap()
+            .canonical_url(),
+            "https://cdn2.example.org/p.jpg"
+        );
+        for bad_loc in [
+            "",
+            "http://cdn2.example.org/p.jpg",
+            "https://127.0.0.1/p.jpg",
+            "https://10.0.0.1/p.jpg",
+            "https://cdn2.example.org:8443/p.jpg",
+            "https://media.privatehub.org/blossom/abcd",
+            "//127.0.0.1/p.jpg",
+            "javascript:alert(1)",
+            "data:image/png;base64,AAAA",
+            "file:///etc/passwd",
+        ] {
+            assert_eq!(
+                resolve_external_avatar_redirect_location(&base, bad_loc, &blocked, "t-r-bad")
+                    .unwrap_err()
+                    .code,
+                ErrorCode::BlossomSsrfBlocked,
+                "expected BlossomSsrfBlocked for redirect {bad_loc:?}"
+            );
+        }
     }
 }

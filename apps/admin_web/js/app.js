@@ -182,9 +182,224 @@
     "merchants",
   ]);
   const DEFAULT_E2EE_BOUNDARY_NOTICE =
-    "End-to-End Encrypted Privacy Boundary: 1-on-1 direct messages (NIP-17), private E2EE groups, and #board-private contents are completely invisible to this server and never appear here.";
+    "Private by design: 1-on-1 direct messages, private encrypted groups, and Board Private conversations are end-to-end encrypted and invisible to this server.";
   const DEFAULT_ENCRYPTED_REPORTS_NOTICE =
-    "Anonymous report counts appear here so stewards can act quickly. Full confidential E2EE member reports (kind:1984) stay encrypted on Steward phones.";
+    "Anonymous report counts appear here so stewards can act quickly. Full confidential member reports stay encrypted on steward phones.";
+
+  const AVATAR_CACHE_MAX_ENTRIES = 256;
+  const AVATAR_FAILED_MAX_ENTRIES = 512;
+  const AVATAR_MONOGRAM_PALETTES = Object.freeze([
+    Object.freeze({ id: "terracotta", cls: "avatar-tone-terracotta", bg: "#FBECE6", ink: "#7C2D12" }),
+    Object.freeze({ id: "ochre", cls: "avatar-tone-ochre", bg: "#FEF5D4", ink: "#1E1512" }),
+    Object.freeze({ id: "sage", cls: "avatar-tone-sage", bg: "#E6F4EC", ink: "#134E31" }),
+    Object.freeze({ id: "cappuccino", cls: "avatar-tone-cappuccino", bg: "#F2E7DC", ink: "#3F2A1D" }),
+    Object.freeze({ id: "espresso", cls: "avatar-tone-espresso", bg: "#33251F", ink: "#F7F1E8" }),
+    Object.freeze({ id: "teal", cls: "avatar-tone-teal", bg: "#E4F5F3", ink: "#114E4A" }),
+  ]);
+
+  function sanitizeOptionalString(value) {
+    if (typeof value !== "string") return null;
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+
+  function sanitizeOptionalHex64(value) {
+    if (typeof value !== "string") return null;
+    const trimmed = value.trim().toLowerCase();
+    return HEX64_RE.test(trimmed) ? trimmed : null;
+  }
+
+  function pickAvatarMonogramPalette(pubkey) {
+    const key = String(pubkey || "").trim().toLowerCase();
+    let hash = 2166136261;
+    for (let i = 0; i < key.length; i += 1) {
+      hash ^= key.charCodeAt(i);
+      hash = Math.imul(hash, 16777619) >>> 0;
+    }
+    hash ^= hash >>> 16;
+    hash = Math.imul(hash, 2246822507) >>> 0;
+    hash = (hash ^ (hash >>> 13)) >>> 0;
+    return AVATAR_MONOGRAM_PALETTES[hash % AVATAR_MONOGRAM_PALETTES.length];
+  }
+
+  function resolveIdentityDisplayName(opts) {
+    const src = opts && typeof opts === "object" ? opts : {};
+    const dn = sanitizeOptionalString(src.displayName ?? src.display_name);
+    if (dn) return dn;
+    const rawHandle = sanitizeOptionalString(src.handle ?? src.primary_handle);
+    if (rawHandle) {
+      return rawHandle.startsWith("@") ? rawHandle : "@" + rawHandle;
+    }
+    return sanitizeOptionalString(src.fallback) || "Community Member";
+  }
+
+  function computeWallClockSecondsLeft(deadlineMs, nowMs) {
+    const now = typeof nowMs === "number" && Number.isFinite(nowMs) ? nowMs : Date.now();
+    const target = Number(deadlineMs || 0);
+    if (!Number.isFinite(target) || target <= now) return 0;
+    return Math.max(0, Math.ceil((target - now) / 1000));
+  }
+
+  function createVolatileAvatarCache(fetchAvatarFn, maxEntries, maxFailedEntries) {
+    const cap =
+      typeof maxEntries === "number" && Number.isFinite(maxEntries) && maxEntries > 0
+        ? Math.trunc(maxEntries)
+        : AVATAR_CACHE_MAX_ENTRIES;
+    const failedCap =
+      typeof maxFailedEntries === "number" && Number.isFinite(maxFailedEntries) && maxFailedEntries > 0
+        ? Math.trunc(maxFailedEntries)
+        : AVATAR_FAILED_MAX_ENTRIES;
+    const dataMap = new Map();
+    const inFlight = new Map();
+    const failed = new Set();
+    let epoch = 0;
+
+    function recordFailed(key) {
+      if (failed.has(key)) failed.delete(key);
+      if (failed.size >= failedCap) {
+        const oldestFailed = failed.keys().next().value;
+        if (oldestFailed !== undefined) failed.delete(oldestFailed);
+      }
+      failed.add(key);
+    }
+
+    function makeKey(pubkey, avatarSha256) {
+      const pk = sanitizeOptionalHex64(pubkey);
+      const sha = sanitizeOptionalHex64(avatarSha256);
+      if (!pk || !sha) return null;
+      return pk + ":" + sha;
+    }
+
+    function getCached(pubkey, avatarSha256) {
+      const key = makeKey(pubkey, avatarSha256);
+      if (!key || !dataMap.has(key)) return null;
+      const val = dataMap.get(key);
+      // Touch for LRU recency
+      dataMap.delete(key);
+      dataMap.set(key, val);
+      return val;
+    }
+
+    function ensure(pubkey, avatarSha256) {
+      const pk = sanitizeOptionalHex64(pubkey);
+      const sha = sanitizeOptionalHex64(avatarSha256);
+      if (!pk || !sha) return Promise.resolve(null);
+      const key = pk + ":" + sha;
+      if (dataMap.has(key)) {
+        return Promise.resolve(getCached(pk, sha));
+      }
+      if (failed.has(key)) {
+        return Promise.resolve(null);
+      }
+      if (inFlight.has(key)) {
+        return inFlight.get(key);
+      }
+      if (typeof fetchAvatarFn !== "function") {
+        return Promise.resolve(null);
+      }
+      const myEpoch = epoch;
+      const job = Promise.resolve()
+        .then(function () {
+          return fetchAvatarFn(pk);
+        })
+        .then(function (dataUrl) {
+          inFlight.delete(key);
+          if (myEpoch !== epoch) return null;
+          if (isSafeImageDataUrl(dataUrl)) {
+            if (dataMap.size >= cap) {
+              const oldestKey = dataMap.keys().next().value;
+              if (oldestKey) dataMap.delete(oldestKey);
+            }
+            dataMap.set(key, dataUrl);
+            failed.delete(key);
+            return dataUrl;
+          }
+          recordFailed(key);
+          return null;
+        })
+        .catch(function () {
+          inFlight.delete(key);
+          if (myEpoch === epoch) {
+            recordFailed(key);
+          }
+          return null;
+        });
+      inFlight.set(key, job);
+      return job;
+    }
+
+    function clear() {
+      epoch += 1;
+      dataMap.clear();
+      inFlight.clear();
+      failed.clear();
+    }
+
+    return {
+      dataMap,
+      inFlight,
+      failed,
+      getEpoch() {
+        return epoch;
+      },
+      size() {
+        return dataMap.size;
+      },
+      getCached,
+      ensure,
+      clear,
+    };
+  }
+
+  function hasMemberStorefront(member, verifiedMerchants) {
+    if (!member || typeof member !== "object") return false;
+    if (Boolean(member.has_storefront)) return true;
+    const pk = String(member.pubkey || "").trim().toLowerCase();
+    if (!pk || !Array.isArray(verifiedMerchants)) return false;
+    return verifiedMerchants.some(function (vm) {
+      return Boolean(vm && vm.has_storefront && String(vm.shop_pubkey || "").trim().toLowerCase() === pk);
+    });
+  }
+
+  function formatAuditActionLabel(rawAction) {
+    const clean = String(rawAction || "").trim();
+    if (!clean) return "Action";
+    return clean
+      .replace(/[_-]+/g, " ")
+      .replace(/\b[a-z]/g, function (c) {
+        return c.toUpperCase();
+      });
+  }
+
+  function normalizeAdminMe(raw) {
+    const src = raw && typeof raw === "object" ? raw : {};
+    return {
+      ...src,
+      pubkey: sanitizeOptionalHex64(src.pubkey) || String(src.pubkey || "").toLowerCase(),
+      display_name: sanitizeOptionalString(src.display_name),
+      nip05: sanitizeOptionalString(src.nip05),
+      avatar_sha256: sanitizeOptionalHex64(src.avatar_sha256),
+      primary_handle: sanitizeOptionalString(src.primary_handle),
+    };
+  }
+
+  function normalizeAuditEntry(item) {
+    const src = item && typeof item === "object" ? item : {};
+    return {
+      ...src,
+      seq: Number(src.seq || 0),
+      timestamp_unix: Number(src.timestamp_unix || 0),
+      steward_pubkey: sanitizeOptionalHex64(src.steward_pubkey) || String(src.steward_pubkey || "").toLowerCase(),
+      steward_display_name: sanitizeOptionalString(src.steward_display_name),
+      steward_handle: sanitizeOptionalString(src.steward_handle),
+      steward_avatar_sha256: sanitizeOptionalHex64(src.steward_avatar_sha256),
+      action: String(src.action || ""),
+      target_ref: String(src.target_ref || ""),
+      reason_code: String(src.reason_code || ""),
+      entry_hash: String(src.entry_hash || ""),
+      prev_hash: String(src.prev_hash || ""),
+    };
+  }
 
   function parseBlossomCoverUrl(rawUrl) {
     if (typeof rawUrl !== "string") return null;
@@ -630,11 +845,16 @@
     const hasStorefront = Boolean(explicitFlag && rawLat !== null && rawLon !== null);
 
     const rawName = String(src.shop_name || src.name || "").trim();
+    const displayName = sanitizeOptionalString(src.display_name);
+    const primaryHandle = sanitizeOptionalString(src.primary_handle);
     return {
       id: "verified:" + (pubkey || String(src.id || "")),
       shop_pubkey: pubkey,
       has_storefront: hasStorefront,
-      shop_name: rawName || "Verified Merchant (" + shortHex(pubkey, 6, 4) + ")",
+      shop_name:
+        rawName ||
+        displayName ||
+        (primaryHandle ? "@" + primaryHandle : "Verified Shop (" + shortHex(pubkey, 6, 4) + ")"),
       raw_shop_name: rawName,
       shop_category: String(src.shop_category || src.category || "merchant"),
       landmark_label: String(src.landmark_label || src.public_landmark_label || ""),
@@ -643,6 +863,10 @@
       publish_public_pin: Boolean(src.publish_public_pin),
       osm_node_id: src.osm_node_id !== null && src.osm_node_id !== undefined ? Number(src.osm_node_id) : null,
       updated_at_unix: Number(src.updated_at_unix || 0),
+      primary_handle: primaryHandle,
+      display_name: displayName,
+      nip05: sanitizeOptionalString(src.nip05),
+      avatar_sha256: sanitizeOptionalHex64(src.avatar_sha256),
     };
   }
 
@@ -706,7 +930,10 @@
       is_banned: Boolean(src.is_banned),
       admitted_at_unix: Number(src.admitted_at_unix || 0),
       updated_at_unix: Number(src.updated_at_unix || 0),
-      primary_handle: src.primary_handle ? String(src.primary_handle) : null,
+      primary_handle: sanitizeOptionalString(src.primary_handle),
+      display_name: sanitizeOptionalString(src.display_name),
+      nip05: sanitizeOptionalString(src.nip05),
+      avatar_sha256: sanitizeOptionalHex64(src.avatar_sha256),
       has_storefront: Boolean(src.has_storefront),
     };
   }
@@ -797,7 +1024,14 @@
       lon: lonE5 !== null ? lonE5 / 100000 : null,
       steward_note: String(src.steward_note || ""),
       status: String(src.status || "pending").toLowerCase(),
+      claimant_display_name: sanitizeOptionalString(src.claimant_display_name),
+      claimant_nip05: sanitizeOptionalString(src.claimant_nip05),
+      claimant_avatar_sha256: sanitizeOptionalHex64(src.claimant_avatar_sha256),
+      claimant_handle: sanitizeOptionalString(src.claimant_handle),
       reviewed_by_pubkey: src.reviewed_by_pubkey ? String(src.reviewed_by_pubkey).toLowerCase() : null,
+      reviewed_by_display_name: sanitizeOptionalString(src.reviewed_by_display_name),
+      reviewed_by_handle: sanitizeOptionalString(src.reviewed_by_handle),
+      reviewed_by_avatar_sha256: sanitizeOptionalHex64(src.reviewed_by_avatar_sha256),
       review_reason: String(src.review_reason || ""),
       created_at_unix: Number(src.created_at_unix || 0),
       updated_at_unix: Number(src.updated_at_unix || 0),
@@ -2029,6 +2263,9 @@
       return {
         event_id: evId,
         pubkey: String(s.pubkey || "").toLowerCase(),
+        author_display_name: sanitizeOptionalString(s.author_display_name),
+        author_handle: sanitizeOptionalString(s.author_handle),
+        author_avatar_sha256: sanitizeOptionalHex64(s.author_avatar_sha256),
         created_at: Number(s.created_at || 0),
         content: String(s.content || ""),
         is_pinned: Boolean(s.is_pinned || pinnedSet.has(evId)),
@@ -2040,6 +2277,9 @@
         event_id: String(s.event_id || "").toLowerCase(),
         kind: Number(s.kind || 1),
         pubkey: String(s.pubkey || "").toLowerCase(),
+        author_display_name: sanitizeOptionalString(s.author_display_name),
+        author_handle: sanitizeOptionalString(s.author_handle),
+        author_avatar_sha256: sanitizeOptionalHex64(s.author_avatar_sha256),
         created_at: Number(s.created_at || 0),
         channel_scope: s.channel_scope ? String(s.channel_scope) : "general",
         content_preview: String(s.content_preview || ""),
@@ -2056,6 +2296,9 @@
         event_id: String(s.event_id || "").toLowerCase(),
         kind: Number(s.kind || 1),
         pubkey: String(s.pubkey || "").toLowerCase(),
+        author_display_name: sanitizeOptionalString(s.author_display_name),
+        author_handle: sanitizeOptionalString(s.author_handle),
+        author_avatar_sha256: sanitizeOptionalHex64(s.author_avatar_sha256),
         created_at: Number(s.created_at || 0),
         channel_scope: s.channel_scope ? String(s.channel_scope) : "general",
         content_preview: String(s.content_preview || ""),
@@ -2099,6 +2342,9 @@
         description: String(s.description || ""),
         access_mode: modeRaw === "invite_only" ? "invite_only" : "open_community",
         creator_pubkey: String(s.creator_pubkey || "").toLowerCase(),
+        creator_display_name: sanitizeOptionalString(s.creator_display_name),
+        creator_handle: sanitizeOptionalString(s.creator_handle),
+        creator_avatar_sha256: sanitizeOptionalHex64(s.creator_avatar_sha256),
         member_count: Math.max(0, Number(s.member_count || 0)),
         message_count: Math.max(0, Number(s.message_count || 0)),
         is_archived: Boolean(s.is_archived),
@@ -2127,6 +2373,9 @@
     return {
       event_id: String(s.event_id || "").toLowerCase(),
       pubkey: String(s.pubkey || "").toLowerCase(),
+      author_display_name: sanitizeOptionalString(s.author_display_name),
+      author_handle: sanitizeOptionalString(s.author_handle),
+      author_avatar_sha256: sanitizeOptionalHex64(s.author_avatar_sha256),
       created_at: Number(s.created_at || 0),
       content: String(s.content || ""),
       image_url: parsedImg ? parsedImg.url : null,
@@ -2306,14 +2555,21 @@
       me: null,
       loginBanner: null,
 
-      // QR login volatile RAM state
+      // QR login volatile RAM state (wall-clock + monotonic request seq, ADR-0006 §16.4)
       qrChallenge: null,
       qrStatusText: "Generating login QR code\u2026",
       qrError: null,
       qrSecondsLeft: 90,
+      qrDeadlineMs: 0,
+      qrRequestSeq: 0,
+      qrLoading: false,
       qrPollTimer: null,
       qrTickTimer: null,
       nip07Busy: false,
+
+      // Dialog / Drawer focus-trap & restore state
+      lastDialogTriggerEl: null,
+      activeDialogKey: null,
 
       // Data caches (volatile RAM only)
       mapConfig: null,
@@ -2326,12 +2582,17 @@
       miniMapPicker: null,
       shopInviteMapPicker: null,
       claimApproveMapPicker: null,
+      drawerMapPicker: null,
 
       verifiedMerchants: [],
       osmExternalMerchants: [],
       merchantsLoaded: false,
-      merchantFilter: "all", // "all" | "verified" | "osm"
+      merchantFilter: "all",
+      merchantSubTab: "verified", // "claims" | "verified" | "nearby"
+      merchantSubTabTouched: false,
+      merchantsShowLinkedOsm: false,
       merchantSearch: "",
+      merchantDrawer: null, // null | { kind: "verified"|"nearby"|"claim"|"new_pin", ... }
       storefrontFormOpen: false,
       storefrontDraft: null,
       storefrontSaving: false,
@@ -2469,6 +2730,12 @@
       },
     });
 
+    // Volatile RAM cache for same-origin Community Blossom avatars (<= 256 entries, ADR-0006 §16.2)
+    const avatarCache = createVolatileAvatarCache(function (pubkey) {
+      return api.fetchAdminAvatarDataUrl(pubkey);
+    }, AVATAR_CACHE_MAX_ENTRIES);
+    state.avatarDataUrlCache = avatarCache.dataMap;
+
     function showToast(text, kind) {
       if (!toastStack) return;
       const cls =
@@ -2499,6 +2766,8 @@
     }
 
     function stopQrTimers() {
+      state.qrRequestSeq += 1;
+      state.qrLoading = false;
       if (state.qrPollTimer) {
         window.clearInterval(state.qrPollTimer);
         state.qrPollTimer = null;
@@ -2548,6 +2817,10 @@
         state.claimApproveMapPicker.destroy();
         state.claimApproveMapPicker = null;
       }
+      if (state.drawerMapPicker) {
+        state.drawerMapPicker.destroy();
+        state.drawerMapPicker = null;
+      }
     }
 
     function clearDashboardVolatileData() {
@@ -2555,6 +2828,10 @@
       stopGovSignPollTimers();
       destroyMapPickers();
       state.qrChallenge = null;
+      state.qrDeadlineMs = 0;
+      state.qrLoading = false;
+      avatarCache.clear();
+      state.avatarDataUrlCache.clear();
       state.mapConfig = null;
       state.mapDraft = null;
       state.lastSyncBanner = null;
@@ -2562,6 +2839,12 @@
       state.verifiedMerchants = [];
       state.osmExternalMerchants = [];
       state.merchantsLoaded = false;
+      state.merchantSubTab = "verified";
+      state.merchantSubTabTouched = false;
+      state.merchantsShowLinkedOsm = false;
+      state.merchantDrawer = null;
+      state.lastDialogTriggerEl = null;
+      state.activeDialogKey = null;
       state.storefrontFormOpen = false;
       state.storefrontDraft = null;
       state.linkingOsmId = null;
@@ -2669,15 +2952,82 @@
       appRoot.replaceChildren();
     });
 
+    function captureDialogTrigger(triggerEl) {
+      if (triggerEl && typeof triggerEl.focus === "function") {
+        state.lastDialogTriggerEl = triggerEl;
+      } else if (document.activeElement && typeof document.activeElement.focus === "function") {
+        state.lastDialogTriggerEl = document.activeElement;
+      }
+    }
+
+    function restoreDialogFocus() {
+      const target = state.lastDialogTriggerEl;
+      state.lastDialogTriggerEl = null;
+      state.activeDialogKey = null;
+      if (target && target.isConnected && typeof target.focus === "function") {
+        window.setTimeout(function () {
+          if (target.isConnected) target.focus();
+        }, 0);
+      }
+    }
+
+    function getFocusableElements(container) {
+      if (!container || typeof container.querySelectorAll !== "function") return [];
+      const selector =
+        'button:not([disabled]), [href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
+      const nodes = container.querySelectorAll(selector);
+      const out = [];
+      for (let i = 0; i < nodes.length; i += 1) {
+        const n = nodes[i];
+        if (!n.classList || (!n.classList.contains("is-hidden") && !n.classList.contains("sr-only"))) {
+          out.push(n);
+        }
+      }
+      return out;
+    }
+
+    function getActiveDialogSurface() {
+      const dialogs = document.querySelectorAll('[role="dialog"][aria-modal="true"]');
+      return dialogs.length > 0 ? dialogs[dialogs.length - 1] : null;
+    }
+
     window.addEventListener("keydown", function (evt) {
-      if (evt.key !== "Escape") return;
-      if (state.shopInviteModal && !state.shopInviteModal.saving) {
-        closeShopInviteModal();
-      } else if (state.approvingClaim && !state.claimActionBusy) {
-        closeClaimApproveModal();
-      } else if (state.chatsCreateModalOpen && !state.chatsPublishing) {
-        state.chatsCreateModalOpen = false;
-        render();
+      if (evt.key === "Escape") {
+        if (state.shopInviteModal && !state.shopInviteModal.saving) {
+          evt.preventDefault();
+          closeShopInviteModal();
+        } else if (state.chatsCreateModalOpen && !state.chatsPublishing) {
+          evt.preventDefault();
+          state.chatsCreateModalOpen = false;
+          render();
+          restoreDialogFocus();
+        } else if (state.merchantDrawer && !state.merchantDrawer.saving) {
+          evt.preventDefault();
+          closeMerchantDrawer();
+        }
+        return;
+      }
+      if (evt.key === "Tab") {
+        const dialog = getActiveDialogSurface();
+        if (!dialog) return;
+        const focusables = getFocusableElements(dialog);
+        if (focusables.length === 0) {
+          evt.preventDefault();
+          if (typeof dialog.focus === "function") dialog.focus();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement;
+        if (evt.shiftKey) {
+          if (active === first || !dialog.contains(active)) {
+            evt.preventDefault();
+            last.focus();
+          }
+        } else if (active === last || !dialog.contains(active)) {
+          evt.preventDefault();
+          first.focus();
+        }
       }
     });
 
@@ -2770,7 +3120,7 @@
     async function completeSignIn() {
       stopQrTimers();
       state.qrChallenge = null;
-      const me = await api.getMe();
+      const me = normalizeAdminMe(await api.getMe());
       state.me = me;
       state.view = "dashboard";
       state.activeTab = "home";
@@ -2782,48 +3132,59 @@
 
     async function startQrChallenge() {
       stopQrTimers();
+      const seq = state.qrRequestSeq;
+      state.qrLoading = true;
       state.qrChallenge = null;
       state.qrError = null;
       state.qrStatusText = "Generating login QR code\u2026";
       state.qrSecondsLeft = 90;
+      state.qrDeadlineMs = 0;
       render();
 
       try {
         const ch = await api.createQrChallenge();
+        if (seq !== state.qrRequestSeq || state.view !== "login") {
+          return;
+        }
+        // Unconditionally clear any intervals before creating new timers
+        stopQrTimers();
+        const activeSeq = state.qrRequestSeq;
         state.qrChallenge = ch;
-        const nowSec = Math.floor(Date.now() / 1000);
+        const nowMs = Date.now();
+        const nowSec = Math.floor(nowMs / 1000);
         const remaining =
           typeof ch.expires_at_unix === "number" && ch.expires_at_unix > nowSec
             ? Math.min(90, ch.expires_at_unix - nowSec)
             : 90;
-        state.qrSecondsLeft = remaining;
+        const deadlineMs = nowMs + remaining * 1000;
+        state.qrDeadlineMs = deadlineMs;
+        state.qrSecondsLeft = computeWallClockSecondsLeft(deadlineMs, Date.now());
         state.qrStatusText = "Waiting for approval in Kijiji App\u2026";
         render();
 
         state.qrTickTimer = window.setInterval(function () {
-          if (!state.qrChallenge) {
+          if (activeSeq !== state.qrRequestSeq || state.view !== "login" || !state.qrChallenge) {
             stopQrTimers();
             return;
           }
-          state.qrSecondsLeft = Math.max(0, state.qrSecondsLeft - 1);
+          const secsLeft = computeWallClockSecondsLeft(deadlineMs, Date.now());
+          state.qrSecondsLeft = secsLeft;
           const prog = document.getElementById("qr-progress-bar");
           const lbl = document.getElementById("qr-countdown-label");
-          if (prog) prog.value = state.qrSecondsLeft;
+          if (prog) prog.value = secsLeft;
           if (lbl) {
-            lbl.textContent =
-              state.qrSecondsLeft > 0
-                ? "Expires in " + String(state.qrSecondsLeft) + " s"
-                : "Expired";
+            lbl.textContent = secsLeft > 0 ? "Expires in " + String(secsLeft) + " s" : "Expired";
           }
-          if (state.qrSecondsLeft <= 0) {
+          if (secsLeft <= 0) {
             stopQrTimers();
+            if (state.qrChallenge) state.qrChallenge.poll_secret = null;
             state.qrStatusText = "QR code expired \u2014 click Refresh QR to generate a new one.";
             render();
           }
         }, 1000);
 
         state.qrPollTimer = window.setInterval(async function () {
-          if (!state.qrChallenge || state.view !== "login") {
+          if (activeSeq !== state.qrRequestSeq || !state.qrChallenge || state.view !== "login") {
             stopQrTimers();
             return;
           }
@@ -2831,6 +3192,7 @@
           const pollSecret = state.qrChallenge.poll_secret;
           try {
             const res = await api.pollQrChallenge(challengeId, pollSecret);
+            if (activeSeq !== state.qrRequestSeq || state.view !== "login") return;
             if (!res) return;
             if (res.status === "approved") {
               stopQrTimers();
@@ -2838,12 +3200,13 @@
               await completeSignIn();
             } else if (res.status === "expired") {
               stopQrTimers();
+              if (state.qrChallenge) state.qrChallenge.poll_secret = null;
               state.qrSecondsLeft = 0;
               state.qrStatusText = "QR code expired \u2014 click Refresh QR to generate a new one.";
               render();
             }
           } catch (err) {
-            // Stop polling cleanly when challenge expired, invalidated, or rate-limited
+            if (activeSeq !== state.qrRequestSeq || state.view !== "login") return;
             if (
               err &&
               (err.status === 401 ||
@@ -2853,6 +3216,7 @@
                 err.code === "ADMIN_QR_POLL_INVALID")
             ) {
               stopQrTimers();
+              if (state.qrChallenge) state.qrChallenge.poll_secret = null;
               state.qrSecondsLeft = 0;
               if (err.status === 401 || err.code === "ADMIN_QR_POLL_INVALID") {
                 state.qrError = null;
@@ -2865,6 +3229,10 @@
           }
         }, 2000);
       } catch (err) {
+        if (seq !== state.qrRequestSeq || state.view !== "login") {
+          return;
+        }
+        state.qrLoading = false;
         state.qrError = err ? err.message : "Could not request QR challenge from community relay.";
         state.qrStatusText = "";
         render();
@@ -2878,7 +3246,7 @@
       render();
       try {
         await api.loginWithNip07();
-        showToast("Signed in with Nostr Extension (NIP-07)", "positive");
+        showToast("Signed in with Browser Signer", "positive");
         await completeSignIn();
       } catch (err) {
         state.loginBanner = {
@@ -3059,6 +3427,10 @@
         state.merchantClaims = rawClaims.map(normalizeMerchantClaim);
         state.claimsLoaded = true;
       }
+
+      if (!state.merchantSubTabTouched && perms.canWriteMerchants && getPendingClaimsCount() > 0) {
+        state.merchantSubTab = "claims";
+      }
     }
 
     async function loadMembersAndInvites(silent) {
@@ -3099,7 +3471,8 @@
       if (!isSilent) render();
       try {
         const res = await api.getAuditLog();
-        state.auditEntries = Array.isArray(res && res.entries) ? res.entries : [];
+        const rawEntries = Array.isArray(res && res.entries) ? res.entries : [];
+        state.auditEntries = rawEntries.map(normalizeAuditEntry);
         state.auditLoaded = true;
       } catch (err) {
         if (!isSilent) {
@@ -3224,6 +3597,14 @@
       }, 3000);
     }
 
+    function mergeGovernancePendingRequests(tab, incomingRequests) {
+      const keepOther = state.pendingGovernanceSignRequests.filter(function (r) {
+        return tab === "townsquare" ? r.kind !== 1 : tab === "chats" ? r.kind !== 30078 : false;
+      });
+      const tabOnly = filterGovernanceSignRequestsForTab(incomingRequests, tab);
+      state.pendingGovernanceSignRequests = tabOnly.concat(keepOther);
+    }
+
     async function loadTownsquare(silent) {
       const perms = getPermissions();
       if (!perms.canReadTownsquare) return;
@@ -3237,10 +3618,7 @@
         state.townsquareReportedPosts = norm.reported_posts;
         state.townsquareRecentPosts = norm.recent_posts;
         state.townsquareEncryptedNotice = norm.encrypted_reports_notice;
-        state.pendingGovernanceSignRequests = filterGovernanceSignRequestsForTab(
-          norm.pending_sign_requests,
-          "townsquare",
-        );
+        mergeGovernancePendingRequests("townsquare", norm.pending_sign_requests);
         state.townsquareLoaded = true;
       } catch (err) {
         if (!silent) {
@@ -3262,14 +3640,11 @@
         state.chatsOfficialChannels = norm.official_channels;
         state.chatsCommunityGroups = norm.community_groups;
         state.chatsE2eeNotice = norm.e2ee_boundary_notice;
-        state.pendingGovernanceSignRequests = filterGovernanceSignRequestsForTab(
-          norm.pending_sign_requests,
-          "chats",
-        );
+        mergeGovernancePendingRequests("chats", norm.pending_sign_requests);
         state.chatsLoaded = true;
       } catch (err) {
         if (!silent) {
-          showToast(err ? err.message : "Could not load NIP-29 group chats", "danger");
+          showToast(err ? err.message : "Could not load community group chats", "danger");
         }
       } finally {
         state.chatsLoading = false;
@@ -3311,6 +3686,9 @@
         }
         if (perms.canReadTownsquare) {
           jobs.push(loadTownsquare(true));
+        }
+        if (perms.canReadChats) {
+          jobs.push(loadChats(true));
         }
         if (perms.canReadClassroom) {
           jobs.push(loadClassroom(true));
@@ -3388,6 +3766,10 @@
       });
     }
 
+    function memberHasStorefront(m) {
+      return hasMemberStorefront(m, state.verifiedMerchants);
+    }
+
     // ==================== LOGIN SCREEN ====================
 
     function renderLoginView() {
@@ -3432,7 +3814,7 @@
         if (state.loginMethod === "qr") return;
         state.loginMethod = "qr";
         render();
-        if (!state.qrChallenge && !state.qrError) {
+        if (!state.qrChallenge && !state.qrError && !state.qrLoading) {
           startQrChallenge();
         }
       });
@@ -3554,11 +3936,15 @@
           qrStage.appendChild(el("p", { className: "card-subtitle", text: state.qrStatusText }));
         }
 
-        const refreshQrBtn = el("button", { type: "button", className: "btn btn-secondary" }, [
-          iconEl("refresh", "icon-sm"),
-          "Refresh QR",
-        ]);
-        refreshQrBtn.addEventListener("click", startQrChallenge);
+        const refreshQrBtn = el(
+          "button",
+          { type: "button", className: "btn btn-secondary", disabled: state.qrLoading },
+          [iconEl("refresh", "icon-sm"), state.qrLoading ? "Generating\u2026" : "Refresh QR"],
+        );
+        refreshQrBtn.addEventListener("click", function () {
+          if (state.qrLoading) return;
+          startQrChallenge();
+        });
         qrStage.appendChild(refreshQrBtn);
 
         panel.appendChild(qrStage);
@@ -3631,6 +4017,153 @@
 
       shell.appendChild(gate);
       return shell;
+    }
+
+    // ==================== UNIFIED IDENTITY LOCKUP & OPERATIONS DESK PRIMITIVES (ADR-0006 §16.2) ====================
+
+    function findMemberByPubkey(pubkey) {
+      const clean = String(pubkey || "").trim().toLowerCase();
+      if (!clean) return null;
+      for (let i = 0; i < state.members.length; i += 1) {
+        if (state.members[i].pubkey === clean) return state.members[i];
+      }
+      if (state.me && state.me.pubkey === clean) return state.me;
+      return null;
+    }
+
+    function renderStatusInline(variant, text) {
+      const dotCls =
+        variant === "positive"
+          ? "status-dot status-dot-positive"
+          : variant === "caution"
+            ? "status-dot status-dot-caution"
+            : variant === "danger"
+              ? "status-dot status-dot-danger"
+              : "status-dot status-dot-neutral";
+      return el("span", { className: "status-inline" }, [
+        el("span", { className: dotCls, "aria-hidden": "true" }),
+        el("span", { text }),
+      ]);
+    }
+
+    function renderRoleTagGroup(normRoles, maxVisible) {
+      const roles = Array.isArray(normRoles) ? normRoles : [];
+      const limit = typeof maxVisible === "number" && maxVisible > 0 ? maxVisible : 2;
+      const shown = roles.slice(0, limit);
+      const extra = roles.slice(limit);
+      const nodes = shown.map(function (r) {
+        return el("span", { className: roleBadgeClass(r), text: roleLabel(r) });
+      });
+      if (extra.length > 0) {
+        nodes.push(
+          el("span", {
+            className: "pill pill-neutral",
+            title: extra.map(roleLabel).join(", "),
+            text: "+" + String(extra.length),
+          }),
+        );
+      }
+      return el("div", { className: "merchant-meta" }, nodes);
+    }
+
+    function renderIdentityLockup(opts) {
+      const src = opts && typeof opts === "object" ? opts : {};
+      const cleanPubkey = sanitizeOptionalHex64(src.pubkey) || String(src.pubkey || "").trim().toLowerCase();
+      const memberFallback = !src.isShop && cleanPubkey ? findMemberByPubkey(cleanPubkey) : null;
+
+      const displayName = sanitizeOptionalString(src.displayName) || (memberFallback ? memberFallback.display_name : null);
+      const rawHandle = sanitizeOptionalString(src.handle) || (memberFallback ? memberFallback.primary_handle : null);
+      const cleanHandle = rawHandle ? rawHandle.replace(/^@+/, "") : null;
+      const nip05 = sanitizeOptionalString(src.nip05) || (memberFallback ? memberFallback.nip05 : null);
+      const avatarSha = sanitizeOptionalHex64(src.avatarSha256) || (memberFallback ? memberFallback.avatar_sha256 : null);
+
+      const size = src.size === "sm" || src.size === "lg" ? src.size : "md";
+      const isShop = Boolean(src.isShop);
+      const onDark = Boolean(src.onDark);
+      const hideCopy = Boolean(src.hideCopy);
+
+      const headline = resolveIdentityDisplayName({
+        displayName,
+        handle: cleanHandle,
+        fallback: src.fallbackName || (isShop ? "Community Shop" : "Community Member"),
+      });
+
+      const avatarEl = el("div", {
+        className: isShop
+          ? "id-avatar id-avatar-" + size + " id-avatar-shop"
+          : "id-avatar id-avatar-" + size + " " + pickAvatarMonogramPalette(cleanPubkey || headline).cls,
+        "aria-hidden": "true",
+      });
+
+      if (isShop) {
+        avatarEl.appendChild(iconEl(src.shopIcon || "market-stall", size === "sm" ? "icon-sm" : ""));
+      } else {
+        const initials = computeProfileInitials(
+          displayName || cleanHandle || "",
+          src.fallbackName || cleanPubkey.slice(0, 2) || "CM",
+        );
+        avatarEl.textContent = initials;
+      }
+
+      if (cleanPubkey && avatarSha) {
+        const cachedDataUrl = avatarCache.getCached(cleanPubkey, avatarSha);
+        if (isSafeImageDataUrl(cachedDataUrl)) {
+          avatarEl.replaceChildren(createSafeImageEl(cachedDataUrl, "", "id-avatar-img"));
+        } else if (state.view === "dashboard") {
+          avatarCache.ensure(cleanPubkey, avatarSha).then(function (dataUrl) {
+            if (!avatarEl.isConnected || state.view !== "dashboard") return;
+            if (isSafeImageDataUrl(dataUrl)) {
+              avatarEl.replaceChildren(createSafeImageEl(dataUrl, "", "id-avatar-img"));
+            }
+          });
+        }
+      }
+
+      const subItems = [];
+      if (src.subtitle) {
+        subItems.push(el("span", { className: "id-subtitle-text", text: String(src.subtitle) }));
+      } else if (!isShop) {
+        if (cleanHandle && headline.toLowerCase() !== ("@" + cleanHandle).toLowerCase()) {
+          subItems.push(el("span", { className: "id-handle", text: "@" + cleanHandle }));
+        } else if (nip05 && headline.toLowerCase() !== nip05.toLowerCase()) {
+          subItems.push(el("span", { className: "id-handle", text: nip05 }));
+        }
+      }
+
+      if (!hideCopy && cleanPubkey) {
+        const fullNpub = pubkeyHexToNpub(cleanPubkey) || cleanPubkey;
+        const shortNpub = formatNpubShort(fullNpub) || shortHex(cleanPubkey, 8, 6);
+        const copyBtn = el(
+          "button",
+          {
+            type: "button",
+            className: "id-copy-npub",
+            title: "Copy public key (" + fullNpub + ")",
+            "aria-label": "Copy public key for " + headline,
+          },
+          [
+            iconEl("copy", onDark ? "icon-sm icon-on-dark" : "icon-sm"),
+            el("span", { text: shortNpub }),
+          ],
+        );
+        copyBtn.addEventListener("click", function (evt) {
+          evt.stopPropagation();
+          copyText(fullNpub, "Public key (npub)");
+        });
+        subItems.push(copyBtn);
+      }
+
+      const textCol = el("div", { className: "id-text" }, [
+        el("span", { className: "id-name", text: headline, title: headline }),
+        subItems.length > 0 ? el("div", { className: "id-subline" }, subItems) : null,
+      ]);
+
+      const lockupCls =
+        "id-lockup" +
+        (size === "sm" ? " id-lockup-sm" : "") +
+        (onDark ? " id-lockup-on-dark" : "");
+
+      return el("div", { className: lockupCls }, [avatarEl, textCol]);
     }
 
     // ==================== AUTHENTICATED SHELL (ESPRESSO SIDEBAR + TOPBAR) ====================
@@ -3820,35 +4353,15 @@
       topWrap.appendChild(nav);
       sidebar.appendChild(topWrap);
 
-      // Bottom-left signed-in Profile Card + Sign Out
-      const handle = findMemberHandleByPubkey(me.pubkey);
+      // Bottom-left signed-in Profile Card + Sign Out (IdentityLockup, ADR-0006 §16.2)
       const primaryRoleId = perms.roles[0] || "steward";
-      const displayName = handle ? "@" + handle : roleLabel(primaryRoleId);
-      const initials = computeProfileInitials(handle || "", primaryRoleId);
-      const fullNpub = pubkeyHexToNpub(me.pubkey || "");
-      const shortNpub = formatNpubShort(fullNpub || me.pubkey || "");
+      const memberSelf = findMemberByPubkey(me.pubkey);
 
       const roleChips = perms.roles.slice(0, 2).map(function (r, idx) {
         return el("span", {
           className: idx === 0 ? "sidebar-role-chip" : "sidebar-role-chip sidebar-role-chip-muted",
           text: roleLabel(r),
         });
-      });
-
-      const copyNpubBtn = el(
-        "button",
-        {
-          type: "button",
-          className: "sidebar-npub-btn",
-          title: "Copy your Nostr public key (" + (fullNpub || me.pubkey || "") + ")",
-        },
-        [
-          iconEl("copy", "icon-sm icon-on-dark"),
-          el("span", { className: "sidebar-npub-text", text: shortNpub || shortHex(me.pubkey, 8, 6) }),
-        ],
-      );
-      copyNpubBtn.addEventListener("click", function () {
-        copyText(fullNpub || me.pubkey || "", "Public key (npub)");
       });
 
       const signOutBtn = el(
@@ -3862,16 +4375,17 @@
       signOutBtn.addEventListener("click", handleSignOut);
 
       const profileCard = el("div", { className: "sidebar-profile" }, [
-        el("div", { className: "sidebar-profile-row" }, [
-          el("div", { className: "sidebar-avatar", "aria-hidden": "true", text: initials }),
-          el("div", { className: "sidebar-profile-meta" }, [
-            el("div", { className: "sidebar-profile-head" }, [
-              el("span", { className: "sidebar-profile-name", text: displayName }),
-            ]),
-            el("div", { className: "sidebar-profile-roles" }, roleChips),
-            copyNpubBtn,
-          ]),
-        ]),
+        renderIdentityLockup({
+          pubkey: me.pubkey || "",
+          displayName: me.display_name || (memberSelf ? memberSelf.display_name : null),
+          handle: me.primary_handle || (memberSelf ? memberSelf.primary_handle : null),
+          nip05: me.nip05 || (memberSelf ? memberSelf.nip05 : null),
+          avatarSha256: me.avatar_sha256 || (memberSelf ? memberSelf.avatar_sha256 : null),
+          size: "lg",
+          onDark: true,
+          fallbackName: roleLabel(primaryRoleId),
+        }),
+        roleChips.length > 0 ? el("div", { className: "sidebar-profile-roles" }, roleChips) : null,
         el("div", { className: "sidebar-session-row" }, [
           iconEl(methodIcon, "icon-sm icon-on-dark"),
           el("span", { text: "Signed in via " + methodLabel }),
@@ -3979,34 +4493,24 @@
       ]);
     }
 
-    // ==================== TAB 0: HOME OVERVIEW ====================
+    // ==================== TAB 0: HOME OVERVIEW ("OPERATIONS DESK", ADR-0006 §16.4) ====================
 
-    function makeKpiTile(opts) {
-      const footLeft = opts.pill || el("span", { className: "field-hint", text: opts.ctaLabel || "Open" });
-      const tile = el(
-        "button",
-        {
-          type: "button",
-          className: opts.gold ? "kpi-tile kpi-tile-gold" : "kpi-tile",
-        },
-        [
-          el("div", { className: "kpi-tile-head" }, [
-            el("span", { className: "kpi-tile-label", text: opts.label }),
-            el(
-              "span",
-              { className: opts.gold ? "kpi-icon-badge kpi-icon-badge-gold" : "kpi-icon-badge" },
-              iconEl(opts.icon, "icon-sm"),
-            ),
-          ]),
-          el("div", { className: "kpi-tile-value", text: opts.value }),
-          el("div", { className: "kpi-tile-meta", text: opts.meta }),
-          el("div", { className: "kpi-tile-foot" }, [footLeft, iconEl("arrow-right", "icon-sm")]),
-        ],
-      );
-      tile.addEventListener("click", function () {
-        switchTab(opts.targetTab);
-      });
-      return tile;
+    function makePulseCell(opts) {
+      const btn = el("button", { type: "button", className: "pulse-cell" }, [
+        el("div", { className: "pulse-cell-head" }, [
+          el("span", { className: "pulse-label", text: opts.label }),
+          iconEl(opts.icon, "icon-sm"),
+        ]),
+        el("div", { className: "pulse-value", text: opts.value }),
+        el("div", { className: "pulse-meta" }, [
+          opts.dotVariant
+            ? el("span", { className: "status-dot status-dot-" + opts.dotVariant, "aria-hidden": "true" })
+            : null,
+          el("span", { text: opts.meta }),
+        ]),
+      ]);
+      btn.addEventListener("click", opts.onClick);
+      return btn;
     }
 
     function renderHomeTab(perms) {
@@ -4019,6 +4523,15 @@
         return m.has_storefront;
       }).length;
       const pendingClaimsCount = perms.canWriteMerchants ? getPendingClaimsCount() : 0;
+      const openReportsCount = perms.canReadTownsquare ? state.townsquareReportedPosts.length : 0;
+      const classroomPendingCount = perms.canReadClassroom ? state.pendingSignRequests.length : 0;
+      const govAnnouncementPendingCount = perms.canReadTownsquare
+        ? filterGovernanceSignRequestsForTab(state.pendingGovernanceSignRequests, "townsquare").length
+        : 0;
+      const govChatsPendingCount = perms.canReadChats
+        ? filterGovernanceSignRequestsForTab(state.pendingGovernanceSignRequests, "chats").length
+        : 0;
+      const totalPendingSignsCount = classroomPendingCount + govAnnouncementPendingCount + govChatsPendingCount;
 
       const activeMembersCount = state.members.filter(function (m) {
         return !m.is_banned;
@@ -4032,219 +4545,212 @@
         ? root.KijijiMapPicker.getRadiusPreset(state.mapConfig.radius_meters)
         : null;
 
-      // Row 1: 4 Calm Bento KPI Tiles
-      const kpiCards = [
-        makeKpiTile({
-          label: "Merchants",
-          icon: "market-stall",
-          value: state.merchantsLoaded ? String(state.verifiedMerchants.length) : "\u2014",
-          meta: state.merchantsLoaded ? String(pinnedVerifiedCount) + " on map" : "Loading\u2026",
-          pill:
-            pendingClaimsCount > 0
-              ? el("span", {
-                  className: "pill pill-bitcoin",
-                  text: String(pendingClaimsCount) + " claim" + (pendingClaimsCount === 1 ? "" : "s") + " waiting",
-                })
-              : null,
-          ctaLabel: "Open merchants",
-          targetTab: "merchants",
-        }),
-      ];
-
+      // 1. Compact Hairline-Divided Community Pulse Bar
+      const pulseCells = [];
       if (perms.canViewMembers) {
-        kpiCards.push(
-          makeKpiTile({
-            label: "Users",
+        pulseCells.push(
+          makePulseCell({
+            label: "Members",
             icon: "people",
             value: state.membersLoaded ? String(activeMembersCount) : "\u2014",
             meta: state.membersLoaded
               ? String(activeInvitesCount) + " active invite" + (activeInvitesCount === 1 ? "" : "s")
               : "Loading\u2026",
-            ctaLabel: "View users",
-            targetTab: "users",
+            onClick() {
+              switchTab("users");
+            },
           }),
         );
       } else {
-        kpiCards.push(
-          makeKpiTile({
+        pulseCells.push(
+          makePulseCell({
             label: "Map Area",
             icon: "map",
             value: mapPreset ? mapPreset.label : "\u2014",
-            meta: mapConfigured ? "Community boundary active" : "Needs setup",
-            ctaLabel: "Open map",
-            targetTab: "map",
+            meta: mapConfigured ? "Boundary active" : "Default settings",
+            dotVariant: mapConfigured ? "positive" : "caution",
+            onClick() {
+              switchTab("map");
+            },
+          }),
+        );
+      }
+
+      pulseCells.push(
+        makePulseCell({
+          label: "Verified Shops",
+          icon: "market-stall",
+          value: state.merchantsLoaded ? String(state.verifiedMerchants.length) : "\u2014",
+          meta: state.merchantsLoaded ? String(pinnedVerifiedCount) + " on map" : "Loading\u2026",
+          onClick() {
+            state.merchantSubTab = "verified";
+            state.merchantSubTabTouched = true;
+            switchTab("merchants");
+          },
+        }),
+      );
+
+      if (perms.canWriteMerchants) {
+        pulseCells.push(
+          makePulseCell({
+            label: "Open Claims",
+            icon: "checklist",
+            value: state.claimsLoaded ? String(pendingClaimsCount) : "\u2014",
+            meta: pendingClaimsCount > 0 ? "Waiting for review" : "All reviewed",
+            dotVariant: pendingClaimsCount > 0 ? "caution" : "positive",
+            onClick() {
+              state.merchantSubTab = "claims";
+              state.merchantSubTabTouched = true;
+              switchTab("merchants");
+            },
+          }),
+        );
+      }
+
+      if (perms.canReadTownsquare) {
+        pulseCells.push(
+          makePulseCell({
+            label: "Open Reports",
+            icon: "megaphone",
+            value: state.townsquareLoaded ? String(openReportsCount) : "\u2014",
+            meta: openReportsCount > 0 ? "Needs review" : "Queue clear",
+            dotVariant: openReportsCount > 0 ? "danger" : "positive",
+            onClick() {
+              switchTab("townsquare");
+            },
           }),
         );
       }
 
       if (perms.canReadClassroom) {
-        const pendingSigns = state.pendingSignRequests.length;
-        kpiCards.push(
-          makeKpiTile({
-            label: "Classroom",
+        pulseCells.push(
+          makePulseCell({
+            label: "Active Courses",
             icon: "graduation-cap",
-            gold: true,
             value: state.classroomLoaded ? String(state.classroomCourses.length) : "\u2014",
             meta: state.classroomLoaded
               ? String(state.classroomLessons.length) + " lesson" + (state.classroomLessons.length === 1 ? "" : "s")
               : "Loading\u2026",
-            pill:
-              pendingSigns > 0
-                ? el("span", { className: "pill pill-gold", text: String(pendingSigns) + " to sign on phone" })
-                : null,
-            ctaLabel: "Open courses",
-            targetTab: "classroom",
+            onClick() {
+              switchTab("classroom");
+            },
           }),
         );
       }
 
-      if (perms.canViewAudit) {
-        kpiCards.push(
-          makeKpiTile({
-            label: "Audit Log",
-            icon: "history",
-            value: state.auditLoaded ? String(state.auditEntries.length) : "\u2014",
-            meta: state.auditEntries[0]
-              ? formatUnixTime(state.auditEntries[0].timestamp_unix)
-              : state.auditLoaded
-                ? "No entries yet"
-                : "Loading\u2026",
-            ctaLabel: "View log",
-            targetTab: "audit",
-          }),
-        );
-      }
+      wrap.appendChild(el("section", { className: "pulse-bar", "aria-label": "Community pulse" }, pulseCells));
 
-      wrap.appendChild(el("section", { className: "kpi-grid", "aria-label": "Community overview" }, kpiCards));
-
-      // Row 2: Relay Status + Quick Actions
-      const statusCard = el("section", { className: "card" });
-      statusCard.appendChild(
-        el("div", { className: "card-header" }, [
-          el("h3", { className: "card-title" }, [iconEl("relay"), "Relay & Map"]),
-          el("span", {
-            className: mapConfigured ? "pill pill-positive" : "pill pill-bitcoin",
-            text: mapConfigured ? "Healthy" : "Map Setup Needed",
-          }),
-        ]),
-      );
-
-      statusCard.appendChild(
-        el("div", { className: "kv-list" }, [
-          el("div", { className: "kv-row" }, [
-            el("span", { className: "kv-label", text: "Community" }),
-            el("span", { className: "kv-value", text: getCommunityDisplayName() }),
-          ]),
-          el("div", { className: "kv-row" }, [
-            el("span", { className: "kv-label", text: "Relay" }),
-            el("span", { className: "kv-value mono", text: formatRelayHost(me.relay_origin || window.location.origin) }),
-          ]),
-          el("div", { className: "kv-row" }, [
-            el("span", { className: "kv-label", text: "Map Radius" }),
-            el("span", { className: "kv-value", text: mapPreset ? mapPreset.label : "Loading\u2026" }),
-          ]),
-          el("div", { className: "kv-row" }, [
-            el("span", { className: "kv-label", text: "Signed in with" }),
-            el("span", { className: "kv-value", text: isNip07 ? "Browser Signer" : "Kijiji App" }),
-          ]),
-        ]),
-      );
-
-      const actionsCard = el("section", { className: "card" });
-      actionsCard.appendChild(
-        el("div", { className: "card-header" }, [
-          el("h3", { className: "card-title" }, [iconEl("bolt"), "Quick Actions"]),
-        ]),
-      );
-
-      const actionTiles = [];
-      const addActionTile = function (icon, title, desc, onClick, badgeCount) {
-        const headRight =
-          badgeCount > 0
-            ? el("span", { className: "pill pill-bitcoin", text: String(badgeCount) })
-            : iconEl("arrow-right", "icon-sm");
-        const tile = el("button", { type: "button", className: "quick-action-tile" }, [
-          el("div", { className: "quick-action-head" }, [
-            el("span", { className: "quick-action-title" }, [iconEl(icon, "icon-sm"), title]),
-            headRight,
-          ]),
-          el("span", { className: "quick-action-desc", text: desc }),
+      // 2. Actionable "Needs Attention" Inbox
+      const inboxItems = [];
+      const addInboxRow = function (variant, title, desc, ctaText, onClick) {
+        const jumpBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
+          ctaText,
+          iconEl("arrow-right", "icon-sm"),
         ]);
-        tile.addEventListener("click", onClick);
-        actionTiles.push(tile);
+        jumpBtn.addEventListener("click", onClick);
+        inboxItems.push(
+          el("div", { className: "inbox-row" }, [
+            el("div", { className: "inbox-row-main" }, [
+              el("span", { className: "status-dot status-dot-" + variant, "aria-hidden": "true" }),
+              el("div", { className: "inbox-row-copy" }, [
+                el("span", { className: "inbox-row-title", text: title }),
+                el("span", { className: "inbox-row-desc", text: desc }),
+              ]),
+            ]),
+            jumpBtn,
+          ]),
+        );
       };
 
-      if (perms.canReadTownsquare) {
-        const repCount = state.townsquareReportedPosts.length;
-        addActionTile(
-          "megaphone",
-          repCount > 0 ? "Review Reports" : "Townsquare",
-          repCount > 0 ? String(repCount) + " reported post" + (repCount === 1 ? "" : "s") : "Announcements & moderation",
+      if (perms.canWriteMerchants && pendingClaimsCount > 0) {
+        addInboxRow(
+          "caution",
+          String(pendingClaimsCount) + " merchant claim" + (pendingClaimsCount === 1 ? "" : "s") + " waiting",
+          "Verify ownership in person or with a trusted steward before publishing on the community map.",
+          "Review Claims",
+          function () {
+            state.merchantSubTab = "claims";
+            state.merchantSubTabTouched = true;
+            switchTab("merchants");
+          },
+        );
+      }
+
+      if (perms.canReadTownsquare && openReportsCount > 0) {
+        addInboxRow(
+          "danger",
+          String(openReportsCount) + " reported post" + (openReportsCount === 1 ? "" : "s") + " in Townsquare",
+          "Review member flags and decide whether to remove the post or dismiss the report.",
+          "Review Reports",
           function () {
             switchTab("townsquare");
           },
-          repCount,
         );
       }
-      if (perms.canWriteProfile) {
-        addActionTile(
-          "home-heart",
-          "Community Profile",
-          "Branding, NIP-11 & categories.",
-          function () {
-            switchTab("profile");
-          },
-          0,
-        );
-      }
-      if (perms.canWriteClassroom) {
-        addActionTile(
-          "graduation-cap",
-          "New Course",
-          "Start a guided step-by-step course.",
-          function () {
-            startCourseWizard(null);
-            switchTab("classroom");
-          },
-          0,
-        );
-      }
-      addActionTile(
-        "market-stall",
-        pendingClaimsCount > 0 ? "Review Claims" : "Merchants",
-        pendingClaimsCount > 0 ? String(pendingClaimsCount) + " waiting for review" : "Pins & shop invites",
-        function () {
-          switchTab("merchants");
-        },
-        pendingClaimsCount,
-      );
-      if (perms.canViewInvites) {
-        addActionTile(
-          "person-plus",
-          "Create Invite",
-          "Share a QR code for new members.",
-          function () {
-            switchTab("invites");
-          },
-          0,
-        );
-      }
-      addActionTile(
-        "map",
-        "Map Settings",
-        "Adjust coverage area & OSM sync.",
-        function () {
-          switchTab("map");
-        },
-        0,
-      );
 
-      actionsCard.appendChild(el("div", { className: "quick-actions-grid" }, actionTiles));
-      wrap.appendChild(el("div", { className: "home-bento-row" }, [statusCard, actionsCard]));
+      if (totalPendingSignsCount > 0) {
+        const signTargetTab =
+          classroomPendingCount > 0
+            ? "classroom"
+            : govAnnouncementPendingCount > 0
+              ? "townsquare"
+              : "chats";
+        addInboxRow(
+          "caution",
+          String(totalPendingSignsCount) + " draft" + (totalPendingSignsCount === 1 ? "" : "s") + " waiting for phone signature",
+          "Open Workshop \u2192 Admin Dashboard Login on your Kijiji phone to approve and publish.",
+          "Open Signing Queue",
+          function () {
+            if (signTargetTab === "classroom") {
+              state.classroomView = "pending";
+              state.classroomSubTab = "pending";
+            }
+            switchTab(signTargetTab);
+          },
+        );
+      }
 
-      // Row 3: Compact Recent Activity
+      if (perms.canWriteMap && state.mapConfig && !mapConfigured) {
+        addInboxRow(
+          "caution",
+          "Community map area is using default settings",
+          "Confirm your town center and radius so nearby shops sync accurately.",
+          "Set Map Area",
+          function () {
+            switchTab("map");
+          },
+        );
+      }
+
+      const inboxCard = el("section", { className: "card card-flush", "aria-label": "Needs attention" }, [
+        el("div", { className: "card-header" }, [
+          el("h3", { className: "card-title" }, [iconEl("checklist"), "Needs Attention"]),
+          renderStatusInline(
+            inboxItems.length > 0 ? "caution" : "positive",
+            inboxItems.length > 0
+              ? String(inboxItems.length) + " item" + (inboxItems.length === 1 ? "" : "s")
+              : "Caught up",
+          ),
+        ]),
+      ]);
+
+      if (inboxItems.length === 0) {
+        inboxCard.appendChild(
+          el("div", { className: "inbox-clear-row" }, [
+            iconEl("check-circle", "icon-sm icon-positive"),
+            el("span", { text: "Everything is caught up \u2014 no pending claims, open reports, or phone signatures." }),
+          ]),
+        );
+      } else {
+        inboxCard.appendChild(el("div", { className: "desk-list" }, inboxItems));
+      }
+      wrap.appendChild(inboxCard);
+
+      // 3. Two-Column Desk Grid: Recent Activity + Compact Community Status
+      const deskCols = [];
+
       if (perms.canViewAudit) {
-        const auditCard = el("section", { className: "card" });
+        const auditCard = el("section", { className: "card card-flush" });
         const openAuditBtn = el("button", { type: "button", className: "btn btn-ghost btn-sm" }, [
           "View All",
           iconEl("arrow-right", "icon-sm"),
@@ -4260,7 +4766,7 @@
           ]),
         );
 
-        const recent = state.auditEntries.slice(0, 4);
+        const recent = state.auditEntries.slice(0, 5);
         if (recent.length === 0) {
           auditCard.appendChild(
             el("div", { className: "empty-state" }, [
@@ -4268,16 +4774,21 @@
             ]),
           );
         } else {
-          const list = el("div", { className: "activity-list" });
+          const list = el("div", { className: "desk-list" });
           for (let i = 0; i < recent.length; i += 1) {
             const entry = recent[i];
-            const stewardHandle = findMemberHandleByPubkey(entry.steward_pubkey);
-            const stewardLabel = stewardHandle ? "@" + stewardHandle : shortHex(entry.steward_pubkey, 6, 4);
             list.appendChild(
-              el("div", { className: "activity-row" }, [
-                el("div", { className: "activity-left" }, [
-                  el("span", { className: "pill pill-neutral", text: String(entry.action || "action").replace(/_/g, " ") }),
-                  el("span", { className: "activity-meta", text: stewardLabel }),
+              el("div", { className: "desk-row" }, [
+                el("div", { className: "desk-row-left" }, [
+                  renderIdentityLockup({
+                    pubkey: entry.steward_pubkey,
+                    displayName: entry.steward_display_name,
+                    handle: entry.steward_handle,
+                    avatarSha256: entry.steward_avatar_sha256,
+                    size: "sm",
+                    hideCopy: true,
+                    subtitle: formatAuditActionLabel(entry.action),
+                  }),
                 ]),
                 el("span", { className: "field-hint", text: formatUnixTime(entry.timestamp_unix) }),
               ]),
@@ -4285,8 +4796,68 @@
           }
           auditCard.appendChild(list);
         }
-        wrap.appendChild(auditCard);
+        deskCols.push(auditCard);
       }
+
+      const statusCard = el("section", { className: "card card-flush" }, [
+        el("div", { className: "card-header" }, [
+          el("h3", { className: "card-title" }, [iconEl("relay"), "Community Status"]),
+          renderStatusInline(mapConfigured ? "positive" : "caution", mapConfigured ? "Online" : "Setup Needed"),
+        ]),
+        el("div", { className: "kv-list" }, [
+          el("div", { className: "kv-row" }, [
+            el("span", { className: "kv-label", text: "Community" }),
+            el("span", { className: "kv-value", text: getCommunityDisplayName() }),
+          ]),
+          el("div", { className: "kv-row" }, [
+            el("span", { className: "kv-label", text: "Relay" }),
+            el("span", { className: "kv-value mono", text: formatRelayHost(me.relay_origin || window.location.origin) }),
+          ]),
+          el("div", { className: "kv-row" }, [
+            el("span", { className: "kv-label", text: "Map Area" }),
+            el("span", { className: "kv-value", text: mapPreset ? mapPreset.label : "Loading\u2026" }),
+          ]),
+          el("div", { className: "kv-row" }, [
+            el("span", { className: "kv-label", text: "Signed in with" }),
+            el("span", { className: "kv-value", text: isNip07 ? "Browser Signer" : "Kijiji App" }),
+          ]),
+        ]),
+      ]);
+
+      const shortcuts = [];
+      const addHomeShortcut = function (icon, label, onClick) {
+        const b = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
+          iconEl(icon, "icon-sm"),
+          label,
+        ]);
+        b.addEventListener("click", onClick);
+        shortcuts.push(b);
+      };
+      if (perms.canWriteProfile) {
+        addHomeShortcut("home-heart", "Community Profile", function () {
+          switchTab("profile");
+        });
+      }
+      if (perms.canWriteClassroom) {
+        addHomeShortcut("graduation-cap", "New Course", function () {
+          startCourseWizard(null);
+          switchTab("classroom");
+        });
+      }
+      if (perms.canViewInvites) {
+        addHomeShortcut("person-plus", "Create Invite", function () {
+          switchTab("invites");
+        });
+      }
+      addHomeShortcut("map", "Map Settings", function () {
+        switchTab("map");
+      });
+      if (shortcuts.length > 0) {
+        statusCard.appendChild(el("div", { className: "status-shortcuts" }, shortcuts));
+      }
+
+      deskCols.push(statusCard);
+      wrap.appendChild(el("div", { className: deskCols.length > 1 ? "home-desk-grid" : "stack-lg" }, deskCols));
 
       return wrap;
     }
@@ -4393,7 +4964,7 @@
           ]),
           el("span", {
             className: cfg.configured_in_db ? "pill pill-positive" : "pill pill-neutral",
-            text: cfg.configured_in_db ? "DB Config Active" : "Default .env Config",
+            text: cfg.configured_in_db ? "Custom Map Active" : "Default Map Settings",
           }),
         ]),
       );
@@ -4432,7 +5003,7 @@
             el("h2", { className: "card-title" }, [iconEl("location"), "Location & Sync Settings"]),
             el("p", {
               className: "card-subtitle",
-              text: "Defines the community bounding box, tile proxy lock, and OpenStreetMap Overpass area.",
+              text: "Defines the community boundary, private map tiles, and nearby OpenStreetMap sync area.",
             }),
           ]),
         ]),
@@ -4613,7 +5184,7 @@
             el("div", { className: "toggle-title", text: "OpenStreetMap Sync Enabled" }),
             el("div", {
               className: "toggle-desc",
-              text: "Pull public Bitcoin-accepting shops inside this radius from OpenStreetMap Overpass.",
+              text: "Pull public Bitcoin-accepting shops inside this radius from OpenStreetMap.",
             }),
           ]),
           osmToggle,
@@ -4748,7 +5319,8 @@
         "Open in Merchants",
       ]);
       goMerchantsBtn.addEventListener("click", function () {
-        state.merchantFilter = pin.verified ? "verified" : "osm";
+        state.merchantSubTab = pin.verified ? "verified" : "nearby";
+        state.merchantSubTabTouched = true;
         state.merchantSearch = pin.name;
         switchTab("merchants");
       });
@@ -4788,353 +5360,99 @@
       ]);
     }
 
-    // ==================== TAB 2: MERCHANTS ====================
+    // ==================== TAB 2: MERCHANTS & CLAIMS ("OPERATIONS DESK", ADR-0006 §16.4) ====================
 
-    function openStorefrontForm(initial) {
+    function categoryLabel(catId) {
+      const clean = String(catId || "merchant").trim().toLowerCase();
+      for (let i = 0; i < SHOP_CATEGORIES.length; i += 1) {
+        if (SHOP_CATEGORIES[i].id === clean) return SHOP_CATEGORIES[i].label;
+      }
+      return clean ? clean.charAt(0).toUpperCase() + clean.slice(1) : "Merchant";
+    }
+
+    function closeMerchantDrawer() {
+      if (state.drawerMapPicker) {
+        state.drawerMapPicker.destroy();
+        state.drawerMapPicker = null;
+      }
+      state.merchantDrawer = null;
+      render();
+      restoreDialogFocus();
+    }
+
+    function openVerifiedShopDrawer(merchant, triggerEl) {
+      captureDialogTrigger(triggerEl);
       const cfg = state.mapConfig || {
         center_lat: DEFAULT_MAP_CENTER_LAT,
         center_lon: DEFAULT_MAP_CENTER_LON,
       };
-      const data = initial || {};
-      const hasCoords = typeof data.lat === "number" && Number.isFinite(data.lat) && typeof data.lon === "number" && Number.isFinite(data.lon);
-      state.storefrontFormOpen = true;
-      state.storefrontDraft = {
-        shop_pubkey: data.shop_pubkey || "",
-        shop_name: typeof data.raw_shop_name === "string" ? data.raw_shop_name : data.shop_name || "",
-        shop_category: data.shop_category || "merchant",
-        landmark_label: data.landmark_label || "",
-        lat: hasCoords ? data.lat : Number(cfg.center_lat),
-        lon: hasCoords ? data.lon : Number(cfg.center_lon),
-        osm_node_id: data.osm_node_id ? String(data.osm_node_id) : "",
-        publish_public_pin: data.has_storefront === false ? true : data.publish_public_pin !== false,
-        editing: Boolean(data.shop_pubkey && data.has_storefront !== false),
+      const isNew = !merchant || !merchant.shop_pubkey;
+      const m = merchant || {};
+      const hasCoords =
+        typeof m.lat === "number" &&
+        Number.isFinite(m.lat) &&
+        typeof m.lon === "number" &&
+        Number.isFinite(m.lon);
+      state.merchantDrawer = {
+        kind: isNew ? "new_pin" : "verified",
+        merchant: isNew ? null : m,
+        shop_pubkey: m.shop_pubkey || "",
+        memberSearch: "",
+        shop_name: typeof m.raw_shop_name === "string" ? m.raw_shop_name : m.shop_name || "",
+        shop_category: m.shop_category || "merchant",
+        landmark_label: m.landmark_label || "",
+        lat: hasCoords ? m.lat : Number(cfg.center_lat),
+        lon: hasCoords ? m.lon : Number(cfg.center_lon),
+        osm_node_id: m.osm_node_id ? String(m.osm_node_id) : "",
+        publish_public_pin: m.has_storefront === false ? true : m.publish_public_pin !== false,
+        has_storefront: Boolean(m.has_storefront),
+        confirmRemove: false,
+        saving: false,
+        error: null,
       };
       render();
     }
 
-    function renderStorefrontFormCard(perms) {
-      if (!perms.canWriteMerchants || !state.storefrontFormOpen || !state.storefrontDraft) {
-        return null;
-      }
-      const d = state.storefrontDraft;
+    function openNearbyShopDrawer(osmMerchant, startLinking, triggerEl) {
+      captureDialogTrigger(triggerEl);
       const verifiedMembers = getVerifiedMerchantMembers();
-      const cfg = state.mapConfig || {
-        center_lat: d.lat,
-        center_lon: d.lon,
-        radius_meters: 5000,
-        tile_proxy_enabled: true,
+      state.merchantDrawer = {
+        kind: "nearby",
+        osm: osmMerchant,
+        showLinkPicker: Boolean(startLinking),
+        memberSearch: "",
+        selectedPubkey: verifiedMembers.length === 1 ? verifiedMembers[0].pubkey : "",
+        saving: false,
+        error: null,
       };
-      const preset = root.KijijiMapPicker.getRadiusPreset(cfg.radius_meters || 5000);
+      render();
+    }
 
-      const card = el("section", { className: "card" });
-      const closeBtn = el("button", { type: "button", className: "btn btn-ghost btn-sm" }, [
-        iconEl("close", "icon-sm"),
-        "Cancel",
-      ]);
-      closeBtn.addEventListener("click", function () {
-        if (state.miniMapPicker) {
-          state.miniMapPicker.destroy();
-          state.miniMapPicker = null;
-        }
-        state.storefrontFormOpen = false;
-        state.storefrontDraft = null;
-        render();
-      });
-
-      card.appendChild(
-        el("div", { className: "card-header" }, [
-          el("div", null, [
-            el("h2", { className: "card-title" }, [
-              iconEl("location"),
-              d.editing ? "Edit Verified Storefront Pin" : "Add Verified Storefront Pin",
-            ]),
-            el("p", {
-              className: "card-subtitle",
-              text: "Click on the map below or enter coordinates inside the community radius. Only active VerifiedMerchant members can hold storefront pins.",
-            }),
-          ]),
-          closeBtn,
-        ]),
-      );
-
-      const form = el("form", { className: "form-stack" });
-
-      // Merchant selector dropdown + manual pubkey input
-      const pubkeyInput = el("input", {
-        id: "sf-pubkey",
-        className: "input input-mono",
-        type: "text",
-        placeholder: "64-character hex pubkey of VerifiedMerchant",
-        required: true,
-        readonly: d.editing,
-        value: d.shop_pubkey,
-      });
-      pubkeyInput.addEventListener("input", function () {
-        d.shop_pubkey = pubkeyInput.value.trim();
-      });
-
-      if (!d.editing && verifiedMembers.length > 0) {
-        const pickerSel = el("select", { id: "sf-member-select", className: "select" });
-        pickerSel.appendChild(el("option", { value: "", text: "-- Pick a VerifiedMerchant from Roster --" }));
-        for (let i = 0; i < verifiedMembers.length; i += 1) {
-          const vm = verifiedMembers[i];
-          const handleSuffix = vm.primary_handle ? " (@" + vm.primary_handle + ")" : "";
-          pickerSel.appendChild(
-            el("option", {
-              value: vm.pubkey,
-              selected: d.shop_pubkey === vm.pubkey,
-              text: shortHex(vm.pubkey, 10, 8) + handleSuffix + (vm.has_storefront ? " \u00B7 has pin" : ""),
-            }),
-          );
-        }
-        pickerSel.addEventListener("change", function () {
-          if (pickerSel.value) {
-            d.shop_pubkey = pickerSel.value;
-            pubkeyInput.value = pickerSel.value;
-          }
-        });
-        form.appendChild(
-          el("div", { className: "field" }, [
-            el("label", { for: "sf-member-select", text: "Choose Verified Merchant Member" }),
-            pickerSel,
-          ]),
-        );
-      }
-
-      const nameInput = el("input", {
-        id: "sf-name",
-        className: "input",
-        type: "text",
-        maxlength: "64",
-        placeholder: "e.g. Mama Asha Bakery",
-        required: true,
-        value: d.shop_name,
-      });
-      nameInput.addEventListener("input", function () {
-        d.shop_name = nameInput.value;
-      });
-
-      const catSelect = el("select", { id: "sf-category", className: "select" });
-      let hasCurrentCat = false;
-      for (let i = 0; i < SHOP_CATEGORIES.length; i += 1) {
-        const c = SHOP_CATEGORIES[i];
-        if (c.id === d.shop_category) hasCurrentCat = true;
-        catSelect.appendChild(
-          el("option", { value: c.id, selected: c.id === d.shop_category, text: c.label }),
-        );
-      }
-      if (!hasCurrentCat && d.shop_category) {
-        catSelect.appendChild(
-          el("option", { value: d.shop_category, selected: true, text: d.shop_category }),
-        );
-      }
-      catSelect.addEventListener("change", function () {
-        d.shop_category = catSelect.value;
-      });
-
-      const landmarkInput = el("input", {
-        id: "sf-landmark",
-        className: "input",
-        type: "text",
-        maxlength: "96",
-        placeholder: "e.g. Corner of Market St & Main Road",
-        required: true,
-        value: d.landmark_label,
-      });
-      landmarkInput.addEventListener("input", function () {
-        d.landmark_label = landmarkInput.value;
-      });
-
-      const latInput = el("input", {
-        id: "sf-lat",
-        className: "input input-mono",
-        type: "number",
-        step: "0.00001",
-        required: true,
-        value: Number(d.lat).toFixed(5),
-      });
-      const lonInput = el("input", {
-        id: "sf-lon",
-        className: "input input-mono",
-        type: "number",
-        step: "0.00001",
-        required: true,
-        value: Number(d.lon).toFixed(5),
-      });
-
-      function updateMiniPin() {
-        if (state.miniMapPicker) {
-          state.miniMapPicker.setState({ pickedPin: { lat: d.lat, lon: d.lon } });
-        }
-      }
-      latInput.addEventListener("input", function () {
-        const v = Number.parseFloat(latInput.value);
-        if (Number.isFinite(v)) {
-          d.lat = v;
-          updateMiniPin();
-        }
-      });
-      lonInput.addEventListener("input", function () {
-        const v = Number.parseFloat(lonInput.value);
-        if (Number.isFinite(v)) {
-          d.lon = v;
-          updateMiniPin();
-        }
-      });
-
-      const osmInput = el("input", {
-        id: "sf-osm-id",
-        className: "input input-mono",
-        type: "number",
-        min: "1",
-        placeholder: "Optional OpenStreetMap Node ID (for merging)",
-        value: d.osm_node_id,
-      });
-      osmInput.addEventListener("input", function () {
-        d.osm_node_id = osmInput.value;
-      });
-
-      const pubCheck = el("input", {
-        id: "sf-publish",
-        type: "checkbox",
-        checked: d.publish_public_pin,
-      });
-      pubCheck.addEventListener("change", function () {
-        d.publish_public_pin = pubCheck.checked;
-      });
-
-      const miniMapHost = el("div", { id: "storefront-mini-map-host" });
-
-      form.appendChild(
-        el("div", { className: "form-grid-2" }, [
-          el("div", { className: "field" }, [
-            el("label", { for: "sf-pubkey", text: "Merchant Pubkey (64-hex)" }),
-            pubkeyInput,
-          ]),
-          el("div", { className: "field" }, [
-            el("label", { for: "sf-name", text: "Shop Name" }),
-            nameInput,
-          ]),
-        ]),
-      );
-
-      form.appendChild(
-        el("div", { className: "form-grid-3" }, [
-          el("div", { className: "field" }, [
-            el("label", { for: "sf-category", text: "Category" }),
-            catSelect,
-          ]),
-          el("div", { className: "field" }, [
-            el("label", { for: "sf-landmark", text: "Public Landmark / Street" }),
-            landmarkInput,
-          ]),
-          el("div", { className: "field" }, [
-            el("label", { for: "sf-osm-id", text: "OpenStreetMap Node ID (Optional)" }),
-            osmInput,
-          ]),
-        ]),
-      );
-
-      form.appendChild(
-        el("div", { className: "form-grid-2" }, [
-          el("div", { className: "field" }, [
-            el("label", { for: "sf-lat", text: "Storefront Latitude" }),
-            latInput,
-          ]),
-          el("div", { className: "field" }, [
-            el("label", { for: "sf-lon", text: "Storefront Longitude" }),
-            lonInput,
-          ]),
-        ]),
-      );
-
-      form.appendChild(miniMapHost);
-
-      form.appendChild(
-        el("label", { className: "toggle-row", for: "sf-publish" }, [
-          el("div", null, [
-            el("div", { className: "toggle-title", text: "Publish Public Storefront Pin" }),
-            el("div", {
-              className: "toggle-desc",
-              text: "Show this verified merchant on the community Local Bitcoin Map.",
-            }),
-          ]),
-          pubCheck,
-        ]),
-      );
-
-      const submitBtn = el(
-        "button",
-        { type: "submit", className: "btn btn-primary", disabled: state.storefrontSaving },
-        [
-          iconEl("check-circle", "icon-sm"),
-          state.storefrontSaving ? "Saving Pin\u2026" : "Save Verified Storefront Pin",
-        ],
-      );
-
-      form.addEventListener("submit", async function (evt) {
-        evt.preventDefault();
-        if (state.storefrontSaving) return;
-        state.storefrontSaving = true;
-        render();
-        try {
-          await api.putMerchantStorefront(d.shop_pubkey, {
-            public_shop_lat_e5: Math.round(Number(d.lat) * 100000),
-            public_shop_lon_e5: Math.round(Number(d.lon) * 100000),
-            landmark_label: d.landmark_label,
-            shop_name: d.shop_name,
-            shop_category: d.shop_category,
-            publish_public_pin: d.publish_public_pin,
-            osm_node_id: d.osm_node_id,
-          });
-          showToast("Verified storefront pin saved", "positive");
-          state.storefrontFormOpen = false;
-          state.storefrontDraft = null;
-          await loadMapAndMerchants();
-        } catch (err) {
-          showToast(err ? err.message : "Could not save storefront pin", "danger");
-        } finally {
-          state.storefrontSaving = false;
-          render();
-        }
-      });
-
-      form.appendChild(el("div", { className: "btn-row" }, [submitBtn]));
-      card.appendChild(form);
-
-      window.setTimeout(function () {
-        const host = document.getElementById("storefront-mini-map-host");
-        if (!host || !state.storefrontFormOpen) return;
-        if (state.miniMapPicker) {
-          state.miniMapPicker.destroy();
-          state.miniMapPicker = null;
-        }
-        state.miniMapPicker = root.KijijiMapPicker.createMapPicker(host, {
-          mini: true,
-          centerLat: Number(cfg.center_lat || d.lat),
-          centerLon: Number(cfg.center_lon || d.lon),
-          radiusMeters: Number(cfg.radius_meters || 5000),
-          minZoom: preset.minZoom,
-          defaultZoom: preset.defaultZoom,
-          maxZoom: preset.maxZoom,
-          zoom: preset.defaultZoom,
-          tileProxyEnabled: cfg.tile_proxy_enabled !== false,
-          allowPick: true,
-          pickMode: "storefront",
-          pickedPin: { lat: d.lat, lon: d.lon },
-          pins: getMapPins(),
-          onPickLocation(lat, lon) {
-            d.lat = lat;
-            d.lon = lon;
-            const l1 = document.getElementById("sf-lat");
-            const l2 = document.getElementById("sf-lon");
-            if (l1) l1.value = lat.toFixed(5);
-            if (l2) l2.value = lon.toFixed(5);
-          },
-        });
-      }, 0);
-
-      return card;
+    function openClaimDrawer(claim, triggerEl) {
+      captureDialogTrigger(triggerEl);
+      const cfg = state.mapConfig || {
+        center_lat: DEFAULT_MAP_CENTER_LAT,
+        center_lon: DEFAULT_MAP_CENTER_LON,
+      };
+      const isOsm = claim.osm_node_id !== null && claim.osm_node_id !== undefined;
+      const hasCoords = Number.isFinite(claim.lat) && Number.isFinite(claim.lon);
+      state.merchantDrawer = {
+        kind: "claim",
+        claim,
+        isOsm,
+        shop_name: claim.requested_shop_name || "",
+        shop_category: claim.requested_category || "merchant",
+        landmark_label: claim.requested_landmark || "",
+        lat: hasCoords ? claim.lat : Number(cfg.center_lat),
+        lon: hasCoords ? claim.lon : Number(cfg.center_lon),
+        review_reason: "",
+        antiHijackConfirmed: false,
+        rejectMode: false,
+        rejectReason: "",
+        saving: false,
+        error: null,
+      };
+      render();
     }
 
     function closeShopInviteModal() {
@@ -5144,9 +5462,11 @@
       }
       state.shopInviteModal = null;
       render();
+      restoreDialogFocus();
     }
 
-    function openShopInviteModal(osmMerchant) {
+    function openShopInviteModal(osmMerchant, triggerEl) {
+      captureDialogTrigger(triggerEl);
       const cfg = state.mapConfig || {
         center_lat: DEFAULT_MAP_CENTER_LAT,
         center_lon: DEFAULT_MAP_CENTER_LON,
@@ -5184,19 +5504,20 @@
       };
       const preset = root.KijijiMapPicker.getRadiusPreset(cfg.radius_meters || 5000);
 
-      const backdrop = el("div", {
-        className: "modal-backdrop",
-        role: "dialog",
-        "aria-modal": "true",
-        "aria-label": isOsm ? "Create OpenStreetMap Shop Invite" : "Create New Shop Invite",
-      });
+      const backdrop = el("div", { className: "modal-backdrop" });
       backdrop.addEventListener("click", function (evt) {
         if (evt.target === backdrop && !modal.saving) {
           closeShopInviteModal();
         }
       });
 
-      const dialog = el("div", { className: "modal-dialog" });
+      const dialog = el("div", {
+        className: "modal-dialog",
+        role: "dialog",
+        "aria-modal": "true",
+        "aria-labelledby": "shop-invite-modal-title",
+        tabindex: "-1",
+      });
       const closeBtn = el("button", { type: "button", className: "btn btn-ghost btn-sm" }, [
         iconEl("close", "icon-sm"),
         "Close",
@@ -5208,17 +5529,15 @@
       dialog.appendChild(
         el("div", { className: "modal-header" }, [
           el("div", null, [
-            el("h2", { className: "card-title" }, [
+            el("h2", { id: "shop-invite-modal-title", className: "card-title" }, [
               iconEl("qr-code"),
-              isOsm
-                ? "Create Shop Invite (OSM #" + String(modal.osm_node_id) + ")"
-                : "Create New Shop-Linked Invite",
+              isOsm ? "Create Shop-Linked QR Invite" : "Create New Shop Invite",
             ]),
             el("p", {
               className: "card-subtitle",
               text: isOsm
-                ? "Mint a single-use VerifiedMerchant invite pre-bound to this OpenStreetMap shop."
-                : "Mint a single-use VerifiedMerchant invite with a pre-confirmed storefront map pin.",
+                ? "Mint a single-use Verified Merchant invite linked to this OpenStreetMap shop."
+                : "Mint a single-use Verified Merchant invite with a pre-confirmed storefront map pin.",
             }),
           ]),
           closeBtn,
@@ -5241,8 +5560,8 @@
             iconEl("check-circle", "icon-sm icon-positive"),
             el("span", {
               text: isOsm
-                ? "Single-use invite: when the real owner scans this, they become VerifiedMerchant and automatically replace this OpenStreetMap pin!"
-                : "Single-use invite: when the real owner scans this, they become VerifiedMerchant and automatically publish this verified storefront pin!",
+                ? "Single-use invite ready: when the owner scans this, they become a Verified Merchant and automatically claim this map pin."
+                : "Single-use invite ready: when the owner scans this, they become a Verified Merchant and publish this map pin.",
             }),
           ]),
         );
@@ -5276,10 +5595,10 @@
 
         const copyUriBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
           iconEl("copy", "icon-sm"),
-          "Copy Invite URI",
+          "Copy Invite Link",
         ]);
         copyUriBtn.addEventListener("click", function () {
-          copyText(res.invite_uri || "", "Shop invite URI");
+          copyText(res.invite_uri || "", "Shop invite link");
         });
 
         dialog.appendChild(
@@ -5288,10 +5607,7 @@
             el("div", { className: "invite-result-details" }, [
               el("div", {
                 className: "toggle-title",
-                text:
-                  String(res.shop_name || modal.shop_name) +
-                  (res.osm_node_id ? " (OSM #" + String(res.osm_node_id) + ")" : "") +
-                  " \u00B7 Single-Use (1/1)",
+                text: String(res.shop_name || modal.shop_name) + " \u00B7 Single-Use (1/1)",
               }),
               el("div", {
                 className: "field-hint",
@@ -5326,10 +5642,7 @@
           el("div", { className: "banner banner-info" }, [
             iconEl("globe", "icon-sm"),
             el("span", {
-              text:
-                "Bound to OpenStreetMap #" +
-                String(modal.osm_node_id) +
-                ". Single-use invite: when the real owner scans this, they become VerifiedMerchant and automatically replace this OpenStreetMap pin.",
+              text: "Single-use invite: when the real owner scans this, they become a Verified Merchant and automatically replace the unclaimed map pin.",
             }),
           ]),
         );
@@ -5449,23 +5762,32 @@
         ]),
       );
 
-      form.appendChild(
-        el("div", { className: "form-grid-2" }, [
-          el("div", { className: "field" }, [el("label", { for: "si-lat", text: "Public Pin Latitude" }), latInput]),
-          el("div", { className: "field" }, [el("label", { for: "si-lon", text: "Public Pin Longitude" }), lonInput]),
-        ]),
-      );
-
       if (!isOsm) {
         form.appendChild(el("div", { id: "shop-invite-mini-map-host" }));
       }
+
+      form.appendChild(
+        el("details", { className: "tech-details" }, [
+          el("summary", {
+            text:
+              "Coordinates" +
+              (isOsm ? " & OpenStreetMap ID (#" + String(modal.osm_node_id) + ")" : ""),
+          }),
+          el("div", { className: "tech-details-body" }, [
+            el("div", { className: "form-grid-2" }, [
+              el("div", { className: "field" }, [el("label", { for: "si-lat", text: "Latitude" }), latInput]),
+              el("div", { className: "field" }, [el("label", { for: "si-lon", text: "Longitude" }), lonInput]),
+            ]),
+          ]),
+        ]),
+      );
 
       const submitBtn = el(
         "button",
         { type: "submit", className: "btn btn-primary", disabled: modal.saving },
         [
           iconEl("qr-code", "icon-sm"),
-          modal.saving ? "Minting Single-Use Invite\u2026" : "Generate Single-Use Shop Invite",
+          modal.saving ? "Creating Invite\u2026" : "Generate Single-Use Shop Invite",
         ],
       );
       const cancelBtn = el("button", { type: "button", className: "btn btn-ghost", text: "Cancel" });
@@ -5553,634 +5875,1028 @@
       return backdrop;
     }
 
-    function closeClaimApproveModal() {
-      if (state.claimApproveMapPicker) {
-        state.claimApproveMapPicker.destroy();
-        state.claimApproveMapPicker = null;
+    function renderHumanMemberPicker(opts) {
+      const members = getVerifiedMerchantMembers();
+      let currentSearch = String(opts.searchValue || "");
+      let currentSelected = String(opts.selectedPubkey || "").trim().toLowerCase();
+
+      const picker = el("div", { className: "member-picker" });
+      const searchIn = el("input", {
+        id: opts.inputId || "drawer-member-picker-search",
+        className: "input",
+        type: "search",
+        placeholder: "Search Verified Merchants by name or @handle\u2026",
+        value: currentSearch,
+        disabled: Boolean(opts.disabled),
+      });
+
+      const resultsHost = el("div");
+      const manualPubIn = el("input", {
+        className: "input input-mono",
+        type: "text",
+        placeholder: "64-hex Verified Merchant public key",
+        value: currentSelected,
+        disabled: Boolean(opts.disabled),
+      });
+
+      function renderPickerResults() {
+        const query = currentSearch.trim().toLowerCase();
+        const filtered = members.filter(function (vm) {
+          if (!query) return true;
+          const npub = pubkeyHexToNpub(vm.pubkey).toLowerCase();
+          return (
+            String(vm.display_name || "").toLowerCase().includes(query) ||
+            String(vm.primary_handle || "").toLowerCase().includes(query) ||
+            String(vm.nip05 || "").toLowerCase().includes(query) ||
+            npub.includes(query) ||
+            vm.pubkey.includes(query)
+          );
+        });
+
+        if (filtered.length === 0) {
+          resultsHost.replaceChildren(
+            el("div", { className: "field-hint" }, [
+              members.length === 0
+                ? "No Verified Merchant members in the roster yet. Grant the Verified Merchant role in Users or enter a key below."
+                : "No Verified Merchants match your search.",
+            ]),
+          );
+          return;
+        }
+
+        const list = el("div", {
+          className: "member-picker-list",
+          role: "listbox",
+          "aria-label": "Choose a Verified Merchant member",
+        });
+        for (let i = 0; i < filtered.length; i += 1) {
+          const vm = filtered[i];
+          const isSelected = currentSelected === vm.pubkey;
+          const optBtn = el(
+            "button",
+            {
+              type: "button",
+              role: "option",
+              "aria-selected": isSelected ? "true" : "false",
+              className: isSelected ? "member-picker-option is-selected" : "member-picker-option",
+              disabled: Boolean(opts.disabled),
+            },
+            [
+              renderIdentityLockup({
+                pubkey: vm.pubkey,
+                displayName: vm.display_name,
+                handle: vm.primary_handle,
+                nip05: vm.nip05,
+                avatarSha256: vm.avatar_sha256,
+                size: "sm",
+                hideCopy: true,
+              }),
+              el("div", { className: "merchant-meta" }, [
+                memberHasStorefront(vm) ? el("span", { className: "pill pill-neutral", text: "Has pin" }) : null,
+                isSelected ? iconEl("check-circle", "icon-sm icon-positive") : null,
+              ]),
+            ],
+          );
+          optBtn.addEventListener("click", function () {
+            currentSelected = vm.pubkey;
+            manualPubIn.value = vm.pubkey;
+            opts.onSelectPubkey(vm.pubkey);
+            renderPickerResults();
+          });
+          list.appendChild(optBtn);
+        }
+        resultsHost.replaceChildren(list);
       }
-      state.approvingClaim = null;
-      render();
+
+      searchIn.addEventListener("input", function () {
+        currentSearch = searchIn.value;
+        opts.onSearchChange(currentSearch);
+        renderPickerResults();
+      });
+
+      manualPubIn.addEventListener("input", function () {
+        currentSelected = manualPubIn.value.trim().toLowerCase();
+        opts.onSelectPubkey(currentSelected);
+        renderPickerResults();
+      });
+
+      renderPickerResults();
+      picker.appendChild(searchIn);
+      picker.appendChild(resultsHost);
+      picker.appendChild(
+        el("details", { className: "tech-details" }, [
+          el("summary", { text: "Enter public key manually" }),
+          el("div", { className: "tech-details-body" }, [manualPubIn]),
+        ]),
+      );
+
+      return picker;
     }
 
-    function openClaimApproveModal(claim) {
-      const cfg = state.mapConfig || {
-        center_lat: DEFAULT_MAP_CENTER_LAT,
-        center_lon: DEFAULT_MAP_CENTER_LON,
-      };
-      const hasCoords = Number.isFinite(claim.lat) && Number.isFinite(claim.lon);
-      state.rejectingClaimId = null;
-      state.approvingClaim = {
-        claim,
-        isOsm: claim.osm_node_id !== null && claim.osm_node_id !== undefined,
-        shop_name: claim.requested_shop_name,
-        shop_category: claim.requested_category || "merchant",
-        landmark_label: claim.requested_landmark,
-        lat: hasCoords ? claim.lat : Number(cfg.center_lat),
-        lon: hasCoords ? claim.lon : Number(cfg.center_lon),
-        review_reason: "",
-        error: null,
-      };
-      render();
+    function mountDrawerMiniMap(cfg, lat, lon, allowPick, onPick) {
+      const preset = root.KijijiMapPicker.getRadiusPreset((cfg && cfg.radius_meters) || 5000);
+      window.setTimeout(function () {
+        const host = document.getElementById("drawer-mini-map-host");
+        if (!host || !state.merchantDrawer) return;
+        if (state.drawerMapPicker) {
+          state.drawerMapPicker.destroy();
+          state.drawerMapPicker = null;
+        }
+        state.drawerMapPicker = root.KijijiMapPicker.createMapPicker(host, {
+          mini: true,
+          centerLat: Number((cfg && cfg.center_lat) || lat),
+          centerLon: Number((cfg && cfg.center_lon) || lon),
+          radiusMeters: Number((cfg && cfg.radius_meters) || 5000),
+          minZoom: preset.minZoom,
+          defaultZoom: preset.defaultZoom,
+          maxZoom: preset.maxZoom,
+          zoom: preset.defaultZoom,
+          tileProxyEnabled: !cfg || cfg.tile_proxy_enabled !== false,
+          allowPick: Boolean(allowPick),
+          pickMode: "storefront",
+          pickedPin: { lat, lon },
+          pins: getMapPins(),
+          onPickLocation: onPick,
+        });
+      }, 0);
     }
 
-    function renderClaimApproveModal(perms) {
-      const ac = state.approvingClaim;
-      if (!perms.canWriteMerchants || !ac) return null;
-      const claim = ac.claim;
+    function renderMerchantInspectorDrawer(perms) {
+      const d = state.merchantDrawer;
+      if (!d) return null;
+
       const cfg = state.mapConfig || {
-        center_lat: ac.lat,
-        center_lon: ac.lon,
+        center_lat: d.lat || DEFAULT_MAP_CENTER_LAT,
+        center_lon: d.lon || DEFAULT_MAP_CENTER_LON,
         radius_meters: 5000,
         tile_proxy_enabled: true,
       };
-      const preset = root.KijijiMapPicker.getRadiusPreset(cfg.radius_meters || 5000);
 
-      const backdrop = el("div", {
-        className: "modal-backdrop",
-        role: "dialog",
-        "aria-modal": "true",
-        "aria-label": "Approve Merchant Verification Claim",
-      });
+      const backdrop = el("div", { className: "inspector-backdrop" });
       backdrop.addEventListener("click", function (evt) {
-        if (evt.target === backdrop && !state.claimActionBusy) {
-          closeClaimApproveModal();
+        if (evt.target === backdrop && !d.saving) {
+          closeMerchantDrawer();
         }
       });
 
-      const dialog = el("div", { className: "modal-dialog" });
-      const closeBtn = el("button", { type: "button", className: "btn btn-ghost btn-sm" }, [
-        iconEl("close", "icon-sm"),
-        "Cancel",
-      ]);
-      closeBtn.addEventListener("click", function () {
-        if (!state.claimActionBusy) closeClaimApproveModal();
+      const drawerEl = el("aside", {
+        className: "inspector-drawer",
+        role: "dialog",
+        "aria-modal": "true",
+        "aria-labelledby": "merchant-drawer-title",
+        tabindex: "-1",
       });
 
-      dialog.appendChild(
-        el("div", { className: "modal-header" }, [
-          el("div", null, [
-            el("h2", { className: "card-title" }, [
-              iconEl("verified", "icon-bitcoin"),
-              ac.isOsm
-                ? "Confirm Approval \u2014 OpenStreetMap #" + String(claim.osm_node_id)
-                : "Confirm Pin & Approve New Shop",
+      const closeBtn = el(
+        "button",
+        {
+          type: "button",
+          className: "btn btn-ghost btn-sm",
+          disabled: d.saving,
+          "aria-label": "Close inspector",
+        },
+        iconEl("close", "icon-sm"),
+      );
+      closeBtn.addEventListener("click", function () {
+        if (!d.saving) closeMerchantDrawer();
+      });
+
+      const body = el("div", { className: "inspector-body" });
+      const footerActions = [];
+
+      if (d.kind === "verified" || d.kind === "new_pin") {
+        const isNew = d.kind === "new_pin";
+        const m = d.merchant || {};
+        drawerEl.appendChild(
+          el("div", { className: "inspector-header" }, [
+            el("div", null, [
+              el("h2", { id: "merchant-drawer-title", className: "card-title" }, [
+                iconEl("market-stall"),
+                isNew ? "Add Verified Map Pin" : d.shop_name || m.shop_name || "Manage Shop",
+              ]),
+              el("p", {
+                className: "card-subtitle",
+                text: isNew
+                  ? "Attach a map pin to an existing Verified Merchant."
+                  : m.has_storefront
+                    ? "Update shop details, adjust the map pin, or change visibility."
+                    : "This Verified Merchant does not have a map pin yet.",
+              }),
             ]),
-            el("p", {
-              className: "card-subtitle",
-              text:
-                "Claimant " +
-                shortHex(claim.claimant_pubkey, 10, 8) +
-                (findMemberHandleByPubkey(claim.claimant_pubkey)
-                  ? " (@" + findMemberHandleByPubkey(claim.claimant_pubkey) + ")"
-                  : ""),
-            }),
-          ]),
-          closeBtn,
-        ]),
-      );
-
-      dialog.appendChild(
-        el("div", { className: "banner banner-caution" }, [
-          iconEl("checklist", "icon-sm"),
-          el("span", {
-            text: "Anti-Hijack Confirmation: Have you verified in person or via a trusted channel that this member truly owns this shop? Approving grants VerifiedMerchant and publishes their storefront pin.",
-          }),
-        ]),
-      );
-
-      if (ac.error) {
-        dialog.appendChild(
-          el("div", { className: "banner banner-danger", role: "alert" }, [
-            iconEl("alert-circle", "icon-sm icon-danger"),
-            el("span", { text: ac.error }),
+            closeBtn,
           ]),
         );
-      }
 
-      const form = el("form", { className: "form-stack" });
+        if (d.error) {
+          body.appendChild(
+            el("div", { className: "banner banner-danger", role: "alert" }, [
+              iconEl("alert-circle", "icon-sm icon-danger"),
+              el("span", { text: d.error }),
+            ]),
+          );
+        }
 
-      if (ac.isOsm) {
-        form.appendChild(
-          el("div", { className: "card card-compact" }, [
-            el("div", { className: "toggle-title", text: claim.requested_shop_name }),
-            el("div", {
-              className: "merchant-detail-line",
-              text:
-                "Category: " +
-                claim.requested_category +
-                " \u00B7 Landmark: " +
-                (claim.requested_landmark || "-"),
+        // Owner section
+        const ownerSection = el("div", { className: "inspector-section" }, [
+          el("span", { className: "inspector-section-label", text: "Shop Owner" }),
+        ]);
+        if (isNew) {
+          ownerSection.appendChild(
+            renderHumanMemberPicker({
+              inputId: "drawer-new-pin-member-search",
+              searchValue: d.memberSearch,
+              selectedPubkey: d.shop_pubkey,
+              disabled: !perms.canWriteMerchants || d.saving,
+              onSearchChange(val) {
+                d.memberSearch = val;
+              },
+              onSelectPubkey(pk) {
+                d.shop_pubkey = pk;
+              },
             }),
-            el("div", {
-              className: "merchant-detail-line mono",
-              text:
-                "Verified OSM Pin: " +
-                (Number.isFinite(claim.lat) && Number.isFinite(claim.lon)
-                  ? claim.lat.toFixed(5) + ", " + claim.lon.toFixed(5)
-                  : "Authoritative OSM coordinates"),
+          );
+        } else {
+          ownerSection.appendChild(
+            renderIdentityLockup({
+              pubkey: m.shop_pubkey,
+              displayName: m.display_name,
+              handle: m.primary_handle,
+              nip05: m.nip05,
+              avatarSha256: m.avatar_sha256,
+              size: "lg",
             }),
-          ]),
-        );
-      } else {
+          );
+        }
+        body.appendChild(ownerSection);
+
+        // Editable shop details
+        const detailsSection = el("div", { className: "inspector-section" }, [
+          el("span", { className: "inspector-section-label", text: "Shop Details" }),
+        ]);
+
         const nameInput = el("input", {
-          id: "ac-shop-name",
+          id: "drawer-sf-name",
           className: "input",
           type: "text",
           maxlength: "64",
           required: true,
-          value: ac.shop_name,
+          disabled: !perms.canWriteMerchants || d.saving,
+          placeholder: "e.g. Mama Asha Bakery",
+          value: d.shop_name,
         });
         nameInput.addEventListener("input", function () {
-          ac.shop_name = nameInput.value;
+          d.shop_name = nameInput.value;
         });
 
-        const catSel = el("select", { id: "ac-category", className: "select" });
+        const catSelect = el("select", {
+          id: "drawer-sf-category",
+          className: "select",
+          disabled: !perms.canWriteMerchants || d.saving,
+        });
         let foundCat = false;
         for (let i = 0; i < SHOP_CATEGORIES.length; i += 1) {
           const c = SHOP_CATEGORIES[i];
-          if (c.id === ac.shop_category) foundCat = true;
-          catSel.appendChild(el("option", { value: c.id, selected: c.id === ac.shop_category, text: c.label }));
+          if (c.id === d.shop_category) foundCat = true;
+          catSelect.appendChild(el("option", { value: c.id, selected: c.id === d.shop_category, text: c.label }));
         }
-        if (!foundCat && ac.shop_category) {
-          catSel.appendChild(el("option", { value: ac.shop_category, selected: true, text: ac.shop_category }));
+        if (!foundCat && d.shop_category) {
+          catSelect.appendChild(el("option", { value: d.shop_category, selected: true, text: d.shop_category }));
         }
-        catSel.addEventListener("change", function () {
-          ac.shop_category = catSel.value;
+        catSelect.addEventListener("change", function () {
+          d.shop_category = catSelect.value;
         });
 
-        const lmInput = el("input", {
-          id: "ac-landmark",
+        const landmarkInput = el("input", {
+          id: "drawer-sf-landmark",
           className: "input",
           type: "text",
           maxlength: "96",
           required: true,
-          value: ac.landmark_label,
+          disabled: !perms.canWriteMerchants || d.saving,
+          placeholder: "e.g. Corner of Market St & Main Road",
+          value: d.landmark_label,
         });
-        lmInput.addEventListener("input", function () {
-          ac.landmark_label = lmInput.value;
+        landmarkInput.addEventListener("input", function () {
+          d.landmark_label = landmarkInput.value;
         });
 
+        detailsSection.appendChild(
+          el("div", { className: "field" }, [el("label", { for: "drawer-sf-name", text: "Shop Name" }), nameInput]),
+        );
+        detailsSection.appendChild(
+          el("div", { className: "field" }, [el("label", { for: "drawer-sf-category", text: "Category" }), catSelect]),
+        );
+        detailsSection.appendChild(
+          el("div", { className: "field" }, [
+            el("label", { for: "drawer-sf-landmark", text: "Public Landmark / Street" }),
+            landmarkInput,
+          ]),
+        );
+        body.appendChild(detailsSection);
+
+        // Mini-map pin picker + visibility toggle
+        const mapSection = el("div", { className: "inspector-section" }, [
+          el("span", { className: "inspector-section-label", text: "Map Location" }),
+          el("div", { id: "drawer-mini-map-host" }),
+        ]);
+
+        const pubCheck = el("input", {
+          id: "drawer-sf-publish",
+          type: "checkbox",
+          checked: d.publish_public_pin,
+          disabled: !perms.canWriteMerchants || d.saving,
+        });
+        pubCheck.addEventListener("change", function () {
+          d.publish_public_pin = pubCheck.checked;
+        });
+        mapSection.appendChild(
+          el("label", { className: "toggle-row", for: "drawer-sf-publish" }, [
+            el("div", null, [
+              el("div", { className: "toggle-title", text: "Show on community map" }),
+              el("div", {
+                className: "toggle-desc",
+                text: "Display this verified shop pin to community members.",
+              }),
+            ]),
+            pubCheck,
+          ]),
+        );
+        body.appendChild(mapSection);
+
+        // Collapsible Technical Details (OSM ID, coords, pubkey)
         const latIn = el("input", {
-          id: "ac-lat",
+          id: "drawer-sf-lat",
           className: "input input-mono",
           type: "number",
           step: "0.00001",
-          required: true,
-          value: Number(ac.lat).toFixed(5),
+          disabled: !perms.canWriteMerchants || d.saving,
+          value: Number(d.lat).toFixed(5),
         });
         const lonIn = el("input", {
-          id: "ac-lon",
+          id: "drawer-sf-lon",
           className: "input input-mono",
           type: "number",
           step: "0.00001",
-          required: true,
-          value: Number(ac.lon).toFixed(5),
+          disabled: !perms.canWriteMerchants || d.saving,
+          value: Number(d.lon).toFixed(5),
         });
-        function syncApprovePin() {
-          if (state.claimApproveMapPicker) {
-            state.claimApproveMapPicker.setState({ pickedPin: { lat: ac.lat, lon: ac.lon } });
-          }
-        }
         latIn.addEventListener("input", function () {
           const v = Number.parseFloat(latIn.value);
           if (Number.isFinite(v)) {
-            ac.lat = v;
-            syncApprovePin();
+            d.lat = v;
+            if (state.drawerMapPicker) state.drawerMapPicker.setState({ pickedPin: { lat: d.lat, lon: d.lon } });
           }
         });
         lonIn.addEventListener("input", function () {
           const v = Number.parseFloat(lonIn.value);
           if (Number.isFinite(v)) {
-            ac.lon = v;
-            syncApprovePin();
+            d.lon = v;
+            if (state.drawerMapPicker) state.drawerMapPicker.setState({ pickedPin: { lat: d.lat, lon: d.lon } });
           }
         });
+        const osmIn = el("input", {
+          id: "drawer-sf-osm",
+          className: "input input-mono",
+          type: "number",
+          min: "1",
+          placeholder: "Optional OpenStreetMap Node ID",
+          disabled: !perms.canWriteMerchants || d.saving,
+          value: d.osm_node_id,
+        });
+        osmIn.addEventListener("input", function () {
+          d.osm_node_id = osmIn.value;
+        });
 
-        form.appendChild(
-          el("div", { className: "form-grid-2" }, [
-            el("div", { className: "field" }, [el("label", { for: "ac-shop-name", text: "Shop Name" }), nameInput]),
-            el("div", { className: "field" }, [el("label", { for: "ac-category", text: "Category" }), catSel]),
-          ]),
-        );
-        form.appendChild(
-          el("div", { className: "field" }, [
-            el("label", { for: "ac-landmark", text: "Public Landmark / Street" }),
-            lmInput,
-          ]),
-        );
-        form.appendChild(
-          el("div", { className: "form-grid-2" }, [
-            el("div", { className: "field" }, [el("label", { for: "ac-lat", text: "Confirmed Pin Latitude" }), latIn]),
-            el("div", { className: "field" }, [el("label", { for: "ac-lon", text: "Confirmed Pin Longitude" }), lonIn]),
-          ]),
-        );
-        form.appendChild(el("div", { id: "claim-approve-mini-map-host" }));
-      }
-
-      const noteIn = el("input", {
-        id: "ac-review-reason",
-        className: "input",
-        type: "text",
-        maxlength: "280",
-        placeholder: "Optional steward approval note (e.g. Verified in person at shop)",
-        value: ac.review_reason,
-      });
-      noteIn.addEventListener("input", function () {
-        ac.review_reason = noteIn.value;
-      });
-      form.appendChild(
-        el("div", { className: "field" }, [
-          el("label", { for: "ac-review-reason", text: "Review Note (Optional)" }),
-          noteIn,
-        ]),
-      );
-
-      const confirmBtn = el(
-        "button",
-        { type: "submit", className: "btn btn-primary", disabled: state.claimActionBusy },
-        [
-          iconEl("check-circle", "icon-sm"),
-          state.claimActionBusy ? "Approving\u2026" : "Confirm & Approve Verified Merchant",
-        ],
-      );
-      const cancelBtn = el("button", { type: "button", className: "btn btn-ghost", text: "Cancel" });
-      cancelBtn.addEventListener("click", function () {
-        if (!state.claimActionBusy) closeClaimApproveModal();
-      });
-
-      form.addEventListener("submit", async function (evt) {
-        evt.preventDefault();
-        if (state.claimActionBusy) return;
-        state.claimActionBusy = true;
-        ac.error = null;
-        render();
-        try {
-          const payload = {};
-          if (!ac.isOsm) {
-            payload.public_shop_lat_e5 = Math.round(Number(ac.lat) * 100000);
-            payload.public_shop_lon_e5 = Math.round(Number(ac.lon) * 100000);
-            payload.shop_name = ac.shop_name;
-            payload.shop_category = ac.shop_category;
-            payload.landmark_label = ac.landmark_label;
-          }
-          if (ac.review_reason && ac.review_reason.trim()) {
-            payload.review_reason = ac.review_reason.trim();
-          }
-          const res = await api.approveMerchantClaim(claim.claim_id, payload);
-          const competing = Number(res && res.competing_rejected_count) || 0;
-          showToast(
-            "Approved " +
-              (ac.shop_name || claim.requested_shop_name) +
-              (competing > 0 ? " (" + String(competing) + " competing claim(s) auto-rejected)" : ""),
-            "positive",
-          );
-          if (state.claimApproveMapPicker) {
-            state.claimApproveMapPicker.destroy();
-            state.claimApproveMapPicker = null;
-          }
-          state.approvingClaim = null;
-          const refreshJobs = [loadMapAndMerchants()];
-          if (perms.canViewMembers) {
-            refreshJobs.push(loadMembersAndInvites());
-          }
-          await Promise.all(refreshJobs);
-        } catch (err) {
-          ac.error = err ? err.message : "Could not approve merchant claim";
-          showToast(ac.error, "danger");
-        } finally {
-          state.claimActionBusy = false;
-          render();
-        }
-      });
-
-      form.appendChild(el("div", { className: "btn-row" }, [confirmBtn, cancelBtn]));
-      dialog.appendChild(form);
-      backdrop.appendChild(dialog);
-
-      if (!ac.isOsm) {
-        window.setTimeout(function () {
-          const host = document.getElementById("claim-approve-mini-map-host");
-          if (!host || !state.approvingClaim) return;
-          if (state.claimApproveMapPicker) {
-            state.claimApproveMapPicker.destroy();
-            state.claimApproveMapPicker = null;
-          }
-          state.claimApproveMapPicker = root.KijijiMapPicker.createMapPicker(host, {
-            mini: true,
-            centerLat: Number(cfg.center_lat || ac.lat),
-            centerLon: Number(cfg.center_lon || ac.lon),
-            radiusMeters: Number(cfg.radius_meters || 5000),
-            minZoom: preset.minZoom,
-            defaultZoom: preset.defaultZoom,
-            maxZoom: preset.maxZoom,
-            zoom: preset.defaultZoom,
-            tileProxyEnabled: cfg.tile_proxy_enabled !== false,
-            allowPick: true,
-            pickMode: "storefront",
-            pickedPin: { lat: ac.lat, lon: ac.lon },
-            pins: getMapPins(),
-            onPickLocation(lat, lon) {
-              ac.lat = lat;
-              ac.lon = lon;
-              const l1 = document.getElementById("ac-lat");
-              const l2 = document.getElementById("ac-lon");
-              if (l1) l1.value = lat.toFixed(5);
-              if (l2) l2.value = lon.toFixed(5);
-            },
-          });
-        }, 0);
-      }
-
-      return backdrop;
-    }
-
-    function renderVerificationQueueSection(perms) {
-      if (!perms.canWriteMerchants) return null;
-
-      const pendingClaims = state.merchantClaims.filter((c) => c.status === "pending");
-      const reviewedClaims = state.merchantClaims.filter((c) => c.status !== "pending");
-
-      const section = el("section", { className: "card" });
-      const refreshBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
-        iconEl("refresh", "icon-sm"),
-        "Refresh Queue",
-      ]);
-      refreshBtn.addEventListener("click", function () {
-        loadMerchantClaims(false).then(render);
-      });
-
-      const headerBadges = [
-        el("span", {
-          className: pendingClaims.length > 0 ? "pill pill-gold" : "pill pill-neutral",
-          text: "Pending Claims: " + String(pendingClaims.length),
-        }),
-        refreshBtn,
-      ];
-
-      section.appendChild(
-        el("div", { className: "card-header" }, [
-          el("div", null, [
-            el("h2", { className: "card-title" }, [iconEl("checklist"), "Merchant Verification Queue"]),
-            el("p", {
-              className: "card-subtitle",
-              text: "Review member-submitted merchant claims before granting VerifiedMerchant badges or linking OpenStreetMap shops.",
-            }),
-          ]),
-          el("div", { className: "btn-row" }, headerBadges),
-        ]),
-      );
-
-      // Anti-Hijack Safety Checklist Reminder
-      section.appendChild(
-        el("div", { className: "banner banner-caution" }, [
-          iconEl("warning", "icon-sm"),
-          el("div", null, [
-            el("strong", { text: "Anti-Hijack Safety Checklist: " }),
-            el("span", {
-              text: "Verify in person or via a trusted channel that this member truly owns this shop before approving.",
-            }),
-          ]),
-        ]),
-      );
-
-      if (pendingClaims.length === 0) {
-        section.appendChild(
-          el("div", { className: "empty-state" }, [
-            iconEl("check-circle", "icon-xl icon-positive"),
-            el("p", { text: "No pending merchant verification claims right now." }),
-          ]),
-        );
-      } else {
-        const grid = el("div", { className: "claim-grid" });
-        for (let i = 0; i < pendingClaims.length; i += 1) {
-          const c = pendingClaims[i];
-          const isOsm = c.osm_node_id !== null && c.osm_node_id !== undefined;
-          const handle = findMemberHandleByPubkey(c.claimant_pubkey);
-          const card = el("article", { className: "claim-card claim-card-pending" });
-
-          card.appendChild(
-            el("div", { className: "merchant-head" }, [
-              el("h4", { className: "merchant-name", text: c.requested_shop_name || "Unnamed Shop" }),
-              isOsm
-                ? el("span", { className: "pill pill-positive" }, [
-                    iconEl("globe", "icon-sm icon-positive"),
-                    "OpenStreetMap #" + String(c.osm_node_id),
-                  ])
-                : el("span", { className: "pill pill-gold" }, [iconEl("market-stall", "icon-sm"), "New Shop"]),
-            ]),
-          );
-
-          const copyClaimantBtn = el(
-            "button",
-            { type: "button", className: "btn btn-ghost btn-sm mono", title: "Copy claimant pubkey" },
-            [
-              iconEl("copy", "icon-sm"),
-              shortHex(c.claimant_pubkey, 8, 6) + (handle ? " (@" + handle + ")" : ""),
-            ],
-          );
-          copyClaimantBtn.addEventListener("click", function () {
-            copyText(c.claimant_pubkey, "Claimant pubkey");
-          });
-
-          card.appendChild(
-            el("div", { className: "merchant-meta" }, [
-              el("span", { className: "pill pill-neutral", text: c.requested_category }),
-              copyClaimantBtn,
-            ]),
-          );
-
-          if (c.requested_landmark) {
-            card.appendChild(
-              el("div", { className: "merchant-detail-line" }, [
-                iconEl("location", "icon-sm"),
-                c.requested_landmark,
+        body.appendChild(
+          el("details", { className: "tech-details" }, [
+            el("summary", { text: "Technical details" }),
+            el("div", { className: "tech-details-body" }, [
+              el("div", { className: "form-grid-2" }, [
+                el("div", { className: "field" }, [el("label", { for: "drawer-sf-lat", text: "Latitude" }), latIn]),
+                el("div", { className: "field" }, [el("label", { for: "drawer-sf-lon", text: "Longitude" }), lonIn]),
               ]),
-            );
-          }
-
-          if (Number.isFinite(c.lat) && Number.isFinite(c.lon)) {
-            card.appendChild(
-              el("div", {
-                className: "merchant-detail-line mono",
-                text: "Coords: " + c.lat.toFixed(5) + ", " + c.lon.toFixed(5) + " \u00B7 Submitted " + formatUnixTime(c.created_at_unix),
-              }),
-            );
-          } else {
-            card.appendChild(
-              el("div", {
-                className: "merchant-detail-line",
-                text: "Pin not set yet (Steward confirms on approve) \u00B7 Submitted " + formatUnixTime(c.created_at_unix),
-              }),
-            );
-          }
-
-          // Private steward_note box (strictly textContent, never public)
-          card.appendChild(
-            el("div", { className: "steward-note-box" }, [
-              el("div", { className: "steward-note-label" }, [
-                iconEl("shield", "icon-sm"),
-                "Private note for Stewards only",
+              el("div", { className: "field" }, [
+                el("label", { for: "drawer-sf-osm", text: "OpenStreetMap Node ID (Optional)" }),
+                osmIn,
               ]),
-              c.steward_note
-                ? el("div", { className: "steward-note-text", text: c.steward_note })
-                : el("div", { className: "steward-note-empty", text: "No private verification note provided." }),
+              d.shop_pubkey
+                ? el("div", { className: "mono", text: "Pubkey: " + d.shop_pubkey })
+                : null,
             ]),
-          );
+          ]),
+        );
 
-          const approveBtn = el("button", { type: "button", className: "btn btn-primary btn-sm" }, [
-            iconEl("check-circle", "icon-sm"),
-            isOsm ? "Approve OSM Claim" : "Set Pin & Approve",
-          ]);
-          approveBtn.addEventListener("click", function () {
-            openClaimApproveModal(c);
-          });
-
-          const isRejecting = state.rejectingClaimId === c.claim_id;
-          const rejectBtn = el("button", { type: "button", className: "btn btn-danger btn-sm" }, [
-            iconEl("block", "icon-sm icon-danger"),
-            "Reject",
-          ]);
-          rejectBtn.addEventListener("click", function () {
-            if (isRejecting) {
-              state.rejectingClaimId = null;
-              state.rejectReasonDraft = "";
-            } else {
-              state.rejectingClaimId = c.claim_id;
-              state.rejectReasonDraft = "";
-            }
-            render();
-          });
-
-          card.appendChild(el("div", { className: "btn-row" }, [approveBtn, rejectBtn]));
-
-          if (isRejecting) {
-            const reasonIn = el("input", {
-              className: "input",
-              type: "text",
-              maxlength: "280",
-              placeholder: "Short reason required (e.g. Could not verify ownership in person)",
-              value: state.rejectReasonDraft,
-            });
-            reasonIn.addEventListener("input", function () {
-              state.rejectReasonDraft = reasonIn.value;
-            });
-
-            const confirmRejectBtn = el(
+        // Guarded Remove Map Pin
+        if (!isNew && d.has_storefront && perms.canWriteMerchants) {
+          const dangerSection = el("div", { className: "inspector-section" });
+          if (!d.confirmRemove) {
+            const rmBtn = el(
               "button",
-              { type: "button", className: "btn btn-danger-solid btn-sm", disabled: state.claimActionBusy },
-              [
-                iconEl("block", "icon-sm icon-on-dark"),
-                state.claimActionBusy ? "Rejecting\u2026" : "Confirm Reject",
-              ],
+              { type: "button", className: "btn btn-danger btn-sm", disabled: d.saving },
+              [iconEl("trash", "icon-sm icon-danger"), "Remove Map Pin"],
             );
-            confirmRejectBtn.addEventListener("click", async function () {
-              const reason = String(state.rejectReasonDraft || "").trim();
-              if (!reason) {
-                showToast("Enter a short rejection reason first", "danger");
-                return;
-              }
-              state.claimActionBusy = true;
+            rmBtn.addEventListener("click", function () {
+              d.confirmRemove = true;
+              render();
+            });
+            dangerSection.appendChild(el("div", { className: "btn-row" }, [rmBtn]));
+          } else {
+            const confirmDelBtn = el(
+              "button",
+              { type: "button", className: "btn btn-danger-solid btn-sm", disabled: d.saving },
+              [iconEl("trash", "icon-sm icon-on-dark"), d.saving ? "Removing\u2026" : "Confirm Remove Pin"],
+            );
+            confirmDelBtn.addEventListener("click", async function () {
+              if (d.saving) return;
+              d.saving = true;
+              d.error = null;
               render();
               try {
-                await api.rejectMerchantClaim(c.claim_id, reason);
-                state.rejectingClaimId = null;
-                state.rejectReasonDraft = "";
-                showToast("Rejected claim for " + c.requested_shop_name, "positive");
-                await loadMerchantClaims(false);
+                await api.deleteMerchantStorefront(d.shop_pubkey);
+                showToast("Removed map pin for " + (d.shop_name || "merchant"), "positive");
+                await loadMapAndMerchants();
+                closeMerchantDrawer();
               } catch (err) {
-                showToast(err ? err.message : "Could not reject claim", "danger");
-              } finally {
-                state.claimActionBusy = false;
+                d.error = err ? err.message : "Could not remove map pin";
+                d.saving = false;
                 render();
               }
             });
-
-            const cancelRejectBtn = el("button", {
+            const keepBtn = el("button", {
               type: "button",
               className: "btn btn-ghost btn-sm",
-              text: "Cancel",
+              disabled: d.saving,
+              text: "Keep Pin",
             });
-            cancelRejectBtn.addEventListener("click", function () {
-              state.rejectingClaimId = null;
-              state.rejectReasonDraft = "";
+            keepBtn.addEventListener("click", function () {
+              d.confirmRemove = false;
               render();
             });
-
-            card.appendChild(
-              el("div", { className: "inline-drawer" }, [
-                el("div", { className: "toggle-title", text: "Reject Claim" }),
-                reasonIn,
-                el("div", { className: "btn-row" }, [confirmRejectBtn, cancelRejectBtn]),
+            dangerSection.appendChild(
+              el("div", { className: "inline-reason-drawer inline-reason-drawer-danger" }, [
+                el("strong", { text: "Remove this shop's pin from the community map?" }),
+                el("span", {
+                  className: "field-hint",
+                  text: "The member keeps their Verified Merchant role, and you can add a pin again anytime.",
+                }),
+                el("div", { className: "btn-row" }, [confirmDelBtn, keepBtn]),
               ]),
             );
           }
-
-          grid.appendChild(card);
+          body.appendChild(dangerSection);
         }
-        section.appendChild(grid);
-      }
 
-      // Collapsible Recently Reviewed history
-      if (reviewedClaims.length > 0) {
-        section.appendChild(el("hr", { className: "divider" }));
-        const toggleHistBtn = el("button", { type: "button", className: "btn btn-ghost btn-sm" }, [
-          iconEl("history", "icon-sm"),
-          (state.claimsShowHistory ? "Hide " : "Show ") +
-            "Recently Reviewed Claims (" +
-            String(reviewedClaims.length) +
-            ")",
+        if (perms.canWriteMerchants) {
+          const saveBtn = el(
+            "button",
+            { type: "button", className: "btn btn-primary", disabled: d.saving },
+            [iconEl("check-circle", "icon-sm"), d.saving ? "Saving\u2026" : "Save Map Pin"],
+          );
+          saveBtn.addEventListener("click", async function () {
+            if (d.saving) return;
+            if (!d.shop_pubkey || !HEX64_RE.test(d.shop_pubkey.toLowerCase())) {
+              d.error = "Select a Verified Merchant member first.";
+              render();
+              return;
+            }
+            if (!String(d.shop_name || "").trim() || !String(d.landmark_label || "").trim()) {
+              d.error = "Shop name and public landmark are required.";
+              render();
+              return;
+            }
+            d.saving = true;
+            d.error = null;
+            render();
+            try {
+              await api.putMerchantStorefront(d.shop_pubkey, {
+                public_shop_lat_e5: Math.round(Number(d.lat) * 100000),
+                public_shop_lon_e5: Math.round(Number(d.lon) * 100000),
+                landmark_label: d.landmark_label.trim(),
+                shop_name: d.shop_name.trim(),
+                shop_category: d.shop_category,
+                publish_public_pin: d.publish_public_pin,
+                osm_node_id: d.osm_node_id,
+              });
+              showToast("Verified map pin saved", "positive");
+              await loadMapAndMerchants();
+              closeMerchantDrawer();
+            } catch (err) {
+              d.error = err ? err.message : "Could not save map pin";
+              d.saving = false;
+              render();
+            }
+          });
+          footerActions.push(saveBtn);
+        }
+
+        const cancelBtn = el("button", { type: "button", className: "btn btn-ghost", text: "Close" });
+        cancelBtn.addEventListener("click", function () {
+          if (!d.saving) closeMerchantDrawer();
+        });
+        footerActions.push(cancelBtn);
+
+        mountDrawerMiniMap(cfg, d.lat, d.lon, perms.canWriteMerchants, function (lat, lon) {
+          d.lat = lat;
+          d.lon = lon;
+          const l1 = document.getElementById("drawer-sf-lat");
+          const l2 = document.getElementById("drawer-sf-lon");
+          if (l1) l1.value = lat.toFixed(5);
+          if (l2) l2.value = lon.toFixed(5);
+        });
+      } else if (d.kind === "nearby") {
+        const osm = d.osm;
+        const isLinked = Boolean(osm.linked_to_merchant_pubkey);
+        drawerEl.appendChild(
+          el("div", { className: "inspector-header" }, [
+            el("div", null, [
+              el("h2", { id: "merchant-drawer-title", className: "card-title" }, [
+                iconEl("globe"),
+                osm.name,
+              ]),
+              el("p", {
+                className: "card-subtitle",
+                text: isLinked
+                  ? "Linked to a Verified Kijiji Merchant."
+                  : "Nearby Bitcoin shop discovered from OpenStreetMap (unclaimed).",
+              }),
+            ]),
+            closeBtn,
+          ]),
+        );
+
+        if (d.error) {
+          body.appendChild(
+            el("div", { className: "banner banner-danger", role: "alert" }, [
+              iconEl("alert-circle", "icon-sm icon-danger"),
+              el("span", { text: d.error }),
+            ]),
+          );
+        }
+
+        const infoTags = [el("span", { className: "pill pill-neutral", text: categoryLabel(osm.category) })];
+        if (osm.accepts_lightning) infoTags.push(el("span", { className: "pill pill-gold", text: "Lightning" }));
+        if (osm.accepts_onchain) infoTags.push(el("span", { className: "pill pill-bitcoin", text: "On-chain" }));
+
+        body.appendChild(
+          el("div", { className: "inspector-section" }, [
+            el("div", { className: "merchant-meta" }, infoTags),
+            osm.neighborhood
+              ? el("div", { className: "merchant-detail-line" }, [iconEl("location", "icon-sm"), osm.neighborhood])
+              : null,
+            osm.opening_hours
+              ? el("div", { className: "merchant-detail-line" }, [iconEl("clock", "icon-sm"), osm.opening_hours])
+              : null,
+            el("div", { id: "drawer-mini-map-host" }),
+          ]),
+        );
+
+        if (isLinked) {
+          const linkedOwner = findMemberByPubkey(osm.linked_to_merchant_pubkey);
+          body.appendChild(
+            el("div", { className: "inspector-section" }, [
+              el("span", { className: "inspector-section-label", text: "Linked Kijiji Owner" }),
+              renderIdentityLockup({
+                pubkey: osm.linked_to_merchant_pubkey,
+                displayName: linkedOwner ? linkedOwner.display_name : null,
+                handle: linkedOwner ? linkedOwner.primary_handle : null,
+                nip05: linkedOwner ? linkedOwner.nip05 : null,
+                avatarSha256: linkedOwner ? linkedOwner.avatar_sha256 : null,
+                size: "md",
+              }),
+            ]),
+          );
+        } else if (perms.canWriteMerchants && osm.osm_node_id) {
+          const inviteBtn = el("button", { type: "button", className: "btn btn-primary" }, [
+            iconEl("qr-code", "icon-sm"),
+            "Create Shop-Linked QR Invite",
+          ]);
+          inviteBtn.addEventListener("click", function () {
+            const priorTrigger = state.lastDialogTriggerEl;
+            if (state.drawerMapPicker) {
+              state.drawerMapPicker.destroy();
+              state.drawerMapPicker = null;
+            }
+            state.merchantDrawer = null;
+            openShopInviteModal(osm, priorTrigger);
+          });
+
+          const actionsSec = el("div", { className: "inspector-section" }, [
+            el("span", { className: "inspector-section-label", text: "Onboard Shop Owner" }),
+            el("p", {
+              className: "field-hint",
+              text: "Invite the real shop owner with a single-use QR code, or link this map pin to a Verified Merchant already in your community.",
+            }),
+            el("div", { className: "btn-row" }, [inviteBtn]),
+          ]);
+
+          const mergeBtn = el(
+            "button",
+            {
+              type: "button",
+              className: "btn btn-secondary",
+              disabled: d.saving || !HEX64_RE.test(String(d.selectedPubkey || "").toLowerCase()),
+            },
+            [iconEl("link", "icon-sm"), d.saving ? "Linking\u2026" : "Link & Merge Map Pin"],
+          );
+
+          const linkSec = el("div", { className: "inspector-section" }, [
+            el("span", { className: "inspector-section-label", text: "Link to Existing Member" }),
+            renderHumanMemberPicker({
+              inputId: "drawer-link-member-search",
+              searchValue: d.memberSearch,
+              selectedPubkey: d.selectedPubkey,
+              disabled: d.saving,
+              onSearchChange(val) {
+                d.memberSearch = val;
+              },
+              onSelectPubkey(pk) {
+                d.selectedPubkey = pk;
+                mergeBtn.disabled = d.saving || !HEX64_RE.test(String(pk || "").toLowerCase());
+              },
+            }),
+          ]);
+          mergeBtn.addEventListener("click", async function () {
+            if (d.saving) return;
+            d.saving = true;
+            d.error = null;
+            render();
+            try {
+              await api.putMerchantStorefront(d.selectedPubkey, {
+                public_shop_lat_e5: Math.round(osm.lat * 100000),
+                public_shop_lon_e5: Math.round(osm.lon * 100000),
+                landmark_label: osm.neighborhood || osm.name,
+                shop_name: osm.name,
+                shop_category: osm.category || "merchant",
+                publish_public_pin: true,
+                osm_node_id: osm.osm_node_id,
+              });
+              showToast("Merged " + osm.name + " into Verified Shops", "positive");
+              await loadMapAndMerchants();
+              closeMerchantDrawer();
+            } catch (err) {
+              d.error = err ? err.message : "Could not link merchant";
+              d.saving = false;
+              render();
+            }
+          });
+          linkSec.appendChild(el("div", { className: "btn-row" }, [mergeBtn]));
+          body.appendChild(actionsSec);
+          body.appendChild(linkSec);
+        }
+
+        body.appendChild(
+          el("details", { className: "tech-details" }, [
+            el("summary", { text: "Technical details" }),
+            el("div", { className: "tech-details-body mono" }, [
+              osm.osm_node_id ? el("div", { text: "OpenStreetMap Node: #" + String(osm.osm_node_id) }) : null,
+              Number.isFinite(osm.lat) && Number.isFinite(osm.lon)
+                ? el("div", { text: "Coords: " + osm.lat.toFixed(5) + ", " + osm.lon.toFixed(5) })
+                : null,
+            ]),
+          ]),
+        );
+
+        const doneBtn = el("button", { type: "button", className: "btn btn-ghost", text: "Close" });
+        doneBtn.addEventListener("click", closeMerchantDrawer);
+        footerActions.push(doneBtn);
+
+        if (Number.isFinite(osm.lat) && Number.isFinite(osm.lon)) {
+          mountDrawerMiniMap(cfg, osm.lat, osm.lon, false, null);
+        }
+      } else if (d.kind === "claim") {
+        const claim = d.claim;
+        drawerEl.appendChild(
+          el("div", { className: "inspector-header" }, [
+            el("div", null, [
+              el("h2", { id: "merchant-drawer-title", className: "card-title" }, [
+                iconEl("checklist"),
+                claim.requested_shop_name || "Review Shop Claim",
+              ]),
+              el("p", {
+                className: "card-subtitle",
+                text: d.isOsm
+                  ? "Claim for an existing OpenStreetMap shop pin."
+                  : "Request to verify and pin a new community shop.",
+              }),
+            ]),
+            closeBtn,
+          ]),
+        );
+
+        if (d.error) {
+          body.appendChild(
+            el("div", { className: "banner banner-danger", role: "alert" }, [
+              iconEl("alert-circle", "icon-sm icon-danger"),
+              el("span", { text: d.error }),
+            ]),
+          );
+        }
+
+        // Claimant IdentityLockup
+        const claimantMember = findMemberByPubkey(claim.claimant_pubkey);
+        body.appendChild(
+          el("div", { className: "inspector-section" }, [
+            el("span", { className: "inspector-section-label", text: "Claimant" }),
+            renderIdentityLockup({
+              pubkey: claim.claimant_pubkey,
+              displayName: claim.claimant_display_name,
+              handle: claim.claimant_handle || (claimantMember ? claimantMember.primary_handle : null),
+              nip05: claim.claimant_nip05,
+              avatarSha256: claim.claimant_avatar_sha256,
+              size: "lg",
+            }),
+          ]),
+        );
+
+        // Private Steward Note (calm muted line if empty)
+        const noteSec = el("div", { className: "inspector-section" }, [
+          el("span", { className: "inspector-section-label", text: "Private Steward Note" }),
+          claim.steward_note
+            ? el("div", { className: "steward-note-box" }, [
+                el("div", { className: "steward-note-label" }, [
+                  iconEl("shield", "icon-sm"),
+                  "Visible only to Stewards",
+                ]),
+                el("div", { className: "steward-note-text", text: claim.steward_note }),
+              ])
+            : el("p", { className: "steward-note-empty", text: "No private steward note was included with this claim." }),
         ]);
-        toggleHistBtn.addEventListener("click", function () {
-          state.claimsShowHistory = !state.claimsShowHistory;
+        body.appendChild(noteSec);
+
+        // Requested Shop Details & Mini-Map
+        const shopSec = el("div", { className: "inspector-section" }, [
+          el("span", { className: "inspector-section-label", text: "Requested Shop & Pin" }),
+        ]);
+
+        if (d.isOsm) {
+          shopSec.appendChild(
+            el("div", { className: "merchant-meta" }, [
+              el("span", { className: "pill pill-neutral", text: categoryLabel(claim.requested_category) }),
+              el("span", { className: "pill pill-positive", text: "Map Pin Verified" }),
+            ]),
+          );
+          if (claim.requested_landmark) {
+            shopSec.appendChild(
+              el("div", { className: "merchant-detail-line" }, [
+                iconEl("location", "icon-sm"),
+                claim.requested_landmark,
+              ]),
+            );
+          }
+        } else {
+          const cNameIn = el("input", {
+            id: "drawer-claim-name",
+            className: "input",
+            type: "text",
+            maxlength: "64",
+            required: true,
+            disabled: d.saving,
+            value: d.shop_name,
+          });
+          cNameIn.addEventListener("input", function () {
+            d.shop_name = cNameIn.value;
+          });
+
+          const cCatSel = el("select", { id: "drawer-claim-cat", className: "select", disabled: d.saving });
+          let foundCat = false;
+          for (let i = 0; i < SHOP_CATEGORIES.length; i += 1) {
+            const c = SHOP_CATEGORIES[i];
+            if (c.id === d.shop_category) foundCat = true;
+            cCatSel.appendChild(el("option", { value: c.id, selected: c.id === d.shop_category, text: c.label }));
+          }
+          if (!foundCat && d.shop_category) {
+            cCatSel.appendChild(el("option", { value: d.shop_category, selected: true, text: d.shop_category }));
+          }
+          cCatSel.addEventListener("change", function () {
+            d.shop_category = cCatSel.value;
+          });
+
+          const cLmIn = el("input", {
+            id: "drawer-claim-landmark",
+            className: "input",
+            type: "text",
+            maxlength: "96",
+            required: true,
+            disabled: d.saving,
+            value: d.landmark_label,
+          });
+          cLmIn.addEventListener("input", function () {
+            d.landmark_label = cLmIn.value;
+          });
+
+          shopSec.appendChild(
+            el("div", { className: "field" }, [el("label", { for: "drawer-claim-name", text: "Shop Name" }), cNameIn]),
+          );
+          shopSec.appendChild(
+            el("div", { className: "field" }, [el("label", { for: "drawer-claim-cat", text: "Category" }), cCatSel]),
+          );
+          shopSec.appendChild(
+            el("div", { className: "field" }, [
+              el("label", { for: "drawer-claim-landmark", text: "Public Landmark / Street" }),
+              cLmIn,
+            ]),
+          );
+          shopSec.appendChild(
+            el("span", { className: "field-hint", text: "Click the map below to confirm the shop's public pin." }),
+          );
+        }
+
+        shopSec.appendChild(el("div", { id: "drawer-mini-map-host" }));
+        body.appendChild(shopSec);
+
+        // Optional approval note + Mandatory Anti-Hijack confirmation checkbox
+        const approvalNoteIn = el("input", {
+          id: "drawer-claim-note",
+          className: "input",
+          type: "text",
+          maxlength: "280",
+          disabled: d.saving,
+          placeholder: "Optional approval note (e.g. Confirmed in person at shop)",
+          value: d.review_reason,
+        });
+        approvalNoteIn.addEventListener("input", function () {
+          d.review_reason = approvalNoteIn.value;
+        });
+
+        const approveBtn = el(
+          "button",
+          {
+            type: "button",
+            className: "btn btn-primary",
+            disabled: d.saving || !d.antiHijackConfirmed,
+          },
+          [
+            iconEl("check-circle", "icon-sm"),
+            d.saving ? "Approving\u2026" : "Approve & Publish Pin",
+          ],
+        );
+
+        const antiHijackCb = el("input", {
+          id: "claim-anti-hijack-check",
+          type: "checkbox",
+          checked: Boolean(d.antiHijackConfirmed),
+          disabled: d.saving,
+        });
+        antiHijackCb.addEventListener("change", function () {
+          d.antiHijackConfirmed = antiHijackCb.checked;
+          approveBtn.disabled = d.saving || !d.antiHijackConfirmed;
+        });
+
+        body.appendChild(
+          el("div", { className: "inspector-section" }, [
+            el("div", { className: "field" }, [
+              el("label", { for: "drawer-claim-note", text: "Steward Review Note (Optional)" }),
+              approvalNoteIn,
+            ]),
+            el("label", { className: "anti-hijack-box", for: "claim-anti-hijack-check" }, [
+              antiHijackCb,
+              el("span", {
+                text: "I verified in person or via a trusted steward that this member truly owns this shop",
+              }),
+            ]),
+          ]),
+        );
+
+        // Inline Reject section
+        if (d.rejectMode) {
+          const rejReasonIn = el("input", {
+            id: "drawer-reject-reason",
+            className: "input",
+            type: "text",
+            maxlength: "280",
+            disabled: d.saving,
+            placeholder: "Short reason required (e.g. Could not verify ownership in person)",
+            value: d.rejectReason,
+          });
+          rejReasonIn.addEventListener("input", function () {
+            d.rejectReason = rejReasonIn.value;
+          });
+
+          const confirmRejBtn = el(
+            "button",
+            { type: "button", className: "btn btn-danger-solid btn-sm", disabled: d.saving },
+            [iconEl("block", "icon-sm icon-on-dark"), d.saving ? "Rejecting\u2026" : "Confirm Reject"],
+          );
+          confirmRejBtn.addEventListener("click", async function () {
+            const reason = String(d.rejectReason || "").trim();
+            if (!reason) {
+              d.error = "Enter a short rejection reason first.";
+              render();
+              return;
+            }
+            d.saving = true;
+            d.error = null;
+            render();
+            try {
+              await api.rejectMerchantClaim(claim.claim_id, reason);
+              showToast("Rejected claim for " + (claim.requested_shop_name || "shop"), "positive");
+              await loadMerchantClaims(false);
+              closeMerchantDrawer();
+            } catch (err) {
+              d.error = err ? err.message : "Could not reject claim";
+              d.saving = false;
+              render();
+            }
+          });
+
+          const cancelRejBtn = el("button", {
+            type: "button",
+            className: "btn btn-ghost btn-sm",
+            disabled: d.saving,
+            text: "Cancel",
+          });
+          cancelRejBtn.addEventListener("click", function () {
+            d.rejectMode = false;
+            d.rejectReason = "";
+            render();
+          });
+
+          body.appendChild(
+            el("div", { className: "inline-reason-drawer inline-reason-drawer-danger" }, [
+              el("strong", { text: "Reject Shop Claim" }),
+              rejReasonIn,
+              el("div", { className: "btn-row" }, [confirmRejBtn, cancelRejBtn]),
+            ]),
+          );
+        }
+
+        // Collapsible Technical details
+        const claimCoordsEl = el("div", {
+          id: "drawer-claim-coords",
+          text: "Coords: " + Number(d.lat).toFixed(5) + ", " + Number(d.lon).toFixed(5),
+        });
+        body.appendChild(
+          el("details", { className: "tech-details" }, [
+            el("summary", { text: "Technical details" }),
+            el("div", { className: "tech-details-body mono" }, [
+              el("div", { text: "Claim ID: " + String(claim.claim_id) }),
+              d.isOsm ? el("div", { text: "OpenStreetMap Node: #" + String(claim.osm_node_id) }) : null,
+              claimCoordsEl,
+              el("div", { text: "Submitted: " + formatUnixTime(claim.created_at_unix) }),
+            ]),
+          ]),
+        );
+
+        approveBtn.addEventListener("click", async function () {
+          if (d.saving || !d.antiHijackConfirmed) return;
+          d.saving = true;
+          d.error = null;
+          render();
+          try {
+            const payload = {};
+            if (!d.isOsm) {
+              payload.public_shop_lat_e5 = Math.round(Number(d.lat) * 100000);
+              payload.public_shop_lon_e5 = Math.round(Number(d.lon) * 100000);
+              payload.shop_name = d.shop_name;
+              payload.shop_category = d.shop_category;
+              payload.landmark_label = d.landmark_label;
+            }
+            if (d.review_reason && d.review_reason.trim()) {
+              payload.review_reason = d.review_reason.trim();
+            }
+            const res = await api.approveMerchantClaim(claim.claim_id, payload);
+            const competing = Number(res && res.competing_rejected_count) || 0;
+            showToast(
+              "Approved " +
+                (d.shop_name || claim.requested_shop_name) +
+                (competing > 0 ? " (" + String(competing) + " competing claim(s) closed)" : ""),
+              "positive",
+            );
+            const refreshJobs = [loadMapAndMerchants()];
+            if (perms.canViewMembers) refreshJobs.push(loadMembersAndInvites(true));
+            await Promise.all(refreshJobs);
+            closeMerchantDrawer();
+          } catch (err) {
+            d.error = err ? err.message : "Could not approve merchant claim";
+            d.saving = false;
+            render();
+          }
+        });
+
+        const rejectToggleBtn = el(
+          "button",
+          { type: "button", className: "btn btn-danger", disabled: d.saving },
+          [iconEl("block", "icon-sm icon-danger"), d.rejectMode ? "Hide Reject" : "Reject"],
+        );
+        rejectToggleBtn.addEventListener("click", function () {
+          d.rejectMode = !d.rejectMode;
+          d.rejectReason = "";
           render();
         });
-        section.appendChild(toggleHistBtn);
 
-        if (state.claimsShowHistory) {
-          const histGrid = el("div", { className: "claim-grid" });
-          for (let i = 0; i < reviewedClaims.length; i += 1) {
-            const c = reviewedClaims[i];
-            const statusCls =
-              c.status === "approved"
-                ? "pill pill-positive"
-                : c.status === "rejected"
-                  ? "pill pill-danger"
-                  : "pill pill-neutral";
-            const cardCls =
-              c.status === "approved"
-                ? "claim-card claim-card-approved"
-                : c.status === "rejected"
-                  ? "claim-card claim-card-rejected"
-                  : "claim-card claim-card-withdrawn";
-            const histCard = el("article", { className: cardCls }, [
-              el("div", { className: "merchant-head" }, [
-                el("h4", { className: "merchant-name", text: c.requested_shop_name || "Shop Claim" }),
-                el("span", { className: statusCls, text: c.status.charAt(0).toUpperCase() + c.status.slice(1) }),
-              ]),
-              el("div", { className: "merchant-meta" }, [
-                el("span", { className: "pill pill-neutral mono", text: shortHex(c.claimant_pubkey, 8, 6) }),
-                c.osm_node_id
-                  ? el("span", { className: "pill pill-neutral mono", text: "OSM #" + String(c.osm_node_id) })
-                  : el("span", { className: "pill pill-neutral", text: "New Shop" }),
-              ]),
-              c.review_reason
-                ? el("div", { className: "merchant-detail-line", text: "Reason: " + c.review_reason })
-                : null,
-              el("div", {
-                className: "field-hint",
-                text:
-                  "Updated " +
-                  formatUnixTime(c.updated_at_unix) +
-                  (c.reviewed_by_pubkey ? " \u00B7 Steward " + shortHex(c.reviewed_by_pubkey, 6, 4) : ""),
-              }),
-            ]);
-            histGrid.appendChild(histCard);
-          }
-          section.appendChild(el("div", { className: "stack-md" }, histGrid));
-        }
+        footerActions.push(approveBtn, rejectToggleBtn);
+
+        mountDrawerMiniMap(cfg, d.lat, d.lon, !d.isOsm, function (lat, lon) {
+          d.lat = lat;
+          d.lon = lon;
+          claimCoordsEl.textContent = "Coords: " + Number(lat).toFixed(5) + ", " + Number(lon).toFixed(5);
+        });
       }
 
-      return section;
+      drawerEl.appendChild(body);
+      drawerEl.appendChild(el("div", { className: "inspector-footer" }, footerActions));
+      backdrop.appendChild(drawerEl);
+      return backdrop;
     }
 
     function renderMerchantsTab(perms) {
@@ -6197,70 +6913,90 @@
         );
       }
 
-      // Sub-section A: Merchant Verification Queue (Owner / BoardAdmin)
-      const queueSection = renderVerificationQueueSection(perms);
-      if (queueSection) {
-        wrap.appendChild(queueSection);
+      const pendingClaims = state.merchantClaims.filter(function (c) {
+        return c.status === "pending";
+      });
+      const reviewedClaims = state.merchantClaims.filter(function (c) {
+        return c.status !== "pending";
+      });
+      const unclaimedOsm = state.osmExternalMerchants.filter(function (m) {
+        return !m.linked_to_merchant_pubkey;
+      });
+      const linkedOsmCount = state.osmExternalMerchants.length - unclaimedOsm.length;
+
+      let activeSubTab = state.merchantSubTab;
+      if (!perms.canWriteMerchants && activeSubTab === "claims") {
+        activeSubTab = "verified";
       }
 
-      const query = state.merchantSearch.trim().toLowerCase();
-      const filteredVerified = state.verifiedMerchants.filter(function (m) {
-        if (!query) return true;
-        return (
-          m.shop_name.toLowerCase().includes(query) ||
-          m.shop_category.toLowerCase().includes(query) ||
-          m.landmark_label.toLowerCase().includes(query) ||
-          m.shop_pubkey.toLowerCase().includes(query) ||
-          (m.osm_node_id && String(m.osm_node_id).includes(query))
-        );
-      });
-      const filteredOsm = state.osmExternalMerchants.filter(function (m) {
-        if (!query) return true;
-        return (
-          m.name.toLowerCase().includes(query) ||
-          m.category.toLowerCase().includes(query) ||
-          m.neighborhood.toLowerCase().includes(query) ||
-          (m.osm_node_id && String(m.osm_node_id).includes(query))
-        );
-      });
-
-      // Toolbar
-      const filterPills = el("div", { className: "pill-group" });
-      const filters = [
-        {
-          id: "all",
-          label: "All (" + String(state.verifiedMerchants.length + state.osmExternalMerchants.length) + ")",
-        },
+      // 1. 3 Calm Underline Sub-Tabs
+      const subTabDefs = [];
+      if (perms.canWriteMerchants) {
+        subTabDefs.push({
+          id: "claims",
+          label: "Claims Queue",
+          badge: pendingClaims.length,
+        });
+      }
+      subTabDefs.push(
         {
           id: "verified",
-          label: "Verified on Kijiji (" + String(state.verifiedMerchants.length) + ")",
+          label: "Verified Shops (" + String(state.verifiedMerchants.length) + ")",
+          badge: 0,
         },
         {
-          id: "osm",
-          label: "OpenStreetMap \u00B7 No Account (" + String(state.osmExternalMerchants.length) + ")",
+          id: "nearby",
+          label: "Nearby Map Shops (" + String(unclaimedOsm.length) + ")",
+          badge: 0,
         },
-      ];
-      for (let i = 0; i < filters.length; i += 1) {
-        const f = filters[i];
-        const btn = el(
-          "button",
-          {
-            type: "button",
-            className: state.merchantFilter === f.id ? "filter-pill is-active" : "filter-pill",
-          },
-          f.label,
-        );
-        btn.addEventListener("click", function () {
-          state.merchantFilter = f.id;
-          render();
-        });
-        filterPills.appendChild(btn);
-      }
+      );
 
+      const subTabsBar = el(
+        "div",
+        { className: "merchant-subtabs", role: "tablist", "aria-label": "Merchant views" },
+        subTabDefs.map(function (td) {
+          const isActive = activeSubTab === td.id;
+          const btnChildren = [el("span", { text: td.label })];
+          if (td.badge > 0) {
+            btnChildren.push(
+              el("span", {
+                className: "nav-tab-badge",
+                "aria-label": String(td.badge) + " pending",
+                text: String(td.badge),
+              }),
+            );
+          }
+          const btn = el(
+            "button",
+            {
+              type: "button",
+              role: "tab",
+              "aria-selected": isActive ? "true" : "false",
+              className: isActive ? "merchant-tab-btn is-active" : "merchant-tab-btn",
+            },
+            btnChildren,
+          );
+          btn.addEventListener("click", function () {
+            state.merchantSubTab = td.id;
+            state.merchantSubTabTouched = true;
+            render();
+          });
+          return btn;
+        }),
+      );
+      wrap.appendChild(subTabsBar);
+
+      // 2. Single Clean Filter Bar (max 1 primary CTA)
       const searchInput = el("input", {
+        id: "merchant-search-input",
         className: "input toolbar-search",
         type: "search",
-        placeholder: "Search merchants by name, category, landmark, or OSM ID\u2026",
+        placeholder:
+          activeSubTab === "claims"
+            ? "Filter claims by shop, claimant name, or @handle\u2026"
+            : activeSubTab === "nearby"
+              ? "Filter nearby map shops by name, category, or area\u2026"
+              : "Filter verified shops by name, owner, category, or landmark\u2026",
         value: state.merchantSearch,
       });
       searchInput.addEventListener("input", function () {
@@ -6272,395 +7008,366 @@
           refocused.setSelectionRange(refocused.value.length, refocused.value.length);
         }
       });
-      searchInput.id = "merchant-search-input";
 
-      const toolbarRight = [searchInput];
-      if (perms.canWriteMerchants) {
-        const newShopInviteBtn = el("button", { type: "button", className: "btn btn-espresso" }, [
-          iconEl("qr-code", "icon-sm icon-on-dark"),
-          "Create New Shop Invite",
+      const toolbarRight = [];
+      if (activeSubTab === "claims" && perms.canWriteMerchants) {
+        const refreshClaimsBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
+          iconEl("refresh", "icon-sm"),
+          "Refresh Queue",
         ]);
-        newShopInviteBtn.addEventListener("click", function () {
-          openShopInviteModal(null);
+        refreshClaimsBtn.addEventListener("click", function () {
+          loadMerchantClaims(false).then(render);
         });
-        toolbarRight.push(newShopInviteBtn);
-
-        const addBtn = el("button", { type: "button", className: "btn btn-primary" }, [
-          iconEl("plus", "icon-sm"),
-          "Add Verified Storefront Pin",
+        toolbarRight.push(refreshClaimsBtn);
+      } else if (activeSubTab === "verified" && perms.canWriteMerchants) {
+        const addPinBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
+          iconEl("location", "icon-sm"),
+          "Add Map Pin",
         ]);
-        addBtn.addEventListener("click", function () {
-          openStorefrontForm(null);
+        addPinBtn.addEventListener("click", function () {
+          openVerifiedShopDrawer(null, addPinBtn);
         });
-        toolbarRight.push(addBtn);
-      }
-
-      wrap.appendChild(
-        el("div", { className: "toolbar" }, [filterPills, el("div", { className: "btn-row" }, toolbarRight)]),
-      );
-
-      const formCard = renderStorefrontFormCard(perms);
-      if (formCard) {
-        wrap.appendChild(formCard);
-      }
-
-      // Verified on Kijiji section
-      if (state.merchantFilter === "all" || state.merchantFilter === "verified") {
-        wrap.appendChild(
-          el("h3", { className: "section-heading" }, [
-            iconEl("verified", "icon-bitcoin"),
-            "Verified on Kijiji (" + String(filteredVerified.length) + ")",
-          ]),
-        );
-
-        if (filteredVerified.length === 0) {
-          wrap.appendChild(
-            el("div", { className: "card empty-state" }, [
-              iconEl("market-stall", "icon-xl"),
-              el("p", { text: "No verified Kijiji merchant storefronts match this filter yet." }),
-            ]),
-          );
-        } else {
-          const grid = el("div", { className: "merchant-grid" });
-          for (let i = 0; i < filteredVerified.length; i += 1) {
-            const m = filteredVerified[i];
-            const card = el("article", { className: "merchant-card merchant-card-verified" });
-
-            card.appendChild(
-              el("div", { className: "merchant-head" }, [
-                el("h4", { className: "merchant-name", text: m.shop_name }),
-                el("span", { className: "pill pill-bitcoin" }, [
-                  iconEl("verified", "icon-sm icon-bitcoin"),
-                  "Verified on Kijiji",
-                ]),
-              ]),
-            );
-
-            const badges = [el("span", { className: "pill pill-neutral", text: m.shop_category })];
-            if (m.osm_node_id) {
-              badges.push(
-                el("span", { className: "pill pill-positive" }, [
-                  iconEl("link", "icon-sm icon-positive"),
-                  "OSM #" + String(m.osm_node_id),
-                ]),
-              );
-            }
-            if (!m.has_storefront) {
-              badges.push(el("span", { className: "pill pill-neutral", text: "No Storefront Pin" }));
-            } else if (!m.publish_public_pin) {
-              badges.push(el("span", { className: "pill pill-neutral", text: "Pin Hidden" }));
-            }
-            card.appendChild(el("div", { className: "merchant-meta" }, badges));
-
-            if (m.landmark_label) {
-              card.appendChild(
-                el("div", { className: "merchant-detail-line" }, [
-                  iconEl("location", "icon-sm"),
-                  m.landmark_label,
-                ]),
-              );
-            }
-            if (m.has_storefront && Number.isFinite(m.lat) && Number.isFinite(m.lon)) {
-              card.appendChild(
-                el("div", { className: "merchant-detail-line mono" }, [
-                  "Coords: " + m.lat.toFixed(5) + ", " + m.lon.toFixed(5) + " \u00B7 " + shortHex(m.shop_pubkey, 8, 6),
-                ]),
-              );
-            } else {
-              card.appendChild(
-                el("div", { className: "merchant-detail-line mono" }, [
-                  "Pubkey: " + shortHex(m.shop_pubkey, 8, 6) + " \u00B7 No map pin set yet",
-                ]),
-              );
-            }
-
-            if (perms.canWriteMerchants) {
-              if (!m.has_storefront) {
-                const addPinBtn = el("button", { type: "button", className: "btn btn-primary btn-sm" }, [
-                  iconEl("plus", "icon-sm"),
-                  "Add Storefront Pin",
-                ]);
-                addPinBtn.addEventListener("click", function () {
-                  openStorefrontForm(m);
-                });
-                card.appendChild(el("div", { className: "btn-row" }, [addPinBtn]));
-              } else {
-                const editBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
-                  iconEl("edit", "icon-sm"),
-                  "Edit Pin",
-                ]);
-                editBtn.addEventListener("click", function () {
-                  openStorefrontForm(m);
-                });
-
-                const isConfirming = state.confirmDeleteMerchant === m.shop_pubkey;
-                const delBtn = el(
-                  "button",
-                  {
-                    type: "button",
-                    className: isConfirming ? "btn btn-danger-solid btn-sm" : "btn btn-danger btn-sm",
-                  },
-                  [
-                    iconEl("trash", isConfirming ? "icon-sm icon-on-dark" : "icon-sm icon-danger"),
-                    isConfirming ? "Confirm Remove" : "Remove Pin",
-                  ],
-                );
-                delBtn.addEventListener("click", async function () {
-                  if (!isConfirming) {
-                    state.confirmDeleteMerchant = m.shop_pubkey;
-                    render();
-                    return;
-                  }
-                  try {
-                    await api.deleteMerchantStorefront(m.shop_pubkey);
-                    state.confirmDeleteMerchant = null;
-                    showToast("Removed storefront pin for " + m.shop_name, "positive");
-                    await loadMapAndMerchants();
-                    render();
-                  } catch (err) {
-                    showToast(err ? err.message : "Failed to remove pin", "danger");
-                  }
-                });
-
-                const actions = [editBtn, delBtn];
-                if (isConfirming) {
-                  const cancelDel = el("button", { type: "button", className: "btn btn-ghost btn-sm", text: "Keep" });
-                  cancelDel.addEventListener("click", function () {
-                    state.confirmDeleteMerchant = null;
-                    render();
-                  });
-                  actions.push(cancelDel);
-                }
-                card.appendChild(el("div", { className: "btn-row" }, actions));
-              }
-            }
-            grid.appendChild(card);
-          }
-          wrap.appendChild(grid);
+        const newInviteBtn = el("button", { type: "button", className: "btn btn-primary btn-sm" }, [
+          iconEl("qr-code", "icon-sm"),
+          "New Shop Invite",
+        ]);
+        newInviteBtn.addEventListener("click", function () {
+          openShopInviteModal(null, newInviteBtn);
+        });
+        toolbarRight.push(addPinBtn, newInviteBtn);
+      } else if (activeSubTab === "nearby") {
+        if (linkedOsmCount > 0) {
+          const showLinkedBtn = el("button", {
+            type: "button",
+            className: state.merchantsShowLinkedOsm ? "filter-pill is-active" : "filter-pill",
+            text: state.merchantsShowLinkedOsm
+              ? "Showing linked (" + String(linkedOsmCount) + ")"
+              : "Show linked (" + String(linkedOsmCount) + ")",
+          });
+          showLinkedBtn.addEventListener("click", function () {
+            state.merchantsShowLinkedOsm = !state.merchantsShowLinkedOsm;
+            render();
+          });
+          toolbarRight.push(showLinkedBtn);
+        }
+        if (perms.canWriteMerchants) {
+          const newInviteBtn = el("button", { type: "button", className: "btn btn-primary btn-sm" }, [
+            iconEl("qr-code", "icon-sm"),
+            "New Shop Invite",
+          ]);
+          newInviteBtn.addEventListener("click", function () {
+            openShopInviteModal(null, newInviteBtn);
+          });
+          toolbarRight.push(newInviteBtn);
         }
       }
 
-      // OpenStreetMap External section
-      if (state.merchantFilter === "all" || state.merchantFilter === "osm") {
-        wrap.appendChild(
-          el("h3", { className: "section-heading" }, [
-            iconEl("globe"),
-            "OpenStreetMap \u00B7 No Account (" + String(filteredOsm.length) + ")",
-          ]),
-        );
+      wrap.appendChild(
+        el("div", { className: "toolbar" }, [searchInput, el("div", { className: "btn-row" }, toolbarRight)]),
+      );
 
-        if (filteredOsm.length === 0) {
-          wrap.appendChild(
-            el("div", { className: "card empty-state" }, [
-              iconEl("globe", "icon-xl"),
+      const query = state.merchantSearch.trim().toLowerCase();
+
+      // 3. Sub-Tab Sheet Content
+      if (activeSubTab === "claims" && perms.canWriteMerchants) {
+        const filteredClaims = pendingClaims.filter(function (c) {
+          if (!query) return true;
+          const claimantMember = findMemberByPubkey(c.claimant_pubkey);
+          const resolvedHandle = c.claimant_handle || (claimantMember ? claimantMember.primary_handle : "");
+          const resolvedName = c.claimant_display_name || (claimantMember ? claimantMember.display_name : "");
+          return (
+            String(c.requested_shop_name || "").toLowerCase().includes(query) ||
+            String(c.requested_category || "").toLowerCase().includes(query) ||
+            String(c.requested_landmark || "").toLowerCase().includes(query) ||
+            String(resolvedName || "").toLowerCase().includes(query) ||
+            String(resolvedHandle || "").toLowerCase().includes(query) ||
+            String(c.claimant_pubkey || "").toLowerCase().includes(query)
+          );
+        });
+
+        const sheet = el("section", { className: "card card-flush" });
+        if (filteredClaims.length === 0) {
+          sheet.appendChild(
+            el("div", { className: "empty-state" }, [
+              iconEl("check-circle", "icon-xl icon-positive"),
               el("p", {
-                text: "No unlinked OpenStreetMap Bitcoin shops in this view. Run Sync OpenStreetMap Now in Map & Location to refresh.",
+                text:
+                  pendingClaims.length === 0
+                    ? "No pending merchant claims right now."
+                    : "No pending claims match your search.",
               }),
             ]),
           );
         } else {
-          const grid = el("div", { className: "merchant-grid" });
-          const verifiedMembers = getVerifiedMerchantMembers();
+          for (let i = 0; i < filteredClaims.length; i += 1) {
+            const c = filteredClaims[i];
+            const isOsm = c.osm_node_id !== null && c.osm_node_id !== undefined;
+            const claimantMember = findMemberByPubkey(c.claimant_pubkey);
+            const reviewBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
+              "Review",
+              iconEl("arrow-right", "icon-sm"),
+            ]);
+            reviewBtn.addEventListener("click", function () {
+              openClaimDrawer(c, reviewBtn);
+            });
 
-          for (let i = 0; i < filteredOsm.length; i += 1) {
-            const m = filteredOsm[i];
-            const card = el("article", { className: "merchant-card merchant-card-osm" });
-
-            const isLinked = Boolean(m.linked_to_merchant_pubkey);
-            card.appendChild(
-              el("div", { className: "merchant-head" }, [
-                el("h4", { className: "merchant-name", text: m.name }),
-                isLinked
-                  ? el("span", { className: "pill pill-positive" }, [
-                      iconEl("check-circle", "icon-sm icon-positive"),
-                      "Linked to Kijiji",
-                    ])
-                  : el("span", { className: "pill pill-neutral" }, [
-                      iconEl("globe", "icon-sm"),
-                      "OpenStreetMap \u00B7 No Account",
-                    ]),
+            sheet.appendChild(
+              el("div", { className: "merchant-row" }, [
+                el("div", { className: "merchant-row-primary" }, [
+                  renderIdentityLockup({
+                    pubkey: c.claimant_pubkey,
+                    displayName: c.claimant_display_name,
+                    handle: c.claimant_handle || (claimantMember ? claimantMember.primary_handle : null),
+                    nip05: c.claimant_nip05,
+                    avatarSha256: c.claimant_avatar_sha256,
+                    size: "lg",
+                    hideCopy: true,
+                    subtitle:
+                      (c.requested_shop_name || "Unnamed Shop") +
+                      (c.requested_landmark ? " \u00B7 " + c.requested_landmark : ""),
+                  }),
+                ]),
+                el("div", { className: "merchant-row-meta" }, [
+                  el("span", { className: "pill pill-neutral", text: categoryLabel(c.requested_category) }),
+                  el("span", {
+                    className: isOsm ? "pill pill-positive" : "pill pill-gold",
+                    text: isOsm ? "Map Shop" : "New Shop",
+                  }),
+                  renderStatusInline("caution", "Waiting review"),
+                  reviewBtn,
+                ]),
               ]),
             );
-
-            const badges = [el("span", { className: "pill pill-neutral", text: m.category })];
-            if (m.accepts_lightning) {
-              badges.push(
-                el("span", { className: "pill pill-gold" }, [
-                  iconEl("bolt", "icon-sm"),
-                  "Lightning",
-                ]),
-              );
-            }
-            if (m.accepts_onchain) {
-              badges.push(
-                el("span", { className: "pill pill-bitcoin" }, [
-                  iconEl("bitcoin", "icon-sm icon-bitcoin"),
-                  "On-chain",
-                ]),
-              );
-            }
-            if (m.osm_node_id) {
-              badges.push(el("span", { className: "pill pill-neutral mono", text: "OSM #" + String(m.osm_node_id) }));
-            }
-            card.appendChild(el("div", { className: "merchant-meta" }, badges));
-
-            if (m.neighborhood) {
-              card.appendChild(
-                el("div", { className: "merchant-detail-line" }, [
-                  iconEl("location", "icon-sm"),
-                  m.neighborhood,
-                ]),
-              );
-            }
-            if (m.opening_hours) {
-              card.appendChild(
-                el("div", { className: "merchant-detail-line" }, [
-                  iconEl("clock", "icon-sm"),
-                  m.opening_hours,
-                ]),
-              );
-            }
-            if (Number.isFinite(m.lat) && Number.isFinite(m.lon)) {
-              card.appendChild(
-                el("div", {
-                  className: "merchant-detail-line mono",
-                  text: "Coords: " + m.lat.toFixed(5) + ", " + m.lon.toFixed(5),
-                }),
-              );
-            }
-
-            if (isLinked) {
-              card.appendChild(
-                el("div", { className: "merchant-detail-line mono" }, [
-                  iconEl("link", "icon-sm icon-positive"),
-                  "Linked to Kijiji merchant " + shortHex(m.linked_to_merchant_pubkey, 8, 6),
-                ]),
-              );
-            } else if (perms.canWriteMerchants && m.osm_node_id) {
-              const isLinking = state.linkingOsmId === m.osm_node_id;
-              if (!isLinking) {
-                const shopInviteBtn = el("button", { type: "button", className: "btn btn-primary btn-sm" }, [
-                  iconEl("qr-code", "icon-sm"),
-                  "Create Shop Invite",
-                ]);
-                shopInviteBtn.addEventListener("click", function () {
-                  openShopInviteModal(m);
-                });
-
-                const linkBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
-                  iconEl("link", "icon-sm"),
-                  "Link to Existing Member",
-                ]);
-                linkBtn.addEventListener("click", function () {
-                  state.linkingOsmId = m.osm_node_id;
-                  state.linkingPubkey = verifiedMembers.length > 0 ? verifiedMembers[0].pubkey : "";
-                  render();
-                });
-                card.appendChild(el("div", { className: "btn-row" }, [shopInviteBtn, linkBtn]));
-              } else {
-                const drawer = el("div", { className: "inline-drawer" });
-                drawer.appendChild(
-                  el("div", {
-                    className: "toggle-title",
-                    text: "Link OSM #" + String(m.osm_node_id) + " to a VerifiedMerchant",
-                  }),
-                );
-
-                const pubInput = el("input", {
-                  className: "input input-mono",
-                  type: "text",
-                  placeholder: "64-hex VerifiedMerchant pubkey",
-                  value: state.linkingPubkey,
-                });
-                pubInput.addEventListener("input", function () {
-                  state.linkingPubkey = pubInput.value.trim();
-                });
-
-                if (verifiedMembers.length > 0) {
-                  const sel = el("select", { className: "select" });
-                  for (let vIdx = 0; vIdx < verifiedMembers.length; vIdx += 1) {
-                    const vm = verifiedMembers[vIdx];
-                    const hLabel = vm.primary_handle ? " (@" + vm.primary_handle + ")" : "";
-                    sel.appendChild(
-                      el("option", {
-                        value: vm.pubkey,
-                        selected: state.linkingPubkey === vm.pubkey,
-                        text: shortHex(vm.pubkey, 10, 8) + hLabel + (vm.has_storefront ? " \u00B7 existing pin" : ""),
-                      }),
-                    );
-                  }
-                  sel.addEventListener("change", function () {
-                    state.linkingPubkey = sel.value;
-                    pubInput.value = sel.value;
-                  });
-                  drawer.appendChild(sel);
-                } else {
-                  drawer.appendChild(
-                    el("div", {
-                      className: "field-hint",
-                      text: "No VerifiedMerchant in roster yet, or paste a 64-hex pubkey below.",
-                    }),
-                  );
-                }
-                drawer.appendChild(pubInput);
-
-                const saveLinkBtn = el(
-                  "button",
-                  {
-                    type: "button",
-                    className: "btn btn-primary btn-sm",
-                    disabled: state.linkingSaving,
-                  },
-                  [
-                    iconEl("check-circle", "icon-sm"),
-                    state.linkingSaving ? "Linking\u2026" : "Save & Merge Pin",
-                  ],
-                );
-                saveLinkBtn.addEventListener("click", async function () {
-                  if (state.linkingSaving) return;
-                  state.linkingSaving = true;
-                  render();
-                  try {
-                    await api.putMerchantStorefront(state.linkingPubkey, {
-                      public_shop_lat_e5: Math.round(m.lat * 100000),
-                      public_shop_lon_e5: Math.round(m.lon * 100000),
-                      landmark_label: m.neighborhood || m.name,
-                      shop_name: m.name,
-                      shop_category: m.category || "merchant",
-                      publish_public_pin: true,
-                      osm_node_id: m.osm_node_id,
-                    });
-                    state.linkingOsmId = null;
-                    state.linkingPubkey = "";
-                    showToast("Merged " + m.name + " into Verified on Kijiji", "positive");
-                    await loadMapAndMerchants();
-                  } catch (err) {
-                    showToast(err ? err.message : "Could not link merchant", "danger");
-                  } finally {
-                    state.linkingSaving = false;
-                    render();
-                  }
-                });
-
-                const cancelLinkBtn = el("button", {
-                  type: "button",
-                  className: "btn btn-ghost btn-sm",
-                  text: "Cancel",
-                });
-                cancelLinkBtn.addEventListener("click", function () {
-                  state.linkingOsmId = null;
-                  render();
-                });
-
-                drawer.appendChild(el("div", { className: "btn-row" }, [saveLinkBtn, cancelLinkBtn]));
-                card.appendChild(drawer);
-              }
-            }
-
-            grid.appendChild(card);
           }
-          wrap.appendChild(grid);
         }
+        wrap.appendChild(sheet);
+
+        if (reviewedClaims.length > 0) {
+          const histSheet = el("section", { className: "card card-flush" });
+          const toggleHistBtn = el("button", { type: "button", className: "btn btn-ghost btn-sm" }, [
+            iconEl("history", "icon-sm"),
+            (state.claimsShowHistory ? "Hide " : "Show ") +
+              "Reviewed Claims (" +
+              String(reviewedClaims.length) +
+              ")",
+          ]);
+          toggleHistBtn.addEventListener("click", function () {
+            state.claimsShowHistory = !state.claimsShowHistory;
+            render();
+          });
+          histSheet.appendChild(
+            el("div", { className: "card-header" }, [
+              el("span", { className: "card-title", text: "Recently Reviewed" }),
+              toggleHistBtn,
+            ]),
+          );
+          if (state.claimsShowHistory) {
+            for (let i = 0; i < reviewedClaims.length; i += 1) {
+              const c = reviewedClaims[i];
+              const claimantMember = findMemberByPubkey(c.claimant_pubkey);
+              const statusVariant =
+                c.status === "approved" ? "positive" : c.status === "rejected" ? "danger" : "neutral";
+              const reviewerName = resolveIdentityDisplayName({
+                displayName: c.reviewed_by_display_name,
+                handle: c.reviewed_by_handle,
+                fallback: c.reviewed_by_pubkey ? shortHex(c.reviewed_by_pubkey, 6, 4) : "Steward",
+              });
+              histSheet.appendChild(
+                el("div", { className: "merchant-row" }, [
+                  el("div", { className: "merchant-row-primary" }, [
+                    renderIdentityLockup({
+                      pubkey: c.claimant_pubkey,
+                      displayName: c.claimant_display_name,
+                      handle: c.claimant_handle || (claimantMember ? claimantMember.primary_handle : null),
+                      avatarSha256: c.claimant_avatar_sha256,
+                      size: "sm",
+                      hideCopy: true,
+                      subtitle: (c.requested_shop_name || "Shop Claim") + (c.review_reason ? " \u00B7 " + c.review_reason : ""),
+                    }),
+                  ]),
+                  el("div", { className: "merchant-row-meta" }, [
+                    renderStatusInline(statusVariant, c.status.charAt(0).toUpperCase() + c.status.slice(1)),
+                    el("span", {
+                      className: "field-hint",
+                      text: reviewerName + " \u00B7 " + formatUnixTime(c.updated_at_unix),
+                    }),
+                  ]),
+                ]),
+              );
+            }
+          }
+          wrap.appendChild(histSheet);
+        }
+      } else if (activeSubTab === "verified") {
+        const filteredVerified = state.verifiedMerchants.filter(function (m) {
+          if (!query) return true;
+          return (
+            m.shop_name.toLowerCase().includes(query) ||
+            m.shop_category.toLowerCase().includes(query) ||
+            m.landmark_label.toLowerCase().includes(query) ||
+            String(m.display_name || "").toLowerCase().includes(query) ||
+            String(m.primary_handle || "").toLowerCase().includes(query) ||
+            m.shop_pubkey.toLowerCase().includes(query) ||
+            (m.osm_node_id && String(m.osm_node_id).includes(query))
+          );
+        });
+
+        const sheet = el("section", { className: "card card-flush" });
+        if (filteredVerified.length === 0) {
+          sheet.appendChild(
+            el("div", { className: "empty-state" }, [
+              iconEl("market-stall", "icon-xl"),
+              el("p", {
+                text:
+                  state.verifiedMerchants.length === 0
+                    ? "No verified community shops yet."
+                    : "No verified shops match your search.",
+              }),
+            ]),
+          );
+        } else {
+          for (let i = 0; i < filteredVerified.length; i += 1) {
+            const m = filteredVerified[i];
+            const ownerName = resolveIdentityDisplayName({
+              displayName: m.display_name,
+              handle: m.primary_handle,
+              fallback: "Verified Merchant",
+            });
+            const statusVariant = !m.has_storefront
+              ? "neutral"
+              : m.publish_public_pin
+                ? "positive"
+                : "caution";
+            const statusText = !m.has_storefront
+              ? "No map pin"
+              : m.publish_public_pin
+                ? "On map"
+                : "Pin hidden";
+
+            const manageBtn = el("button", { type: "button", className: "btn btn-ghost btn-sm" }, [
+              perms.canWriteMerchants ? "Manage" : "Details",
+              iconEl("arrow-right", "icon-sm"),
+            ]);
+            manageBtn.addEventListener("click", function () {
+              openVerifiedShopDrawer(m, manageBtn);
+            });
+
+            sheet.appendChild(
+              el("div", { className: "merchant-row" }, [
+                el("div", { className: "merchant-row-primary" }, [
+                  el("div", { className: "id-avatar id-avatar-lg id-avatar-shop", "aria-hidden": "true" }, [
+                    iconEl("market-stall"),
+                  ]),
+                  el("div", { className: "merchant-row-info" }, [
+                    el("div", { className: "merchant-row-title-line" }, [
+                      el("h4", { className: "merchant-name", text: m.shop_name }),
+                      el("span", { className: "pill pill-neutral", text: categoryLabel(m.shop_category) }),
+                    ]),
+                    el("div", { className: "merchant-row-sub" }, [
+                      el("span", { className: "merchant-owner-inline", text: ownerName }),
+                      m.landmark_label ? el("span", { text: "\u00B7 " + m.landmark_label }) : null,
+                    ]),
+                  ]),
+                ]),
+                el("div", { className: "merchant-row-meta" }, [
+                  renderStatusInline(statusVariant, statusText),
+                  manageBtn,
+                ]),
+              ]),
+            );
+          }
+        }
+        wrap.appendChild(sheet);
+      } else {
+        // Nearby Map Shops (Unclaimed OpenStreetMap)
+        const baseOsm = state.merchantsShowLinkedOsm ? state.osmExternalMerchants : unclaimedOsm;
+        const filteredOsm = baseOsm.filter(function (m) {
+          if (!query) return true;
+          return (
+            m.name.toLowerCase().includes(query) ||
+            m.category.toLowerCase().includes(query) ||
+            m.neighborhood.toLowerCase().includes(query) ||
+            (m.osm_node_id && String(m.osm_node_id).includes(query))
+          );
+        });
+
+        const sheet = el("section", { className: "card card-flush" });
+        if (filteredOsm.length === 0) {
+          sheet.appendChild(
+            el("div", { className: "empty-state" }, [
+              iconEl("globe", "icon-xl"),
+              el("p", {
+                text:
+                  baseOsm.length === 0
+                    ? "No unclaimed OpenStreetMap shops nearby. Run Sync OpenStreetMap in Map & Location to refresh."
+                    : "No nearby shops match your search.",
+              }),
+            ]),
+          );
+        } else {
+          for (let i = 0; i < filteredOsm.length; i += 1) {
+            const m = filteredOsm[i];
+            const isLinked = Boolean(m.linked_to_merchant_pubkey);
+            const rowActions = [];
+
+            if (!isLinked && perms.canWriteMerchants && m.osm_node_id) {
+              const inviteBtn = el("button", { type: "button", className: "btn btn-ghost btn-sm" }, [
+                iconEl("qr-code", "icon-sm"),
+                "Invite",
+              ]);
+              inviteBtn.addEventListener("click", function () {
+                openShopInviteModal(m, inviteBtn);
+              });
+
+              const linkBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
+                "Link",
+                iconEl("arrow-right", "icon-sm"),
+              ]);
+              linkBtn.addEventListener("click", function () {
+                openNearbyShopDrawer(m, true, linkBtn);
+              });
+              rowActions.push(inviteBtn, linkBtn);
+            } else {
+              const viewBtn = el("button", { type: "button", className: "btn btn-ghost btn-sm" }, [
+                "Details",
+                iconEl("arrow-right", "icon-sm"),
+              ]);
+              viewBtn.addEventListener("click", function () {
+                openNearbyShopDrawer(m, false, viewBtn);
+              });
+              rowActions.push(viewBtn);
+            }
+
+            const paymentNotes = [];
+            if (m.accepts_lightning) paymentNotes.push("Lightning");
+            if (m.accepts_onchain) paymentNotes.push("On-chain");
+
+            sheet.appendChild(
+              el("div", { className: "merchant-row" }, [
+                el("div", { className: "merchant-row-primary" }, [
+                  el("div", { className: "id-avatar id-avatar-lg id-avatar-shop", "aria-hidden": "true" }, [
+                    iconEl("globe"),
+                  ]),
+                  el("div", { className: "merchant-row-info" }, [
+                    el("div", { className: "merchant-row-title-line" }, [
+                      el("h4", { className: "merchant-name", text: m.name }),
+                      el("span", { className: "pill pill-neutral", text: categoryLabel(m.category) }),
+                    ]),
+                    el("div", { className: "merchant-row-sub" }, [
+                      m.neighborhood ? el("span", { text: m.neighborhood }) : el("span", { text: "Nearby map location" }),
+                      paymentNotes.length > 0 ? el("span", { text: "\u00B7 " + paymentNotes.join(" / ") }) : null,
+                    ]),
+                  ]),
+                ]),
+                el("div", { className: "merchant-row-meta" }, [
+                  renderStatusInline(isLinked ? "positive" : "neutral", isLinked ? "Linked" : "Unclaimed"),
+                  el("div", { className: "btn-row" }, rowActions),
+                ]),
+              ]),
+            );
+          }
+        }
+        wrap.appendChild(sheet);
       }
 
       return wrap;
@@ -6719,7 +7426,7 @@
             ]),
             el("p", {
               className: "card-subtitle",
-              text: "Live NIP-43 member roster. Role revocations and bans immediately sever active relay sessions.",
+              text: "Community member directory. Role updates and bans take effect immediately.",
             }),
           ]),
           refreshMembersBtn,
@@ -6730,7 +7437,7 @@
         id: "member-search-input",
         className: "input toolbar-search",
         type: "search",
-        placeholder: "Filter by pubkey or role\u2026",
+        placeholder: "Filter by name, @handle, role, or public key\u2026",
         value: state.memberSearch,
       });
       memberSearchInput.addEventListener("input", function () {
@@ -6772,8 +7479,18 @@
         if (state.memberStatusFilter === "banned" && !m.is_banned) return false;
         if (!q) return true;
         const rText = (Array.isArray(m.roles) ? m.roles : []).join(" ").toLowerCase();
+        const dnText = String(m.display_name || "").toLowerCase();
         const hText = String(m.primary_handle || "").toLowerCase();
-        return String(m.pubkey || "").toLowerCase().includes(q) || rText.includes(q) || hText.includes(q);
+        const nip05Text = String(m.nip05 || "").toLowerCase();
+        const npubText = pubkeyHexToNpub(m.pubkey || "").toLowerCase();
+        return (
+          String(m.pubkey || "").toLowerCase().includes(q) ||
+          dnText.includes(q) ||
+          hText.includes(q) ||
+          nip05Text.includes(q) ||
+          npubText.includes(q) ||
+          rText.includes(q)
+        );
       });
 
       if (visibleMembers.length === 0) {
@@ -6788,33 +7505,37 @@
         for (let i = 0; i < visibleMembers.length; i += 1) {
           const m = visibleMembers[i];
           const normRoles = Array.isArray(m.roles) ? m.roles.map(normalizeRoleId) : [];
-
-          const copyBtn = el(
-            "button",
-            { type: "button", className: "btn btn-ghost btn-sm mono", title: "Copy full pubkey" },
-            [iconEl("copy", "icon-sm"), shortHex(m.pubkey, 8, 6)],
-          );
-          copyBtn.addEventListener("click", function () {
-            copyText(m.pubkey, "Member pubkey");
+          const memberLabel = resolveIdentityDisplayName({
+            displayName: m.display_name,
+            handle: m.primary_handle,
+            fallback: shortHex(m.pubkey, 8, 6),
           });
 
-          const pubCellChildren = [el("div", { className: "pubkey-cell" }, copyBtn)];
-          if (m.primary_handle) {
-            pubCellChildren.push(
-              el("div", { className: "field-hint", text: "@" + m.primary_handle }),
-            );
-          }
-          if (m.has_storefront) {
-            pubCellChildren.push(
-              el("div", null, el("span", { className: "pill pill-bitcoin", text: "Has Storefront Pin" })),
-            );
+          const memberCellChildren = [
+            renderIdentityLockup({
+              pubkey: m.pubkey,
+              displayName: m.display_name,
+              handle: m.primary_handle,
+              nip05: m.nip05,
+              avatarSha256: m.avatar_sha256,
+              size: "md",
+            }),
+          ];
+          if (memberHasStorefront(m)) {
+            const viewShopLink = el("button", { type: "button", className: "btn-link-subtle" }, [
+              iconEl("market-stall", "icon-sm"),
+              "View shop \u2192",
+            ]);
+            viewShopLink.addEventListener("click", function () {
+              state.merchantSubTab = "verified";
+              state.merchantSubTabTouched = true;
+              state.merchantSearch = m.primary_handle || m.display_name || m.pubkey;
+              switchTab("merchants");
+            });
+            memberCellChildren.push(viewShopLink);
           }
 
-          const rolesWrap = el(
-            "div",
-            { className: "merchant-meta" },
-            normRoles.map((r) => el("span", { className: roleBadgeClass(r), text: roleLabel(r) })),
-          );
+          const rolesWrap = renderRoleTagGroup(normRoles, 2);
 
           const actionBtns = [];
           if (canEditMemberRoles(perms, m)) {
@@ -6842,7 +7563,7 @@
                 className: m.is_banned ? "btn btn-positive btn-sm" : "btn btn-danger btn-sm",
               },
               [
-                iconEl(m.is_banned ? "check-circle" : "block", "icon-sm"),
+                iconEl(m.is_banned ? "check-circle" : "block", m.is_banned ? "icon-sm" : "icon-sm icon-danger"),
                 m.is_banned ? "Unban" : "Ban",
               ],
             );
@@ -6861,16 +7582,9 @@
 
           tbody.appendChild(
             el("tr", null, [
-              el("td", null, pubCellChildren),
+              el("td", null, el("div", { className: "member-cell-stack" }, memberCellChildren)),
               el("td", null, rolesWrap),
-              el(
-                "td",
-                null,
-                el("span", {
-                  className: m.is_banned ? "pill pill-danger" : "pill pill-positive",
-                  text: m.is_banned ? "Banned" : "Active",
-                }),
-              ),
+              el("td", null, renderStatusInline(m.is_banned ? "danger" : "positive", m.is_banned ? "Banned" : "Active")),
               el("td", { className: "field-hint", text: formatUnixTime(m.admitted_at_unix) }),
               el("td", null, el("div", { className: "btn-row" }, actionBtns)),
             ]),
@@ -6910,7 +7624,7 @@
               try {
                 await api.putMemberRoles(m.pubkey, nextRoles);
                 state.editingRolesPubkey = null;
-                showToast("Updated roles for " + shortHex(m.pubkey), "positive");
+                showToast("Updated roles for " + memberLabel, "positive");
                 await loadMembersAndInvites();
                 render();
               } catch (err) {
@@ -6936,7 +7650,7 @@
                   "td",
                   { colspan: "5" },
                   el("div", { className: "inline-drawer" }, [
-                    el("div", { className: "toggle-title", text: "Edit Roles for " + shortHex(m.pubkey, 10, 8) }),
+                    el("div", { className: "toggle-title", text: "Edit Roles for " + memberLabel }),
                     checkGrid,
                     el("div", { className: "btn-row" }, [saveRolesBtn, cancelRolesBtn]),
                   ]),
@@ -6978,7 +7692,7 @@
                 state.banningPubkey = null;
                 state.banReasonDraft = "";
                 showToast(
-                  (targetBanned ? "Banned " : "Unbanned ") + shortHex(m.pubkey),
+                  (targetBanned ? "Banned " : "Unbanned ") + memberLabel,
                   "positive",
                 );
                 await loadMembersAndInvites();
@@ -7008,7 +7722,7 @@
                   el("div", { className: "inline-drawer" }, [
                     el("div", {
                       className: "toggle-title",
-                      text: (targetBanned ? "Ban Member " : "Restore Member ") + shortHex(m.pubkey, 10, 8),
+                      text: (targetBanned ? "Ban Member " : "Restore Member ") + memberLabel,
                     }),
                     reasonInput,
                     el("div", { className: "btn-row" }, [confirmBanBtn, cancelBanBtn]),
@@ -7028,10 +7742,10 @@
                 "thead",
                 null,
                 el("tr", null, [
-                  el("th", { text: "Member Pubkey" }),
+                  el("th", { text: "Member" }),
                   el("th", { text: "Roles" }),
                   el("th", { text: "Status" }),
-                  el("th", { text: "Admitted" }),
+                  el("th", { text: "Joined" }),
                   el("th", { text: "Actions" }),
                 ]),
               ),
@@ -7051,7 +7765,7 @@
 
     function renderAdminsTab(perms) {
       const wrap = el("div", { className: "stack-lg" });
-      const card = el("section", { className: "card" });
+      const card = el("section", { className: "card card-flush" });
       const manageAllBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
         iconEl("people", "icon-sm"),
         "All Users",
@@ -7088,11 +7802,10 @@
           ]),
         );
       } else {
-        const list = el("div", { className: "activity-list" });
+        const list = el("div", { className: "desk-list" });
         for (let i = 0; i < adminMembers.length; i += 1) {
           const m = adminMembers[i];
           const normRoles = Array.isArray(m.roles) ? m.roles.map(normalizeRoleId) : [];
-          const label = m.primary_handle ? "@" + m.primary_handle : formatNpubShort(pubkeyHexToNpub(m.pubkey));
 
           const editBtn = canEditMemberRoles(perms, m)
             ? el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
@@ -7110,13 +7823,17 @@
           }
 
           list.appendChild(
-            el("div", { className: "activity-row" }, [
-              el("div", { className: "activity-left" }, [
-                el("strong", { text: label }),
-                el("span", { className: "mono field-hint", text: formatNpubShort(pubkeyHexToNpub(m.pubkey)) }),
-                ...normRoles.map(function (r) {
-                  return el("span", { className: roleBadgeClass(r), text: roleLabel(r) });
+            el("div", { className: "desk-row" }, [
+              el("div", { className: "desk-row-left" }, [
+                renderIdentityLockup({
+                  pubkey: m.pubkey,
+                  displayName: m.display_name,
+                  handle: m.primary_handle,
+                  nip05: m.nip05,
+                  avatarSha256: m.avatar_sha256,
+                  size: "md",
                 }),
+                renderRoleTagGroup(normRoles, 2),
               ]),
               editBtn,
             ]),
@@ -7316,14 +8033,7 @@
               el("td", { className: "mono", text: String(used) + " / " + String(maxUses) }),
               el("td", { className: "mono", text: shortHex(hash, 10, 6) }),
               el("td", { className: "field-hint", text: formatUnixTime(inv.expires_at_unix) }),
-              el(
-                "td",
-                null,
-                el("span", {
-                  className: isRevoked ? "pill pill-danger" : "pill pill-positive",
-                  text: isRevoked ? "Revoked" : "Active",
-                }),
-              ),
+              el("td", null, renderStatusInline(isRevoked ? "danger" : "positive", isRevoked ? "Revoked" : "Active")),
             ];
 
             if (perms.canManageInvites) {
@@ -7406,10 +8116,10 @@
       card.appendChild(
         el("div", { className: "card-header" }, [
           el("div", null, [
-            el("h2", { className: "card-title" }, [iconEl("history"), "Moderation & Admin Audit Log"]),
+            el("h2", { className: "card-title" }, [iconEl("history"), "Steward Activity Log"]),
             el("p", {
               className: "card-subtitle",
-              text: "Append-only SHA-256 hash-chained log of steward actions across this community relay.",
+              text: "Tamper-evident record of moderation and admin actions across this community.",
             }),
           ]),
           refreshBtn,
@@ -7420,7 +8130,7 @@
         card.appendChild(
           el("div", { className: "empty-state" }, [
             iconEl("history", "icon-xl"),
-            el("p", { text: state.auditLoading ? "Loading audit entries\u2026" : "No audit entries recorded yet." }),
+            el("p", { text: state.auditLoading ? "Loading activity log\u2026" : "No steward activity recorded yet." }),
           ]),
         );
         return card;
@@ -7429,27 +8139,36 @@
       const tbody = el("tbody");
       for (let i = 0; i < state.auditEntries.length; i += 1) {
         const entry = state.auditEntries[i];
-        const copySteward = el(
-          "button",
-          { type: "button", className: "btn btn-ghost btn-sm mono", title: "Copy steward pubkey" },
-          shortHex(entry.steward_pubkey, 8, 6),
-        );
-        copySteward.addEventListener("click", function () {
-          copyText(entry.steward_pubkey || "", "Steward pubkey");
-        });
-
         tbody.appendChild(
           el("tr", null, [
             el("td", { className: "mono", text: "#" + String(entry.seq) }),
             el("td", { className: "field-hint", text: formatUnixTime(entry.timestamp_unix) }),
-            el("td", null, copySteward),
-            el("td", null, el("span", { className: "pill pill-gold", text: String(entry.action || "") })),
+            el(
+              "td",
+              null,
+              renderIdentityLockup({
+                pubkey: entry.steward_pubkey,
+                displayName: entry.steward_display_name,
+                handle: entry.steward_handle,
+                avatarSha256: entry.steward_avatar_sha256,
+                size: "sm",
+              }),
+            ),
+            el(
+              "td",
+              null,
+              el("span", {
+                className: "pill pill-neutral",
+                title: String(entry.action || ""),
+                text: formatAuditActionLabel(entry.action),
+              }),
+            ),
             el("td", { className: "mono", text: shortHex(entry.target_ref || "-", 12, 8) }),
             el("td", { text: String(entry.reason_code || "-") }),
             el("td", {
-              className: "mono",
+              className: "mono field-hint",
               title: "entry=" + String(entry.entry_hash || "") + " prev=" + String(entry.prev_hash || ""),
-              text: shortHex(entry.entry_hash || "", 10, 6),
+              text: shortHex(entry.entry_hash || "", 8, 6),
             }),
           ]),
         );
@@ -7465,12 +8184,12 @@
               null,
               el("tr", null, [
                 el("th", { text: "Seq" }),
-                el("th", { text: "Timestamp" }),
+                el("th", { text: "When" }),
                 el("th", { text: "Steward" }),
                 el("th", { text: "Action" }),
                 el("th", { text: "Target" }),
-                el("th", { text: "Reason / Method" }),
-                el("th", { text: "Chain Hash" }),
+                el("th", { text: "Note / Method" }),
+                el("th", { text: "Verification" }),
               ]),
             ),
             tbody,
@@ -7497,7 +8216,7 @@
         if (canDirectNip07ClassroomSign()) {
           const signed = await api.signNostrEventNip07(builtDraft.event);
           await api.publishClassroomEvent(signed);
-          showToast(kindLabel + " signed with NIP-07 and published!", "positive");
+          showToast(kindLabel + " signed and published!", "positive");
           await loadClassroom(false);
           return true;
         }
@@ -7560,7 +8279,7 @@
 
       for (let i = 0; i < state.pendingSignRequests.length; i += 1) {
         const req = state.pendingSignRequests[i];
-        const kindLabel = req.kind === 30004 ? "Course (30004)" : "Lesson (30023)";
+        const kindLabel = req.kind === 30004 ? "Course" : "Lesson";
         const cancelBtn = el("button", { type: "button", className: "btn btn-danger btn-sm" }, [
           iconEl("close", "icon-sm icon-danger"),
           "Cancel",
@@ -7760,7 +8479,7 @@
         d.coverUploadedSuccess = true;
         d.coverError = null;
         cacheCoverPreviewDataUrl(uploaded.sha256, localDataUrl);
-        showToast("Cover uploaded to community Blossom", "positive");
+        showToast("Cover image uploaded", "positive");
       } catch (uploadErr) {
         if (state.courseDraft !== d || d.coverUploadSeq !== seq || epoch !== state.coverSessionEpoch) return;
         d.coverImageUrl = prevCoverUrl;
@@ -7846,7 +8565,7 @@
         d.coverUploadedSuccess = true;
         d.coverError = null;
         cacheCoverPreviewDataUrl(uploaded.sha256, localDataUrl);
-        showToast("Cover uploaded to community Blossom", "positive");
+        showToast("Cover image uploaded", "positive");
       } catch (err) {
         if (state.courseDraft !== d || d.coverUploadSeq !== seq || epoch !== state.coverSessionEpoch) return;
         d.coverImageUrl = prevCoverUrl;
@@ -7854,7 +8573,7 @@
         d.selectedPresetSrc = prevPreset;
         d.coverUploadedSuccess = prevUploadedSuccess;
         d.coverUploading = false;
-        d.coverError = err ? err.message : "Could not upload preset cover to Blossom.";
+        d.coverError = err ? err.message : "Could not upload preset cover image.";
         showToast(d.coverError, "danger");
       } finally {
         if (state.courseDraft === d && d.coverUploadSeq === seq && epoch === state.coverSessionEpoch) {
@@ -8073,25 +8792,38 @@
 
         const coverImg = createSafeImageEl(coverSrc, c.title, "course-cover-img");
         hydrateCourseCoverImg(coverImg, c);
-        const media = el("div", { className: "course-cover-media" }, [
-          coverImg,
-          el(
-            "span",
-            {
-              className: allowsTourist
-                ? "course-cover-badge course-cover-badge-gold"
-                : "course-cover-badge",
-            },
-            [
-              iconEl(allowsTourist ? "tourist" : "people", "icon-sm"),
-              allowsTourist ? "Visitors Welcome" : "Members",
-            ],
-          ),
-        ]);
+        const media = el(
+          "button",
+          {
+            type: "button",
+            className: "course-cover-media-btn",
+            "aria-label": "Open " + c.title,
+          },
+          [
+            coverImg,
+            el(
+              "span",
+              {
+                className: allowsTourist
+                  ? "course-cover-badge course-cover-badge-gold"
+                  : "course-cover-badge",
+              },
+              [
+                iconEl(allowsTourist ? "tourist" : "people", "icon-sm"),
+                allowsTourist ? "Visitors Welcome" : "Members",
+              ],
+            ),
+          ],
+        );
         media.addEventListener("click", openCourse);
 
-        const titleEl = el("h4", { className: "course-cover-title", text: c.title });
-        titleEl.addEventListener("click", openCourse);
+        const titleBtn = el("button", {
+          type: "button",
+          className: "course-cover-title-btn",
+          text: c.title,
+        });
+        titleBtn.addEventListener("click", openCourse);
+        const titleEl = el("h4", { className: "course-cover-title" }, titleBtn);
 
         const footActions = [];
         if (perms.canWriteClassroom) {
@@ -8275,44 +9007,51 @@
           ]),
         );
 
-        // Unified Course Cover Picker: 4 Kijiji Artwork Presets (auto-uploaded to Blossom) + Custom Upload (ADR-0006 §14.1)
+        // Unified Course Cover Picker: 4 Kijiji Artwork Presets + Styled Custom Upload
         const coverBox = el("div", { className: "course-cover-box" });
+        const coverUploadDisabled = !perms.canWriteClassroom || d.coverUploading;
         const customCoverInput = el("input", {
           id: "course-cover-input",
-          className: "course-cover-file-input",
+          className: "sr-only",
           type: "file",
           accept: "image/jpeg,image/png,image/webp",
-          disabled: !perms.canWriteClassroom || d.coverUploading,
+          disabled: coverUploadDisabled,
         });
         customCoverInput.addEventListener("change", function () {
           const file = customCoverInput.files && customCoverInput.files[0];
           if (!file) return;
           uploadCustomCoverFileToBlossom(d, file);
         });
+        const uploadTriggerLabel = el(
+          "label",
+          {
+            for: "course-cover-input",
+            className: coverUploadDisabled
+              ? "btn btn-secondary btn-sm file-upload-trigger is-disabled"
+              : "btn btn-secondary btn-sm file-upload-trigger",
+          },
+          [
+            iconEl("upload", "icon-sm"),
+            d.coverUploading
+              ? "Uploading\u2026"
+              : d.coverImageUrl
+                ? "Replace Cover Image"
+                : "Upload Cover Image",
+          ],
+        );
 
         const coverStatusPills = [];
         if (d.coverUploading) {
-          coverStatusPills.push(
-            el("span", { className: "pill pill-gold" }, [iconEl("clock", "icon-sm"), "Uploading cover\u2026"]),
-          );
+          coverStatusPills.push(renderStatusInline("caution", "Uploading cover\u2026"));
         } else if (d.coverUploadedSuccess && d.coverImageUrl) {
-          coverStatusPills.push(
-            el("span", { className: "pill pill-positive" }, [
-              iconEl("check-circle", "icon-sm icon-positive"),
-              "Cover uploaded to community Blossom",
-            ]),
-          );
+          coverStatusPills.push(renderStatusInline("positive", "Cover image saved"));
         } else if (d.coverImageUrl) {
-          const savedSha = extractBlossomCoverSha256(d.coverImageUrl);
-          coverStatusPills.push(
-            el("span", { className: "pill pill-neutral mono" }, [
-              iconEl("check-circle", "icon-sm"),
-              savedSha ? "Blossom " + shortHex(savedSha, 8, 6) : "Blossom cover attached",
-            ]),
-          );
+          coverStatusPills.push(renderStatusInline("positive", "Cover image attached"));
         }
 
-        const coverControlChildren = [customCoverInput];
+        const coverBtnRow = [
+          el("div", { className: "file-upload-wrap" }, [customCoverInput, uploadTriggerLabel]),
+        ];
         if ((d.coverImageUrl || d.coverPreviewDataUrl || d.selectedPresetSrc) && perms.canWriteClassroom) {
           const removeCoverBtn = el("button", { type: "button", className: "btn btn-danger btn-sm" }, [
             iconEl("trash", "icon-sm icon-danger"),
@@ -8332,8 +9071,9 @@
             d.coverError = null;
             render();
           });
-          coverControlChildren.push(el("div", { className: "btn-row" }, [removeCoverBtn]));
+          coverBtnRow.push(removeCoverBtn);
         }
+        const coverControlChildren = [el("div", { className: "btn-row" }, coverBtnRow)];
         if (coverStatusPills.length > 0) {
           coverControlChildren.push(el("div", { className: "merchant-meta" }, coverStatusPills));
         }
@@ -8428,7 +9168,7 @@
             }),
             el("div", {
               className: "field-hint",
-              text: "Or pick a Kijiji artwork preset below (uploads automatically to community Blossom):",
+              text: "Or pick a Kijiji artwork preset below:",
             }),
             coverGrid,
           ]),
@@ -9153,11 +9893,11 @@
           const l = item.lesson;
           const isActive = d.editingSlug === l.d_slug;
           const row = el(
-            "div",
+            "button",
             {
+              type: "button",
               className: isActive ? "studio-lesson-item is-active" : "studio-lesson-item",
-              role: "button",
-              tabindex: "0",
+              "aria-current": isActive ? "true" : null,
             },
             [
               el("span", { className: "studio-lesson-num", text: String(i + 1) }),
@@ -9173,13 +9913,6 @@
           row.addEventListener("click", function () {
             loadLessonIntoStudio(l, course.d_slug);
             render();
-          });
-          row.addEventListener("keydown", function (evt) {
-            if (evt.key === "Enter" || evt.key === " ") {
-              evt.preventDefault();
-              loadLessonIntoStudio(l, course.d_slug);
-              render();
-            }
           });
           list.appendChild(row);
         }
@@ -9811,12 +10544,13 @@
 
       const controls = [];
       if (perms.canWriteProfile) {
+        const uploadDisabled = uploading || state.profileSaving;
         const fileIn = el("input", {
           id: "profile-media-input-" + slot,
-          className: "course-cover-file-input",
+          className: "sr-only",
           type: "file",
           accept: "image/jpeg,image/png,image/webp",
-          disabled: uploading || state.profileSaving,
+          disabled: uploadDisabled,
         });
         fileIn.addEventListener("change", function () {
           const file = fileIn.files && fileIn.files[0];
@@ -9824,7 +10558,25 @@
           if (!file) return;
           uploadProfileMediaSlot(slot, file);
         });
-        controls.push(fileIn);
+        const uploadBtnLabel = el(
+          "label",
+          {
+            for: "profile-media-input-" + slot,
+            className: uploadDisabled
+              ? "btn btn-secondary btn-sm file-upload-trigger is-disabled"
+              : "btn btn-secondary btn-sm file-upload-trigger",
+          },
+          [
+            iconEl("upload", "icon-sm"),
+            uploading
+              ? "Uploading\u2026"
+              : currentUrl || localPreview
+                ? "Replace " + (isAvatar ? "Avatar" : "Banner")
+                : "Upload " + (isAvatar ? "Avatar" : "Banner"),
+          ],
+        );
+
+        const rowBtns = [el("div", { className: "file-upload-wrap" }, [fileIn, uploadBtnLabel])];
 
         if (currentUrl || localPreview) {
           const rmBtn = el(
@@ -9832,7 +10584,7 @@
             {
               type: "button",
               className: "btn btn-danger btn-sm",
-              disabled: uploading || state.profileSaving,
+              disabled: uploadDisabled,
             },
             [iconEl("trash", "icon-sm icon-danger"), "Remove"],
           );
@@ -9844,20 +10596,15 @@
             state.profileMediaError[slot] = null;
             render();
           });
-          controls.push(el("div", { className: "btn-row" }, [rmBtn]));
+          rowBtns.push(rmBtn);
         }
+        controls.push(el("div", { className: "btn-row" }, rowBtns));
       }
 
       if (uploading) {
-        controls.push(el("span", { className: "pill pill-gold" }, [iconEl("clock", "icon-sm"), "Uploading\u2026"]));
+        controls.push(renderStatusInline("caution", "Uploading image\u2026"));
       } else if (currentUrl) {
-        const sha = extractBlossomCoverSha256(currentUrl);
-        controls.push(
-          el("span", { className: "pill pill-positive mono" }, [
-            iconEl("check-circle", "icon-sm icon-positive"),
-            sha ? "Blossom " + shortHex(sha, 8, 6) : "Attached",
-          ]),
-        );
+        controls.push(renderStatusInline("positive", "Image saved"));
       }
 
       if (errText) {
@@ -9922,10 +10669,10 @@
       idCard.appendChild(
         el("div", { className: "card-header" }, [
           el("div", null, [
-            el("h3", { className: "card-title" }, [iconEl("home-heart"), "Community Identity & NIP-11 Discovery"]),
+            el("h3", { className: "card-title" }, [iconEl("home-heart"), "Community Identity & Directory"]),
             el("p", {
               className: "card-subtitle",
-              text: "Changes propagate immediately to the live NIP-11 relay document and Kijiji app discovery cards.",
+              text: "Changes appear right away in the Kijiji app community directory and member welcome cards.",
             }),
           ]),
           saved && saved.updated_at_unix
@@ -10082,7 +10829,7 @@
       idCard.appendChild(
         el("div", { className: "form-grid-2" }, [
           el("div", { className: "field" }, [
-            el("label", { for: "profile-language", text: "Default Language (BCP-47, 2\u201316 chars)" }),
+            el("label", { for: "profile-language", text: "Default Language (2\u201316 chars, e.g. en, sw)" }),
             langIn,
             langChips,
           ]),
@@ -10104,7 +10851,7 @@
             el("h3", { className: "card-title" }, [iconEl("image"), "Community Avatar & Banner"]),
             el("p", {
               className: "card-subtitle",
-              text: "Stored on your community Blossom server with automatic EXIF metadata stripping.",
+              text: "Stored on your community media server with automatic photo metadata stripping.",
             }),
           ]),
         ]),
@@ -10373,7 +11120,7 @@
             state.profileDraft = cloneProfileToDraft(norm);
             state.townsquareTouristCanPost = norm.tourist_can_post_general;
             state.profileMediaLocalPreview = { avatar: null, banner: null };
-            showToast("Community profile saved \u2014 live NIP-11 relay info updated!", "positive");
+            showToast("Community profile saved!", "positive");
           } catch (err) {
             showToast(err ? err.message : "Could not save community profile", "danger");
           } finally {
@@ -10387,7 +11134,7 @@
             el("div", { className: "wizard-footer" }, [
               el("span", {
                 className: "field-hint",
-                text: "Saving immediately updates your relay NIP-11 document and member app discovery card.",
+                text: "Saving updates how your community appears in the Kijiji app.",
               }),
               saveBtn,
             ]),
@@ -10457,7 +11204,7 @@
 
       for (let i = 0; i < filtered.length; i += 1) {
         const req = filtered[i];
-        const kindLabel = req.kind === 30078 ? "Official Group (30078)" : "Announcement (kind:1)";
+        const kindLabel = req.kind === 30078 ? "Official Group" : "Announcement";
         const cancelBtn = el("button", { type: "button", className: "btn btn-danger btn-sm" }, [
           iconEl("close", "icon-sm icon-danger"),
           "Cancel",
@@ -10492,26 +11239,7 @@
       return box;
     }
 
-    function renderAuthorChip(pubkeyHex) {
-      const handle = findMemberHandleByPubkey(pubkeyHex);
-      const fullNpub = pubkeyHexToNpub(pubkeyHex || "");
-      const shortNpub = formatNpubShort(fullNpub || pubkeyHex || "");
-      const copyBtn = el(
-        "button",
-        {
-          type: "button",
-          className: "btn btn-ghost btn-sm",
-          title: "Copy author npub (" + (fullNpub || pubkeyHex || "") + ")",
-        },
-        [iconEl("copy", "icon-sm"), handle ? "@" + handle + " \u00B7 " + shortNpub : shortNpub],
-      );
-      copyBtn.addEventListener("click", function () {
-        copyText(fullNpub || pubkeyHex || "", "Author npub");
-      });
-      return copyBtn;
-    }
-
-    // ==================== TAB: TOWNSQUARE MODERATION & ANNOUNCEMENTS (ADR-0006 §15.3) ====================
+    // ==================== TAB: TOWNSQUARE MODERATION & ANNOUNCEMENTS (ADR-0006 §15.3 / §16.4) ====================
 
     function renderTownsquareReasonDrawer(target, onConfirm) {
       const isRemove = target.type === "remove";
@@ -10530,8 +11258,8 @@
         required: true,
         disabled: state.townsquareActionBusy,
         placeholder: isRemove
-          ? "Required audit reason for removing this post (1\u2013128 chars)\u2026"
-          : "Required audit reason for dismissing reports (1\u2013128 chars)\u2026",
+          ? "Required reason for removing this post (1\u2013128 chars)\u2026"
+          : "Required reason for dismissing reports (1\u2013128 chars)\u2026",
         value: state.townsquareActionReason,
       });
       reasonIn.addEventListener("input", function () {
@@ -10564,7 +11292,7 @@
           disabled: state.townsquareActionBusy,
         },
         [
-          iconEl(isRemove ? "trash" : "check-circle", "icon-sm"),
+          iconEl(isRemove ? "trash" : "check-circle", isRemove ? "icon-sm icon-on-dark" : "icon-sm"),
           state.townsquareActionBusy
             ? "Saving\u2026"
             : isRemove
@@ -10592,8 +11320,8 @@
       drawer.appendChild(
         el("strong", {
           text: isRemove
-            ? "Remove Post from Townsquare (logged to hash-chained audit trail)"
-            : "Dismiss Pending Reports (logged to hash-chained audit trail)",
+            ? "Remove Post from Townsquare (recorded in audit log)"
+            : "Dismiss Pending Reports (recorded in audit log)",
         }),
       );
       drawer.appendChild(reasonIn);
@@ -10748,7 +11476,7 @@
             el("div", {
               className: "toggle-desc",
               text: perms.canPublishAnnouncements
-                ? "Applies immediately to live WebSocket ACLs and NIP-11 relay info."
+                ? "Takes effect immediately for visiting tourists in #general."
                 : "Managed by Owner or Board Admin roles.",
             }),
           ]),
@@ -10770,8 +11498,8 @@
       if (pendingStrip) pendingSlot.appendChild(pendingStrip);
       wrap.appendChild(pendingSlot);
 
-      // 2. Highlighted Reported Posts Queue
-      const reportedCard = el("section", { className: "card reported-queue-card form-stack" });
+      // 2. Reported Posts Queue (Flat Hairline Sheet)
+      const reportedCard = el("section", { className: "card form-stack" });
       reportedCard.appendChild(
         el("div", { className: "card-header" }, [
           el("div", null, [
@@ -10781,16 +11509,15 @@
             ]),
             el("p", {
               className: "card-subtitle",
-              text: "Anonymous member report signals sorted by priority. Removing a post tombstones it and resolves all pending reports.",
+              text: "Member report flags sorted by priority. Removing a post hides it from members and clears all pending flags.",
             }),
           ]),
-          el("span", {
-            className: state.townsquareReportedPosts.length > 0 ? "pill pill-danger" : "pill pill-positive",
-            text:
-              state.townsquareReportedPosts.length > 0
-                ? String(state.townsquareReportedPosts.length) + " waiting"
-                : "Queue clear",
-          }),
+          renderStatusInline(
+            state.townsquareReportedPosts.length > 0 ? "danger" : "positive",
+            state.townsquareReportedPosts.length > 0
+              ? String(state.townsquareReportedPosts.length) + " waiting"
+              : "Queue clear",
+          ),
         ]),
       );
 
@@ -10802,7 +11529,7 @@
           ]),
         );
       } else {
-        const list = el("div", { className: "stack-md" });
+        const list = el("div", { className: "feed-list" });
         for (let i = 0; i < state.townsquareReportedPosts.length; i += 1) {
           const item = state.townsquareReportedPosts[i];
           const badges = [
@@ -10811,7 +11538,7 @@
               text: String(item.report_count) + " report" + (item.report_count === 1 ? "" : "s"),
             }),
             el("span", { className: "pill pill-neutral", text: formatTownsquareKindLabel(item.kind) }),
-            el("span", { className: "pill pill-neutral mono", text: "#" + item.channel_scope }),
+            el("span", { className: "pill pill-neutral", text: "#" + item.channel_scope }),
           ];
           for (let c = 0; c < item.categories.length; c += 1) {
             const cat = item.categories[c];
@@ -10819,21 +11546,25 @@
             badges.push(el("span", { className: meta.cls, text: meta.label }));
           }
 
-          const row = el("article", { className: "reported-post-item" }, [
+          const row = el("article", { className: "feed-row" }, [
             el("div", { className: "merchant-head" }, [
-              el("div", { className: "merchant-meta" }, badges),
+              renderIdentityLockup({
+                pubkey: item.pubkey,
+                displayName: item.author_display_name,
+                handle: item.author_handle,
+                avatarSha256: item.author_avatar_sha256,
+                size: "md",
+              }),
               el("span", {
                 className: "field-hint",
+                title: "Post ID: " + item.event_id,
                 text: item.latest_report_at_unix
                   ? "Reported " + formatUnixTime(item.latest_report_at_unix)
                   : formatUnixTime(item.created_at),
               }),
             ]),
-            el("div", { className: "merchant-meta" }, [
-              renderAuthorChip(item.pubkey),
-              el("span", { className: "field-hint mono", text: "id: " + shortHex(item.event_id, 8, 6) }),
-            ]),
-            el("div", { className: "post-content-box", text: item.content_preview || "(empty content)" }),
+            el("div", { className: "merchant-meta" }, badges),
+            el("div", { className: "feed-body-text", text: item.content_preview || "(empty content)" }),
           ]);
 
           if (perms.canModerateTownsquare) {
@@ -10915,40 +11646,26 @@
           state.townsquareAnnouncementPin = pinCb.checked;
         });
 
-        const hasNip07 = api.hasNip07Extension();
-        const nip07Btn = el(
+        // Uniform single context-aware signing CTA (matching Classroom, ADR-0006 §16.4)
+        const isDirectSigner = canDirectNip07ClassroomSign();
+        const signActionBtn = el(
           "button",
           {
             type: "button",
-            className: "btn btn-primary",
-            disabled: state.townsquarePublishing || !hasNip07,
-            title: hasNip07
-              ? "Sign with your browser NIP-07 extension and publish immediately"
-              : "No NIP-07 browser extension detected \u2014 use Send to Kijiji Phone",
-          },
-          [
-            iconEl("key", "icon-sm"),
-            state.townsquarePublishing ? "Publishing\u2026" : "Sign & Publish (NIP-07)",
-          ],
-        );
-        nip07Btn.addEventListener("click", function () {
-          publishAnnouncementAction("nip07");
-        });
-
-        const phoneBtn = el(
-          "button",
-          {
-            type: "button",
-            className: "btn btn-espresso",
+            className: isDirectSigner ? "btn btn-primary" : "btn btn-espresso",
             disabled: state.townsquarePublishing,
           },
           [
-            iconEl("phone", "icon-sm icon-on-dark"),
-            state.townsquarePublishing ? "Sending\u2026" : "Send to Kijiji Phone",
+            iconEl(isDirectSigner ? "key" : "phone", isDirectSigner ? "icon-sm" : "icon-sm icon-on-dark"),
+            state.townsquarePublishing
+              ? "Publishing\u2026"
+              : isDirectSigner
+                ? "Sign & Publish Announcement"
+                : "Send to Kijiji Phone to Sign",
           ],
         );
-        phoneBtn.addEventListener("click", function () {
-          publishAnnouncementAction("phone");
+        signActionBtn.addEventListener("click", function () {
+          publishAnnouncementAction(isDirectSigner ? "nip07" : "phone");
         });
 
         composer.appendChild(el("strong", { text: "New Official Announcement" }));
@@ -10959,13 +11676,23 @@
               el("div", { className: "toggle-title", text: "Pin immediately" }),
               el("div", {
                 className: "toggle-desc",
-                text: "Prepends this announcement to pinned Townsquare notices (retaining newest 2).",
+                text: "Places this announcement at the top of Townsquare (keeps newest 2).",
               }),
             ]),
             pinCb,
           ]),
         );
-        composer.appendChild(el("div", { className: "btn-row" }, [nip07Btn, phoneBtn]));
+        composer.appendChild(
+          el("div", { className: "studio-publish-bar" }, [
+            el("span", {
+              className: "field-hint",
+              text: isDirectSigner
+                ? "Signed directly by your browser key."
+                : "Sent to your Kijiji phone for approval & signing.",
+            }),
+            signActionBtn,
+          ]),
+        );
         annCard.appendChild(composer);
       }
 
@@ -10976,11 +11703,11 @@
           ]),
         );
       } else {
-        const annList = el("div", { className: "stack-md" });
+        const annList = el("div", { className: "feed-list" });
         for (let i = 0; i < state.townsquareAnnouncements.length; i += 1) {
           const ann = state.townsquareAnnouncements[i];
           const isPinned = Boolean(ann.is_pinned || state.townsquarePinnedIds.includes(ann.event_id));
-          const cardCls = isPinned ? "announcement-card announcement-card-pinned" : "announcement-card";
+          const rowCls = isPinned ? "feed-row feed-row-pinned" : "feed-row";
 
           const actions = [];
           if (perms.canPublishAnnouncements) {
@@ -10989,7 +11716,7 @@
               "button",
               {
                 type: "button",
-                className: isPinned ? "btn btn-secondary btn-sm" : "btn btn-primary btn-sm",
+                className: "btn btn-secondary btn-sm",
                 disabled: atLimit,
                 title: atLimit ? "Maximum 2 pinned announcements \u2014 unpin one first" : "",
               },
@@ -11027,15 +11754,21 @@
             actions.push(rmBtn);
           }
 
-          const itemEl = el("article", { className: cardCls }, [
+          const itemEl = el("article", { className: rowCls }, [
             el("div", { className: "merchant-head" }, [
               el("div", { className: "merchant-meta" }, [
+                renderIdentityLockup({
+                  pubkey: ann.pubkey,
+                  displayName: ann.author_display_name,
+                  handle: ann.author_handle,
+                  avatarSha256: ann.author_avatar_sha256,
+                  size: "md",
+                }),
                 isPinned ? el("span", { className: "pill pill-gold", text: "Pinned" }) : null,
-                renderAuthorChip(ann.pubkey),
               ]),
               el("span", { className: "field-hint", text: formatUnixTime(ann.created_at) }),
             ]),
-            el("div", { className: "post-content-box", text: ann.content }),
+            el("div", { className: "feed-body-text", text: ann.content }),
             actions.length > 0 ? el("div", { className: "btn-row" }, actions) : null,
           ]);
 
@@ -11072,7 +11805,7 @@
         id: "townsquare-search-input",
         className: "input toolbar-search",
         type: "search",
-        placeholder: "Filter by content, author npub, or channel\u2026",
+        placeholder: "Filter by content, author name, @handle, or channel\u2026",
         value: state.townsquareSearch,
       });
       searchIn.addEventListener("input", function () {
@@ -11087,9 +11820,9 @@
 
       const kindFilters = [
         { id: "all", label: "All" },
-        { id: "1", label: "Notes (1)" },
-        { id: "30402", label: "Market (30402)" },
-        { id: "events", label: "Events (31922/23)" },
+        { id: "1", label: "Notes" },
+        { id: "30402", label: "Market" },
+        { id: "events", label: "Events" },
       ];
       const filterPills = el(
         "div",
@@ -11116,13 +11849,15 @@
         if (state.townsquareKindFilter === "events" && p.kind !== 31922 && p.kind !== 31923) return false;
         if (!q) return true;
         const npub = pubkeyHexToNpub(p.pubkey);
-        const handle = findMemberHandleByPubkey(p.pubkey) || "";
+        const handle = p.author_handle || findMemberHandleByPubkey(p.pubkey) || "";
+        const dn = p.author_display_name || "";
         return (
           p.content_preview.toLowerCase().includes(q) ||
           p.channel_scope.toLowerCase().includes(q) ||
+          dn.toLowerCase().includes(q) ||
+          handle.toLowerCase().includes(q) ||
           p.pubkey.includes(q) ||
-          npub.toLowerCase().includes(q) ||
-          handle.toLowerCase().includes(q)
+          npub.toLowerCase().includes(q)
         );
       });
 
@@ -11132,18 +11867,18 @@
             el("p", {
               text:
                 state.townsquareRecentPosts.length === 0
-                  ? "No public Townsquare posts found on this relay."
+                  ? "No public Townsquare posts yet."
                   : "No posts match your current search or filter.",
             }),
           ]),
         );
       } else {
-        const postList = el("div", { className: "stack-md" });
+        const postList = el("div", { className: "feed-list" });
         for (let i = 0; i < filteredPosts.length; i += 1) {
           const post = filteredPosts[i];
           const pills = [
             el("span", { className: "pill pill-neutral", text: formatTownsquareKindLabel(post.kind) }),
-            el("span", { className: "pill pill-neutral mono", text: "#" + post.channel_scope }),
+            el("span", { className: "pill pill-neutral", text: "#" + post.channel_scope }),
           ];
           if (post.report_count > 0) {
             pills.push(
@@ -11168,16 +11903,23 @@
             });
           }
 
-          const postEl = el("article", { className: "post-feed-item" }, [
+          const postEl = el("article", { className: "feed-row" }, [
             el("div", { className: "merchant-head" }, [
-              el("div", { className: "merchant-meta" }, pills),
-              el("span", { className: "field-hint", text: formatUnixTime(post.created_at) }),
+              renderIdentityLockup({
+                pubkey: post.pubkey,
+                displayName: post.author_display_name,
+                handle: post.author_handle,
+                avatarSha256: post.author_avatar_sha256,
+                size: "md",
+              }),
+              el("span", {
+                className: "field-hint",
+                title: "Post ID: " + post.event_id,
+                text: formatUnixTime(post.created_at),
+              }),
             ]),
-            el("div", { className: "merchant-meta" }, [
-              renderAuthorChip(post.pubkey),
-              el("span", { className: "field-hint mono", text: "id: " + shortHex(post.event_id, 8, 6) }),
-            ]),
-            el("div", { className: "post-content-box", text: post.content_preview || "(empty content)" }),
+            el("div", { className: "merchant-meta" }, pills),
+            el("div", { className: "feed-body-text", text: post.content_preview || "(empty content)" }),
             rmBtn ? el("div", { className: "btn-row" }, [rmBtn]) : null,
           ]);
 
@@ -11260,7 +12002,10 @@
           disabled: state.chatsGroupActionBusy,
         },
         [
-          iconEl(isRestore ? "check-circle" : isRemoveMsg ? "trash" : "block", "icon-sm"),
+          iconEl(
+            isRestore ? "check-circle" : isRemoveMsg ? "trash" : "block",
+            isRestore ? "icon-sm" : "icon-sm icon-on-dark",
+          ),
           state.chatsGroupActionBusy ? "Saving\u2026" : confirmLabel,
         ],
       );
@@ -11362,6 +12107,7 @@
         state.chatsCreateModalOpen = false;
         state.chatsCreateDraft = makeBlankGroupDraft();
         await loadChats(false);
+        restoreDialogFocus();
       } catch (err) {
         showToast(err ? err.message : "Could not publish community group", "danger");
       } finally {
@@ -11380,6 +12126,13 @@
         ? "kijiji/group/" + previewSlug + "/" + creatorPubkey.toLowerCase()
         : "kijiji/group/" + previewSlug;
 
+      const closeCreateGroupModal = function () {
+        if (state.chatsPublishing) return;
+        state.chatsCreateModalOpen = false;
+        render();
+        restoreDialogFocus();
+      };
+
       const closeBtn = el(
         "button",
         {
@@ -11390,20 +12143,16 @@
         },
         iconEl("close", "icon-sm"),
       );
-      closeBtn.addEventListener("click", function () {
-        if (state.chatsPublishing) return;
-        state.chatsCreateModalOpen = false;
-        render();
-      });
+      closeBtn.addEventListener("click", closeCreateGroupModal);
 
       const slugPreviewNode = el("span", { className: "slug-preview-value", text: previewSlug });
-      const dTagPreviewNode = el("span", { className: "field-hint mono", text: "d-tag: " + dTagPreview });
+      const dTagPreviewNode = el("span", { className: "field-hint mono", text: "Identifier: " + dTagPreview });
       const updateSlugPreview = function () {
         const nextSeed = d.slugTouched && d.slugPrefix.trim() ? d.slugPrefix : d.name;
         const nextSlug = buildOfficialGroupSlugPreview(nextSeed, creatorPubkey);
         slugPreviewNode.textContent = nextSlug;
         dTagPreviewNode.textContent =
-          "d-tag: " +
+          "Identifier: " +
           (HEX64_RE.test(creatorPubkey.toLowerCase())
             ? "kijiji/group/" + nextSlug + "/" + creatorPubkey.toLowerCase()
             : "kijiji/group/" + nextSlug);
@@ -11448,7 +12197,7 @@
         rows: "3",
         maxlength: "280",
         disabled: state.chatsPublishing,
-        placeholder: "Single-line description of this NIP-29 group (0\u2013280 chars; line breaks collapse to spaces)\u2026",
+        placeholder: "Short description of this community group (0\u2013280 chars)\u2026",
       });
       descIn.value = d.description;
       descIn.addEventListener("input", function () {
@@ -11460,104 +12209,116 @@
         descIn.value = collapsed;
       });
 
-      const modeSel = el("select", {
-        id: "create-group-mode",
-        className: "select",
-        disabled: state.chatsPublishing,
-      }, [
-        el("option", {
-          value: "open_community",
-          selected: d.accessMode === "open_community",
-          text: "Open Community (any admitted community member may join & chat)",
-        }),
-        el("option", {
-          value: "invite_only",
-          selected: d.accessMode === "invite_only",
-          text: "Invite Only (only creator and explicitly added members may join)",
-        }),
-      ]);
+      const modeSel = el(
+        "select",
+        {
+          id: "create-group-mode",
+          className: "select",
+          disabled: state.chatsPublishing,
+        },
+        [
+          el("option", {
+            value: "open_community",
+            selected: d.accessMode === "open_community",
+            text: "Open Community (any admitted community member may join & chat)",
+          }),
+          el("option", {
+            value: "invite_only",
+            selected: d.accessMode === "invite_only",
+            text: "Invite Only (only creator and explicitly added members may join)",
+          }),
+        ],
+      );
       modeSel.addEventListener("change", function () {
         d.accessMode = modeSel.value === "invite_only" ? "invite_only" : "open_community";
       });
 
-      const hasNip07 = api.hasNip07Extension();
-      const nip07Btn = el(
+      // Uniform single context-aware signing CTA (matching Classroom & Townsquare)
+      const isDirectSigner = canDirectNip07ClassroomSign();
+      const publishBtn = el(
         "button",
         {
           type: "button",
-          className: "btn btn-primary",
-          disabled: state.chatsPublishing || !hasNip07,
-          title: hasNip07
-            ? "Sign kind:30078 group metadata with NIP-07 and publish immediately"
-            : "No NIP-07 extension detected \u2014 use Send to Kijiji Phone",
-        },
-        [
-          iconEl("key", "icon-sm"),
-          state.chatsPublishing ? "Publishing\u2026" : "Sign & Publish (NIP-07)",
-        ],
-      );
-      nip07Btn.addEventListener("click", function () {
-        publishOfficialGroupAction("nip07");
-      });
-
-      const phoneBtn = el(
-        "button",
-        {
-          type: "button",
-          className: "btn btn-espresso",
+          className: isDirectSigner ? "btn btn-primary" : "btn btn-espresso",
           disabled: state.chatsPublishing,
         },
         [
-          iconEl("phone", "icon-sm icon-on-dark"),
-          state.chatsPublishing ? "Sending\u2026" : "Send to Kijiji Phone",
+          iconEl(isDirectSigner ? "key" : "phone", isDirectSigner ? "icon-sm" : "icon-sm icon-on-dark"),
+          state.chatsPublishing
+            ? "Publishing\u2026"
+            : isDirectSigner
+              ? "Sign & Publish Group"
+              : "Send to Kijiji Phone to Sign",
         ],
       );
-      phoneBtn.addEventListener("click", function () {
-        publishOfficialGroupAction("phone");
+      publishBtn.addEventListener("click", function () {
+        publishOfficialGroupAction(isDirectSigner ? "nip07" : "phone");
       });
 
-      const dialog = el("div", { className: "modal-dialog", role: "dialog", "aria-modal": "true" }, [
-        el("div", { className: "modal-header" }, [
-          el("div", null, [
-            el("h3", { className: "card-title" }, [iconEl("chat-bubble"), "Create Official Community Group"]),
-            el("p", {
-              className: "card-subtitle",
-              text: "Publishes a signed NIP-78 (kind:30078) NIP-29 group definition directly to your community relay.",
-            }),
+      const cancelBtn = el("button", {
+        type: "button",
+        className: "btn btn-ghost",
+        disabled: state.chatsPublishing,
+        text: "Cancel",
+      });
+      cancelBtn.addEventListener("click", closeCreateGroupModal);
+
+      const dialog = el(
+        "div",
+        {
+          className: "modal-dialog",
+          role: "dialog",
+          "aria-modal": "true",
+          "aria-labelledby": "create-group-modal-title",
+          tabindex: "-1",
+        },
+        [
+          el("div", { className: "modal-header" }, [
+            el("div", null, [
+              el("h3", { id: "create-group-modal-title", className: "card-title" }, [
+                iconEl("chat-bubble"),
+                "Create Official Community Group",
+              ]),
+              el("p", {
+                className: "card-subtitle",
+                text: "Create a new official chat group visible to members in the Kijiji app.",
+              }),
+            ]),
+            closeBtn,
           ]),
-          closeBtn,
-        ]),
-        el("div", { className: "form-stack" }, [
-          el("div", { className: "field" }, [
-            el("label", { for: "create-group-name", text: "Group Name (1\u201364 chars)" }),
-            nameIn,
+          el("div", { className: "form-stack" }, [
+            el("div", { className: "field" }, [
+              el("label", { for: "create-group-name", text: "Group Name (1\u201364 chars)" }),
+              nameIn,
+            ]),
+            el("div", { className: "field" }, [
+              el("label", { for: "create-group-desc", text: "Description (optional, max 280 chars)" }),
+              descIn,
+            ]),
+            el("div", { className: "field" }, [
+              el("label", { for: "create-group-mode", text: "Who Can Join" }),
+              modeSel,
+            ]),
+            el("details", { className: "tech-details" }, [
+              el("summary", { text: "Technical details (Group ID)" }),
+              el("div", { className: "tech-details-body" }, [
+                el("div", { className: "field" }, [
+                  el("label", { for: "create-group-slug-prefix", text: "Custom ID Prefix (optional, max 11 chars)" }),
+                  prefixIn,
+                ]),
+                el("div", null, [el("span", { className: "field-hint", text: "Group ID: " }), slugPreviewNode]),
+                dTagPreviewNode,
+              ]),
+            ]),
           ]),
-          el("div", { className: "field" }, [
-            el("label", { for: "create-group-slug-prefix", text: "Slug Prefix (optional, up to 11 chars)" }),
-            prefixIn,
-          ]),
-          el("div", { className: "slug-preview-box" }, [
-            el("span", { className: "field-hint", text: "Canonical Group Slug Preview (SEC-SB-02A creator-bound):" }),
-            slugPreviewNode,
-            dTagPreviewNode,
-          ]),
-          el("div", { className: "field" }, [
-            el("label", { for: "create-group-desc", text: "Description (optional, max 280 chars)" }),
-            descIn,
-          ]),
-          el("div", { className: "field" }, [
-            el("label", { for: "create-group-mode", text: "Access Mode" }),
-            modeSel,
-          ]),
-        ]),
-        el("div", { className: "btn-row" }, [nip07Btn, phoneBtn]),
-      ]);
+          el("div", { className: "btn-row" }, [publishBtn, cancelBtn]),
+        ],
+      );
 
       const backdrop = el("div", { className: "modal-backdrop" }, dialog);
       backdrop.addEventListener("click", function (evt) {
-        if (evt.target === backdrop && !state.chatsPublishing) {
-          state.chatsCreateModalOpen = false;
-          render();
+        if (evt.target === backdrop) {
+          closeCreateGroupModal();
         }
       });
       return backdrop;
@@ -11587,7 +12348,7 @@
         wrap.appendChild(
           el("section", { className: "card empty-state" }, [
             iconEl("chat-bubble", "icon-xl"),
-            el("p", { text: "Loading NIP-29 official channels and community groups\u2026" }),
+            el("p", { text: "Loading official channels and community groups\u2026" }),
           ]),
         );
         return wrap;
@@ -11601,16 +12362,16 @@
             el("h3", { className: "card-title" }, [iconEl("shield"), "Official Role Channels"]),
             el("p", {
               className: "card-subtitle",
-              text: "Built-in community channels enforced by server ACLs. Metadata and counts only (#board-private messages are never inspected here).",
+              text: "Built-in community channels with automatic role access. Counts only (#board-private messages are never shown here).",
             }),
           ]),
-          el("span", { className: "pill pill-neutral", text: "Read-only reference" }),
+          el("span", { className: "pill pill-neutral", text: "Read-only" }),
         ]),
       );
 
       if (state.chatsOfficialChannels.length === 0) {
         officialCard.appendChild(
-          el("p", { className: "field-hint", text: "Official channel metadata will appear once loaded from the relay." }),
+          el("p", { className: "field-hint", text: "Official channel summary will appear once loaded." }),
         );
       } else {
         const chGrid = el("div", { className: "official-channels-grid" });
@@ -11624,7 +12385,7 @@
           chGrid.appendChild(
             el("div", { className: "official-channel-tile" }, [
               el("div", { className: "merchant-head" }, [
-                el("strong", { className: "mono", text: "#" + cleanSlug }),
+                el("strong", { text: "#" + cleanSlug }),
                 el("span", {
                   className: isBoardPrivate ? "pill pill-espresso" : "pill pill-neutral",
                   text: isBoardPrivate
@@ -11651,6 +12412,7 @@
         : null;
       if (newGroupBtn) {
         newGroupBtn.addEventListener("click", function () {
+          captureDialogTrigger(newGroupBtn);
           state.chatsCreateDraft = makeBlankGroupDraft();
           state.chatsCreateModalOpen = true;
           render();
@@ -11662,11 +12424,11 @@
           el("div", null, [
             el("h3", { className: "card-title" }, [
               iconEl("chat-bubble"),
-              "NIP-29 Community Groups (" + String(state.chatsCommunityGroups.length) + ")",
+              "Community Groups (" + String(state.chatsCommunityGroups.length) + ")",
             ]),
             el("p", {
               className: "card-subtitle",
-              text: "Inspect messages in member/official group-* channels, archive abusive groups, or restore archived groups.",
+              text: "Inspect messages in community chat groups, archive abusive groups, or restore archived groups.",
             }),
           ]),
           newGroupBtn,
@@ -11677,7 +12439,7 @@
         id: "chats-search-input",
         className: "input toolbar-search",
         type: "search",
-        placeholder: "Search groups by name, slug, or creator npub\u2026",
+        placeholder: "Search groups by name, creator, or ID\u2026",
         value: state.chatsSearch,
       });
       searchIn.addEventListener("input", function () {
@@ -11723,6 +12485,8 @@
           g.name.toLowerCase().includes(q) ||
           g.slug.toLowerCase().includes(q) ||
           g.description.toLowerCase().includes(q) ||
+          String(g.creator_display_name || "").toLowerCase().includes(q) ||
+          String(g.creator_handle || "").toLowerCase().includes(q) ||
           g.creator_pubkey.includes(q) ||
           npub.toLowerCase().includes(q)
         );
@@ -11735,35 +12499,33 @@
             el("p", {
               text:
                 state.chatsCommunityGroups.length === 0
-                  ? "No NIP-29 community groups yet. Create an official group to get started."
+                  ? "No community chat groups yet. Create an official group to get started."
                   : "No community groups match your current filter.",
             }),
           ]),
         );
       } else {
-        const list = el("div", { className: "stack-md" });
+        const list = el("div", { className: "feed-list" });
         for (let i = 0; i < filteredGroups.length; i += 1) {
           const g = filteredGroups[i];
           const isInspecting = state.chatsInspectSlug === g.slug;
-          const cardCls = g.is_archived ? "group-card group-card-archived" : "group-card";
 
           const badges = [
-            el("span", {
-              className: g.is_archived ? "pill pill-danger" : "pill pill-positive",
-              text: g.is_archived ? "Archived" : "Active",
-            }),
+            renderStatusInline(g.is_archived ? "danger" : "positive", g.is_archived ? "Archived" : "Active"),
             el("span", {
               className: g.access_mode === "invite_only" ? "pill pill-gold" : "pill pill-neutral",
               text: g.access_mode === "invite_only" ? "Invite Only" : "Open Community",
             }),
-            el("span", { className: "pill pill-neutral mono", text: g.slug }),
             el("span", {
-              className: "pill pill-neutral",
-              text: String(g.message_count) + " message" + (g.message_count === 1 ? "" : "s"),
-            }),
-            el("span", {
-              className: "pill pill-neutral",
-              text: String(g.member_count) + " member" + (g.member_count === 1 ? "" : "s"),
+              className: "field-hint",
+              text:
+                String(g.message_count) +
+                " message" +
+                (g.message_count === 1 ? "" : "s") +
+                " \u00B7 " +
+                String(g.member_count) +
+                " member" +
+                (g.member_count === 1 ? "" : "s"),
             }),
           ];
 
@@ -11772,7 +12534,7 @@
             "button",
             {
               type: "button",
-              className: isInspecting ? "btn btn-primary btn-sm" : "btn btn-secondary btn-sm",
+              className: "btn btn-secondary btn-sm",
             },
             [iconEl("eye", "icon-sm"), isInspecting ? "Hide Messages" : "Inspect Messages"],
           );
@@ -11797,7 +12559,7 @@
                 type: "archive",
                 slug: g.slug,
                 targetId: g.slug,
-                label: "Emergency Archive " + g.name + " (" + g.slug + ")",
+                label: "Emergency Archive " + g.name,
               };
               state.chatsGroupActionReason = "";
               render();
@@ -11807,7 +12569,7 @@
 
           if (g.is_archived && perms.canManageChats) {
             const restoreBtn = el("button", { type: "button", className: "btn btn-positive btn-sm" }, [
-              iconEl("check-circle", "icon-sm icon-positive"),
+              iconEl("check-circle", "icon-sm"),
               "Restore Group",
             ]);
             restoreBtn.addEventListener("click", function () {
@@ -11815,7 +12577,7 @@
                 type: "restore",
                 slug: g.slug,
                 targetId: g.slug,
-                label: "Restore Community Group " + g.name + " (" + g.slug + ")",
+                label: "Restore Community Group " + g.name,
               };
               state.chatsGroupActionReason = "";
               render();
@@ -11823,10 +12585,13 @@
             actionBtns.push(restoreBtn);
           }
 
-          const gCard = el("article", { className: cardCls }, [
+          const gCard = el("article", { className: "feed-row" }, [
             el("div", { className: "merchant-head" }, [
               el("h4", { className: "merchant-name", text: g.name }),
-              el("span", { className: "field-hint", text: "Updated " + formatUnixTime(g.updated_at_unix || g.created_at_unix) }),
+              el("span", {
+                className: "field-hint",
+                text: "Updated " + formatUnixTime(g.updated_at_unix || g.created_at_unix),
+              }),
             ]),
             el("div", { className: "merchant-meta" }, badges),
             g.description ? el("p", { className: "merchant-detail-line", text: g.description }) : null,
@@ -11836,11 +12601,23 @@
                   el("span", { text: "Archived reason: " + g.archived_reason }),
                 ])
               : null,
-            el("div", { className: "merchant-meta" }, [
-              el("span", { className: "field-hint", text: "Creator:" }),
-              renderAuthorChip(g.creator_pubkey),
+            el("div", { className: "merchant-head" }, [
+              el("div", { className: "merchant-meta" }, [
+                el("span", { className: "field-hint", text: "Created by" }),
+                renderIdentityLockup({
+                  pubkey: g.creator_pubkey,
+                  displayName: g.creator_display_name,
+                  handle: g.creator_handle,
+                  avatarSha256: g.creator_avatar_sha256,
+                  size: "sm",
+                }),
+              ]),
+              el("div", { className: "btn-row" }, actionBtns),
             ]),
-            el("div", { className: "btn-row" }, actionBtns),
+            el("details", { className: "tech-details" }, [
+              el("summary", { text: "Technical details" }),
+              el("div", { className: "tech-details-body mono", text: "Group ID: " + g.slug }),
+            ]),
           ]);
 
           if (
@@ -11851,7 +12628,7 @@
             gCard.appendChild(renderChatsReasonDrawer(state.chatsGroupAction, executeChatsAction));
           }
 
-          // Inline Messages Inspector Drawer (kind:9 messages only)
+          // Inline Messages Inspector
           if (isInspecting) {
             const drawer = el("div", { className: "group-messages-drawer" });
             const reloadMsgsBtn = el("button", { type: "button", className: "btn btn-ghost btn-sm" }, [
@@ -11865,7 +12642,7 @@
             drawer.appendChild(
               el("div", { className: "merchant-head" }, [
                 el("strong", {
-                  text: "Recent Messages in #" + g.slug + " (kind:9, up to 100 newest)",
+                  text: "Recent Messages in " + g.name + " (up to 100 newest)",
                 }),
                 reloadMsgsBtn,
               ]),
@@ -11874,7 +12651,7 @@
             if (state.chatsInspectLoading) {
               drawer.appendChild(el("p", { className: "field-hint", text: "Loading group messages\u2026" }));
             } else if (state.chatsInspectMessages.length === 0) {
-              drawer.appendChild(el("p", { className: "field-hint", text: "No kind:9 messages recorded in this group yet." }));
+              drawer.appendChild(el("p", { className: "field-hint", text: "No messages recorded in this group yet." }));
             } else {
               for (let mIdx = 0; mIdx < state.chatsInspectMessages.length; mIdx += 1) {
                 const msg = state.chatsInspectMessages[mIdx];
@@ -11890,7 +12667,7 @@
                       type: "remove_msg",
                       slug: g.slug,
                       targetId: msg.event_id,
-                      label: "Remove kind:9 Message " + shortHex(msg.event_id, 8, 6),
+                      label: "Remove Message from " + g.name,
                     };
                     state.chatsGroupActionReason = "";
                     render();
@@ -11900,14 +12677,24 @@
                 const msgRow = el("div", { className: "group-msg-row" }, [
                   el("div", { className: "merchant-head" }, [
                     el("div", { className: "merchant-meta" }, [
-                      renderAuthorChip(msg.pubkey),
+                      renderIdentityLockup({
+                        pubkey: msg.pubkey,
+                        displayName: msg.author_display_name,
+                        handle: msg.author_handle,
+                        avatarSha256: msg.author_avatar_sha256,
+                        size: "sm",
+                      }),
                       msg.image_url
                         ? el("span", { className: "pill pill-neutral", text: "Image attachment" })
                         : null,
                     ]),
-                    el("span", { className: "field-hint", text: formatUnixTime(msg.created_at) }),
+                    el("span", {
+                      className: "field-hint",
+                      title: "Message ID: " + msg.event_id,
+                      text: formatUnixTime(msg.created_at),
+                    }),
                   ]),
-                  el("div", { className: "post-content-box", text: msg.content || "(empty message)" }),
+                  el("div", { className: "feed-body-text feed-body-text-flush", text: msg.content || "(empty message)" }),
                   rmMsgBtn ? el("div", { className: "btn-row" }, [rmMsgBtn]) : null,
                 ]);
 
@@ -11985,16 +12772,35 @@
       mainCol.appendChild(main);
       shell.appendChild(mainCol);
 
+      const inspectorDrawer = renderMerchantInspectorDrawer(perms);
+      if (inspectorDrawer) shell.appendChild(inspectorDrawer);
+
       const shopModal = renderShopInviteModal(perms);
       if (shopModal) shell.appendChild(shopModal);
-
-      const claimModal = renderClaimApproveModal(perms);
-      if (claimModal) shell.appendChild(claimModal);
 
       const groupModal = renderCreateGroupModal(perms);
       if (groupModal) shell.appendChild(groupModal);
 
       appRoot.replaceChildren(shell);
+
+      const nextDialogKey = shopModal
+        ? "shopInvite"
+        : groupModal
+          ? "createGroup"
+          : inspectorDrawer
+            ? "merchantDrawer:" + String(state.merchantDrawer ? state.merchantDrawer.kind : "")
+            : null;
+      if (nextDialogKey && nextDialogKey !== state.activeDialogKey) {
+        state.activeDialogKey = nextDialogKey;
+        window.setTimeout(function () {
+          const surface = getActiveDialogSurface();
+          if (surface && !surface.contains(document.activeElement) && typeof surface.focus === "function") {
+            surface.focus();
+          }
+        }, 0);
+      } else if (!nextDialogKey) {
+        state.activeDialogKey = null;
+      }
     }
 
     // Initial boot: render Login screen & start Workshop QR challenge
@@ -12010,6 +12816,12 @@
     DEFAULT_MARKET_CATEGORIES,
     MARKET_CATEGORIES_MIN,
     MARKET_CATEGORIES_MAX,
+    AVATAR_CACHE_MAX_ENTRIES,
+    AVATAR_FAILED_MAX_ENTRIES,
+    AVATAR_MONOGRAM_PALETTES,
+    hasMemberStorefront,
+    normalizeAdminMe,
+    normalizeAuditEntry,
     normalizeMapConfig,
     normalizeVerifiedMerchant,
     normalizeOsmMerchant,
@@ -12026,6 +12838,11 @@
     normalizeAdminTownsquare,
     normalizeAdminChats,
     normalizeGroupMessage,
+    pickAvatarMonogramPalette,
+    resolveIdentityDisplayName,
+    computeWallClockSecondsLeft,
+    createVolatileAvatarCache,
+    formatAuditActionLabel,
     extractOsmSyncCounts,
     buildMapPins,
     slugifyClassroomId,

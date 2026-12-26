@@ -14,6 +14,7 @@
 //!   strict `Origin` + `Sec-Fetch-Site: same-origin` CSRF check (`403`), `Cache-Control: no-store`,
 //!   `X-Content-Type-Options: nosniff`, and hash-chained `moderation_audit_log` on every mutation.
 
+mod avatars;
 mod chats;
 mod classroom;
 mod governance_sign;
@@ -1763,7 +1764,8 @@ async fn admin_auth_logout_handler(
     admin_json_ok(StatusCode::OK, &serde_json::json!({ "logged_out": true }))
 }
 
-/// `GET /api/v1/admin/me` — returns live verified admin identity, roles, and module capabilities.
+/// `GET /api/v1/admin/me` — returns live verified admin identity, roles, module capabilities,
+/// and sanitized `kind:0` profile/handle enrichment (`ADR-0006` §16.1).
 async fn admin_me_handler(
     State(state): State<Arc<RelayAppState>>,
     headers: HeaderMap,
@@ -1772,6 +1774,18 @@ async fn admin_me_handler(
         Ok(a) => a,
         Err(resp) => return resp,
     };
+    let pubkeys = [admin.pubkey.clone()];
+    let profiles = match avatars::load_admin_profiles_for_pubkeys(&state, &pubkeys).await {
+        Ok(m) => m,
+        Err(_) => return admin_json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE"),
+    };
+    let handles = match avatars::load_admin_handles_for_pubkeys(&state, &pubkeys).await {
+        Ok(m) => m,
+        Err(_) => return admin_json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE"),
+    };
+    let profile = profiles.get(&admin.pubkey);
+    let primary_handle = handles.get(&admin.pubkey).map(String::as_str);
+
     admin_json_ok(
         StatusCode::OK,
         &serde_json::json!({
@@ -1783,6 +1797,10 @@ async fn admin_me_handler(
             "community_name": state.effective_community_profile_snapshot().display_name,
             "relay_origin": state.relay_https_origin,
             "expires_at_unix": admin.expires_at_unix,
+            "display_name": profile.and_then(|p| p.display_name.as_deref()),
+            "nip05": profile.and_then(|p| p.nip05.as_deref()),
+            "avatar_sha256": profile.and_then(|p| p.avatar_sha256.as_deref()),
+            "primary_handle": primary_handle,
         }),
     )
 }
@@ -2097,7 +2115,21 @@ async fn admin_merchants_list_handler(
         Err(_) => return admin_json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE"),
     };
 
-    let mut verified_merchants = Vec::new();
+    struct RawVerifiedMerchant {
+        merchant_pubkey: String,
+        lat_e5: Option<i32>,
+        lon_e5: Option<i32>,
+        landmark_label: Option<String>,
+        shop_name: Option<String>,
+        shop_category: Option<String>,
+        publish_public_pin: bool,
+        osm_node_id: Option<i64>,
+        osm_sync_consent: bool,
+        updated_at_unix: Option<i64>,
+    }
+
+    let mut raw_merchants: Vec<RawVerifiedMerchant> = Vec::new();
+    let mut merchant_pubkeys: Vec<String> = Vec::new();
     let mut linked_osm_map: HashMap<i64, String> = HashMap::new();
 
     for row in member_rows {
@@ -2133,18 +2165,50 @@ async fn admin_merchants_list_handler(
             linked_osm_map.insert(nid, pubkey.clone());
         }
 
+        merchant_pubkeys.push(pubkey.clone());
+        raw_merchants.push(RawVerifiedMerchant {
+            merchant_pubkey: pubkey,
+            lat_e5,
+            lon_e5,
+            landmark_label,
+            shop_name,
+            shop_category,
+            publish_public_pin,
+            osm_node_id,
+            osm_sync_consent,
+            updated_at_unix,
+        });
+    }
+
+    let profiles = match avatars::load_admin_profiles_for_pubkeys(&state, &merchant_pubkeys).await {
+        Ok(m) => m,
+        Err(_) => return admin_json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE"),
+    };
+    let handles = match avatars::load_admin_handles_for_pubkeys(&state, &merchant_pubkeys).await {
+        Ok(m) => m,
+        Err(_) => return admin_json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE"),
+    };
+
+    let mut verified_merchants = Vec::with_capacity(raw_merchants.len());
+    for m in raw_merchants {
+        let profile = profiles.get(&m.merchant_pubkey);
+        let primary_handle = handles.get(&m.merchant_pubkey).map(String::as_str);
         verified_merchants.push(serde_json::json!({
-            "merchant_pubkey": pubkey,
-            "has_storefront": lat_e5.is_some() && lon_e5.is_some(),
-            "public_shop_lat_e5": lat_e5,
-            "public_shop_lon_e5": lon_e5,
-            "landmark_label": landmark_label,
-            "shop_name": shop_name,
-            "shop_category": shop_category,
-            "publish_public_pin": publish_public_pin,
-            "osm_node_id": osm_node_id,
-            "osm_sync_consent": osm_sync_consent,
-            "updated_at_unix": updated_at_unix,
+            "merchant_pubkey": m.merchant_pubkey,
+            "has_storefront": m.lat_e5.is_some() && m.lon_e5.is_some(),
+            "public_shop_lat_e5": m.lat_e5,
+            "public_shop_lon_e5": m.lon_e5,
+            "landmark_label": m.landmark_label,
+            "shop_name": m.shop_name,
+            "shop_category": m.shop_category,
+            "publish_public_pin": m.publish_public_pin,
+            "osm_node_id": m.osm_node_id,
+            "osm_sync_consent": m.osm_sync_consent,
+            "updated_at_unix": m.updated_at_unix,
+            "primary_handle": primary_handle,
+            "display_name": profile.and_then(|p| p.display_name.as_deref()),
+            "nip05": profile.and_then(|p| p.nip05.as_deref()),
+            "avatar_sha256": profile.and_then(|p| p.avatar_sha256.as_deref()),
         }));
     }
 
@@ -2570,10 +2634,7 @@ async fn admin_members_list_handler(
         .pool
         .fetch_all(
             "SELECT m.pubkey_hex64, m.roles_json, m.enrolled_cohorts_json, \
-                    m.admitted_at_unix, m.updated_at_unix, m.is_banned, \
-                    (SELECT h.handle_normalized FROM community_handles h \
-                     WHERE h.pubkey_hex64 = m.pubkey_hex64 AND h.status = 'active' \
-                     ORDER BY CASE WHEN h.profile_slot = 'personal' THEN 0 ELSE 1 END ASC LIMIT 1) AS primary_handle \
+                    m.admitted_at_unix, m.updated_at_unix, m.is_banned \
              FROM community_members m \
              ORDER BY m.admitted_at_unix ASC, m.pubkey_hex64 ASC \
              LIMIT 500",
@@ -2585,7 +2646,17 @@ async fn admin_members_list_handler(
         Err(_) => return admin_json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE"),
     };
 
-    let mut members = Vec::with_capacity(rows.len());
+    struct RawMemberRow {
+        pubkey_hex64: String,
+        roles: Vec<CommunityRole>,
+        enrolled_cohorts: Vec<String>,
+        admitted_at_unix: i64,
+        updated_at_unix: i64,
+        is_banned: bool,
+    }
+
+    let mut raw_members = Vec::with_capacity(rows.len());
+    let mut member_pubkeys = Vec::with_capacity(rows.len());
     for row in rows {
         let Ok(pubkey_hex64) = row.try_get_string("pubkey_hex64") else {
             continue;
@@ -2603,15 +2674,41 @@ async fn admin_members_list_handler(
         let admitted_at_unix = row.try_get_i64("admitted_at_unix").unwrap_or(0);
         let updated_at_unix = row.try_get_i64("updated_at_unix").unwrap_or(0);
         let is_banned = row.try_get_i32("is_banned").unwrap_or(0) != 0;
-        let primary_handle = row.try_get_opt_string("primary_handle").ok().flatten();
+        member_pubkeys.push(pubkey_hex64.clone());
+        raw_members.push(RawMemberRow {
+            pubkey_hex64,
+            roles,
+            enrolled_cohorts,
+            admitted_at_unix,
+            updated_at_unix,
+            is_banned,
+        });
+    }
+
+    let profiles = match avatars::load_admin_profiles_for_pubkeys(&state, &member_pubkeys).await {
+        Ok(m) => m,
+        Err(_) => return admin_json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE"),
+    };
+    let handles = match avatars::load_admin_handles_for_pubkeys(&state, &member_pubkeys).await {
+        Ok(m) => m,
+        Err(_) => return admin_json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE"),
+    };
+
+    let mut members = Vec::with_capacity(raw_members.len());
+    for m in raw_members {
+        let profile = profiles.get(&m.pubkey_hex64);
+        let primary_handle = handles.get(&m.pubkey_hex64).map(String::as_str);
         members.push(serde_json::json!({
-            "pubkey_hex64": pubkey_hex64,
-            "roles": roles,
-            "enrolled_cohorts": enrolled_cohorts,
-            "admitted_at_unix": admitted_at_unix,
-            "updated_at_unix": updated_at_unix,
-            "is_banned": is_banned,
+            "pubkey_hex64": m.pubkey_hex64,
+            "roles": m.roles,
+            "enrolled_cohorts": m.enrolled_cohorts,
+            "admitted_at_unix": m.admitted_at_unix,
+            "updated_at_unix": m.updated_at_unix,
+            "is_banned": m.is_banned,
             "primary_handle": primary_handle,
+            "display_name": profile.and_then(|p| p.display_name.as_deref()),
+            "nip05": profile.and_then(|p| p.nip05.as_deref()),
+            "avatar_sha256": profile.and_then(|p| p.avatar_sha256.as_deref()),
         }));
     }
 
@@ -3443,17 +3540,59 @@ async fn admin_audit_log_get_handler(
         Err(_) => return admin_json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE"),
     };
 
-    let mut entries = Vec::with_capacity(rows.len());
+    struct RawAuditEntry {
+        seq: i64,
+        prev_hash: String,
+        steward_pubkey: String,
+        action: String,
+        target_ref: String,
+        reason_code: String,
+        timestamp_unix: i64,
+        entry_hash: String,
+    }
+
+    let mut raw_entries = Vec::with_capacity(rows.len());
+    let mut steward_pubkeys = Vec::with_capacity(rows.len());
     for row in rows {
+        let steward_pubkey = row.try_get_string("steward_pubkey").unwrap_or_default();
+        steward_pubkeys.push(steward_pubkey.clone());
+        raw_entries.push(RawAuditEntry {
+            seq: row.try_get_i64("seq").unwrap_or(0),
+            prev_hash: row.try_get_string("prev_hash").unwrap_or_default(),
+            steward_pubkey,
+            action: row.try_get_string("action").unwrap_or_default(),
+            target_ref: row.try_get_string("target_ref").unwrap_or_default(),
+            reason_code: row.try_get_string("reason_code").unwrap_or_default(),
+            timestamp_unix: row.try_get_i64("timestamp_unix").unwrap_or(0),
+            entry_hash: row.try_get_string("entry_hash").unwrap_or_default(),
+        });
+    }
+
+    let profiles = match avatars::load_admin_profiles_for_pubkeys(&state, &steward_pubkeys).await {
+        Ok(m) => m,
+        Err(_) => return admin_json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE"),
+    };
+    let handles = match avatars::load_admin_handles_for_pubkeys(&state, &steward_pubkeys).await {
+        Ok(m) => m,
+        Err(_) => return admin_json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE"),
+    };
+
+    let mut entries = Vec::with_capacity(raw_entries.len());
+    for e in raw_entries {
+        let profile = profiles.get(&e.steward_pubkey);
+        let steward_handle = handles.get(&e.steward_pubkey).map(String::as_str);
         entries.push(serde_json::json!({
-            "seq": row.try_get_i64("seq").unwrap_or(0),
-            "prev_hash": row.try_get_string("prev_hash").unwrap_or_default(),
-            "steward_pubkey": row.try_get_string("steward_pubkey").unwrap_or_default(),
-            "action": row.try_get_string("action").unwrap_or_default(),
-            "target_ref": row.try_get_string("target_ref").unwrap_or_default(),
-            "reason_code": row.try_get_string("reason_code").unwrap_or_default(),
-            "timestamp_unix": row.try_get_i64("timestamp_unix").unwrap_or(0),
-            "entry_hash": row.try_get_string("entry_hash").unwrap_or_default(),
+            "seq": e.seq,
+            "prev_hash": e.prev_hash,
+            "steward_pubkey": e.steward_pubkey,
+            "action": e.action,
+            "target_ref": e.target_ref,
+            "reason_code": e.reason_code,
+            "timestamp_unix": e.timestamp_unix,
+            "entry_hash": e.entry_hash,
+            "steward_display_name": profile.and_then(|p| p.display_name.as_deref()),
+            "steward_handle": steward_handle,
+            "steward_avatar_sha256": profile.and_then(|p| p.avatar_sha256.as_deref()),
         }));
     }
 
@@ -3500,6 +3639,10 @@ pub fn mount_admin_routes(router: Router<Arc<RelayAppState>>) -> Router<Arc<Rela
             post(admin_auth_logout_handler).layer(limit),
         )
         .route("/api/v1/admin/me", get(admin_me_handler))
+        .route(
+            "/api/v1/admin/avatars/{pubkey}",
+            get(avatars::admin_avatar_get_handler),
+        )
         .route(
             "/api/v1/admin/map/config",
             get(admin_map_config_get_handler)
@@ -9132,5 +9275,1446 @@ mod tests {
         }
 
         verify_full_audit_chain_in_state(&state).await;
+    }
+
+    async fn seed_test_kind0_row(
+        state: &RelayAppState,
+        id: &str,
+        pubkey: &str,
+        created_at: i64,
+        content: &str,
+        expiration_unix: Option<i64>,
+    ) {
+        state
+            .pool
+            .execute(
+                "INSERT INTO nostr_events \
+                 (id, pubkey, created_at, kind, tags_json, content, sig, channel_scope, expiration_unix) \
+                 VALUES (?1, ?2, ?3, 0, '[]', ?4, ?5, NULL, ?6)",
+                &[
+                    BindParam::Text(id),
+                    BindParam::Text(pubkey),
+                    BindParam::I64(created_at),
+                    BindParam::Text(content),
+                    BindParam::Text(&"00".repeat(64)),
+                    BindParam::OptI64(expiration_unix),
+                ],
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn seed_test_handle_row(
+        state: &RelayAppState,
+        handle: &str,
+        pubkey: &str,
+        slot: &str,
+        status: &str,
+        now: i64,
+    ) {
+        let skel = core_protocol_engine::handles_and_profiles::handle_skeleton(handle);
+        let conf = core_protocol_engine::handles_and_profiles::confusable_skeleton(handle);
+        state
+            .pool
+            .execute(
+                "INSERT INTO community_handles \
+                 (handle_normalized, handle_skeleton, confusable_skeleton, pubkey_hex64, \
+                  profile_slot, status, lnurl_domain, created_at_unix, updated_at_unix) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'kijiji-e1.example', ?7, ?7)",
+                &[
+                    BindParam::Text(handle),
+                    BindParam::Text(&skel),
+                    BindParam::Text(&conf),
+                    BindParam::Text(pubkey),
+                    BindParam::Text(slot),
+                    BindParam::Text(status),
+                    BindParam::I64(now),
+                ],
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn seed_test_blossom_blob(
+        state: &RelayAppState,
+        sha256: &str,
+        storage_class: &str,
+        mime: &str,
+        scan_status: &str,
+        uploader_pubkey: Option<&str>,
+        payload: &[u8],
+    ) {
+        let now = state.clock.now_unix();
+        let uploader = if storage_class == "B-2" {
+            None
+        } else {
+            uploader_pubkey
+        };
+        state
+            .pool
+            .execute(
+                "INSERT INTO blossom_blobs \
+                 (sha256, storage_class, mime, size_bytes, uploader_pubkey, delete_token_hash, \
+                  scan_status, created_at_unix, payload) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?8)",
+                &[
+                    BindParam::Text(sha256),
+                    BindParam::Text(storage_class),
+                    BindParam::Text(mime),
+                    BindParam::I64(payload.len() as i64),
+                    BindParam::OptText(uploader),
+                    BindParam::Text(scan_status),
+                    BindParam::I64(now),
+                    BindParam::Bytes(payload),
+                ],
+            )
+            .await
+            .unwrap();
+    }
+
+    fn assert_avatar_200_security_headers(resp: &axum::response::Response, expected_mime: &str) {
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some(expected_mime),
+            "Content-Type MUST match magic-byte MIME"
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("cross-origin-resource-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("same-origin")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-store")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("default-src 'none'; sandbox")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_DISPOSITION)
+                .and_then(|v| v.to_str().ok()),
+            Some("inline")
+        );
+    }
+
+    #[tokio::test]
+    async fn sprint_i1a_kind0_sanitization_url_and_batch_loader_bounds() {
+        let host = "media.kijiji-e1.example";
+        let valid_sha = "a1".repeat(32);
+
+        // 1. Plain-text sanitization (control, BiDi, HTML < >, whitespace collapse, Unicode scalar cap)
+        assert_eq!(
+            avatars::sanitize_kind0_plain_text(
+                "  <b>Mama\u{202E}\u{2066}\u{200F}\x00\x07\n\tGrace</b>  ",
+                64
+            )
+            .as_deref(),
+            Some("bMama Grace/b")
+        );
+        assert_eq!(
+            avatars::sanitize_kind0_plain_text("  <>\u{202E}\u{2069}\u{200E}\x00\x7f  ", 64),
+            None
+        );
+        let emojis_70 = "🌺".repeat(70);
+        let clamped_64 = avatars::sanitize_kind0_plain_text(&emojis_70, 64).unwrap();
+        assert_eq!(clamped_64.chars().count(), 64);
+        let long_nip05 = format!("{}@kijiji.example", "a".repeat(140));
+        let clamped_128 = avatars::sanitize_kind0_plain_text(&long_nip05, 128).unwrap();
+        assert_eq!(clamped_128.chars().count(), 128);
+
+        // 2. Canonical pinned Blossom avatar URL extraction (strict lowercase host & path)
+        assert_eq!(
+            avatars::extract_pinned_blossom_avatar_sha256(
+                &format!("https://{host}/blossom/{valid_sha}"),
+                host
+            )
+            .as_deref(),
+            Some(valid_sha.as_str())
+        );
+        for bad_url in [
+            format!("https://primal.b-cdn.net/blossom/{valid_sha}"),
+            format!("https://MEDIA.KIJIJI-E1.EXAMPLE/blossom/{valid_sha}"),
+            format!("http://{host}/blossom/{valid_sha}"),
+            format!("https://{host}:443/blossom/{valid_sha}"),
+            format!("https://{host}/blossom/{valid_sha}?v=1"),
+            format!("https://{host}/blossom/{valid_sha}#frag"),
+            format!("https://user@{host}/blossom/{valid_sha}"),
+            format!("https://{host}/blossom/../blossom/{valid_sha}"),
+            format!("https://{host}/blossom/{}", "A".repeat(64)),
+            format!("https://{host}/blossom/{valid_sha}.png"),
+            format!("https://{host}/other/{valid_sha}"),
+        ] {
+            assert_eq!(
+                avatars::extract_pinned_blossom_avatar_sha256(&bad_url, host),
+                None,
+                "invalid avatar URL MUST yield None: {bad_url}"
+            );
+        }
+
+        // 3. Lenient kind:0 JSON parsing: malformed degrades safely, blank display_name falls back to name
+        assert_eq!(
+            avatars::parse_kind0_profile_summary("{not valid json", host),
+            avatars::AdminProfileSummary::default()
+        );
+        assert_eq!(
+            avatars::parse_kind0_profile_summary("[\"not-an-object\"]", host),
+            avatars::AdminProfileSummary::default()
+        );
+        let fallback_summary = avatars::parse_kind0_profile_summary(
+            &serde_json::json!({
+                "display_name": "  <>\u{202E}  ",
+                "name": "Boda\tRider",
+                "nip05": "  boda\u{202E}@kijiji.example  ",
+                "picture": "https://external.example/avatar.jpg"
+            })
+            .to_string(),
+            host,
+        );
+        assert_eq!(fallback_summary.display_name.as_deref(), Some("Boda Rider"));
+        assert_eq!(
+            fallback_summary.nip05.as_deref(),
+            Some("boda@kijiji.example")
+        );
+        assert_eq!(fallback_summary.avatar_sha256, None);
+
+        // 4. Dual-storage batch loaders: dedup, <= 500 cap, expiration filter, created_at DESC / id ASC tie-break
+        let (state, _app, clock, _rng, _tiles, owner, board, _mod, _edu, _mer, _nei, _ban) =
+            build_sprint_e_harness(serde_json::json!({ "elements": [] })).await;
+        let now = clock.now_unix();
+
+        assert!(
+            avatars::load_admin_profiles_for_pubkeys(&state, &[])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            avatars::load_admin_handles_for_pubkeys(&state, &[])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let own_pk = owner.nostr_pubkey_hex64();
+        let ba_pk = board.nostr_pubkey_hex64();
+        // Owner: newer expired kind:0 MUST be skipped in favor of older non-expired kind:0
+        seed_test_kind0_row(
+            &state,
+            &format!("{}01", "1".repeat(62)),
+            own_pk,
+            now - 50,
+            &serde_json::json!({ "display_name": "Valid Owner" }).to_string(),
+            None,
+        )
+        .await;
+        seed_test_kind0_row(
+            &state,
+            &format!("{}02", "1".repeat(62)),
+            own_pk,
+            now - 10,
+            &serde_json::json!({ "display_name": "Expired Owner" }).to_string(),
+            Some(now - 1),
+        )
+        .await;
+        // Board: equal created_at tie-break MUST pick lexicographically smallest id (`id ASC`)
+        seed_test_kind0_row(
+            &state,
+            &format!("{}ff", "2".repeat(62)),
+            ba_pk,
+            now - 20,
+            &serde_json::json!({ "display_name": "Later Tie Id" }).to_string(),
+            None,
+        )
+        .await;
+        seed_test_kind0_row(
+            &state,
+            &format!("{}00", "2".repeat(62)),
+            ba_pk,
+            now - 20,
+            &serde_json::json!({ "display_name": "Smallest Tie Id" }).to_string(),
+            None,
+        )
+        .await;
+
+        // Seed 505 unique pubkeys (505th MUST be capped out beyond 500!)
+        let mut batch_pks = vec![
+            "not-a-valid-hex64".to_string(),
+            own_pk.to_string(),
+            own_pk.to_string(), // duplicate
+            ba_pk.to_string(),
+        ];
+        let overflow_pk = format!("{:064x}", 9999u64);
+        seed_test_kind0_row(
+            &state,
+            &format!("{}99", "9".repeat(62)),
+            &overflow_pk,
+            now - 5,
+            &serde_json::json!({ "display_name": "Beyond 500 Cap" }).to_string(),
+            None,
+        )
+        .await;
+        for i in 1..=500u64 {
+            batch_pks.push(format!("{i:064x}"));
+        }
+        batch_pks.push(overflow_pk.clone());
+
+        let loaded_profiles = avatars::load_admin_profiles_for_pubkeys(&state, &batch_pks)
+            .await
+            .unwrap();
+        assert_eq!(
+            loaded_profiles
+                .get(own_pk)
+                .and_then(|p| p.display_name.as_deref()),
+            Some("Valid Owner")
+        );
+        assert_eq!(
+            loaded_profiles
+                .get(ba_pk)
+                .and_then(|p| p.display_name.as_deref()),
+            Some("Smallest Tie Id")
+        );
+        assert!(
+            !loaded_profiles.contains_key(&overflow_pk),
+            "batch loader MUST cap unique pubkeys strictly at <= 500"
+        );
+
+        // Handles batch loader: active only (never reserved_pending_backup), personal preferred over shop
+        seed_test_handle_row(&state, "owner.shop", own_pk, "shop", "active", now).await;
+        seed_test_handle_row(&state, "owner.personal", own_pk, "personal", "active", now).await;
+        seed_test_handle_row(
+            &state,
+            "board.pending",
+            ba_pk,
+            "personal",
+            "reserved_pending_backup",
+            now,
+        )
+        .await;
+        seed_test_handle_row(&state, "board.shop", ba_pk, "shop", "active", now).await;
+
+        let loaded_handles = avatars::load_admin_handles_for_pubkeys(
+            &state,
+            &[own_pk.to_string(), ba_pk.to_string()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            loaded_handles.get(own_pk).map(String::as_str),
+            Some("owner.personal")
+        );
+        assert_eq!(
+            loaded_handles.get(ba_pk).map(String::as_str),
+            Some("board.shop")
+        );
+    }
+
+    #[tokio::test]
+    async fn sprint_i1a_kind0_enrichment_across_all_seven_admin_endpoints() {
+        let (state, app, clock, _rng, _tiles, owner, board, moderator, _educator, merchant, neighbor, _banned) =
+            build_sprint_e_harness(serde_json::json!({ "elements": [] })).await;
+        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 91));
+        let now = clock.now_unix();
+
+        let own_pk = owner.nostr_pubkey_hex64().to_string();
+        let ba_pk = board.nostr_pubkey_hex64().to_string();
+        let mod_pk = moderator.nostr_pubkey_hex64().to_string();
+        let mer_pk = merchant.nostr_pubkey_hex64().to_string();
+        let nei_pk = neighbor.nostr_pubkey_hex64().to_string();
+
+        let own_sha = "11".repeat(32);
+        let ba_sha = "22".repeat(32);
+        let mer_sha = "33".repeat(32);
+
+        // Seed kind:0 profiles & handles:
+        // - Owner: full clean Blossom profile + active handle
+        seed_test_kind0_row(
+            &state,
+            &format!("{}01", "a".repeat(62)),
+            &own_pk,
+            now - 100,
+            &serde_json::json!({
+                "display_name": "Chief Steward",
+                "nip05": "chief@kijiji-e1.example",
+                "picture": format!("{TEST_MEDIA}/blossom/{own_sha}")
+            })
+            .to_string(),
+            None,
+        )
+        .await;
+        seed_test_handle_row(&state, "chief.steward", &own_pk, "personal", "active", now).await;
+
+        // - BoardAdmin: valid Blossom profile + handle
+        seed_test_kind0_row(
+            &state,
+            &format!("{}02", "a".repeat(62)),
+            &ba_pk,
+            now - 90,
+            &serde_json::json!({
+                "display_name": "Board Reviewer",
+                "nip05": "board@kijiji-e1.example",
+                "picture": format!("{TEST_MEDIA}/blossom/{ba_sha}")
+            })
+            .to_string(),
+            None,
+        )
+        .await;
+        seed_test_handle_row(&state, "board.rev", &ba_pk, "personal", "active", now).await;
+
+        // - VerifiedMerchant: HTML + BiDi in display_name/nip05 + valid Blossom picture + shop handle
+        seed_test_kind0_row(
+            &state,
+            &format!("{}03", "a".repeat(62)),
+            &mer_pk,
+            now - 80,
+            &serde_json::json!({
+                "display_name": "<b>Mama\u{202E}Grace</b>  Shop",
+                "nip05": "<mama\u{2066}@kijiji-e1.example>",
+                "picture": format!("{TEST_MEDIA}/blossom/{mer_sha}")
+            })
+            .to_string(),
+            None,
+        )
+        .await;
+        seed_test_handle_row(&state, "mama.grace", &mer_pk, "shop", "active", now).await;
+
+        // - Neighbor: fallback `name` + external non-Blossom `picture` (MUST project avatar_sha256: null!)
+        seed_test_kind0_row(
+            &state,
+            &format!("{}04", "a".repeat(62)),
+            &nei_pk,
+            now - 70,
+            &serde_json::json!({
+                "name": "Neighbor Samuel",
+                "nip05": "samuel@external.example",
+                "picture": "https://primal.b-cdn.net/avatar/samuel.jpg"
+            })
+            .to_string(),
+            None,
+        )
+        .await;
+        seed_test_handle_row(&state, "samuel.n", &nei_pk, "personal", "active", now).await;
+
+        // - Moderator: deliberately NO kind:0 and NO handle (all enrichment keys MUST still emit explicit null!)
+
+        let (own_tok, _own_csrf, _) = qr_login_helper(&app, &clock, &owner, "i1a-own", ip).await;
+        let (mod_tok, _mod_csrf, _) = qr_login_helper(&app, &clock, &moderator, "i1a-mod", ip).await;
+        let own_b = format!("Bearer {own_tok}");
+        let mod_b = format!("Bearer {mod_tok}");
+
+        // --- Endpoint 1: GET /api/v1/admin/me ---
+        let (st_me_own, j_me_own) =
+            send_admin_req(&app, Method::GET, "/api/v1/admin/me", Some(&own_b), None, None, None, "", ip).await;
+        assert_eq!(st_me_own, StatusCode::OK);
+        assert_eq!(j_me_own["display_name"], "Chief Steward");
+        assert_eq!(j_me_own["nip05"], "chief@kijiji-e1.example");
+        assert_eq!(j_me_own["avatar_sha256"], own_sha);
+        assert_eq!(j_me_own["primary_handle"], "chief.steward");
+
+        let (st_me_mod, j_me_mod) =
+            send_admin_req(&app, Method::GET, "/api/v1/admin/me", Some(&mod_b), None, None, None, "", ip).await;
+        assert_eq!(st_me_mod, StatusCode::OK);
+        let mod_me_obj = j_me_mod.as_object().unwrap();
+        for key in ["display_name", "nip05", "avatar_sha256", "primary_handle"] {
+            assert_eq!(
+                mod_me_obj.get(key),
+                Some(&Value::Null),
+                "/admin/me MUST emit explicit null for absent {key}"
+            );
+        }
+
+        // --- Endpoint 2: GET /api/v1/admin/members ---
+        let (st_members, j_members) =
+            send_admin_req(&app, Method::GET, "/api/v1/admin/members", Some(&own_b), None, None, None, "", ip).await;
+        assert_eq!(st_members, StatusCode::OK);
+        let members_arr = j_members["members"].as_array().unwrap();
+        let find_member = |pk: &str| {
+            members_arr
+                .iter()
+                .find(|m| m["pubkey_hex64"].as_str() == Some(pk))
+                .unwrap()
+        };
+        let mer_member = find_member(&mer_pk);
+        assert_eq!(mer_member["display_name"], "bMamaGrace/b Shop");
+        assert_eq!(mer_member["nip05"], "mama@kijiji-e1.example");
+        assert_eq!(mer_member["avatar_sha256"], mer_sha);
+        assert_eq!(mer_member["primary_handle"], "mama.grace");
+
+        let nei_member = find_member(&nei_pk);
+        assert_eq!(nei_member["display_name"], "Neighbor Samuel");
+        assert_eq!(nei_member["nip05"], "samuel@external.example");
+        assert_eq!(
+            nei_member.as_object().unwrap().get("avatar_sha256"),
+            Some(&Value::Null),
+            "external non-Blossom picture URL MUST project explicit avatar_sha256: null"
+        );
+        assert_eq!(nei_member["primary_handle"], "samuel.n");
+
+        let mod_member_obj = find_member(&mod_pk).as_object().unwrap();
+        for key in ["display_name", "nip05", "avatar_sha256", "primary_handle"] {
+            assert_eq!(
+                mod_member_obj.get(key),
+                Some(&Value::Null),
+                "/admin/members MUST emit explicit null for absent {key}"
+            );
+        }
+
+        // --- Endpoint 3: GET /api/v1/admin/merchants ---
+        let (st_merchants, j_merchants) =
+            send_admin_req(&app, Method::GET, "/api/v1/admin/merchants", Some(&own_b), None, None, None, "", ip).await;
+        assert_eq!(st_merchants, StatusCode::OK);
+        let vm = j_merchants["verified_merchants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["merchant_pubkey"].as_str() == Some(mer_pk.as_str()))
+            .unwrap();
+        assert_eq!(vm["primary_handle"], "mama.grace");
+        assert_eq!(vm["display_name"], "bMamaGrace/b Shop");
+        assert_eq!(vm["nip05"], "mama@kijiji-e1.example");
+        assert_eq!(vm["avatar_sha256"], mer_sha);
+
+        // --- Endpoint 4: GET /api/v1/admin/merchants/claims ---
+        state
+            .pool
+            .execute(
+                "INSERT INTO merchant_verification_claims \
+                 (claim_id, claimant_pubkey, osm_node_id, requested_shop_name, requested_category, \
+                  requested_landmark, requested_lat_e5, requested_lon_e5, steward_note, status, \
+                  reviewed_by_pubkey, review_reason, created_at_unix, updated_at_unix) \
+                 VALUES ('mcl_000000000000000000000001', ?1, NULL, 'Samuel Bakery', 'food', \
+                         'Corner Market', -129210, 3682190, 'Please verify', 'pending', \
+                         NULL, '', ?2, ?2)",
+                &[BindParam::Text(&nei_pk), BindParam::I64(now - 30)],
+            )
+            .await
+            .unwrap();
+        state
+            .pool
+            .execute(
+                "INSERT INTO merchant_verification_claims \
+                 (claim_id, claimant_pubkey, osm_node_id, requested_shop_name, requested_category, \
+                  requested_landmark, requested_lat_e5, requested_lon_e5, steward_note, status, \
+                  reviewed_by_pubkey, review_reason, created_at_unix, updated_at_unix) \
+                 VALUES ('mcl_000000000000000000000002', ?1, NULL, 'Mama Grace Shop', 'groceries', \
+                         'Main Road', -129200, 3682200, '', 'approved', \
+                         ?2, 'Verified in person', ?3, ?4)",
+                &[
+                    BindParam::Text(&mer_pk),
+                    BindParam::Text(&ba_pk),
+                    BindParam::I64(now - 60),
+                    BindParam::I64(now - 10),
+                ],
+            )
+            .await
+            .unwrap();
+
+        let (st_claims, j_claims) = send_admin_req(
+            &app,
+            Method::GET,
+            "/api/v1/admin/merchants/claims",
+            Some(&own_b),
+            None,
+            None,
+            None,
+            "",
+            ip,
+        )
+        .await;
+        assert_eq!(st_claims, StatusCode::OK);
+        let claims_arr = j_claims["claims"].as_array().unwrap();
+        let pending_claim = claims_arr
+            .iter()
+            .find(|c| c["claim_id"] == "mcl_000000000000000000000001")
+            .unwrap();
+        assert_eq!(pending_claim["claimant_display_name"], "Neighbor Samuel");
+        assert_eq!(pending_claim["claimant_nip05"], "samuel@external.example");
+        assert_eq!(
+            pending_claim.as_object().unwrap().get("claimant_avatar_sha256"),
+            Some(&Value::Null)
+        );
+        for k in [
+            "reviewed_by_display_name",
+            "reviewed_by_handle",
+            "reviewed_by_avatar_sha256",
+        ] {
+            assert_eq!(
+                pending_claim.as_object().unwrap().get(k),
+                Some(&Value::Null),
+                "unreviewed pending claim MUST emit explicit null for {k}"
+            );
+        }
+
+        let reviewed_claim = claims_arr
+            .iter()
+            .find(|c| c["claim_id"] == "mcl_000000000000000000000002")
+            .unwrap();
+        assert_eq!(reviewed_claim["claimant_display_name"], "bMamaGrace/b Shop");
+        assert_eq!(reviewed_claim["claimant_nip05"], "mama@kijiji-e1.example");
+        assert_eq!(reviewed_claim["claimant_avatar_sha256"], mer_sha);
+        assert_eq!(reviewed_claim["reviewed_by_display_name"], "Board Reviewer");
+        assert_eq!(reviewed_claim["reviewed_by_handle"], "board.rev");
+        assert_eq!(reviewed_claim["reviewed_by_avatar_sha256"], ba_sha);
+
+        // --- Endpoint 5: GET /api/v1/admin/townsquare ---
+        let ann_id = format!("{}01", "b".repeat(62));
+        let post_id = format!("{}02", "b".repeat(62));
+        state
+            .pool
+            .execute(
+                "INSERT INTO nostr_events \
+                 (id, pubkey, created_at, kind, tags_json, content, sig, channel_scope, expiration_unix) \
+                 VALUES (?1, ?2, ?3, 1, '[[\"-\"],[\"h\",\"announcements\"],[\"t\",\"announcement\"]]', \
+                         'Market opens Saturday', ?4, 'announcements', NULL)",
+                &[
+                    BindParam::Text(&ann_id),
+                    BindParam::Text(&own_pk),
+                    BindParam::I64(now - 25),
+                    BindParam::Text(&"00".repeat(64)),
+                ],
+            )
+            .await
+            .unwrap();
+        state
+            .pool
+            .execute(
+                "INSERT INTO nostr_events \
+                 (id, pubkey, created_at, kind, tags_json, content, sig, channel_scope, expiration_unix) \
+                 VALUES (?1, ?2, ?3, 1, '[[\"-\"],[\"h\",\"general\"]]', \
+                         'Fresh avocados available', ?4, 'general', NULL)",
+                &[
+                    BindParam::Text(&post_id),
+                    BindParam::Text(&mer_pk),
+                    BindParam::I64(now - 20),
+                    BindParam::Text(&"00".repeat(64)),
+                ],
+            )
+            .await
+            .unwrap();
+        state
+            .pool
+            .execute(
+                "INSERT INTO townsquare_report_signals \
+                 (signal_id, target_event_id, category, reporter_dedup_hash, status, \
+                  resolved_by_pubkey, resolved_at_unix, created_at_unix) \
+                 VALUES ('rsg_000000000000000000000001', ?1, 'spam', ?2, 'pending', NULL, NULL, ?3)",
+                &[
+                    BindParam::Text(&post_id),
+                    BindParam::Text(&"cc".repeat(32)),
+                    BindParam::I64(now - 15),
+                ],
+            )
+            .await
+            .unwrap();
+
+        let (st_ts, j_ts) = send_admin_req(
+            &app,
+            Method::GET,
+            "/api/v1/admin/townsquare",
+            Some(&own_b),
+            None,
+            None,
+            None,
+            "",
+            ip,
+        )
+        .await;
+        assert_eq!(st_ts, StatusCode::OK);
+        let ann = j_ts["announcements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["event_id"] == ann_id)
+            .unwrap();
+        assert_eq!(ann["author_display_name"], "Chief Steward");
+        assert_eq!(ann["author_handle"], "chief.steward");
+        assert_eq!(ann["author_avatar_sha256"], own_sha);
+
+        let rep = j_ts["reported_posts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["event_id"] == post_id)
+            .unwrap();
+        assert_eq!(rep["author_display_name"], "bMamaGrace/b Shop");
+        assert_eq!(rep["author_handle"], "mama.grace");
+        assert_eq!(rep["author_avatar_sha256"], mer_sha);
+
+        let rec = j_ts["recent_posts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["event_id"] == post_id)
+            .unwrap();
+        assert_eq!(rec["author_display_name"], "bMamaGrace/b Shop");
+        assert_eq!(rec["author_handle"], "mama.grace");
+        assert_eq!(rec["author_avatar_sha256"], mer_sha);
+
+        // --- Endpoint 6: GET /api/v1/admin/chats & GET /api/v1/admin/chats/groups/{slug}/messages ---
+        let grp_slug = "group-i1a-harvest";
+        let grp_ev = owner
+            .sign_nostr_event(
+                now - 15,
+                30078,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["d".to_string(), format!("kijiji/group/{grp_slug}")],
+                ],
+                serde_json::json!({
+                    "slug": grp_slug,
+                    "name": "Harvest Crew",
+                    "description": "Weekly produce coordination",
+                    "access_mode": "open_community",
+                    "archived": false,
+                })
+                .to_string(),
+                "t-i1a-grp",
+            )
+            .unwrap();
+        let grp_tags = serde_json::to_string(&grp_ev.tags).unwrap();
+        state
+            .pool
+            .execute(
+                "INSERT INTO nostr_events \
+                 (id, pubkey, created_at, kind, tags_json, content, sig, channel_scope, expiration_unix) \
+                 VALUES (?1, ?2, ?3, 30078, ?4, ?5, ?6, ?7, NULL)",
+                &[
+                    BindParam::Text(&grp_ev.id),
+                    BindParam::Text(&grp_ev.pubkey),
+                    BindParam::I64(grp_ev.created_at),
+                    BindParam::Text(&grp_tags),
+                    BindParam::Text(&grp_ev.content),
+                    BindParam::Text(&grp_ev.sig),
+                    BindParam::Text(grp_slug),
+                ],
+            )
+            .await
+            .unwrap();
+
+        let grp_null_slug = "group-i1a-quiet";
+        let grp_null_ev = moderator
+            .sign_nostr_event(
+                now - 14,
+                30078,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["d".to_string(), format!("kijiji/group/{grp_null_slug}")],
+                ],
+                serde_json::json!({
+                    "slug": grp_null_slug,
+                    "name": "Quiet Study",
+                    "description": "Unenriched creator group",
+                    "access_mode": "open_community",
+                    "archived": false,
+                })
+                .to_string(),
+                "t-i1a-grp-null",
+            )
+            .unwrap();
+        let grp_null_tags = serde_json::to_string(&grp_null_ev.tags).unwrap();
+        state
+            .pool
+            .execute(
+                "INSERT INTO nostr_events \
+                 (id, pubkey, created_at, kind, tags_json, content, sig, channel_scope, expiration_unix) \
+                 VALUES (?1, ?2, ?3, 30078, ?4, ?5, ?6, ?7, NULL)",
+                &[
+                    BindParam::Text(&grp_null_ev.id),
+                    BindParam::Text(&grp_null_ev.pubkey),
+                    BindParam::I64(grp_null_ev.created_at),
+                    BindParam::Text(&grp_null_tags),
+                    BindParam::Text(&grp_null_ev.content),
+                    BindParam::Text(&grp_null_ev.sig),
+                    BindParam::Text(grp_null_slug),
+                ],
+            )
+            .await
+            .unwrap();
+
+        state
+            .refresh_community_groups_and_member_acls("t-i1a-grp-refresh")
+            .await
+            .unwrap();
+
+        let msg_mer_id = format!("{}03", "c".repeat(62));
+        let msg_mod_id = format!("{}04", "c".repeat(62));
+        state
+            .pool
+            .execute(
+                "INSERT INTO nostr_events \
+                 (id, pubkey, created_at, kind, tags_json, content, sig, channel_scope, expiration_unix) \
+                 VALUES (?1, ?2, ?3, 9, '[[\"-\"],[\"h\",\"group-i1a-harvest\"]]', \
+                         'Tomato crates ready', ?4, ?5, NULL)",
+                &[
+                    BindParam::Text(&msg_mer_id),
+                    BindParam::Text(&mer_pk),
+                    BindParam::I64(now - 10),
+                    BindParam::Text(&"00".repeat(64)),
+                    BindParam::Text(grp_slug),
+                ],
+            )
+            .await
+            .unwrap();
+        state
+            .pool
+            .execute(
+                "INSERT INTO nostr_events \
+                 (id, pubkey, created_at, kind, tags_json, content, sig, channel_scope, expiration_unix) \
+                 VALUES (?1, ?2, ?3, 9, '[[\"-\"],[\"h\",\"group-i1a-harvest\"]]', \
+                         'Copy that', ?4, ?5, NULL)",
+                &[
+                    BindParam::Text(&msg_mod_id),
+                    BindParam::Text(&mod_pk),
+                    BindParam::I64(now - 5),
+                    BindParam::Text(&"00".repeat(64)),
+                    BindParam::Text(grp_slug),
+                ],
+            )
+            .await
+            .unwrap();
+
+        let (st_chats, j_chats) = send_admin_req(
+            &app,
+            Method::GET,
+            "/api/v1/admin/chats",
+            Some(&own_b),
+            None,
+            None,
+            None,
+            "",
+            ip,
+        )
+        .await;
+        assert_eq!(st_chats, StatusCode::OK);
+        let grp_dto = j_chats["community_groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["slug"] == grp_slug)
+            .unwrap();
+        assert_eq!(grp_dto["creator_display_name"], "Chief Steward");
+        assert_eq!(grp_dto["creator_handle"], "chief.steward");
+        assert_eq!(grp_dto["creator_avatar_sha256"], own_sha);
+
+        let grp_null_obj = j_chats["community_groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["slug"] == grp_null_slug)
+            .unwrap()
+            .as_object()
+            .unwrap();
+        for key in [
+            "creator_display_name",
+            "creator_handle",
+            "creator_avatar_sha256",
+        ] {
+            assert_eq!(
+                grp_null_obj.get(key),
+                Some(&Value::Null),
+                "unenriched group creator MUST emit explicit null for {key}"
+            );
+        }
+
+        let (st_msgs, j_msgs) = send_admin_req(
+            &app,
+            Method::GET,
+            &format!("/api/v1/admin/chats/groups/{grp_slug}/messages"),
+            Some(&own_b),
+            None,
+            None,
+            None,
+            "",
+            ip,
+        )
+        .await;
+        assert_eq!(st_msgs, StatusCode::OK);
+        let msgs_arr = j_msgs["messages"].as_array().unwrap();
+        let mer_msg = msgs_arr.iter().find(|m| m["event_id"] == msg_mer_id).unwrap();
+        assert_eq!(mer_msg["author_display_name"], "bMamaGrace/b Shop");
+        assert_eq!(mer_msg["author_handle"], "mama.grace");
+        assert_eq!(mer_msg["author_avatar_sha256"], mer_sha);
+
+        let mod_msg_obj = msgs_arr
+            .iter()
+            .find(|m| m["event_id"] == msg_mod_id)
+            .unwrap()
+            .as_object()
+            .unwrap();
+        for key in ["author_display_name", "author_handle", "author_avatar_sha256"] {
+            assert_eq!(
+                mod_msg_obj.get(key),
+                Some(&Value::Null),
+                "unenriched group message author MUST emit explicit null for {key}"
+            );
+        }
+
+        // --- Endpoint 7: GET /api/v1/admin/audit-log ---
+        let (st_audit, j_audit) = send_admin_req(
+            &app,
+            Method::GET,
+            "/api/v1/admin/audit-log",
+            Some(&own_b),
+            None,
+            None,
+            None,
+            "",
+            ip,
+        )
+        .await;
+        assert_eq!(st_audit, StatusCode::OK);
+        let audit_entries = j_audit["entries"].as_array().unwrap();
+        let own_audit = audit_entries
+            .iter()
+            .find(|e| e["steward_pubkey"].as_str() == Some(own_pk.as_str()))
+            .unwrap();
+        assert_eq!(own_audit["steward_display_name"], "Chief Steward");
+        assert_eq!(own_audit["steward_handle"], "chief.steward");
+        assert_eq!(own_audit["steward_avatar_sha256"], own_sha);
+
+        let mod_audit_obj = audit_entries
+            .iter()
+            .find(|e| e["steward_pubkey"].as_str() == Some(mod_pk.as_str()))
+            .unwrap()
+            .as_object()
+            .unwrap();
+        for key in [
+            "steward_display_name",
+            "steward_handle",
+            "steward_avatar_sha256",
+        ] {
+            assert_eq!(
+                mod_audit_obj.get(key),
+                Some(&Value::Null),
+                "unenriched audit steward MUST emit explicit null for {key}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sprint_i1a_same_origin_blossom_avatar_rbac_integrity_and_headers() {
+        let (state, app, clock, rng, _tiles, owner, board, moderator, educator, merchant, neighbor, banned) =
+            build_sprint_e_harness(serde_json::json!({ "elements": [] })).await;
+        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 92));
+        let now = clock.now_unix();
+
+        let (own_tok, _, _) = qr_login_helper(&app, &clock, &owner, "av-own", ip).await;
+        let (ba_tok, _, _) = qr_login_helper(&app, &clock, &board, "av-ba", ip).await;
+        let (mod_tok, _, _) = qr_login_helper(&app, &clock, &moderator, "av-mod", ip).await;
+        let (edu_tok, _, _) = qr_login_helper(&app, &clock, &educator, "av-edu", ip).await;
+        let own_b = format!("Bearer {own_tok}");
+        let ba_b = format!("Bearer {ba_tok}");
+        let mod_b = format!("Bearer {mod_tok}");
+        let edu_b = format!("Bearer {edu_tok}");
+
+        // Extra members for edge cases (banned merchant, B-2 blob, quarantined, denylisted, tombstoned, SVG, corrupted, external URL)
+        let banned_merchant = SeparatedKeyVault::generate_new(rng.as_ref(), "880001", "t-bm").unwrap();
+        let b2_member = SeparatedKeyVault::generate_new(rng.as_ref(), "880002", "t-b2").unwrap();
+        let deny_member = SeparatedKeyVault::generate_new(rng.as_ref(), "880003", "t-dn").unwrap();
+        let tomb_member = SeparatedKeyVault::generate_new(rng.as_ref(), "880004", "t-tb").unwrap();
+        let svg_member = SeparatedKeyVault::generate_new(rng.as_ref(), "880005", "t-sv").unwrap();
+        let gif_member = SeparatedKeyVault::generate_new(rng.as_ref(), "880006", "t-gf").unwrap();
+        let quar_member = SeparatedKeyVault::generate_new(rng.as_ref(), "880007", "t-qr").unwrap();
+        let corrupt_member = SeparatedKeyVault::generate_new(rng.as_ref(), "880008", "t-cr").unwrap();
+        let ext_member = SeparatedKeyVault::generate_new(rng.as_ref(), "880009", "t-ex").unwrap();
+        let non_member = SeparatedKeyVault::generate_new(rng.as_ref(), "880010", "t-nm").unwrap();
+        let oversize_member = SeparatedKeyVault::generate_new(rng.as_ref(), "880011", "t-ov").unwrap();
+
+        state
+            .upsert_member(
+                banned_merchant.nostr_pubkey_hex64(),
+                &[CommunityRole::VerifiedMerchant],
+                &[],
+                true,
+                "t",
+            )
+            .await
+            .unwrap();
+        for v in [
+            &b2_member,
+            &deny_member,
+            &tomb_member,
+            &svg_member,
+            &gif_member,
+            &quar_member,
+            &corrupt_member,
+            &ext_member,
+            &oversize_member,
+        ] {
+            state
+                .upsert_member(v.nostr_pubkey_hex64(), &[CommunityRole::Neighbor], &[], false, "t")
+                .await
+                .unwrap();
+        }
+
+        // Seed valid Class A (PNG), Class B-1 (JPEG), Class B-1 (WebP) avatars
+        let png_bytes = test_minimal_png();
+        let png_sha = sha256_hex(&png_bytes);
+        seed_test_blossom_blob(
+            &state,
+            &png_sha,
+            "A",
+            "image/png",
+            "CLEAN",
+            Some(owner.nostr_pubkey_hex64()),
+            &png_bytes,
+        )
+        .await;
+
+        let jpeg_bytes = test_jpeg_with_exif_and_trailer(2, 2);
+        let jpeg_sha = sha256_hex(&jpeg_bytes);
+        // Intentionally store mismatched DB mime (`application/octet-stream`) to prove magic bytes drive Content-Type!
+        seed_test_blossom_blob(
+            &state,
+            &jpeg_sha,
+            "B-1",
+            "application/octet-stream",
+            "CLEAN",
+            Some(merchant.nostr_pubkey_hex64()),
+            &jpeg_bytes,
+        )
+        .await;
+
+        let webp_bytes = test_minimal_webp();
+        let webp_sha = sha256_hex(&webp_bytes);
+        seed_test_blossom_blob(
+            &state,
+            &webp_sha,
+            "B-1",
+            "image/webp",
+            "CLEAN",
+            Some(neighbor.nostr_pubkey_hex64()),
+            &webp_bytes,
+        )
+        .await;
+
+        // Bind valid kind:0 events
+        let bind_kind0 = |id_suffix: &str, pk: &str, sha: &str| {
+            (
+                format!("{}{id_suffix}", "d".repeat(62)),
+                pk.to_string(),
+                serde_json::json!({ "picture": format!("{TEST_MEDIA}/blossom/{sha}") }).to_string(),
+            )
+        };
+        for (id, pk, content) in [
+            bind_kind0("01", owner.nostr_pubkey_hex64(), &png_sha),
+            bind_kind0("02", educator.nostr_pubkey_hex64(), &png_sha),
+            bind_kind0("03", merchant.nostr_pubkey_hex64(), &jpeg_sha),
+            bind_kind0("04", neighbor.nostr_pubkey_hex64(), &webp_sha),
+            bind_kind0("05", banned_merchant.nostr_pubkey_hex64(), &jpeg_sha),
+            bind_kind0("06", non_member.nostr_pubkey_hex64(), &png_sha),
+        ] {
+            seed_test_kind0_row(&state, &id, &pk, now - 10, &content, None).await;
+        }
+
+        // 1. Unauthenticated -> 401; bad bearer -> 401; Neighbor NIP-98 -> 403; banned admin NIP-98 -> 403
+        let own_uri = format!("/api/v1/admin/avatars/{}", owner.nostr_pubkey_hex64());
+        let (st_unauth, j_unauth) =
+            send_admin_req(&app, Method::GET, &own_uri, None, None, None, None, "", ip).await;
+        assert_eq!(st_unauth, StatusCode::UNAUTHORIZED);
+        assert_eq!(j_unauth["error"], "ADMIN_AUTH_REQUIRED");
+
+        let (st_bad_tok, _) = send_admin_req(
+            &app,
+            Method::GET,
+            &own_uri,
+            Some("Bearer adm_00000000000000000000000000000000"),
+            None,
+            None,
+            None,
+            "",
+            ip,
+        )
+        .await;
+        assert_eq!(st_bad_tok, StatusCode::UNAUTHORIZED);
+
+        let nei_nip98 = sign_nip98_bearer_header(&neighbor, TEST_ORIGIN, "GET", &own_uri, None, "av-n1", now);
+        let (st_nei_auth, _) =
+            send_admin_req(&app, Method::GET, &own_uri, Some(&nei_nip98), None, None, None, "", ip).await;
+        assert_eq!(st_nei_auth, StatusCode::FORBIDDEN);
+
+        let ban_nip98 = sign_nip98_bearer_header(&banned, TEST_ORIGIN, "GET", &own_uri, None, "av-b1", now);
+        let (st_ban_auth, _) =
+            send_admin_req(&app, Method::GET, &own_uri, Some(&ban_nip98), None, None, None, "", ip).await;
+        assert_eq!(st_ban_auth, StatusCode::FORBIDDEN);
+
+        // 2. Invalid pubkey -> 400 ADMIN_INVALID_PUBKEY; non-empty query -> 400 ADMIN_QUERY_PARAMS_FORBIDDEN; cross-site -> 403
+        let (st_bad_pk, j_bad_pk) = send_admin_req(
+            &app,
+            Method::GET,
+            "/api/v1/admin/avatars/NOT_A_VALID_HEX64",
+            Some(&own_b),
+            None,
+            None,
+            None,
+            "",
+            ip,
+        )
+        .await;
+        assert_eq!(st_bad_pk, StatusCode::BAD_REQUEST);
+        assert_eq!(j_bad_pk["error"], "ADMIN_INVALID_PUBKEY");
+
+        let (st_query, j_query) = send_admin_req(
+            &app,
+            Method::GET,
+            &format!("{own_uri}?url=https://evil.example"),
+            Some(&own_b),
+            None,
+            None,
+            None,
+            "",
+            ip,
+        )
+        .await;
+        assert_eq!(st_query, StatusCode::BAD_REQUEST);
+        assert_eq!(j_query["error"], "ADMIN_QUERY_PARAMS_FORBIDDEN");
+
+        let (st_xsite, _) = send_admin_req(
+            &app,
+            Method::GET,
+            &own_uri,
+            Some(&own_b),
+            None,
+            Some("https://evil.example"),
+            Some("cross-site"),
+            "",
+            ip,
+        )
+        .await;
+        assert_eq!(st_xsite, StatusCode::FORBIDDEN);
+
+        // 3. Class A (PNG), Class B-1 (JPEG + magic override), Class B-1 (WebP) -> 200 OK + all 6 headers + exact bytes
+        let resp_png = send_admin_binary_req(
+            &app,
+            Method::GET,
+            &own_uri,
+            None,
+            Some(&own_b),
+            None,
+            None,
+            None,
+            Vec::new(),
+            ip,
+        )
+        .await;
+        assert_avatar_200_security_headers(&resp_png, "image/png");
+        assert_eq!(
+            resp_png.into_body().collect().await.unwrap().to_bytes().as_ref(),
+            png_bytes.as_slice()
+        );
+
+        let mer_uri = format!("/api/v1/admin/avatars/{}", merchant.nostr_pubkey_hex64());
+        let resp_jpeg = send_admin_binary_req(
+            &app,
+            Method::GET,
+            &mer_uri,
+            None,
+            Some(&ba_b),
+            None,
+            None,
+            None,
+            Vec::new(),
+            ip,
+        )
+        .await;
+        assert_avatar_200_security_headers(&resp_jpeg, "image/jpeg");
+        assert_eq!(
+            resp_jpeg.into_body().collect().await.unwrap().to_bytes().as_ref(),
+            jpeg_bytes.as_slice()
+        );
+
+        let nei_uri = format!("/api/v1/admin/avatars/{}", neighbor.nostr_pubkey_hex64());
+        let resp_webp = send_admin_binary_req(
+            &app,
+            Method::GET,
+            &nei_uri,
+            None,
+            Some(&mod_b),
+            None,
+            None,
+            None,
+            Vec::new(),
+            ip,
+        )
+        .await;
+        assert_avatar_200_security_headers(&resp_webp, "image/webp");
+        assert_eq!(
+            resp_webp.into_body().collect().await.unwrap().to_bytes().as_ref(),
+            webp_bytes.as_slice()
+        );
+
+        // Fresh single-use NIP-98 GET succeeds once, replay rejected 401
+        let own_nip98 = sign_nip98_bearer_header(&owner, TEST_ORIGIN, "GET", &nei_uri, None, "av-own-n98", now);
+        let resp_n98 = send_admin_binary_req(
+            &app,
+            Method::GET,
+            &nei_uri,
+            None,
+            Some(&own_nip98),
+            None,
+            None,
+            None,
+            Vec::new(),
+            ip,
+        )
+        .await;
+        assert_avatar_200_security_headers(&resp_n98, "image/webp");
+        let (st_n98_replay, _) =
+            send_admin_req(&app, Method::GET, &nei_uri, Some(&own_nip98), None, None, None, "", ip).await;
+        assert_eq!(st_n98_replay, StatusCode::UNAUTHORIZED);
+
+        // 4. RBAC Isolation Matrix (`Educator` strictly own avatar + active non-banned VerifiedMerchant ONLY; uniform 404 otherwise)
+        let edu_own_uri = format!("/api/v1/admin/avatars/{}", educator.nostr_pubkey_hex64());
+        let resp_edu_self = send_admin_binary_req(
+            &app,
+            Method::GET,
+            &edu_own_uri,
+            None,
+            Some(&edu_b),
+            None,
+            None,
+            None,
+            Vec::new(),
+            ip,
+        )
+        .await;
+        assert_avatar_200_security_headers(&resp_edu_self, "image/png");
+
+        let resp_edu_mer = send_admin_binary_req(
+            &app,
+            Method::GET,
+            &mer_uri,
+            None,
+            Some(&edu_b),
+            None,
+            None,
+            None,
+            Vec::new(),
+            ip,
+        )
+        .await;
+        assert_avatar_200_security_headers(&resp_edu_mer, "image/jpeg");
+
+        let banned_mer_uri = format!("/api/v1/admin/avatars/{}", banned_merchant.nostr_pubkey_hex64());
+        let non_member_uri = format!("/api/v1/admin/avatars/{}", non_member.nostr_pubkey_hex64());
+        for (label, uri) in [
+            ("educator->neighbor", nei_uri.as_str()),
+            ("educator->owner", own_uri.as_str()),
+            ("educator->banned-merchant", banned_mer_uri.as_str()),
+            ("educator->non-member", non_member_uri.as_str()),
+        ] {
+            let (st, j) =
+                send_admin_req(&app, Method::GET, uri, Some(&edu_b), None, None, None, "", ip).await;
+            assert_eq!(st, StatusCode::NOT_FOUND, "{label} MUST return uniform 404");
+            assert_eq!(j["error"], "ADMIN_AVATAR_NOT_FOUND", "{label} error code mismatch");
+        }
+        // Even Owner cannot fetch non-member avatar (uniform 404)
+        let (st_own_nm, j_own_nm) = send_admin_req(
+            &app,
+            Method::GET,
+            &non_member_uri,
+            Some(&own_b),
+            None,
+            None,
+            None,
+            "",
+            ip,
+        )
+        .await;
+        assert_eq!(st_own_nm, StatusCode::NOT_FOUND);
+        assert_eq!(j_own_nm["error"], "ADMIN_AVATAR_NOT_FOUND");
+
+        // 5. Blob Integrity & Safety Gates (B-2, denylisted, tombstoned, non-CLEAN, corrupted hash, SVG/GIF, external URL, missing kind:0)
+        // Class B-2 blob (even valid PNG bytes!) -> 404
+        let mut b2_png = png_bytes.clone();
+        b2_png.push(0x00);
+        let b2_sha = sha256_hex(&b2_png);
+        seed_test_blossom_blob(&state, &b2_sha, "B-2", "image/png", "CLEAN", None, &b2_png).await;
+        let (id, pk, c) = bind_kind0("10", b2_member.nostr_pubkey_hex64(), &b2_sha);
+        seed_test_kind0_row(&state, &id, &pk, now - 10, &c, None).await;
+
+        // Denylisted Class B-1 blob -> 404
+        let mut deny_png = png_bytes.clone();
+        deny_png.push(0x01);
+        let deny_sha = sha256_hex(&deny_png);
+        seed_test_blossom_blob(
+            &state,
+            &deny_sha,
+            "B-1",
+            "image/png",
+            "CLEAN",
+            Some(deny_member.nostr_pubkey_hex64()),
+            &deny_png,
+        )
+        .await;
+        state
+            .pool
+            .execute(
+                "INSERT INTO blossom_denylist (sha256, reason_code, added_at_unix) VALUES (?1, 'CSAM_TEST', ?2)",
+                &[BindParam::Text(&deny_sha), BindParam::I64(now)],
+            )
+            .await
+            .unwrap();
+        let (id, pk, c) = bind_kind0("11", deny_member.nostr_pubkey_hex64(), &deny_sha);
+        seed_test_kind0_row(&state, &id, &pk, now - 10, &c, None).await;
+
+        // Tombstoned Class A blob -> 404
+        let mut tomb_png = png_bytes.clone();
+        tomb_png.push(0x02);
+        let tomb_sha = sha256_hex(&tomb_png);
+        seed_test_blossom_blob(
+            &state,
+            &tomb_sha,
+            "A",
+            "image/png",
+            "CLEAN",
+            Some(tomb_member.nostr_pubkey_hex64()),
+            &tomb_png,
+        )
+        .await;
+        state
+            .pool
+            .execute(
+                "INSERT INTO backup_tombstone_ledger (artifact_type, artifact_id, purged_at_unix, reason_code) \
+                 VALUES ('blob', ?1, ?2, 'PURGE_TEST')",
+                &[BindParam::Text(&tomb_sha), BindParam::I64(now)],
+            )
+            .await
+            .unwrap();
+        let (id, pk, c) = bind_kind0("12", tomb_member.nostr_pubkey_hex64(), &tomb_sha);
+        seed_test_kind0_row(&state, &id, &pk, now - 10, &c, None).await;
+
+        // SVG bytes with spoofed image/png DB mime -> 404
+        let svg_bytes = b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>";
+        let svg_sha = sha256_hex(svg_bytes);
+        seed_test_blossom_blob(
+            &state,
+            &svg_sha,
+            "B-1",
+            "image/png",
+            "CLEAN",
+            Some(svg_member.nostr_pubkey_hex64()),
+            svg_bytes,
+        )
+        .await;
+        let (id, pk, c) = bind_kind0("13", svg_member.nostr_pubkey_hex64(), &svg_sha);
+        seed_test_kind0_row(&state, &id, &pk, now - 10, &c, None).await;
+
+        // GIF bytes with spoofed image/png DB mime -> 404
+        let gif_bytes = b"GIF89a\x01\x00\x01\x00\x00\x00\x00;";
+        let gif_sha = sha256_hex(gif_bytes);
+        seed_test_blossom_blob(
+            &state,
+            &gif_sha,
+            "B-1",
+            "image/png",
+            "CLEAN",
+            Some(gif_member.nostr_pubkey_hex64()),
+            gif_bytes,
+        )
+        .await;
+        let (id, pk, c) = bind_kind0("14", gif_member.nostr_pubkey_hex64(), &gif_sha);
+        seed_test_kind0_row(&state, &id, &pk, now - 10, &c, None).await;
+
+        // QUARANTINED Class B-1 blob -> 404
+        let mut quar_png = png_bytes.clone();
+        quar_png.push(0x03);
+        let quar_sha = sha256_hex(&quar_png);
+        seed_test_blossom_blob(
+            &state,
+            &quar_sha,
+            "B-1",
+            "image/png",
+            "QUARANTINED",
+            Some(quar_member.nostr_pubkey_hex64()),
+            &quar_png,
+        )
+        .await;
+        let (id, pk, c) = bind_kind0("15", quar_member.nostr_pubkey_hex64(), &quar_sha);
+        seed_test_kind0_row(&state, &id, &pk, now - 10, &c, None).await;
+
+        // Corrupted payload (SHA-256 mismatch) -> 404
+        let corrupt_sha = "44".repeat(32);
+        seed_test_blossom_blob(
+            &state,
+            &corrupt_sha,
+            "B-1",
+            "image/png",
+            "CLEAN",
+            Some(corrupt_member.nostr_pubkey_hex64()),
+            &png_bytes,
+        )
+        .await;
+        let (id, pk, c) = bind_kind0("16", corrupt_member.nostr_pubkey_hex64(), &corrupt_sha);
+        seed_test_kind0_row(&state, &id, &pk, now - 10, &c, None).await;
+
+        // External non-Blossom URL -> 404
+        seed_test_kind0_row(
+            &state,
+            &format!("{}17", "d".repeat(62)),
+            ext_member.nostr_pubkey_hex64(),
+            now - 10,
+            &serde_json::json!({ "picture": "https://cdn.external.example/avatar.png" }).to_string(),
+            None,
+        )
+        .await;
+
+        // Oversized (> 2 MiB) valid PNG Class B-1 CLEAN blob -> uniform 404 (`CR-I1-03` / `SEC-I1-L1`)
+        let mut oversize_png = png_bytes.clone();
+        oversize_png.resize(avatars::ADMIN_AVATAR_MAX_BYTES + 1, 0x00);
+        let oversize_sha = sha256_hex(&oversize_png);
+        seed_test_blossom_blob(
+            &state,
+            &oversize_sha,
+            "B-1",
+            "image/png",
+            "CLEAN",
+            Some(oversize_member.nostr_pubkey_hex64()),
+            &oversize_png,
+        )
+        .await;
+        let (id, pk, c) = bind_kind0("18", oversize_member.nostr_pubkey_hex64(), &oversize_sha);
+        seed_test_kind0_row(&state, &id, &pk, now - 10, &c, None).await;
+
+        for (label, target_pk) in [
+            ("class-b2", b2_member.nostr_pubkey_hex64()),
+            ("denylisted", deny_member.nostr_pubkey_hex64()),
+            ("tombstoned", tomb_member.nostr_pubkey_hex64()),
+            ("svg-magic", svg_member.nostr_pubkey_hex64()),
+            ("gif-magic", gif_member.nostr_pubkey_hex64()),
+            ("quarantined", quar_member.nostr_pubkey_hex64()),
+            ("sha256-mismatch", corrupt_member.nostr_pubkey_hex64()),
+            ("external-url", ext_member.nostr_pubkey_hex64()),
+            ("oversize-over-2mib", oversize_member.nostr_pubkey_hex64()),
+            ("no-kind0", moderator.nostr_pubkey_hex64()),
+        ] {
+            let uri = format!("/api/v1/admin/avatars/{target_pk}");
+            let (st, j) =
+                send_admin_req(&app, Method::GET, &uri, Some(&own_b), None, None, None, "", ip).await;
+            assert_eq!(
+                st,
+                StatusCode::NOT_FOUND,
+                "{label} MUST fail closed with uniform 404"
+            );
+            assert_eq!(
+                j["error"], "ADMIN_AVATAR_NOT_FOUND",
+                "{label} MUST return ADMIN_AVATAR_NOT_FOUND"
+            );
+        }
     }
 }

@@ -15,8 +15,8 @@
 
 pub use adapter_relay_sync::http_client::{
     AdminQrApproveWireResponse, AdminQrResolveWireResponse, CompleteAdminSignRequestWireResponse,
-    CompleteGovernanceSignRequestWireResponse, HandlePutWireResponse, MapBoundingBoxWire,
-    MapMerchantPinWire, MapMerchantSourceWire, MapMerchantsWireResponse,
+    CompleteGovernanceSignRequestWireResponse, ExternalAvatarFetchResult, HandlePutWireResponse,
+    MapBoundingBoxWire, MapMerchantPinWire, MapMerchantSourceWire, MapMerchantsWireResponse,
     MemberSelfProfileWireResult, MerchantClaimMeWireResponse, MerchantClaimSubmitWireOutcome,
     MerchantClaimWithdrawWireResponse, MerchantVerificationClaimWire, PendingAdminSignRequestWire,
     PendingAdminSignRequestsWireResponse, PendingGovernanceSignRequestWire,
@@ -701,6 +701,31 @@ pub trait LiveNetworkTransport: Send + Sync {
             let _ = adapter_relay_sync::http_client::validate_blossom_origin_for_https(
                 blossom_origin,
                 ErrorCode::BlossomSsrfBlocked,
+                trace_id,
+            )?;
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-network feature not enabled"),
+            )
+        })
+    }
+
+    /// Fetches an external `https://` avatar image (`<= 2 MiB`, `<= 10 s`, `max_redirects = 2`,
+    /// per-hop SSRF + DNS IP pinning + magic-byte check, `ADR-0006` §16.3).
+    /// Defaults to fail-closed `RelayUnreachable` after strict URL & blocked-host validation.
+    fn fetch_external_avatar_image<'a>(
+        &'a self,
+        url: &'a str,
+        blocked_hosts: &'a [String],
+        timeout_secs: u64,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, ExternalAvatarFetchResult> {
+        let _ = (timeout_secs, cancel_rx);
+        Box::pin(async move {
+            let _ = adapter_relay_sync::http_client::validate_external_avatar_https_url(
+                url,
+                blocked_hosts,
                 trace_id,
             )?;
             Err(
@@ -1593,6 +1618,29 @@ impl LiveNetworkTransport for RustlsLiveNetworkTransport {
                     stripped_bytes,
                     expected_sha256,
                     authorization_header,
+                    trace_id,
+                ),
+            )
+            .await
+        })
+    }
+
+    fn fetch_external_avatar_image<'a>(
+        &'a self,
+        url: &'a str,
+        blocked_hosts: &'a [String],
+        timeout_secs: u64,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, ExternalAvatarFetchResult> {
+        Box::pin(async move {
+            race_with_cancel(
+                cancel_rx,
+                trace_id,
+                self.https.fetch_external_avatar_image_bytes_excluding_hosts(
+                    url,
+                    blocked_hosts,
+                    timeout_secs,
                     trace_id,
                 ),
             )

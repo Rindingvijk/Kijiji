@@ -8,6 +8,7 @@
 
 use super::{
     admin_json_err, admin_json_ok, authenticate_admin_mutation, authenticate_admin_read,
+    avatars::{load_admin_handles_for_pubkeys, load_admin_profiles_for_pubkeys},
     MODULE_BOUNDARY,
 };
 use crate::{
@@ -31,7 +32,7 @@ use axum::{
 };
 use core_protocol_engine::moderation_and_blossom::sha256_hex;
 use core_types::{CommunityRole, ErrorCode};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 fn is_valid_claim_id(claim_id: &str) -> bool {
@@ -199,9 +200,39 @@ pub(super) async fn admin_merchant_shop_invite_handler(
     resp
 }
 
-/// `GET /api/v1/admin/merchants/claims` (`Owner`/`BoardAdmin` ONLY; `ADR-0007` §10.3).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AdminMerchantClaimItemDto {
+    claim_id: String,
+    claimant_pubkey: String,
+    osm_node_id: Option<i64>,
+    requested_shop_name: String,
+    requested_category: String,
+    requested_landmark: String,
+    requested_lat_e5: Option<i32>,
+    requested_lon_e5: Option<i32>,
+    steward_note: String,
+    status: String,
+    reviewed_by_pubkey: Option<String>,
+    review_reason: String,
+    created_at_unix: i64,
+    updated_at_unix: i64,
+    #[serde(default)]
+    claimant_display_name: Option<String>,
+    #[serde(default)]
+    claimant_nip05: Option<String>,
+    #[serde(default)]
+    claimant_avatar_sha256: Option<String>,
+    #[serde(default)]
+    reviewed_by_display_name: Option<String>,
+    #[serde(default)]
+    reviewed_by_handle: Option<String>,
+    #[serde(default)]
+    reviewed_by_avatar_sha256: Option<String>,
+}
+
+/// `GET /api/v1/admin/merchants/claims` (`Owner`/`BoardAdmin` ONLY; `ADR-0007` §10.3, `ADR-0006` §16.1).
 /// Returns up to 200 merchant verification claims ordered `pending` first (`created_at_unix ASC`),
-/// then recently reviewed (`updated_at_unix DESC`).
+/// then recently reviewed (`updated_at_unix DESC`), enriched with `kind:0` profile & handle batch data.
 pub(super) async fn admin_merchant_claims_list_handler(
     State(state): State<Arc<RelayAppState>>,
     headers: HeaderMap,
@@ -234,8 +265,66 @@ pub(super) async fn admin_merchant_claims_list_handler(
         Err(_) => return admin_json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE"),
     };
 
-    let claims: Vec<MerchantVerificationClaimDto> =
+    let raw_claims: Vec<MerchantVerificationClaimDto> =
         rows.iter().filter_map(decode_merchant_claim_row).collect();
+
+    let mut profile_pubkeys: Vec<String> = Vec::with_capacity(raw_claims.len() * 2);
+    let mut reviewer_pubkeys: Vec<String> = Vec::with_capacity(raw_claims.len());
+    for c in &raw_claims {
+        profile_pubkeys.push(c.claimant_pubkey.clone());
+        if let Some(ref rev_pk) = c.reviewed_by_pubkey {
+            profile_pubkeys.push(rev_pk.clone());
+            reviewer_pubkeys.push(rev_pk.clone());
+        }
+    }
+
+    let profiles = match load_admin_profiles_for_pubkeys(&state, &profile_pubkeys).await {
+        Ok(m) => m,
+        Err(_) => return admin_json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE"),
+    };
+    let reviewer_handles = match load_admin_handles_for_pubkeys(&state, &reviewer_pubkeys).await {
+        Ok(m) => m,
+        Err(_) => return admin_json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE"),
+    };
+
+    let claims: Vec<AdminMerchantClaimItemDto> = raw_claims
+        .into_iter()
+        .map(|c| {
+            let claimant_prof = profiles.get(&c.claimant_pubkey);
+            let reviewer_prof = c
+                .reviewed_by_pubkey
+                .as_deref()
+                .and_then(|pk| profiles.get(pk));
+            let reviewed_by_handle = c
+                .reviewed_by_pubkey
+                .as_deref()
+                .and_then(|pk| reviewer_handles.get(pk))
+                .cloned();
+            AdminMerchantClaimItemDto {
+                claim_id: c.claim_id,
+                claimant_pubkey: c.claimant_pubkey,
+                osm_node_id: c.osm_node_id,
+                requested_shop_name: c.requested_shop_name,
+                requested_category: c.requested_category,
+                requested_landmark: c.requested_landmark,
+                requested_lat_e5: c.requested_lat_e5,
+                requested_lon_e5: c.requested_lon_e5,
+                steward_note: c.steward_note,
+                status: c.status,
+                reviewed_by_pubkey: c.reviewed_by_pubkey,
+                review_reason: c.review_reason,
+                created_at_unix: c.created_at_unix,
+                updated_at_unix: c.updated_at_unix,
+                claimant_display_name: claimant_prof.and_then(|p| p.display_name.clone()),
+                claimant_nip05: claimant_prof.and_then(|p| p.nip05.clone()),
+                claimant_avatar_sha256: claimant_prof.and_then(|p| p.avatar_sha256.clone()),
+                reviewed_by_display_name: reviewer_prof.and_then(|p| p.display_name.clone()),
+                reviewed_by_handle,
+                reviewed_by_avatar_sha256: reviewer_prof.and_then(|p| p.avatar_sha256.clone()),
+            }
+        })
+        .collect();
+
     admin_json_ok(StatusCode::OK, &serde_json::json!({ "claims": claims }))
 }
 

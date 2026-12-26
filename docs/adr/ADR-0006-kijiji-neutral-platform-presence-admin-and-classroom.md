@@ -1,6 +1,6 @@
 # ADR-0006: Kijiji Neutral Platform Separation, Proof-of-Presence Without GPS, Self-Hosted Admin Dashboard, Federated Classroom & Sovereignty Packaging
 
-- **Status:** `Accepted` *(Unanimous 4/4 Round 2 Gate PASS archived in `docs/reviews/{sec,qa,ops,cr}-adr0006-alignment-gate.md`, commit `4fc516e`; Approved by Human Operator Ramon Korpel with Interim Domain Split — 2026-12-17; Amended via `§8 Amendment 1` Approved by Founder Ramon Korpel — 2026-12-19; Amended via `§9 Amendment 2` Approved by Founder / Human Operator Ramon Korpel — 2026-12-20; Amended via `§10 Amendment 3` Approved by Founder / Human Operator Ramon Korpel — 2026-12-23; Amended via `§11 Amendment 4` Approved by Founder / Human Operator Ramon Korpel — 2026-12-24; Amended via `§12 Amendment 5` Approved by Founder / Human Operator Ramon Korpel — 2026-12-25; Amended via `§13 Amendment 6` Approved by Founder / Human Operator Ramon Korpel — 2026-12-25; Amended via `§14 Amendment 7` Approved by Founder / Human Operator Ramon Korpel — 2026-12-26; Amended via `§15 Amendment 8` Approved by Founder / Human Operator Ramon Korpel — 2026-12-26)*
+- **Status:** `Accepted` *(Unanimous 4/4 Round 2 Gate PASS archived in `docs/reviews/{sec,qa,ops,cr}-adr0006-alignment-gate.md`, commit `4fc516e`; Approved by Human Operator Ramon Korpel with Interim Domain Split — 2026-12-17; Amended via `§8 Amendment 1` Approved by Founder Ramon Korpel — 2026-12-19; Amended via `§9 Amendment 2` Approved by Founder / Human Operator Ramon Korpel — 2026-12-20; Amended via `§10 Amendment 3` Approved by Founder / Human Operator Ramon Korpel — 2026-12-23; Amended via `§11 Amendment 4` Approved by Founder / Human Operator Ramon Korpel — 2026-12-24; Amended via `§12 Amendment 5` Approved by Founder / Human Operator Ramon Korpel — 2026-12-25; Amended via `§13 Amendment 6` Approved by Founder / Human Operator Ramon Korpel — 2026-12-25; Amended via `§14 Amendment 7` Approved by Founder / Human Operator Ramon Korpel — 2026-12-26; Amended via `§15 Amendment 8` Approved by Founder / Human Operator Ramon Korpel — 2026-12-26; Amended via `§16 Amendment 9` Approved by Founder / Human Operator Ramon Korpel — 2026-12-26)*
 - **Date:** `2026-12-17`
 - **Authors:** `architect`
 - **Reviewers:** `security-auditor`, `qa-strategist`, `deploy-ops`, `code-reviewer`, `design`
@@ -893,3 +893,110 @@ All write endpoints enforce dual `NIP-98` or QR `Bearer + X-Kijiji-Csrf`, `Origi
 1. **Backwards-Compatible `AdminCapabilities` Extension (`#[serde(default)]`):** Adds `profile_read`, `profile_write`, `townsquare_read`, `townsquare_moderate`, `townsquare_announcements`, `chats_read`, `chats_moderate`, and `chats_manage` (`Owner`/`BoardAdmin`: all `true`; `Moderator`: `profile_read`, `townsquare_read`, `townsquare_moderate`, `chats_read`, `chats_moderate`; `Educator`: `profile_read` + Classroom only).
 2. **Three-Surface R3.3 Redaction Parity:** Synchronize **`gsq_<24lowerhex>`** (Class 7), **`rsg_<24lowerhex>`** (Class 13), and sensitive key **`reporter_dedup_hash`** (Class 13) across Stage-1 `crates/core-redaction/src/lib.rs`, Stage-2 `infra/compose/otel-collector.yaml`, AND Flutter `_scrubDiagnosticsR33`.
 3. **Verification Delta (`NEG-21` + `NEG-25` + Stage-6 Dual-Storage Parity):** Offline & dual-storage tests prove `0007_*` SQLite/PostgreSQL parity (`0` edits to `0001..0006`); Profile read/write RBAC, `1..=20` market categories, live NIP-11 overlay without breaking `DirectoryCard7Fields`, live `tourist_can_post_general` WS ACL enforcement, and `2 MiB` CSP-safe media preview; anonymous report signals (`0` `reporter_pubkey`, `UNIQUE` dedup, `10/24h` volatile RAM limit), Townsquare remove + tombstone + audit chain, Moderator non-steward restriction, announcement pins (`<= 2`) & NIP-07/Phone publishing; NIP-29 group list/publish/archive/restore (`seq ASC` `SEC-D-03` replay), `group-*`-only message view/remove (`0` `kind:1059` or `#board-private` leakage); Governance `gsq_` queue isolation & byte-for-byte completion; 3-surface R3.3 zero-leak verification; and Flutter scroll header, Trending `like_count`, hybrid report signal, and unified `srq_` + `gsq_` Workshop signing UI.
+
+---
+
+## 16. Amendment 9 — Sprint I-1: Admin Dashboard "Operations Desk" UX, Same-Origin `kind:0` Profile Enrichment & Avatars, Login Timer Hardening, and Mobile Townsquare Chrome (Approved 2026-12-26)
+
+- **Approval:** Founder / Human Operator Ramon Korpel (`2026-12-26`, Sprint I Plan `sprint_i_dashboard_and_course_creator_plan.md` including explicit Human HITL approval for Sprint I-1 Tier-1 paths).
+- **Scope:** Lock byte-for-byte wire contracts across parallel Sprint I-1 lanes **`I1A` (Relay `admin_api`)**, **`I1B` (Admin Web `/admin/*`)**, and **`I1C` (Rust Client + Flutter Mobile)** with **`0` DB migrations** (`0001..0007` untouched), **`0` new crates**, **`0` new Flutter packages**, **`0` new C-ABI exports** (`17 prod / 0 test`), **`0` new Android permissions** (`INTERNET` only), and **zero relaxation** of `/admin/*` CSP (`img-src 'self' data:`).
+
+### 16.1 Shared `kind:0` Profile Enrichment (`services/relay-server/src/admin_api/`)
+1. **Batch Projection Helpers (Zero N+1):**
+   - `load_admin_profiles_for_pubkeys(state, pubkeys)`: deduplicates canonical 64-lower-hex pubkeys, caps input at **`<= 500` unique pubkeys** per batch, and executes ONE parameterized query against `nostr_events` selecting the newest non-expired `kind = 0` row per pubkey (`expiration_unix IS NULL OR expiration_unix > now`, deterministic tie-break `ORDER BY created_at DESC, id ASC`).
+   - Parses `content` as JSON object (malformed JSON degrades to `None` fields without erroring) and applies strict plain-text sanitization (strips ASCII/Unicode control chars, Unicode BiDi overrides `U+202A..U+202E`/`U+2066..U+2069`/`U+200E..U+200F`, and `<` / `>` HTML angle brackets; collapses/trims whitespace):
+     - `display_name: Option<String>` — prefers `display_name`, falls back to `name`; clamped to **`<= 64` Unicode scalar chars** (empty -> `None`).
+     - `nip05: Option<String>` — `nip05` field; clamped to **`<= 128` Unicode scalar chars** (empty -> `None`).
+     - `avatar_sha256: Option<String>` — strictly canonical 64-lower-hex (`^[0-9a-f]{64}$`) extracted **ONLY** when `picture` matches exact `https://<state.blossom_host>/blossom/<64-lower-hex>` (exact lowercase host equality, zero query/fragment/userinfo/traversal). External hosts or invalid URLs unconditionally project `None`.
+   - Companion batch handle lookup `load_admin_handles_for_pubkeys(state, pubkeys)` (deduplicated `<= 500` pubkeys, zero N+1) resolves active handle strings from `community_handles` for endpoints projecting `primary_handle`, `reviewed_by_handle`, `author_handle`, `creator_handle`, or `steward_handle`.
+2. **Deterministic Nullable JSON Convention (Zero Drift Across `I1A` / `I1B`):**
+   - Every additive enrichment field listed below is **ALWAYS emitted in JSON as explicit `string | null`** (`null` when absent, NEVER omitted — matching existing `admin_api` `serde_json::json!` conventions such as `primary_handle`, `archived_reason`, and `image_url`).
+   - Any typed Rust structs deserializing these payloads annotate `#[serde(default)]` for backwards-compatible parsing, and `apps/admin_web/js/{api,app}.js` treat both `null` and `undefined` identically as absent.
+3. **Exact Additive Field Matrix (7 Admin Endpoints; Zero Breaking Changes to Existing Keys):**
+   - **`GET /api/v1/admin/me`** (top-level object):
+     - Adds `display_name: string | null`, `nip05: string | null`, `avatar_sha256: string | null`, `primary_handle: string | null`.
+   - **`GET /api/v1/admin/members`** (each item in `members[]`):
+     - Adds `display_name: string | null`, `nip05: string | null`, `avatar_sha256: string | null` *(existing `primary_handle: string | null` unchanged)*.
+   - **`GET /api/v1/admin/merchants`** (each item in `verified_merchants[]`):
+     - Adds `primary_handle: string | null`, `display_name: string | null`, `nip05: string | null`, `avatar_sha256: string | null`.
+   - **`GET /api/v1/admin/merchants/claims`** (each item in `claims[]`):
+     - Adds `claimant_display_name: string | null`, `claimant_nip05: string | null`, `claimant_avatar_sha256: string | null`, `reviewed_by_display_name: string | null`, `reviewed_by_handle: string | null`, `reviewed_by_avatar_sha256: string | null`.
+   - **`GET /api/v1/admin/townsquare`** (each item in `announcements[]`, `reported_posts[]`, and `recent_posts[]`):
+     - Adds `author_display_name: string | null`, `author_handle: string | null`, `author_avatar_sha256: string | null`.
+   - **`GET /api/v1/admin/chats`** (each item in `community_groups[]`) & **`GET /api/v1/admin/chats/groups/{slug}/messages`** (each `kind:9` item in `messages[]`):
+     - On `community_groups[]`: adds `creator_display_name: string | null`, `creator_handle: string | null`, `creator_avatar_sha256: string | null`.
+     - On `messages[]`: adds `author_display_name: string | null`, `author_handle: string | null`, `author_avatar_sha256: string | null`.
+   - **`GET /api/v1/admin/audit-log`** (each item in `entries[]`):
+     - Adds `steward_display_name: string | null`, `steward_handle: string | null`, `steward_avatar_sha256: string | null`.
+
+### 16.2 Same-Origin Community Blossom Avatar Endpoint (`GET /api/v1/admin/avatars/{pubkey}`)
+1. **Strict Path & Query Contract (Zero Arbitrary Blob Oracle, Zero SSRF):**
+   - Route: **`GET /api/v1/admin/avatars/{pubkey}`** — keyed strictly by canonical 64-lower-hex **`pubkey`** (`400 ADMIN_INVALID_PUBKEY` if `{pubkey}` does not match `^[0-9a-f]{64}$`).
+   - NEVER accepts arbitrary `sha256` path parameters or `?url=` query parameters; enforces **`reject_non_empty_query`** (`400` on any non-empty query string).
+   - Authentication: **`authenticate_admin_read`** (Admin Bearer session or fresh single-use `NIP-98` `GET`, strict same-origin `Origin`/`Sec-Fetch-Site` CSRF check, live DB non-banned admin standing).
+2. **RBAC Isolation (Fail-Closed, Uniform `404` Against Membership Enumeration):**
+   - Callers holding **`capabilities.members_read`** (`Owner | BoardAdmin | Moderator`) **OR** `caller.pubkey == target_pubkey` (own sidebar avatar): permitted to fetch any admitted member's avatar (`target_pubkey` present in `community_members`).
+   - Callers holding **ONLY** `capabilities.merchants_read` (i.e., `Educator` without `members_read`): permitted **ONLY** when `target_pubkey == caller.pubkey` **OR** `target_pubkey` is an active, non-banned `VerifiedMerchant` (`is_banned = 0` and `roles_json` contains `verified_merchant`).
+   - Any unauthorized target, non-member, missing `kind:0`, external `picture` URL, or ineligible blob MUST return uniform **`404 ADMIN_AVATAR_NOT_FOUND`** (never `403` revealing target existence).
+3. **Blob Resolution & Integrity Gates:**
+   - Reads `target_pubkey`'s latest non-expired `kind:0` event from local `nostr_events`, parses `picture`, and requires exact canonical `https://<state.blossom_host>/blossom/<64-lower-hex>` (`404` otherwise).
+   - Verifies `expected_sha256` is **NOT** in `blossom_denylist` AND **NOT** in `backup_tombstone_ledger` (`artifact_type = 'blob'`).
+   - Loads blob bytes from `blossom_blobs` requiring **`storage_class IN ('A', 'B-1')`** (**STRICTLY NEVER `'B-2'`**) AND **`scan_status = 'CLEAN'`**.
+   - Re-verifies **`sha256_hex(&bytes) == expected_sha256`** and inspects magic bytes strictly permitting **`image/jpeg | image/png | image/webp`** (**NEVER** SVG, GIF, HTML, PDF, or trusted client MIME); any mismatch fails closed with `404 ADMIN_AVATAR_NOT_FOUND`.
+4. **Exact `200 OK` Response Headers:**
+   - `Content-Type: <magic_mime>` (`image/jpeg`, `image/png`, or `image/webp`)
+   - `X-Content-Type-Options: nosniff`
+   - `Cross-Origin-Resource-Policy: same-origin`
+   - `Cache-Control: private, no-store`
+   - `Content-Security-Policy: default-src 'none'; sandbox`
+   - `Content-Disposition: inline`
+5. **Admin Web Fetch & Volatile Cache Contract (`apps/admin_web/js/{api,app}.js`):**
+   - Authenticated `fetch("/api/v1/admin/avatars/" + pubkey)` -> verifies HTTP `200`, `<= 2 MiB`, allowed image MIME -> `FileReader.readAsDataURL(blob)` -> validates strictly against **`SAFE_IMAGE_DATA_URL_RE`** (`^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$`).
+   - Stored strictly in a volatile in-memory JS **`Map`** keyed by `${pubkey}:${avatarSha256}` (automatic rotation invalidation), capped at **`<= 256` entries** (FIFO/LRU eviction), and unconditionally wiped on logout, session expiry, and `pagehide`.
+   - `/admin/*` CSP remains strictly **`img-src 'self' data:`** (zero external image hosts, zero `blob:`/`unsafe-*` relaxation).
+
+### 16.3 Automatic Client-Side External Avatar Mirror (`crates/adapter-relay-sync` + `crates/app-runtime`)
+1. **Trigger & Non-Blocking Best-Effort Contract:**
+   - Fires automatically when a member imports an existing Nostr `nsec` (hydrating external public `kind:0` metadata) **OR** saves personal profile metadata carrying an external `https://` `picture` URL whose host `!= active_blossom_host` (and not matching `known_private_hosts`).
+   - Strictly **non-blocking & best-effort**: NEVER blocks login, key import, onboarding, or profile save; failures degrade silently (structured warning with zero PII/URL secrets) and leave the member's profile intact. Deduplicated in-memory per `(active_blossom_host, external_picture_url)` to avoid redundant uploads.
+2. **SSRF-Hardened Pure-Rust Fetch, EXIF Strip & Dual-Scope Publish (`crates/adapter-relay-sync/src/http_client.rs` + `crates/app-runtime`):**
+   - Uses existing pure-Rust HTTP/TLS stack (`httparse` + `tokio-rustls`/`ring`/`webpki-roots`; zero `reqwest`, zero new crates):
+     - Initial URL validated via **`validate_lnurl_https_url`** (`https://`, port `443`, public FQDN, zero userinfo/control/BiDi, rejected if host is in `known_private_hosts` or equals `active_blossom_host`).
+     - Single-pass DNS resolution + post-DNS IP pinning via **`validate_resolved_dial_ips_with_code`** (blocking loopback, RFC1918, link-local, CGNAT, ULA, IPv4-mapped IPv6, multicast, unspecified) + direct TCP connect to pinned IP + TLS SNI/X.509 verification.
+     - Explicit bounded redirect policy: **`max_redirects = 2`**, where **EVERY** redirect `Location` hop (`301`/`302`/`303`/`307`/`308`) MUST resolve to an `https://` port-`443` public-FQDN URL that independently re-passes `validate_lnurl_https_url`, non-`known_private_hosts`, and fresh `validate_resolved_dial_ips_with_code` post-DNS IP pinning; `> 2` hops, scheme downgrade, or any private/invalid hop fails closed.
+     - Hard transfer limits: **`<= 10 s`** total deadline across all hops and **`<= 2 MiB`** (`PUBLIC_BLOSSOM_IMAGE_MAX_BYTES`) streaming byte cap.
+   - Strict magic-byte validation via **`detect_image_magic_mime`** (`image/jpeg | image/png | image/webp` ONLY — zero SVG/GIF/HTML) -> structural EXIF/GPS/XMP/IPTC/polyglot strip & `<= 100 MP` bomb check via **`adapter_blossom_security::strip_image_metadata_strict`**.
+   - Uploads sanitized bytes to the active community Blossom server (`PUT /blossom/upload`, **`Class B-1`**, NIP-98 body-SHA256 bound), yielding canonical `https://<active_blossom_host>/blossom/<sha256>`.
+   - **Dual-Scope Preservation:** Publishes the mirrored community Blossom `picture` URL ONLY to **`RelayScope::LocalCommunity`** `kind:0` (`["-"]`), leaving **`RelayScope::PublicInternational`** `kind:0` **100% unchanged** so the member's external Primal/public avatar URL remains intact on public relays.
+   - Exposes an offline **`*_with_resolved_ips`** test seam for deterministic verification of DNS-rebinding, redirect-SSRF, size-cap, MIME, and EXIF-stripping behavior. Zero new crates, zero new C-ABI exports (`17 prod / 0 test`), zero new Android permissions (`INTERNET` only).
+
+### 16.4 Admin Web "Operations Desk" UX, Login Timer Hardening & Merchants Redesign (`apps/admin_web/**`)
+1. **Login 2× Countdown Hardening (`apps/admin_web/js/api.js` & `apps/admin_web/js/app.js`):**
+   - `api.js`: Enforces a single-fire **`onSessionExpired`** guard (`const hadSession = Boolean(sessionToken); wipeSession(); if (hadSession && typeof onSessionExpired === "function") { onSessionExpired(...); }`) across **all 3** `401` handling paths (`request`, `uploadBlossomImageBinary`, and `fetchBlossomImageDataUrl` / avatar fetch), preventing concurrent dashboard `401` responses from spawning duplicate QR login cycles.
+   - `app.js`: Enforces monotonic **`state.qrRequestSeq`** + **`state.qrLoading`** in-flight lock; after awaiting `POST /api/v1/admin/auth/qr-init`, aborts if `seq !== state.qrRequestSeq || state.view !== "login"`; invokes **`stopQrTimers()`** unconditionally before scheduling new intervals; computes countdown seconds strictly from wall-clock deadline **`Math.max(0, Math.ceil((deadlineMs - Date.now()) / 1000))`** rather than mutating a tick counter.
+2. **Self-Hosted Typography, Surface Grammar & WCAG 2.1 AA/AAA Hardening:**
+   - Self-hosted **`Public Sans` (`OFL-1.1`)** WOFF2 font files under **`apps/admin_web/fonts/`** (`@font-face` local `url('../fonts/...')`, zero external CDN, `default-src 'self'` / `font-src 'self'` unchanged; `*.woff2` marked `-text` binary in `.gitattributes`).
+   - Refined desktop radii: **`12px`** (cards/modals/drawers), **`8px`** (inputs/buttons), **`6px`** (pills/chips); **zero** `4px` left-border accent stripes; **zero** card-in-card nesting; raw protocol jargon scrubbed from Steward-facing labels and help copy.
+   - Accessibility fixes: **`.sas-box`** `#1E1512` ink on `#F9C53D` background (`>= 10:1` AAA), **`.nav-tab-badge`** WCAG AA+ contrast, **`.icon-on-dark`** on solid danger buttons, modal & drawer keyboard focus-trap + Escape dismiss + trigger focus-restore, semantic `<button>`/`role="tab"`/`aria-selected` navigation, and `@media (prefers-reduced-motion: reduce)` compliance.
+3. **Sidebar Roadmap Tabs (Founder Decision):**
+   - All 4 planned roadmap tabs (**`Workshop`**, **`AI`**, **`MCP / API`**, **`Settings`**) remain visible and calmly styled in the sidebar as the team/tester roadmap.
+4. **Home ("Operations Desk") & Merchants/Claims Redesign:**
+   - **Home:** Compact hairline-divided **Community Pulse Bar** (Members, Verified Shops, Open Claims, Open Reports, Active Courses) + actionable **"Needs Attention" Inbox** (pending merchant claims, open Townsquare reports, pending phone signatures with one-click navigation) + human-first **Recent Activity** feed.
+   - **Merchants & Claims:** 3 structured sub-tabs (**`Claims Queue`**, **`Verified Shops`**, **`Nearby Map Shops`**) + compact directory rows + **`460px` Slide-Over Inspector Drawer** with a human member picker (display name + avatar + handle) and a mandatory **Anti-Hijack confirmation checkbox** that MUST be checked before **`Approve & Publish Pin`** activates.
+   - **Unified `IdentityLockup` Component:** Circular avatar (`36px` compact / `40px` standard) for people and **`12px` rounded square** for shops; falls back to **6 deterministic warm Kijiji earth-tone monograms** (`>= 7:1` AAA ink contrast) whenever `avatar_sha256` is `null` or loading; hydrates asynchronously via `fetchAdminAvatarDataUrl(pubkey)` with zero layout shift and zero `innerHTML`.
+
+### 16.5 Mobile Flutter Townsquare Collapsed Chrome (`apps/client_flutter/`)
+- On Tab 4 Townsquare (`Local` & `International`, when `_isTownsquareHeaderCollapsible` is active in `apps/client_flutter/lib/presentation/app_shell.dart`), bind the shell top chrome directly to `_townsquareHeaderController` (`collapse = _townsquareHeaderController.value.clamp(0.0, 1.0)`):
+  1. **Header & Status-Bar Backdrop:** Smoothly interpolate **`Color.lerp(KijijiTokens.surfaceEspresso, KijijiTokens.surfacePaper, collapse)`**.
+  2. **Content Sheet Top Radius:** Smoothly flatten **`KijijiTokens.sheetTopRadius * (1.0 - collapse)`** down to exactly **`0.0`** when fully collapsed (completely flat edge-to-edge paper surface, zero rounded corners).
+  3. **Android Edge-to-Edge System UI Overlay:** Drive `AnnotatedRegion<SystemUiOverlayStyle>` dynamically with `statusBarColor: Colors.transparent`, **`statusBarIconBrightness: collapse >= 0.5 ? Brightness.dark : Brightness.light`**, and `statusBarBrightness: collapse >= 0.5 ? Brightness.light : Brightness.dark` (matching `KijijiTokens.lightSurfaceOverlayStyle` / `KijijiTokens.darkHeaderOverlayStyle`).
+
+### 16.6 Locked Invariants, Tier Mapping & Verification Delta
+1. **Hard Budgets (Zero Creep):** `0` new Rust crates, `0` new Flutter packages, `0` new C-ABI exports (`17 prod / 0 test`), `0` new Android permissions (`INTERNET` only), `0` DB migrations (`0001..0007` untouched), `/admin/*` CSP strictly **`img-src 'self' data:`** unchanged, `0` `innerHTML` sinks, `0` CRLF in `apps/admin_web/**` text assets (`*.woff2` binary `-text` in `.gitattributes`), and recomputed SRI integrity attributes verified by `scripts/verify_web_sri_and_csp.mjs`.
+2. **Blast-Radius Tier Mapping:**
+   - **Tier-1 (`HITL_REQUIRED`, Human-approved):** `services/relay-server/src/admin_api/**`, `crates/adapter-relay-sync/src/http_client.rs`, `crates/app-runtime/src/**`.
+   - **Tier-2/3:** `apps/admin_web/**`, `apps/client_flutter/lib/presentation/app_shell.dart`, `scripts/verify_web_sri_and_csp.mjs`, `.gitattributes`.
+3. **Verification Delta (Parallel Lanes `I1A` / `I1B` / `I1C`):**
+   - **`I1A` (Relay):** Automated tests proving `kind:0` enrichment & exact explicit-`null` wire shape across all 7 endpoints (batch `<= 500`, control/BiDi/HTML sanitization, external-picture `null` coercion); `/api/v1/admin/avatars/{pubkey}` RBAC matrix (`Owner`/`BoardAdmin`/`Moderator` vs. `Educator` own-avatar & `VerifiedMerchant`-only with uniform `404` on non-merchants), `reject_non_empty_query`, `B-2`/denylist/tombstone/non-`CLEAN`/SHA-mismatch/SVG/external-URL rejection, and exact 6 security headers.
+   - **`I1B` (Admin Web):** `scripts/verify_web_sri_and_csp.mjs` PASS (`0` CRLF in text assets, binary `*.woff2` excluded from text CRLF check, strict CSP `img-src 'self' data:`, `0` `innerHTML`, valid SRI); JS tests proving single-fire `onSessionExpired` across all 3 `401` paths, monotonic `qrRequestSeq` + wall-clock countdown preventing 2× speed, `<= 256`-entry volatile avatar cache wipe on logout/`pagehide`, `IdentityLockup` 6-palette AAA monograms, Home Inbox, and Merchants 3-tab + `460px` drawer Anti-Hijack gate.
+   - **`I1C` (Rust Client + Flutter):** Offline `*_with_resolved_ips` tests proving private-IP, >2-hop/private-redirect, `> 2 MiB`, SVG, and EXIF/GPS-stripping enforcement + `LocalCommunity`-only `kind:0` update leaving `PublicInternational` `kind:0` untouched; Flutter widget test proving Townsquare `collapse = 0.0 -> 1.0` smoothly interpolates `surfaceEspresso -> surfacePaper`, flattens `sheetTopRadius` to `0.0`, and flips `SystemUiOverlayStyle.statusBarIconBrightness` to `Brightness.dark` at `>= 0.5`.

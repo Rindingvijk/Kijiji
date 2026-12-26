@@ -755,24 +755,104 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
         final Widget? adaptiveHeaderContent =
             _buildAdaptiveHeaderContent(context, snapshot);
         final SyncStatusDto? effectiveSync = _effectiveSyncStatus();
-        final Widget mainColumn = ColoredBox(
-          color: isShopWalletHeader
-              ? KijijiTokens.surfaceSunGold
-              : KijijiTokens.surfaceEspresso,
-          child: Column(
-            children: <Widget>[
-              if (_isTownsquareHeaderCollapsible)
-                AnimatedBuilder(
-                  animation: _townsquareHeaderController,
-                  builder: (BuildContext _, Widget? __) => EspressoMasterHeader(
+        final Color baseHeaderBg = isShopWalletHeader
+            ? KijijiTokens.surfaceSunGold
+            : KijijiTokens.surfaceEspresso;
+        final Widget bodySheetInner = ColoredBox(
+          color: KijijiTokens.surfacePaper,
+          child: Padding(
+            key: const Key('app_shell_body_nav_safe_inset'),
+            padding: EdgeInsets.only(bottom: systemNavBarBottom),
+            child: _buildBodyContent(context, snapshot),
+          ),
+        );
+        final Widget? desktopSidebar = isDesktop
+            ? DesktopMasterSidebar(
+                activeTab: _activeTab,
+                language: _language,
+                communityShortName: snapshot.communityShortName,
+                onSelectTab: _selectTab,
+              )
+            : null;
+        final Widget? fabWidget = showFab
+            ? FloatingActionButton(
+                key: const Key('primary_add_fab'),
+                backgroundColor: KijijiTokens.accentBitcoin,
+                foregroundColor: KijijiTokens.surfaceEspresso,
+                elevation: 4,
+                shape: const CircleBorder(),
+                tooltip: _activeTab == AppTab.market
+                    ? 'Add Listing'
+                    : (_townsquareScope == TownsquareScope.dms
+                          ? 'New Chat'
+                          : 'New Post'),
+                onPressed: () {
+                  if (_activeTab == AppTab.market) {
+                    _openMarketAddProductSheet(context, snapshot);
+                  } else if (_activeTab == AppTab.townsquare) {
+                    if (_townsquareScope == TownsquareScope.dms) {
+                      _openChatsNewActionSheet(context);
+                    } else {
+                      _openTownsquareComposeSheet(context, snapshot);
+                    }
+                  }
+                },
+                child: const KijijiStiftIcon(StiftIconId.plus, size: 26),
+              )
+            : null;
+        final Widget? bottomNavWidget = isDesktop
+            ? null
+            : FloatingCappuccinoDock(
+                activeTab: _activeTab,
+                language: _language,
+                showLabels: _showDockLabels,
+                onSelectTab: _selectTab,
+              );
+
+        return AnimatedBuilder(
+          animation: _townsquareHeaderController,
+          child: bodySheetInner,
+          builder: (BuildContext _, Widget? cachedBodySheetInner) {
+            final double collapse = _isTownsquareHeaderCollapsible
+                ? _townsquareHeaderController.value.clamp(0.0, 1.0)
+                : 0.0;
+            final Color chromeBg = _isTownsquareHeaderCollapsible
+                ? Color.lerp(
+                    baseHeaderBg,
+                    KijijiTokens.surfacePaper,
+                    collapse,
+                  )!
+                : baseHeaderBg;
+            final double sheetTopRadius = _isTownsquareHeaderCollapsible
+                ? KijijiTokens.sheetTopRadius * (1.0 - collapse)
+                : KijijiTokens.sheetTopRadius;
+            final BorderRadius sheetBorderRadius = sheetTopRadius <= 0.001
+                ? BorderRadius.zero
+                : BorderRadius.vertical(
+                    top: Radius.circular(sheetTopRadius),
+                  );
+            final SystemUiOverlayStyle overlayStyle = isShopWalletHeader
+                ? KijijiTokens.lightSurfaceOverlayStyle
+                : (_isTownsquareHeaderCollapsible && collapse >= 0.5
+                      ? KijijiTokens.lightSurfaceOverlayStyle
+                      : KijijiTokens.darkHeaderOverlayStyle);
+
+            final Widget mainColumn = ColoredBox(
+              key: const Key('app_shell_chrome_backdrop'),
+              color: chromeBg,
+              child: Column(
+                children: <Widget>[
+                  EspressoMasterHeader(
                     activeTab: _activeTab,
                     snapshot: snapshot,
                     language: _language,
                     isShopWalletTheme: isShopWalletHeader,
                     unreadNotificationsCount: unreadNotificationsCount,
                     syncStatus: effectiveSync,
-                    collapseProgress: _townsquareHeaderController.value,
-                    collapsibleBodyKey: _townsquareHeaderBodyKey,
+                    collapseProgress: collapse,
+                    collapsibleBodyKey: _isTownsquareHeaderCollapsible
+                        ? _townsquareHeaderBodyKey
+                        : null,
                     onTapSyncStatus: () {
                       _handleSyncRefresh().ignore();
                       _openCommunitiesRelaysSheet(context);
@@ -781,97 +861,36 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
                         _openNotificationsScreen(context, snapshot),
                     adaptiveContent: adaptiveHeaderContent,
                   ),
-                )
-              else
-                EspressoMasterHeader(
-                  activeTab: _activeTab,
-                  snapshot: snapshot,
-                  language: _language,
-                  isShopWalletTheme: isShopWalletHeader,
-                  unreadNotificationsCount: unreadNotificationsCount,
-                  syncStatus: effectiveSync,
-                  onTapSyncStatus: () {
-                    _handleSyncRefresh().ignore();
-                    _openCommunitiesRelaysSheet(context);
-                  },
-                  onNotificationsPressed: () =>
-                      _openNotificationsScreen(context, snapshot),
-                  adaptiveContent: adaptiveHeaderContent,
-                ),
-              Expanded(
-                child: ClipRRect(
-                  borderRadius: const BorderRadius.vertical(
-                    top: Radius.circular(KijijiTokens.sheetTopRadius),
-                  ),
-                  child: ColoredBox(
-                    color: KijijiTokens.surfacePaper,
-                    child: Padding(
-                      key: const Key('app_shell_body_nav_safe_inset'),
-                      padding: EdgeInsets.only(bottom: systemNavBarBottom),
-                      child: _buildBodyContent(context, snapshot),
+                  Expanded(
+                    child: ClipRRect(
+                      key: const Key('app_shell_content_sheet_clip'),
+                      borderRadius: sheetBorderRadius,
+                      child: cachedBodySheetInner,
                     ),
                   ),
-                ),
+                ],
               ),
-            ],
-          ),
-        );
+            );
 
-        return AnnotatedRegion<SystemUiOverlayStyle>(
-          value: isShopWalletHeader
-              ? KijijiTokens.lightSurfaceOverlayStyle
-              : KijijiTokens.darkHeaderOverlayStyle,
-          child: Scaffold(
-            backgroundColor: KijijiTokens.surfacePaper,
-            extendBody: !isDesktop,
-            body: isDesktop
-                ? Row(
-                    children: <Widget>[
-                      DesktopMasterSidebar(
-                        activeTab: _activeTab,
-                        language: _language,
-                        communityShortName: snapshot.communityShortName,
-                        onSelectTab: _selectTab,
-                      ),
-                      Expanded(child: mainColumn),
-                    ],
-                  )
-                : mainColumn,
-            floatingActionButton: showFab
-                ? FloatingActionButton(
-                    key: const Key('primary_add_fab'),
-                    backgroundColor: KijijiTokens.accentBitcoin,
-                    foregroundColor: KijijiTokens.surfaceEspresso,
-                    elevation: 4,
-                    shape: const CircleBorder(),
-                    tooltip: _activeTab == AppTab.market
-                        ? 'Add Listing'
-                        : (_townsquareScope == TownsquareScope.dms
-                              ? 'New Chat'
-                              : 'New Post'),
-                    onPressed: () {
-                      if (_activeTab == AppTab.market) {
-                        _openMarketAddProductSheet(context, snapshot);
-                      } else if (_activeTab == AppTab.townsquare) {
-                        if (_townsquareScope == TownsquareScope.dms) {
-                          _openChatsNewActionSheet(context);
-                        } else {
-                          _openTownsquareComposeSheet(context, snapshot);
-                        }
-                      }
-                    },
-                    child: const KijijiStiftIcon(StiftIconId.plus, size: 26),
-                  )
-                : null,
-            bottomNavigationBar: isDesktop
-                ? null
-                : FloatingCappuccinoDock(
-                    activeTab: _activeTab,
-                    language: _language,
-                    showLabels: _showDockLabels,
-                    onSelectTab: _selectTab,
-                  ),
-          ),
+            return AnnotatedRegion<SystemUiOverlayStyle>(
+              key: const Key('app_shell_system_ui_overlay_region'),
+              value: overlayStyle,
+              child: Scaffold(
+                backgroundColor: KijijiTokens.surfacePaper,
+                extendBody: !isDesktop,
+                body: isDesktop
+                    ? Row(
+                        children: <Widget>[
+                          desktopSidebar!,
+                          Expanded(child: mainColumn),
+                        ],
+                      )
+                    : mainColumn,
+                floatingActionButton: fabWidget,
+                bottomNavigationBar: bottomNavWidget,
+              ),
+            );
+          },
         );
       },
     );

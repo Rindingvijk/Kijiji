@@ -473,6 +473,14 @@
       expiresAtUnix = 0;
     }
 
+    function handleUnauthorizedExpiry(errMsg) {
+      const hadSession = Boolean(sessionToken);
+      wipeSession();
+      if (hadSession && typeof onSessionExpired === "function") {
+        onSessionExpired(String(errMsg));
+      }
+    }
+
     if (typeof root.addEventListener === "function") {
       root.addEventListener("pagehide", wipeSession);
     }
@@ -553,10 +561,7 @@
           (data && (data.message || data.detail || data.error)) ||
           "Request failed with status " + String(response.status);
         if (response.status === 401 && !cfg.unauthenticated && !cfg.suppressExpiryHook) {
-          wipeSession();
-          if (onSessionExpired) {
-            onSessionExpired(String(errMsg));
-          }
+          handleUnauthorizedExpiry(errMsg);
         }
         throw new AdminApiError(String(errMsg), response.status, String(errCode));
       }
@@ -637,10 +642,7 @@
           (data && (data.message || data.detail || data.error)) ||
           "Image upload failed with status " + String(response.status);
         if (response.status === 401) {
-          wipeSession();
-          if (onSessionExpired) {
-            onSessionExpired(String(errMsg));
-          }
+          handleUnauthorizedExpiry(errMsg);
         }
         throw new AdminApiError(String(errMsg), response.status, String(errCode));
       }
@@ -682,9 +684,7 @@
       };
     }
 
-    async function fetchBlossomImageDataUrl(apiPrefix, sha256, fieldLabel) {
-      const cleanSha = assertStrictLowerHex64(sha256, fieldLabel || "image.sha256");
-      const apiPath = apiPrefix + cleanSha;
+    async function fetchAuthenticatedImageDataUrl(apiPath) {
       const headers = {
         Accept: "image/*",
       };
@@ -719,10 +719,7 @@
           (data && (data.message || data.detail || data.error)) ||
           "Image fetch failed with status " + String(response.status);
         if (response.status === 401) {
-          wipeSession();
-          if (onSessionExpired) {
-            onSessionExpired(String(errMsg));
-          }
+          handleUnauthorizedExpiry(errMsg);
         }
         throw new AdminApiError(String(errMsg), response.status, String(errCode));
       }
@@ -759,6 +756,16 @@
       }
 
       return readBlobAsSafeImageDataUrl(blob);
+    }
+
+    async function fetchBlossomImageDataUrl(apiPrefix, sha256, fieldLabel) {
+      const cleanSha = assertStrictLowerHex64(sha256, fieldLabel || "image.sha256");
+      return fetchAuthenticatedImageDataUrl(apiPrefix + cleanSha);
+    }
+
+    async function fetchAdminAvatarDataUrl(pubkey) {
+      const cleanPubkey = assertStrictLowerHex64(pubkey, "avatar.pubkey");
+      return fetchAuthenticatedImageDataUrl("/api/v1/admin/avatars/" + cleanPubkey);
     }
 
     return {
@@ -846,6 +853,11 @@
 
       async getMe() {
         return request("GET", "/api/v1/admin/me", null);
+      },
+
+      // Same-origin Community Blossom Avatar Proxy (ADR-0006 §16.2)
+      async fetchAdminAvatarDataUrl(pubkey) {
+        return fetchAdminAvatarDataUrl(pubkey);
       },
 
       // Map & Location endpoints
