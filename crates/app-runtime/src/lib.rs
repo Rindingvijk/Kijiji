@@ -1241,6 +1241,26 @@ pub enum RuntimeCommand {
     SearchInternationalProfiles {
         query: String,
     },
+    /// Submits a privacy-first anonymous Townsquare report signal to
+    /// `POST /api/v1/townsquare/report-signal` alongside the primary E2EE NIP-59 report
+    /// (`ADR-0006` §15.3 & §15.5, `0` reporter PII, `0` new C-ABI exports!).
+    SubmitTownsquareReportSignal {
+        target_event_id: String,
+        category: String,
+    },
+    /// Loads pending Governance phone signing requests (`kind:1` announcements & `kind:30078`
+    /// official groups) belonging strictly to the caller via
+    /// `GET /api/v1/admin/governance/sign-requests/pending` (`ADR-0006` §15.4 & §15.5, `0` new C-ABI exports!).
+    LoadPendingGovernanceSignRequests,
+    /// Validates, locally BIP-340 signs (zero key leaves device!), and submits a pending Governance
+    /// event (`kind:1` or `kind:30078`) to `POST /api/v1/admin/governance/sign-requests/{req_id}/complete`
+    /// (`ADR-0006` §15.4 & §15.5, `0` new C-ABI exports!).
+    ApproveAndSignGovernanceRequest {
+        req_id: String,
+        kind: u16,
+        tags: Vec<Vec<String>>,
+        content: String,
+    },
     LockAndWipeSession,
 }
 
@@ -1882,6 +1902,21 @@ impl fmt::Debug for RuntimeCommand {
                 .debug_struct("SearchInternationalProfiles")
                 .field("query", &"<REDACTED_QUERY>")
                 .finish(),
+            Self::SubmitTownsquareReportSignal { category, .. } => f
+                .debug_struct("SubmitTownsquareReportSignal")
+                .field("target_event_id", &"<REDACTED_TARGET_EVENT_ID>")
+                .field("category", category)
+                .finish(),
+            Self::LoadPendingGovernanceSignRequests => {
+                f.write_str("LoadPendingGovernanceSignRequests")
+            }
+            Self::ApproveAndSignGovernanceRequest { kind, tags, .. } => f
+                .debug_struct("ApproveAndSignGovernanceRequest")
+                .field("req_id", &"<REDACTED_GOV_SIGN_REQ_ID>")
+                .field("kind", kind)
+                .field("tags_len", &tags.len())
+                .field("content", &"<REDACTED_CONTENT>")
+                .finish(),
             Self::LockAndWipeSession => f.write_str("LockAndWipeSession"),
         }
     }
@@ -1966,6 +2001,11 @@ impl CommunityRegistryState {
             role: CommunityRole::Neighbor,
             p2p_listing_expiry_days: DEFAULT_MARKET_P2P_EXPIRY_DAYS,
             market_categories: default_market_listing_categories(),
+            welcome_message: None,
+            default_language: None,
+            tourist_can_post_general: false,
+            avatar_image_url: None,
+            banner_image_url: None,
         }
     }
 
@@ -1984,6 +2024,11 @@ impl CommunityRegistryState {
             role: CommunityRole::Neighbor,
             p2p_listing_expiry_days: DEFAULT_MARKET_P2P_EXPIRY_DAYS,
             market_categories: default_market_listing_categories(),
+            welcome_message: None,
+            default_language: Some("en".to_string()),
+            tourist_can_post_general: false,
+            avatar_image_url: None,
+            banner_image_url: None,
         };
         let kilifi = CommunityStateDto {
             community_id: KILIFI_COMMUNITY_ID.to_string(),
@@ -1999,6 +2044,11 @@ impl CommunityRegistryState {
             role: CommunityRole::Neighbor,
             p2p_listing_expiry_days: DEFAULT_MARKET_P2P_EXPIRY_DAYS,
             market_categories: default_market_listing_categories(),
+            welcome_message: None,
+            default_language: Some("en".to_string()),
+            tourist_can_post_general: false,
+            avatar_image_url: None,
+            banner_image_url: None,
         };
         let mut catalog_by_relay = BTreeMap::new();
         catalog_by_relay.insert(
@@ -8625,6 +8675,34 @@ impl AppRuntime {
                 query.zeroize();
                 outcome
             }
+            RuntimeCommand::SubmitTownsquareReportSignal {
+                mut target_event_id,
+                mut category,
+            } => {
+                let outcome = self.submit_townsquare_report_signal_inner(
+                    &target_event_id,
+                    &category,
+                    trace_id,
+                );
+                target_event_id.zeroize();
+                category.zeroize();
+                outcome
+            }
+            RuntimeCommand::LoadPendingGovernanceSignRequests => {
+                self.load_pending_governance_sign_requests_inner(trace_id)
+            }
+            RuntimeCommand::ApproveAndSignGovernanceRequest {
+                mut req_id,
+                kind,
+                tags,
+                content,
+            } => {
+                let outcome = self.approve_and_sign_governance_request_inner(
+                    &req_id, kind, tags, content, trace_id,
+                );
+                req_id.zeroize();
+                outcome
+            }
             RuntimeCommand::LockAndWipeSession => {
                 self.wipe_all_volatile_state();
                 Ok("session-wiped".to_string())
@@ -10571,6 +10649,11 @@ impl AppRuntime {
                         role: admission_res.role,
                         p2p_listing_expiry_days: DEFAULT_MARKET_P2P_EXPIRY_DAYS,
                         market_categories: default_market_listing_categories(),
+                        welcome_message: None,
+                        default_language: None,
+                        tourist_can_post_general: false,
+                        avatar_image_url: None,
+                        banner_image_url: None,
                     }
                 });
             dto.role = admission_res.role;
@@ -10637,6 +10720,9 @@ impl AppRuntime {
         // SEC-M22-SPEC-03: Unconditionally purge Class B-1 private media cache & persisted community caches on community switch!
         self.purge_private_media_if_configured();
         self.purge_persisted_community_caches_if_configured();
+        if let Ok(mut st) = self.townsquare_chat.lock() {
+            st.tourist_can_post_general = found.tourist_can_post_general;
+        }
         if let Ok(mut tr) = self.sync_tracker.lock() {
             tr.revoked_or_closed = false;
             tr.last_error_code = None;
@@ -11720,6 +11806,55 @@ impl AppRuntime {
             }
         }
 
+        // CR-SH-B4: Seed `townsquare_chat.like_counts` & `like_actors` from `unique_likers_by_note`
+        // while preserving any local caller like delta so heart-tapping a Trending 48h note returns
+        // authoritative counts (instead of `1`) and survives `force_refresh: true`.
+        let own_pk = self.security.loaded_vault_pubkey(trace_id).ok();
+        let mut reconciled_like_counts: BTreeMap<String, u64> = BTreeMap::new();
+        if let Ok(mut st) = self.townsquare_chat.lock() {
+            for note_id in notes_by_id.keys() {
+                let remote_likers = unique_likers_by_note.get(note_id);
+                let remote_count = remote_likers.map_or(0, BTreeSet::len) as u64;
+                let locally_liked = st.liked_post_ids.contains(note_id);
+                let own_in_remote = own_pk
+                    .as_deref()
+                    .is_some_and(|pk| remote_likers.is_some_and(|set| set.contains(pk)));
+                let reconciled = if locally_liked && !own_in_remote {
+                    remote_count.saturating_add(1)
+                } else {
+                    remote_count
+                };
+                reconciled_like_counts.insert(note_id.clone(), reconciled);
+                if reconciled > 0 || locally_liked {
+                    if st.like_counts.len() >= outbox::MAX_FEED_EVENTS_IN_RAM
+                        && !st.like_counts.contains_key(note_id)
+                    {
+                        if let Some(oldest) = st.like_counts.keys().next().cloned() {
+                            st.like_counts.remove(&oldest);
+                            st.like_actors.remove(&oldest);
+                        }
+                    }
+                    st.like_counts.insert(note_id.clone(), reconciled);
+                    let actors = st.like_actors.entry(note_id.clone()).or_default();
+                    if let Some(rset) = remote_likers {
+                        for liker in rset {
+                            if actors.len() >= 256 {
+                                break;
+                            }
+                            actors.insert(liker.clone());
+                        }
+                    }
+                    if locally_liked {
+                        if let Some(ref pk) = own_pk {
+                            if actors.len() < 256 {
+                                actors.insert(pk.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let private_hosts = self.known_private_hosts_snapshot();
         let mut items: Vec<InternationalTrendingItemDto> = {
             let p_guard = self.profiles.lock().map_err(|_| {
@@ -11728,9 +11863,14 @@ impl AppRuntime {
             notes_by_id
                 .into_values()
                 .map(|event| {
-                    let like_count = unique_likers_by_note
+                    let like_count = reconciled_like_counts
                         .get(&event.id)
-                        .map_or(0, BTreeSet::len) as u64;
+                        .copied()
+                        .unwrap_or_else(|| {
+                            unique_likers_by_note
+                                .get(&event.id)
+                                .map_or(0, BTreeSet::len) as u64
+                        });
                     let rec = p_guard.international_profiles.get(&event.pubkey);
                     let author_name =
                         rec.and_then(|r| preferred_profile_name(&r.display_name, &r.name));
@@ -12438,6 +12578,11 @@ impl AppRuntime {
                         role,
                         p2p_listing_expiry_days: DEFAULT_MARKET_P2P_EXPIRY_DAYS,
                         market_categories: default_market_listing_categories(),
+                        welcome_message: None,
+                        default_language: None,
+                        tourist_can_post_general: false,
+                        avatar_image_url: None,
+                        banner_image_url: None,
                     });
                 if let Some(exp_raw) = expected_blossom_url.map(str::trim).filter(|s| !s.is_empty())
                 {
@@ -12641,6 +12786,20 @@ impl AppRuntime {
             .map(str::trim)
             .filter(|pk| is_canonical_hex64(pk))
             .map(ToString::to_string);
+        let effective_currency = fetched
+            .default_currency
+            .clone()
+            .unwrap_or_else(|| card.local_currency.clone());
+        let effective_welcome = fetched.welcome_message.clone().or_else(|| {
+            let w = card.welcome_summary.trim();
+            (!w.is_empty()).then(|| w.to_string())
+        });
+        let effective_language = fetched
+            .default_language
+            .clone()
+            .or_else(|| card.supported_languages.first().cloned());
+        let effective_tourist_can_post_general =
+            fetched.tourist_can_post_general.unwrap_or(false);
         let comm_dto = CommunityStateDto {
             community_id: comm_id.clone(),
             name: card.name.clone(),
@@ -12650,7 +12809,7 @@ impl AppRuntime {
             address_rail_mode,
             relay_pubkey: validated_relay_pubkey,
             authoritative_lnurl_nostr_pubkey: authoritative_pk,
-            fiat_currency: card.local_currency.clone(),
+            fiat_currency: effective_currency,
             city_weather_code: CityWeatherCode::Sunny,
             role: admitted_role,
             p2p_listing_expiry_days: fetched.p2p_listing_expiry_days,
@@ -12659,6 +12818,11 @@ impl AppRuntime {
             } else {
                 fetched.market_categories
             },
+            welcome_message: effective_welcome,
+            default_language: effective_language,
+            tourist_can_post_general: effective_tourist_can_post_general,
+            avatar_image_url: fetched.avatar_image_url.clone(),
+            banner_image_url: fetched.banner_image_url.clone(),
         };
 
         {
@@ -12690,6 +12854,9 @@ impl AppRuntime {
         // ingesting the newly joined community's events (`SEC-M22-SPEC-03` / `COND-01` / `SEC-B1-02`).
         self.purge_private_media_if_configured();
         self.purge_persisted_community_caches_if_configured();
+        if let Ok(mut st) = self.townsquare_chat.lock() {
+            st.tourist_can_post_general = comm_dto.tourist_can_post_general;
+        }
         self.apply_automatic_safe_fallback_for_active_community(trace_id);
 
         // CR-SD-NB07: Immediately refresh returning Steward/Merchant role via GET /api/v1/member/me
@@ -13435,6 +13602,14 @@ impl AppRuntime {
                 }
                 // C7b / ADR-0007: Best-effort refresh of community map merchant pins after WS sync succeeds
                 self.refresh_map_merchants_best_effort(&active_comm.relay_url, epoch, trace_id);
+                // CR-SH-B3 / ADR-0006 §15.2: Best-effort refresh of live NIP-11 profile overlay
+                // (welcome_message, default_currency, default_language, market_categories,
+                // tourist_can_post_general, avatar_image_url, banner_image_url). Never fails sync!
+                self.refresh_community_nip11_profile_best_effort(
+                    &active_comm.relay_url,
+                    epoch,
+                    trace_id,
+                );
                 // #6 + SEC-D-09: Best-effort refresh of caller's authoritative community role via GET /api/v1/member/me
                 // (propagates Err(RelayMembershipDenied) with immediate NEG-13 purge if banned or 403 revoked).
                 self.refresh_member_self_profile_best_effort(&active_comm.relay_url, epoch, trace_id)?;
@@ -13477,6 +13652,96 @@ impl AppRuntime {
             DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
                 .with_detail("failed to encode SyncActiveCommunityResponseDto JSON")
         })
+    }
+
+    /// Best-effort live NIP-11 profile hydration (`CR-SH-B3` / `ADR-0006` §15.2):
+    /// refreshes `CommunityStateDto` and live `townsquare_chat.tourist_can_post_general`
+    /// while strictly guarding against cross-community races (`session_epoch` + active `relay_url`)
+    /// and never failing sync on transient NIP-11 network errors.
+    fn refresh_community_nip11_profile_best_effort(
+        &self,
+        relay_url: &str,
+        epoch: u64,
+        trace_id: &str,
+    ) {
+        if relay_url.is_empty() || !self.network.is_live_enabled() {
+            return;
+        }
+        let cancel_rx = self.cancel_tx.subscribe();
+        let net = Arc::clone(&self.network);
+        let relay_owned = relay_url.to_string();
+        let tid = trace_id.to_string();
+        let Ok(fetched) = self.run_async(trace_id, async move {
+            net.fetch_nip11(&relay_owned, cancel_rx, &tid).await
+        }) else {
+            return;
+        };
+        if self.session_epoch.load(Ordering::SeqCst) != epoch {
+            return;
+        }
+        let card = &fetched.doc.circular_economy_profile.directory_card;
+        let effective_currency = fetched
+            .default_currency
+            .clone()
+            .unwrap_or_else(|| card.local_currency.clone());
+        let effective_welcome = fetched.welcome_message.clone().or_else(|| {
+            let w = card.welcome_summary.trim();
+            (!w.is_empty()).then(|| w.to_string())
+        });
+        let effective_language = fetched
+            .default_language
+            .clone()
+            .or_else(|| card.supported_languages.first().cloned());
+        let effective_categories = if fetched.market_categories.is_empty() {
+            default_market_listing_categories()
+        } else {
+            fetched.market_categories.clone()
+        };
+
+        let apply_to = |comm: &mut CommunityStateDto| {
+            comm.name = card.name.clone();
+            comm.fiat_currency = effective_currency.clone();
+            comm.p2p_listing_expiry_days = fetched.p2p_listing_expiry_days;
+            comm.market_categories = effective_categories.clone();
+            comm.welcome_message = effective_welcome.clone();
+            comm.default_language = effective_language.clone();
+            if let Some(flag) = fetched.tourist_can_post_general {
+                comm.tourist_can_post_general = flag;
+            }
+            comm.avatar_image_url = fetched.avatar_image_url.clone();
+            comm.banner_image_url = fetched.banner_image_url.clone();
+        };
+
+        let mut active_tourist_policy: Option<bool> = None;
+        if let Ok(mut c_guard) = self.communities.lock() {
+            let active_id = c_guard.active_community_id.clone();
+            let active_matches = c_guard
+                .joined
+                .iter()
+                .any(|c| c.community_id == active_id && c.relay_url == relay_url);
+            if !active_matches {
+                return;
+            }
+            if let Some(joined) = c_guard
+                .joined
+                .iter_mut()
+                .find(|c| c.relay_url == relay_url)
+            {
+                apply_to(joined);
+                if joined.community_id == active_id {
+                    active_tourist_policy = Some(joined.tourist_can_post_general);
+                }
+            }
+            if let Some(cat) = c_guard.catalog_by_relay.get_mut(relay_url) {
+                apply_to(cat);
+            }
+        }
+        if let Some(flag) = active_tourist_policy {
+            if let Ok(mut st) = self.townsquare_chat.lock() {
+                st.tourist_can_post_general = flag;
+            }
+            let _ = self.persist_communities_state_if_configured(trace_id);
+        }
     }
 
     fn upload_blossom_image_file_inner(
@@ -17649,6 +17914,12 @@ mod tests {
                         pubkey: None,
                         p2p_listing_expiry_days: DEFAULT_MARKET_P2P_EXPIRY_DAYS,
                         market_categories: default_market_listing_categories(),
+                        welcome_message: None,
+                        default_currency: None,
+                        default_language: None,
+                        tourist_can_post_general: None,
+                        avatar_image_url: None,
+                        banner_image_url: None,
                         doc: core_types::CircularEconomyNip11V1 {
                             supported_nips: vec![1, 11, 29, 40, 42, 43, 56, 57, 59, 70, 99],
                             limitation: core_types::Nip11Limitation {
@@ -17988,6 +18259,11 @@ mod tests {
                         role: CommunityRole::Neighbor,
                         p2p_listing_expiry_days: DEFAULT_MARKET_P2P_EXPIRY_DAYS,
                         market_categories: default_market_listing_categories(),
+                        welcome_message: None,
+                        default_language: None,
+                        tourist_can_post_general: false,
+                        avatar_image_url: None,
+                        banner_image_url: None,
                     },
                     CommunityStateDto {
                         community_id: "relay-kijiji-live-org".to_string(),
@@ -18003,6 +18279,11 @@ mod tests {
                         role: CommunityRole::Neighbor,
                         p2p_listing_expiry_days: DEFAULT_MARKET_P2P_EXPIRY_DAYS,
                         market_categories: default_market_listing_categories(),
+                        welcome_message: None,
+                        default_language: None,
+                        tourist_can_post_general: false,
+                        avatar_image_url: None,
+                        banner_image_url: None,
                     },
                 ],
                 member_roles_by_community: BTreeMap::new(),
@@ -20033,6 +20314,12 @@ mod tests {
                         pubkey: None,
                         p2p_listing_expiry_days: DEFAULT_MARKET_P2P_EXPIRY_DAYS,
                         market_categories: cats,
+                        welcome_message: None,
+                        default_currency: None,
+                        default_language: None,
+                        tourist_can_post_general: None,
+                        avatar_image_url: None,
+                        banner_image_url: None,
                         doc: core_types::CircularEconomyNip11V1 {
                             supported_nips: vec![1, 11, 29, 40, 42, 43, 56, 57, 59, 70, 99],
                             limitation: core_types::Nip11Limitation {
@@ -24746,6 +25033,11 @@ mod tests {
                 role: CommunityRole::Neighbor,
                 p2p_listing_expiry_days: DEFAULT_MARKET_P2P_EXPIRY_DAYS,
                 market_categories: default_market_listing_categories(),
+                welcome_message: None,
+                default_language: None,
+                tourist_can_post_general: false,
+                avatar_image_url: None,
+                banner_image_url: None,
             };
             c.joined = vec![comm];
             c.active_community_id = "c1-hub".to_string();
@@ -25547,6 +25839,11 @@ mod tests {
                     role: CommunityRole::Neighbor,
                     p2p_listing_expiry_days: DEFAULT_MARKET_P2P_EXPIRY_DAYS,
                     market_categories: default_market_listing_categories(),
+                    welcome_message: None,
+                    default_language: None,
+                    tourist_can_post_general: false,
+                    avatar_image_url: None,
+                    banner_image_url: None,
                 }];
                 c.active_community_id = "c1-revoked".to_string();
             }
@@ -25630,6 +25927,11 @@ mod tests {
                 role: CommunityRole::Neighbor,
                 p2p_listing_expiry_days: DEFAULT_MARKET_P2P_EXPIRY_DAYS,
                 market_categories: default_market_listing_categories(),
+                welcome_message: None,
+                default_language: None,
+                tourist_can_post_general: false,
+                avatar_image_url: None,
+                banner_image_url: None,
             }];
             c.active_community_id = "sc01-hub".to_string();
         }
@@ -27535,6 +27837,12 @@ mod tests {
             pubkey: Some("b".repeat(64)),
             p2p_listing_expiry_days: 30,
             market_categories: vec![],
+            welcome_message: None,
+            default_currency: None,
+            default_language: None,
+            tourist_can_post_general: None,
+            avatar_image_url: None,
+            banner_image_url: None,
             doc: core_types::CircularEconomyNip11V1 {
                 supported_nips: vec![1, 11, 42, 70],
                 limitation: core_types::Nip11Limitation {
@@ -28115,6 +28423,11 @@ mod tests {
                 role: CommunityRole::Neighbor,
                 p2p_listing_expiry_days: DEFAULT_MARKET_P2P_EXPIRY_DAYS,
                 market_categories: default_market_listing_categories(),
+                welcome_message: None,
+                default_language: None,
+                tourist_can_post_general: false,
+                avatar_image_url: None,
+                banner_image_url: None,
             };
             cg.active_community_id = comm.community_id.clone();
             cg.joined = vec![comm];
@@ -28422,6 +28735,11 @@ mod tests {
             role: CommunityRole::Neighbor,
             p2p_listing_expiry_days: DEFAULT_MARKET_P2P_EXPIRY_DAYS,
             market_categories: default_market_listing_categories(),
+            welcome_message: None,
+            default_language: None,
+            tourist_can_post_general: false,
+            avatar_image_url: None,
+            banner_image_url: None,
         };
         let comm_b = CommunityStateDto {
             community_id: "hub-beta".to_string(),
@@ -28437,6 +28755,11 @@ mod tests {
             role: CommunityRole::Educator,
             p2p_listing_expiry_days: DEFAULT_MARKET_P2P_EXPIRY_DAYS,
             market_categories: default_market_listing_categories(),
+            welcome_message: None,
+            default_language: None,
+            tourist_can_post_general: false,
+            avatar_image_url: None,
+            banner_image_url: None,
         };
         {
             let mut cg = rt.communities.lock().unwrap();
@@ -28589,5 +28912,381 @@ mod tests {
         );
         drop(rt2);
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn cr_sh_b3_and_b4_live_nip11_profile_hydration_and_trending_only_heart_tap_coherence() {
+        struct Round2MockTransport {
+            nip11: Mutex<adapter_relay_sync::http_client::Nip11FetchedDocument>,
+            trending_batch: Mutex<network::PublicTrendingWireBatch>,
+        }
+        impl LiveNetworkTransport for Round2MockTransport {
+            fn is_live_enabled(&self) -> bool {
+                true
+            }
+            fn fetch_nip11<'a>(
+                &'a self,
+                _: &'a str,
+                _: tokio::sync::watch::Receiver<u64>,
+                _: &'a str,
+            ) -> network::TransportFuture<'a, adapter_relay_sync::http_client::Nip11FetchedDocument>
+            {
+                let doc = self.nip11.lock().unwrap().clone();
+                Box::pin(async move { Ok(doc) })
+            }
+            fn redeem_admission_invite<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: &'a str,
+                _: tokio::sync::watch::Receiver<u64>,
+                _: &'a str,
+            ) -> network::TransportFuture<'a, adapter_relay_sync::http_client::AdmissionRedeemWireResult>
+            {
+                Box::pin(async move {
+                    Ok(adapter_relay_sync::http_client::AdmissionRedeemWireResult {
+                        role: CommunityRole::Tourist,
+                        admitted: true,
+                    })
+                })
+            }
+            fn sync_community_relay<'a>(
+                &'a self,
+                _: &'a str,
+                _: Option<i64>,
+                _: network::Nip42SignerFn,
+                _: tokio::sync::watch::Receiver<u64>,
+                _: &'a str,
+            ) -> network::TransportFuture<'a, network::RelaySyncBatchResult> {
+                Box::pin(async move {
+                    Ok(network::RelaySyncBatchResult {
+                        events: vec![],
+                        revoked_or_closed: false,
+                    })
+                })
+            }
+            fn publish_community_event<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a NostrEventEnvelope,
+                _: network::Nip42SignerFn,
+                _: tokio::sync::watch::Receiver<u64>,
+                _: &'a str,
+            ) -> network::TransportFuture<'a, network::RelayPublishResult> {
+                Box::pin(async move {
+                    Ok(network::RelayPublishResult {
+                        accepted: true,
+                        message: "ok".to_string(),
+                        revoked_or_closed: false,
+                    })
+                })
+            }
+            fn sync_public_relay<'a>(
+                &'a self,
+                _: &'a str,
+                _: Option<i64>,
+                _: tokio::sync::watch::Receiver<u64>,
+                _: &'a str,
+            ) -> network::TransportFuture<'a, Vec<NostrEventEnvelope>> {
+                Box::pin(async move { Ok(vec![]) })
+            }
+            fn publish_public_event<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a NostrEventEnvelope,
+                _: &'a [String],
+                _: tokio::sync::watch::Receiver<u64>,
+                _: &'a str,
+            ) -> network::TransportFuture<'a, (bool, String)> {
+                Box::pin(async move { Ok((true, String::new())) })
+            }
+            fn upload_blossom<'a>(
+                &'a self,
+                _: &'a str,
+                _: core_types::MediaClass,
+                _: &'a str,
+                _: &'a [u8],
+                _: &'a str,
+                _: &'a str,
+                _: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<'a, adapter_relay_sync::http_client::BlossomUploadWireResult>
+            {
+                Box::pin(async move {
+                    Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t))
+                })
+            }
+            fn fetch_blossom<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: core_types::MediaClass,
+                _: Option<&'a str>,
+                _: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<'a, adapter_relay_sync::http_client::BlossomFetchWireResult>
+            {
+                Box::pin(async move {
+                    Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t))
+                })
+            }
+            fn fetch_public_trending_48h_batch<'a>(
+                &'a self,
+                _: &'a [String],
+                _: i64,
+                _: &'a [String],
+                _: tokio::sync::watch::Receiver<u64>,
+                _: &'a str,
+            ) -> network::TransportFuture<'a, network::PublicTrendingWireBatch> {
+                let batch = self.trending_batch.lock().unwrap().clone();
+                Box::pin(async move { Ok(batch) })
+            }
+        }
+
+        let make_nip11 = |currency: &str,
+                          welcome: &str,
+                          lang: &str,
+                          tourist_post: bool,
+                          avatar: Option<String>,
+                          banner: Option<String>| {
+            let blossom = "https://media.kimbo-r2.org".to_string();
+            adapter_relay_sync::http_client::Nip11FetchedDocument {
+                canonical_wss_url: "wss://relay.kimbo-r2.org".to_string(),
+                relay_host: "relay.kimbo-r2.org".to_string(),
+                canonical_blossom_url: blossom.clone(),
+                pubkey: Some("a".repeat(64)),
+                p2p_listing_expiry_days: 45,
+                market_categories: vec!["Fresh Produce".to_string(), "Solar".to_string()],
+                welcome_message: Some(welcome.to_string()),
+                default_currency: Some(currency.to_string()),
+                default_language: Some(lang.to_string()),
+                tourist_can_post_general: Some(tourist_post),
+                avatar_image_url: avatar,
+                banner_image_url: banner,
+                doc: core_types::CircularEconomyNip11V1 {
+                    supported_nips: vec![1, 11, 29, 42, 70],
+                    limitation: core_types::Nip11Limitation {
+                        auth_required: true,
+                        restricted_writes: true,
+                    },
+                    circular_economy_profile: core_types::CircularEconomyProfileV1 {
+                        version: "1.0".to_string(),
+                        relay_auth_mode: "closed_nip42".to_string(),
+                        nip42_max_skew_seconds: 300,
+                        admission_modes: vec!["invite_qr".to_string()],
+                        blossom_url: blossom,
+                        blossom_private_class: "hybrid_b1_b2".to_string(),
+                        steward_report_delivery: "multi_steward_fanout_nip59".to_string(),
+                        directory_card: DirectoryCard7Fields {
+                            name: "Kimbo Live Hub".to_string(),
+                            welcome_summary: welcome.to_string(),
+                            approx_member_count: 88,
+                            verified_merchant_count: 14,
+                            supported_languages: vec![lang.to_string()],
+                            local_currency: currency.to_string(),
+                            public_classroom_preview_refs: vec![],
+                        },
+                        board_policy_summary: core_types::BoardPolicySummary {
+                            merchant_max_active_discounts: 3,
+                            merchant_broadcast_max_per_24h: 1,
+                            merchant_discount_max_expiry_seconds: 2592000,
+                        },
+                        lnurl_profile: None,
+                    },
+                },
+            }
+        };
+
+        let clock = Arc::new(VirtualClock::new(1_798_600_000));
+        let rng = Arc::new(SeededDeterministicRng::new(0x58_D4));
+
+        // Build a signed Trending-only public note (NEVER inserted into `self.townsquare_feed`)
+        // with 2 distinct likers (`liker1`, `liker2`)!
+        let sign_with_vault =
+            |seed: u64, kind: u16, tags: Vec<Vec<String>>, content: &str, ts: i64| {
+                let v_rng = SeededDeterministicRng::new(seed);
+                let v = SeparatedKeyVault::generate_new(&v_rng, "1234", "t-r2-v").unwrap();
+                v.sign_nostr_event(ts, kind, tags, content.to_string(), "t-r2-sign")
+                    .unwrap()
+            };
+        let trending_note = sign_with_vault(
+            0x2A1,
+            1,
+            vec![],
+            "Trending-only global Nostr circular economy note!",
+            clock.now_unix() - 600,
+        );
+        let like1 = sign_with_vault(
+            0x2B1,
+            7,
+            vec![vec!["e".to_string(), trending_note.id.clone()]],
+            "+",
+            clock.now_unix() - 300,
+        );
+        let like2 = sign_with_vault(
+            0x2C1,
+            7,
+            vec![vec!["e".to_string(), trending_note.id.clone()]],
+            "+",
+            clock.now_unix() - 200,
+        );
+
+        let avatar1 = format!("https://media.kimbo-r2.org/blossom/{}", "1".repeat(64));
+        let banner1 = format!("https://media.kimbo-r2.org/blossom/{}", "2".repeat(64));
+        let transport = Arc::new(Round2MockTransport {
+            nip11: Mutex::new(make_nip11(
+                "KES",
+                "Karibu Kimbo v1",
+                "en",
+                false,
+                Some(avatar1.clone()),
+                Some(banner1.clone()),
+            )),
+            trending_batch: Mutex::new(network::PublicTrendingWireBatch {
+                notes: vec![trending_note.clone()],
+                reactions: vec![like1, like2],
+                profiles: vec![],
+            }),
+        });
+
+        let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+            .with_network_transport(transport.clone());
+        let _own_pk = rt
+            .provision_native_account(rng.as_ref(), "1234", "t-r2-sh-prov")
+            .unwrap();
+
+        // 1. CR-SH-B3: Join hydrates initial NIP-11 profile fields (tourist_can_post_general = false)
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::JoinCommunityLive {
+                    relay_url: "wss://relay.kimbo-r2.org".to_string(),
+                    invite_code: Some(RedactedInviteCode::new("INV-R2-001")),
+                    expected_blossom_url: None,
+                },
+                "t-r2-join",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        {
+            let comm = rt.communities.lock().unwrap().active();
+            assert_eq!(comm.fiat_currency, "KES");
+            assert_eq!(comm.welcome_message.as_deref(), Some("Karibu Kimbo v1"));
+            assert_eq!(comm.default_language.as_deref(), Some("en"));
+            assert!(!comm.tourist_can_post_general);
+            assert_eq!(comm.avatar_image_url.as_deref(), Some(avatar1.as_str()));
+            assert_eq!(comm.banner_image_url.as_deref(), Some(banner1.as_str()));
+            assert!(!rt.townsquare_chat.lock().unwrap().tourist_can_post_general);
+        }
+
+        // 2. CR-SH-B3: Admin Dashboard updates NIP-11 overlay (`SATS`, `sw`, `tourist_can_post_general = true`,
+        //    new welcome/avatar/banner) -> `SyncActiveCommunity` hydrates live into CommunityStateDto + townsquare_chat!
+        let avatar2 = format!("https://media.kimbo-r2.org/blossom/{}", "3".repeat(64));
+        let banner2 = format!("https://media.kimbo-r2.org/blossom/{}", "4".repeat(64));
+        *transport.nip11.lock().unwrap() = make_nip11(
+            "SATS",
+            "Karibu Kimbo v2 Sats!",
+            "sw",
+            true,
+            Some(avatar2.clone()),
+            Some(banner2.clone()),
+        );
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::SyncActiveCommunity {
+                    flush_outbox_first: false,
+                    include_public_international: false,
+                },
+                "t-r2-sync",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        {
+            let comm = rt.communities.lock().unwrap().active();
+            assert_eq!(comm.fiat_currency, "SATS");
+            assert_eq!(
+                comm.welcome_message.as_deref(),
+                Some("Karibu Kimbo v2 Sats!")
+            );
+            assert_eq!(comm.default_language.as_deref(), Some("sw"));
+            assert!(comm.tourist_can_post_general);
+            assert_eq!(comm.avatar_image_url.as_deref(), Some(avatar2.as_str()));
+            assert_eq!(comm.banner_image_url.as_deref(), Some(banner2.as_str()));
+            assert!(rt.townsquare_chat.lock().unwrap().tourist_can_post_general);
+        }
+
+        // 3. CR-SH-B4: Upgrade to Neighbor, load Trending 48h (note NOT in `townsquare_feed`),
+        //    heart-tap Trending-only note -> succeeds (2 -> 3), survives force_refresh (stays 3),
+        //    then unlikes cleanly (3 -> 2)!
+        {
+            let mut cg = rt.communities.lock().unwrap();
+            cg.joined[0].role = CommunityRole::Neighbor;
+            let cid = cg.joined[0].community_id.clone();
+            cg.member_roles_by_community
+                .insert(cid, vec![CommunityRole::Neighbor]);
+        }
+        rt.configure_public_relays(vec!["wss://relay.damus.io".to_string()], "t-r2-pub")
+            .unwrap();
+        assert!(rt.query_townsquare_feed(RelayScope::PublicInternational).is_empty());
+
+        let trend_json = match rt.execute_command(
+            RuntimeCommand::LoadInternationalTrending48h {
+                force_refresh: false,
+            },
+            "t-r2-trend",
+        ) {
+            RuntimeCommandResponse::Ok { message } => {
+                serde_json::from_str::<InternationalTrendingResponseDto>(&message).unwrap()
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        };
+        assert_eq!(trend_json.items.len(), 1);
+        assert_eq!(trend_json.items[0].event.id, trending_note.id);
+        assert_eq!(trend_json.items[0].like_count, 2);
+
+        // Heart-tap ON (Trending-only note NOT in `townsquare_feed`) -> 2 -> 3!
+        let like_on = match rt.execute_command(
+            RuntimeCommand::ToggleLikeTownsquarePost {
+                scope: RelayScope::PublicInternational,
+                post_id: trending_note.id.clone(),
+            },
+            "t-r2-like-on",
+        ) {
+            RuntimeCommandResponse::Ok { message } => {
+                serde_json::from_str::<serde_json::Value>(&message).unwrap()
+            }
+            other => panic!("expected Trending-only like Ok, got {other:?}"),
+        };
+        assert_eq!(like_on["liked"], true);
+        assert_eq!(like_on["likes_count"], 3);
+
+        // Force-refresh trending before relay echoes our like -> preserves local delta (stays 3)!
+        let trend_refresh = match rt.execute_command(
+            RuntimeCommand::LoadInternationalTrending48h {
+                force_refresh: true,
+            },
+            "t-r2-trend-ref",
+        ) {
+            RuntimeCommandResponse::Ok { message } => {
+                serde_json::from_str::<InternationalTrendingResponseDto>(&message).unwrap()
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        };
+        assert_eq!(trend_refresh.items[0].like_count, 3);
+
+        // Heart-tap OFF -> cleanly decrements 3 -> 2!
+        let like_off = match rt.execute_command(
+            RuntimeCommand::ToggleLikeTownsquarePost {
+                scope: RelayScope::PublicInternational,
+                post_id: trending_note.id.clone(),
+            },
+            "t-r2-like-off",
+        ) {
+            RuntimeCommandResponse::Ok { message } => {
+                serde_json::from_str::<serde_json::Value>(&message).unwrap()
+            }
+            other => panic!("expected Trending-only unlike Ok, got {other:?}"),
+        };
+        assert_eq!(like_off["liked"], false);
+        assert_eq!(like_off["likes_count"], 2);
     }
 }

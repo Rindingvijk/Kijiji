@@ -661,6 +661,9 @@ void main() {
     await tester.tap(find.byKey(const Key('report_close_btn')));
     await tester.pumpAndSettle();
 
+    // Reveal X-style collapsible Townsquare header after scrolling down, then open Chats scope
+    await tester.tap(find.byKey(const Key('dock_tab_townsquare')));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('townsquare_chats_pill')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('townsquare_new_dm_btn')), findsNothing);

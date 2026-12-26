@@ -35,6 +35,9 @@ const SQLITE_ADR07_A1_MAP_CONFIG_MIGRATION_SQL: &str =
 const SQLITE_SPRINT_F_MIGRATION_SQL: &str = include_str!(
     "../../../migrations/relay_sqlite/0006_merchant_claims_shop_invites_and_sign_queue.sql"
 );
+const SQLITE_SPRINT_H_MIGRATION_SQL: &str = include_str!(
+    "../../../migrations/relay_sqlite/0007_admin_profile_townsquare_and_chats.sql"
+);
 
 const PG_INITIAL_SCHEMA_SQL: &str =
     include_str!("../../../migrations/relay_postgres/0001_initial_schema.sql");
@@ -48,6 +51,9 @@ const PG_ADR07_A1_MAP_CONFIG_MIGRATION_SQL: &str =
     include_str!("../../../migrations/relay_postgres/0005_admin_map_config_and_osm_fields.sql");
 const PG_SPRINT_F_MIGRATION_SQL: &str = include_str!(
     "../../../migrations/relay_postgres/0006_merchant_claims_shop_invites_and_sign_queue.sql"
+);
+const PG_SPRINT_H_MIGRATION_SQL: &str = include_str!(
+    "../../../migrations/relay_postgres/0007_admin_profile_townsquare_and_chats.sql"
 );
 
 const POSTGRES_MAX_CONNECTIONS: u32 = 16;
@@ -1674,10 +1680,25 @@ pub async fn init_sqlite_pool(database_url: &str) -> Result<SqlitePool, DomainEr
             .with_detail("failed applying relay_sqlite migration 0006")
         })?;
     }
+
+    for raw_stmt in SQLITE_SPRINT_H_MIGRATION_SQL.split(';') {
+        let stmt = strip_leading_sql_comments(raw_stmt);
+        if stmt.is_empty() || stmt.to_ascii_uppercase().starts_with("PRAGMA ") {
+            continue;
+        }
+        sqlx::query(stmt).execute(&pool).await.map_err(|_| {
+            DomainError::new(
+                ErrorCode::RelayFailClosedMisconfigured,
+                "relay-server::sqlite",
+                "init-schema-0007",
+            )
+            .with_detail("failed applying relay_sqlite migration 0007")
+        })?;
+    }
     Ok(pool)
 }
 
-/// Idempotently applies PostgreSQL `0001`..`0006` forward migrations using `sqlx::raw_sql`
+/// Idempotently applies PostgreSQL `0001`..`0007` forward migrations using `sqlx::raw_sql`
 /// (PostgreSQL simple-query protocol). Never echoes SQL errors or DSN details.
 pub async fn apply_postgres_migrations(pool: &PgPool, trace_id: &str) -> Result<(), DomainError> {
     sqlx::raw_sql(PG_INITIAL_SCHEMA_SQL)
@@ -1750,6 +1771,18 @@ pub async fn apply_postgres_migrations(pool: &PgPool, trace_id: &str) -> Result<
                 trace_id,
             )
             .with_detail("failed applying relay_postgres migration 0006")
+        })?;
+
+    sqlx::raw_sql(PG_SPRINT_H_MIGRATION_SQL)
+        .execute(pool)
+        .await
+        .map_err(|_| {
+            DomainError::new(
+                ErrorCode::RelayFailClosedMisconfigured,
+                "relay-server::postgres",
+                trace_id,
+            )
+            .with_detail("failed applying relay_postgres migration 0007")
         })?;
 
     Ok(())
@@ -2359,6 +2392,200 @@ mod tests {
             .unwrap();
         assert_eq!(row.try_get_opt_i32("requested_lat_e5").unwrap(), None);
         assert_eq!(row.try_get_opt_i32("requested_lon_e5").unwrap(), None);
+        pool2.close().await;
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn migration_0007_sqlite_idempotency_and_constraints() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "pca_m0007_idemp_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let db_file = tmp_dir.join("relay_0007.db");
+        let _ = std::fs::remove_file(&db_file);
+        let url = format!("sqlite://{}", db_file.to_string_lossy().replace('\\', "/"));
+
+        let p1 = init_sqlite_pool(&url).await.unwrap();
+        let pool1 = RelayDbPool::Sqlite(p1);
+        let pk_a = "a".repeat(64);
+        let ev_1 = "1".repeat(64);
+        let dedup_1 = "2".repeat(64);
+        let dedup_2 = "3".repeat(64);
+
+        // 1. community_profile_config singleton id = 1 succeeds; id = 2 & invalid flags rejected
+        pool1
+            .execute(
+                "INSERT INTO community_profile_config \
+                 (id, display_name, description, welcome_message, contact, default_language, \
+                  default_currency, tourist_can_post_general, market_categories_json, \
+                  avatar_image_url, banner_image_url, pinned_announcement_ids_json, \
+                  updated_by_pubkey, updated_at_unix) \
+                 VALUES (1, 'Kimbo Village', 'Circular economy', 'Karibu', 'hello@kimbo.example', \
+                         'en', 'KES', 1, '[\"Food & Produce\"]', NULL, NULL, '[]', ?1, 1700000000)",
+                &[BindParam::Text(&pk_a)],
+            )
+            .await
+            .unwrap();
+        assert!(pool1
+            .execute(
+                "INSERT INTO community_profile_config \
+                 (id, display_name, updated_by_pubkey, updated_at_unix) \
+                 VALUES (2, 'Second Row', ?1, 1700000000)",
+                &[BindParam::Text(&pk_a)],
+            )
+            .await
+            .is_err());
+        assert!(pool1
+            .execute(
+                "UPDATE community_profile_config SET tourist_can_post_general = 2 WHERE id = 1",
+                &[],
+            )
+            .await
+            .is_err());
+        assert!(pool1
+            .execute(
+                "UPDATE community_profile_config SET display_name = '' WHERE id = 1",
+                &[],
+            )
+            .await
+            .is_err());
+
+        // 2. townsquare_report_signals: valid insert, UNIQUE (target_event_id, reporter_dedup_hash),
+        //    category & status CHECK constraints
+        pool1
+            .execute(
+                "INSERT INTO townsquare_report_signals \
+                 (signal_id, target_event_id, category, reporter_dedup_hash, status, \
+                  resolved_by_pubkey, resolved_at_unix, created_at_unix) \
+                 VALUES ('rsg_000000000000000000000001', ?1, 'spam', ?2, 'pending', NULL, NULL, 1700000001)",
+                &[BindParam::Text(&ev_1), BindParam::Text(&dedup_1)],
+            )
+            .await
+            .unwrap();
+        // Duplicate (target_event_id, reporter_dedup_hash) rejected
+        assert!(pool1
+            .execute(
+                "INSERT INTO townsquare_report_signals \
+                 (signal_id, target_event_id, category, reporter_dedup_hash, status, \
+                  resolved_by_pubkey, resolved_at_unix, created_at_unix) \
+                 VALUES ('rsg_000000000000000000000002', ?1, 'scam', ?2, 'pending', NULL, NULL, 1700000002)",
+                &[BindParam::Text(&ev_1), BindParam::Text(&dedup_1)],
+            )
+            .await
+            .is_err());
+        // Different reporter_dedup_hash on same target succeeds
+        pool1
+            .execute(
+                "INSERT INTO townsquare_report_signals \
+                 (signal_id, target_event_id, category, reporter_dedup_hash, status, \
+                  resolved_by_pubkey, resolved_at_unix, created_at_unix) \
+                 VALUES ('rsg_000000000000000000000002', ?1, 'scam', ?2, 'pending', NULL, NULL, 1700000002)",
+                &[BindParam::Text(&ev_1), BindParam::Text(&dedup_2)],
+            )
+            .await
+            .unwrap();
+        // Invalid category rejected
+        assert!(pool1
+            .execute(
+                "INSERT INTO townsquare_report_signals \
+                 (signal_id, target_event_id, category, reporter_dedup_hash, status, \
+                  resolved_by_pubkey, resolved_at_unix, created_at_unix) \
+                 VALUES ('rsg_000000000000000000000003', ?1, 'bogus', ?2, 'pending', NULL, NULL, 1700000003)",
+                &[BindParam::Text(&ev_1), BindParam::Text(&"4".repeat(64))],
+            )
+            .await
+            .is_err());
+
+        // 3. admin_governance_sign_requests: kind IN (1, 30078), pin_after_publish CHECK, expiry CHECK
+        pool1
+            .execute(
+                "INSERT INTO admin_governance_sign_requests \
+                 (req_id, author_pubkey, kind, target_slug, summary_label, tags_json, content, \
+                  pin_after_publish, status, published_event_id, created_at_unix, expires_at_unix, updated_at_unix) \
+                 VALUES ('gsq_000000000000000000000001', ?1, 1, 'announcements', 'Market Day', \
+                         '[[\"-\"],[\"h\",\"announcements\"],[\"t\",\"announcement\"]]', 'See you Saturday', \
+                         1, 'pending', NULL, 1700000000, 1700000600, 1700000000)",
+                &[BindParam::Text(&pk_a)],
+            )
+            .await
+            .unwrap();
+        pool1
+            .execute(
+                "INSERT INTO admin_governance_sign_requests \
+                 (req_id, author_pubkey, kind, target_slug, summary_label, tags_json, content, \
+                  pin_after_publish, status, published_event_id, created_at_unix, expires_at_unix, updated_at_unix) \
+                 VALUES ('gsq_000000000000000000000002', ?1, 30078, 'group-farmers', 'Farmers Circle', \
+                         '[[\"-\"],[\"d\",\"kijiji/group/group-farmers\"]]', '{\"slug\":\"group-farmers\"}', \
+                         0, 'pending', NULL, 1700000000, 1700000600, 1700000000)",
+                &[BindParam::Text(&pk_a)],
+            )
+            .await
+            .unwrap();
+        // kind = 30078 with pin_after_publish = 1 rejected
+        assert!(pool1
+            .execute(
+                "INSERT INTO admin_governance_sign_requests \
+                 (req_id, author_pubkey, kind, target_slug, summary_label, tags_json, content, \
+                  pin_after_publish, status, published_event_id, created_at_unix, expires_at_unix, updated_at_unix) \
+                 VALUES ('gsq_000000000000000000000003', ?1, 30078, 'group-bad', 'Bad Pin', '[]', '{}', \
+                         1, 'pending', NULL, 1700000000, 1700000600, 1700000000)",
+                &[BindParam::Text(&pk_a)],
+            )
+            .await
+            .is_err());
+        // Invalid kind = 9 rejected
+        assert!(pool1
+            .execute(
+                "INSERT INTO admin_governance_sign_requests \
+                 (req_id, author_pubkey, kind, target_slug, summary_label, tags_json, content, \
+                  pin_after_publish, status, published_event_id, created_at_unix, expires_at_unix, updated_at_unix) \
+                 VALUES ('gsq_000000000000000000000004', ?1, 9, 'group-bad', 'Bad Kind', '[]', 'hi', \
+                         0, 'pending', NULL, 1700000000, 1700000600, 1700000000)",
+                &[BindParam::Text(&pk_a)],
+            )
+            .await
+            .is_err());
+        // expires_at_unix <= created_at_unix rejected
+        assert!(pool1
+            .execute(
+                "INSERT INTO admin_governance_sign_requests \
+                 (req_id, author_pubkey, kind, target_slug, summary_label, tags_json, content, \
+                  pin_after_publish, status, published_event_id, created_at_unix, expires_at_unix, updated_at_unix) \
+                 VALUES ('gsq_000000000000000000000005', ?1, 1, 'announcements', 'Bad Exp', '[]', 'hi', \
+                         0, 'pending', NULL, 1700000000, 1700000000, 1700000000)",
+                &[BindParam::Text(&pk_a)],
+            )
+            .await
+            .is_err());
+
+        pool1.close().await;
+
+        // 4. Re-opening existing DB applies 0007 idempotently and preserves persisted rows
+        let p2 = init_sqlite_pool(&url).await.unwrap();
+        let pool2 = RelayDbPool::Sqlite(p2);
+        let row = pool2
+            .fetch_optional(
+                "SELECT display_name, tourist_can_post_general FROM community_profile_config WHERE id = 1",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.try_get_string("display_name").unwrap(), "Kimbo Village");
+        assert_eq!(row.try_get_i32("tourist_can_post_general").unwrap(), 1);
+        let sig_count = pool2
+            .fetch_scalar_i64("SELECT COUNT(*) FROM townsquare_report_signals", &[])
+            .await
+            .unwrap();
+        assert_eq!(sig_count, 2);
+        let gov_count = pool2
+            .fetch_scalar_i64("SELECT COUNT(*) FROM admin_governance_sign_requests", &[])
+            .await
+            .unwrap();
+        assert_eq!(gov_count, 2);
         pool2.close().await;
 
         let _ = std::fs::remove_dir_all(&tmp_dir);

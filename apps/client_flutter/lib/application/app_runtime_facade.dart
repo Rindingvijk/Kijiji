@@ -2402,6 +2402,17 @@ abstract class AppRuntimeFacade {
         roles.contains('educator');
   }
 
+  /// True when the active community member is eligible to sign & publish Governance
+  /// announcements (`kind:1`) and official NIP-29 groups (`kind:30078`) (`ADR-0006` §15.4 #6):
+  /// strictly `Owner | BoardAdmin` (`Moderator` and `Educator` denied).
+  bool get canSignGovernanceAdminRequests {
+    final Set<String> roles = loadActiveMemberRoles()
+        .map((String r) => r.trim().toLowerCase())
+        .where((String r) => r.isNotEmpty)
+        .toSet();
+    return roles.contains('owner') || roles.contains('board_admin');
+  }
+
   /// ADR-0007 §10.3 — Anti-Hijack Member Shop Verification Claims.
   Future<MerchantClaimSubmitResult> submitMerchantClaim({
     int? osmNodeId,
@@ -2416,6 +2427,18 @@ abstract class AppRuntimeFacade {
   /// ADR-0006 §13.3 — Zero-Custody Phone Signing Queue for Classroom (`Owner | BoardAdmin | Educator`).
   Future<List<PendingAdminSignRequestModel>> loadPendingAdminSignRequests();
   Future<AdminSignCompleteResult> approveAndSignAdminRequest(
+    PendingAdminSignRequestModel request,
+  );
+
+  /// ADR-0006 §15.3 & §15.5 — Best-effort privacy-first anonymous Townsquare report signal.
+  Future<bool> submitTownsquareReportSignal({
+    required String targetEventId,
+    required String category,
+  });
+
+  /// ADR-0006 §15.4 & §15.5 — Zero-Custody Phone Signing Queue for Governance (`Owner | BoardAdmin` ONLY).
+  Future<List<PendingAdminSignRequestModel>> loadPendingGovernanceSignRequests();
+  Future<AdminSignCompleteResult> approveAndSignGovernanceRequest(
     PendingAdminSignRequestModel request,
   );
   SettingsPreferencesModel loadSettingsPreferences();
@@ -2685,6 +2708,8 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     MerchantVerificationClaimModel? initialMerchantClaim,
     List<MerchantVerificationClaimModel>? initialPendingMerchantClaims,
     List<PendingAdminSignRequestModel>? initialPendingAdminSignRequests,
+    List<PendingAdminSignRequestModel>? initialPendingGovernanceSignRequests,
+    List<TownsquarePostItem>? initialInternationalTrendingPosts,
     Set<int>? alreadyClaimedOsmNodeIds,
     Set<String>? initialPublicFollowedPubkeys,
   })  : _isLiveCommunityMode = isLiveCommunityMode,
@@ -2718,6 +2743,14 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
           initialPendingAdminSignRequests ??
               const <PendingAdminSignRequestModel>[],
         ),
+        _pendingGovernanceSignRequests = List<PendingAdminSignRequestModel>.of(
+          initialPendingGovernanceSignRequests ??
+              const <PendingAdminSignRequestModel>[],
+        ),
+        _initialInternationalTrendingPosts =
+            initialInternationalTrendingPosts != null
+                ? List<TownsquarePostItem>.of(initialInternationalTrendingPosts)
+                : null,
         _publicFollowedPubkeys = Set<String>.of(
           (initialPublicFollowedPubkeys ?? const <String>{})
               .map((String pk) => pk.trim().toLowerCase())
@@ -3062,6 +3095,12 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
   final List<int> _merchantClaimSubmissionTimestamps = <int>[];
   final Set<int> _claimedOsmNodeIds;
   final List<PendingAdminSignRequestModel> _pendingAdminSignRequests;
+  final List<PendingAdminSignRequestModel> _pendingGovernanceSignRequests;
+  final List<TownsquarePostItem>? _initialInternationalTrendingPosts;
+  final List<({String targetEventId, String category})>
+      submittedTownsquareReportSignals =
+      <({String targetEventId, String category})>[];
+  bool failTownsquareReportSignalForTest = false;
   final Set<String> _readNotificationIds = <String>{};
   final Set<String> _publicFollowedPubkeys;
   int? _trendingCacheFetchedAtUnix;
@@ -6631,7 +6670,11 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
         _communityFeed.indexWhere((TownsquarePostItem p) => p.id == postId);
     final int intlIdx =
         _internationalFeed.indexWhere((TownsquarePostItem p) => p.id == postId);
-    if (commIdx < 0 && intlIdx < 0) {
+    final int trendIdx = _initialInternationalTrendingPosts?.indexWhere(
+          (TownsquarePostItem p) => p.id == postId,
+        ) ??
+        -1;
+    if (commIdx < 0 && intlIdx < 0 && trendIdx < 0) {
       return TownsquareActionResult(
         success: false,
         errorCode: 'RELAY_CHANNEL_ACL_DENIED',
@@ -6640,7 +6683,8 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
       );
     }
     if ((commIdx >= 0 && scope != TownsquareScope.community) ||
-        (intlIdx >= 0 && scope != TownsquareScope.international)) {
+        ((intlIdx >= 0 || trendIdx >= 0) &&
+            scope != TownsquareScope.international)) {
       return TownsquareActionResult(
         success: false,
         errorCode: 'RELAY_SCOPE_LEAK_BLOCKED',
@@ -6662,11 +6706,20 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
         likesCount: updatedCount,
         isLikedByMe: newlyLiked,
       );
-    } else {
+    } else if (intlIdx >= 0) {
       final TownsquarePostItem cur = _internationalFeed[intlIdx];
       updatedCount =
           (cur.likesCount + (newlyLiked ? 1 : -1)).clamp(0, 999999);
       _internationalFeed[intlIdx] = cur.copyWith(
+        likesCount: updatedCount,
+        isLikedByMe: newlyLiked,
+      );
+    } else {
+      final TownsquarePostItem cur =
+          _initialInternationalTrendingPosts![trendIdx];
+      updatedCount =
+          (cur.likesCount + (newlyLiked ? 1 : -1)).clamp(0, 999999);
+      _initialInternationalTrendingPosts[trendIdx] = cur.copyWith(
         likesCount: updatedCount,
         isLikedByMe: newlyLiked,
       );
@@ -9416,9 +9469,10 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
       );
     }
     final int cutoff = nowUnix - 48 * 3600;
-    final List<TownsquarePostItem> eligible = loadTownsquareFeed(
-      scope: TownsquareScope.international,
-    )
+    final List<TownsquarePostItem> sourcePosts =
+        _initialInternationalTrendingPosts ??
+            loadTownsquareFeed(scope: TownsquareScope.international);
+    final List<TownsquarePostItem> eligible = sourcePosts
         .where(
           (TownsquarePostItem p) =>
               p.createdAtUnix <= 0 || p.createdAtUnix >= cutoff,
@@ -12958,7 +13012,7 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
         )
         .replaceAll(
           RegExp(
-            r'\b(?:pqr|pop|adm|inv|pos|qch|qps|mcl|srq)_[0-9a-zA-Z_\-]{4,}\b',
+            r'\b(?:pqr|pop|adm|inv|pos|qch|qps|mcl|srq|gsq|rsg)_[0-9a-zA-Z_\-]{4,}\b',
             caseSensitive: false,
           ),
           '<REDACTED_R3_3>',
@@ -12976,6 +13030,24 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
             caseSensitive: false,
           ),
           'steward_note=<REDACTED_R3_3>',
+        )
+        .replaceAll(
+          RegExp(
+            r'"reporter_dedup_hash"\s*:\s*"(?:[^"\\]|\\.)*"',
+            caseSensitive: false,
+          ),
+          '"reporter_dedup_hash":"<REDACTED_R3_3>"',
+        )
+        .replaceAll(
+          RegExp(
+            r'\breporter_dedup_hash\s*[:=]\s*[^\r\n,;}]+',
+            caseSensitive: false,
+          ),
+          'reporter_dedup_hash=<REDACTED_R3_3>',
+        )
+        .replaceAll(
+          RegExp(r'\breporter_dedup_hash\b', caseSensitive: false),
+          '<REDACTED_R3_3>',
         )
         .replaceAll(
           RegExp(r'[0-9a-fA-F]{64,}'),
@@ -13013,6 +13085,15 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
     return roles.contains('owner') ||
         roles.contains('board_admin') ||
         roles.contains('educator');
+  }
+
+  @override
+  bool get canSignGovernanceAdminRequests {
+    final Set<String> roles = _activeMemberRoles
+        .map((String r) => r.trim().toLowerCase())
+        .where((String r) => r.isNotEmpty)
+        .toSet();
+    return roles.contains('owner') || roles.contains('board_admin');
   }
 
   static final RegExp _fakeRawHtmlPattern = RegExp(
@@ -13348,6 +13429,181 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
       kind: request.kind,
       dSlug: request.dSlug,
       message: 'Signed & published to Classroom!',
+      traceId: traceId,
+    );
+  }
+
+  static const Set<String> _validReportSignalCategories = <String>{
+    'spam',
+    'scam',
+    'harassment',
+    'illegal',
+    'off_topic',
+  };
+
+  @override
+  Future<bool> submitTownsquareReportSignal({
+    required String targetEventId,
+    required String category,
+  }) async {
+    if (failTownsquareReportSignalForTest) {
+      return false;
+    }
+    if (isActiveMemberTourist) {
+      return false;
+    }
+    final String cleanTarget = targetEventId.trim();
+    final String cleanCat = category.trim().toLowerCase();
+    if (cleanTarget.isEmpty || !_validReportSignalCategories.contains(cleanCat)) {
+      return false;
+    }
+    submittedTownsquareReportSignals.add(
+      (targetEventId: cleanTarget, category: cleanCat),
+    );
+    return true;
+  }
+
+  @override
+  Future<List<PendingAdminSignRequestModel>>
+      loadPendingGovernanceSignRequests() async {
+    if (!canSignGovernanceAdminRequests) {
+      return const <PendingAdminSignRequestModel>[];
+    }
+    return List<PendingAdminSignRequestModel>.unmodifiable(
+      _pendingGovernanceSignRequests,
+    );
+  }
+
+  @override
+  Future<AdminSignCompleteResult> approveAndSignGovernanceRequest(
+    PendingAdminSignRequestModel request,
+  ) async {
+    final String traceId = _nextTrace('gov-sign-complete');
+    if (!canSignGovernanceAdminRequests) {
+      return AdminSignCompleteResult(
+        success: false,
+        errorCode: 'RELAY_CHANNEL_ACL_DENIED',
+        message:
+            'Only community owners or board admins can sign governance items.',
+        traceId: traceId,
+      );
+    }
+    if (!RegExp(r'^gsq_[0-9a-f]{24}$').hasMatch(request.reqId)) {
+      return AdminSignCompleteResult(
+        success: false,
+        errorCode: 'ADMISSION_INVITE_MALFORMED',
+        message: 'Invalid governance signing request identifier.',
+        traceId: traceId,
+      );
+    }
+    final bool hasProtected = request.tags.any(
+      (List<String> t) => t.length == 1 && t[0] == '-',
+    );
+    if (!hasProtected || (request.kind != 1 && request.kind != 30078)) {
+      return AdminSignCompleteResult(
+        success: false,
+        errorCode: 'RELAY_SCOPE_LEAK_BLOCKED',
+        message: 'Governance signing request failed protected scope checks.',
+        traceId: traceId,
+      );
+    }
+    if (_fakeRawHtmlPattern.hasMatch(request.content) ||
+        _fakeRawHtmlPattern.hasMatch(request.summaryLabel)) {
+      return AdminSignCompleteResult(
+        success: false,
+        errorCode: 'CLASSROOM_RAW_HTML_REJECTED',
+        message: 'Raw HTML or script content is blocked.',
+        traceId: traceId,
+      );
+    }
+    if (_fakeGpsPattern.hasMatch(request.content)) {
+      return AdminSignCompleteResult(
+        success: false,
+        errorCode: 'ZERO_GPS_VIOLATION',
+        message: 'GPS coordinates are blocked.',
+        traceId: traceId,
+      );
+    }
+    if (request.kind == 1) {
+      bool hasAnnH = false;
+      bool hasAnnT = false;
+      for (final List<String> t in request.tags) {
+        if (t.isNotEmpty && t[0] == 'h') {
+          if (t.length == 2 && t[1] == 'announcements') {
+            hasAnnH = true;
+          } else {
+            return AdminSignCompleteResult(
+              success: false,
+              errorCode: 'RELAY_CHANNEL_ACL_DENIED',
+              message: 'Announcements may only target #announcements.',
+              traceId: traceId,
+            );
+          }
+        } else if (t.length >= 2 && t[0] == 't' && t[1] == 'announcement') {
+          hasAnnT = true;
+        }
+      }
+      if (!hasAnnH || !hasAnnT || request.content.trim().isEmpty) {
+        return AdminSignCompleteResult(
+          success: false,
+          errorCode: 'RELAY_CHANNEL_ACL_DENIED',
+          message: 'Announcement missing required channel/topic tags or content.',
+          traceId: traceId,
+        );
+      }
+    } else if (request.kind == 30078) {
+      final bool hasHTag = request.tags.any((List<String> t) => t.isNotEmpty && t[0] == 'h');
+      final List<String> dTags = request.tags
+          .where((List<String> t) => t.length == 2 && t[0] == 'd')
+          .map((List<String> t) => t[1])
+          .toList();
+      if (hasHTag ||
+          dTags.length != 1 ||
+          !dTags.first.startsWith('kijiji/group/group-')) {
+        return AdminSignCompleteResult(
+          success: false,
+          errorCode: 'RELAY_CHANNEL_ACL_DENIED',
+          message: 'Official group metadata failed strict tag checks.',
+          traceId: traceId,
+        );
+      }
+      try {
+        final Object? decoded = jsonDecode(request.content);
+        if (decoded is! Map<Object?, Object?> ||
+            (decoded['name'] ?? '').toString().trim().isEmpty) {
+          return AdminSignCompleteResult(
+            success: false,
+            errorCode: 'PROFILE_METADATA_INVALID',
+            message: 'Official group metadata JSON is invalid.',
+            traceId: traceId,
+          );
+        }
+      } on Object {
+        return AdminSignCompleteResult(
+          success: false,
+          errorCode: 'PROFILE_METADATA_INVALID',
+          message: 'Official group metadata JSON is invalid.',
+          traceId: traceId,
+        );
+      }
+    }
+
+    _pendingGovernanceSignRequests.removeWhere(
+      (PendingAdminSignRequestModel r) => r.reqId == request.reqId,
+    );
+
+    final String syntheticEventId =
+        '${request.reqId.substring(4)}${'1' * 40}';
+    return AdminSignCompleteResult(
+      success: true,
+      reqId: request.reqId,
+      status: 'completed',
+      eventId: syntheticEventId,
+      kind: request.kind,
+      dSlug: request.targetSlug,
+      message: request.isAnnouncement
+          ? 'Announcement signed & published!'
+          : 'Community group signed & published!',
       traceId: traceId,
     );
   }

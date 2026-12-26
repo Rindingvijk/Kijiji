@@ -1,6 +1,6 @@
 # ADR-0006: Kijiji Neutral Platform Separation, Proof-of-Presence Without GPS, Self-Hosted Admin Dashboard, Federated Classroom & Sovereignty Packaging
 
-- **Status:** `Accepted` *(Unanimous 4/4 Round 2 Gate PASS archived in `docs/reviews/{sec,qa,ops,cr}-adr0006-alignment-gate.md`, commit `4fc516e`; Approved by Human Operator Ramon Korpel with Interim Domain Split — 2026-12-17; Amended via `§8 Amendment 1` Approved by Founder Ramon Korpel — 2026-12-19; Amended via `§9 Amendment 2` Approved by Founder / Human Operator Ramon Korpel — 2026-12-20; Amended via `§10 Amendment 3` Approved by Founder / Human Operator Ramon Korpel — 2026-12-23; Amended via `§11 Amendment 4` Approved by Founder / Human Operator Ramon Korpel — 2026-12-24; Amended via `§12 Amendment 5` Approved by Founder / Human Operator Ramon Korpel — 2026-12-25; Amended via `§13 Amendment 6` Approved by Founder / Human Operator Ramon Korpel — 2026-12-25; Amended via `§14 Amendment 7` Approved by Founder / Human Operator Ramon Korpel — 2026-12-26)*
+- **Status:** `Accepted` *(Unanimous 4/4 Round 2 Gate PASS archived in `docs/reviews/{sec,qa,ops,cr}-adr0006-alignment-gate.md`, commit `4fc516e`; Approved by Human Operator Ramon Korpel with Interim Domain Split — 2026-12-17; Amended via `§8 Amendment 1` Approved by Founder Ramon Korpel — 2026-12-19; Amended via `§9 Amendment 2` Approved by Founder / Human Operator Ramon Korpel — 2026-12-20; Amended via `§10 Amendment 3` Approved by Founder / Human Operator Ramon Korpel — 2026-12-23; Amended via `§11 Amendment 4` Approved by Founder / Human Operator Ramon Korpel — 2026-12-24; Amended via `§12 Amendment 5` Approved by Founder / Human Operator Ramon Korpel — 2026-12-25; Amended via `§13 Amendment 6` Approved by Founder / Human Operator Ramon Korpel — 2026-12-25; Amended via `§14 Amendment 7` Approved by Founder / Human Operator Ramon Korpel — 2026-12-26; Amended via `§15 Amendment 8` Approved by Founder / Human Operator Ramon Korpel — 2026-12-26)*
 - **Date:** `2026-12-17`
 - **Authors:** `architect`
 - **Reviewers:** `security-auditor`, `qa-strategist`, `deploy-ops`, `code-reviewer`, `design`
@@ -759,3 +759,137 @@ All endpoints reside in Tier-1 `services/relay-server/src/admin_api/**`; all rol
 ### 14.6 Governance & Verification Delta
 1. **Invariants:** `0` new C-ABI exports (`17 prod / 0 test`), `0` new Cargo/Dart dependencies, `0` new SQL migrations, `0` GPS permissions, `0` `/admin/*` CSP weakenings (`img-src 'self' data:` unchanged), `0` `innerHTML` sinks, and root `.gitattributes` explicitly classified Tier 1 in [`BOUNDED_CONTEXTS_AND_TIER_MAP.md`](../architecture/BOUNDED_CONTEXTS_AND_TIER_MAP.md).
 2. **Verification Delta:** Offline unit, negative-security, SRI/CSP, and Flutter widget tests prove: `/admin/classroom/cover-upload` (`Owner`/`BoardAdmin`/`Educator` only, `<= 2 MiB`, EXIF/bomb strip, Class A storage, canonical `/blossom/<sha256>` URL) + `/covers/{sha256}` same-origin auth fetch + `kind:30004` pinned `["image", ...]` rejection of external hosts + `.gitattributes` & `build_admin_web_sri.mjs` fail-closed CRLF gate; Public Blossom 3-attempt fallback excluding `known_private_hosts` with per-server `BUD-02` auth; isolated `international_followed_pubkeys_v1` vs. `followed_pubkeys_v1`, zero-`["-"]` public `kind:3`, lazy 48h `Trending` (`<= 60` notes, unique `(event_id, liker_pubkey)`, `120 s` RAM cache), and `npub`/NIP-50 search rejecting `nsec1`; `kind:9`-only pinned `imeta` group chat photos (`private_e2ee` fails closed with `BLOSSOM_CLASS_B2_PLAINTEXT_BLOCKED`) + shared fullscreen lightbox; and notification deep-navigation + multi-role `canClaimMerchantShop` projection.
+
+---
+
+## 15. Amendment 8 — Sprint H: Admin Dashboard Slice 3 (Community Profile, Townsquare Moderation & NIP-29 Group Chats), Governance Phone Signing Queue & Townsquare Scroll Header (Approved 2026-12-26)
+
+- **Approval:** Explicitly approved by Founder / Human Operator **Ramon Korpel** (`2026-12-26`, Sprint H Tier-1 HITL).
+- **Scope:** Locks the exact dual SQLite/PostgreSQL migration `0007`, HTTP routes, RBAC matrix, `#[serde(deny_unknown_fields)]` JSON wire contracts, R3.3 redaction parity, and Flutter UI polish for Admin Dashboard Slice 3 (Community Profile, Townsquare Moderation & Hybrid Reports, Official Announcements, NIP-29 Community Group Chats, and Zero-Custody Governance Phone Signing). Strictly preserves **`0` edits to `0001..0006`**, **`0` new C-ABI exports (`17 prod / 0 test`)**, **`0` new Cargo/Dart dependencies**, **`0` GPS permissions**, **`0` `/admin/*` CSP weakenings (`img-src 'self' data:`)**, **`0` server private keys (`SEC-P2-001`)**, and **`0` E2EE `kind:1059` / `#board-private` inspection**.
+
+### 15.1 Expand-Only Dual Migration `0007_admin_profile_townsquare_and_chats.{sql,down.sql}`
+Embedded monotonically via `include_str!` in `services/relay-server/src/db.rs` immediately after `0006_merchant_claims_shop_invites_and_sign_queue.sql` across BOTH `migrations/relay_sqlite/` and `migrations/relay_postgres/` (`INTEGER` Unix timestamps in SQLite vs. `BIGINT` in PostgreSQL; `INTEGER` for booleans/kinds; `0` edits to `0001..0006`; `0` `.sqlx/` macro caches; Tier 1 per [`BOUNDED_CONTEXTS_AND_TIER_MAP.md`](../architecture/BOUNDED_CONTEXTS_AND_TIER_MAP.md)):
+
+1. **`community_profile_config` (`id = 1` singleton):**
+   - `id INTEGER PRIMARY KEY NOT NULL CHECK (id = 1)`
+   - `display_name TEXT NOT NULL CHECK (length(display_name) >= 1 AND length(display_name) <= 64)`
+   - `description TEXT NOT NULL DEFAULT '' CHECK (length(description) <= 500)`
+   - `welcome_message TEXT NOT NULL DEFAULT '' CHECK (length(welcome_message) <= 500)`
+   - `contact TEXT NOT NULL DEFAULT '' CHECK (length(contact) <= 128)`
+   - `default_language TEXT NOT NULL DEFAULT 'en' CHECK (length(default_language) >= 2 AND length(default_language) <= 16)`
+   - `default_currency TEXT NOT NULL DEFAULT 'KES' CHECK (length(default_currency) >= 3 AND length(default_currency) <= 4)`
+   - `tourist_can_post_general INTEGER NOT NULL DEFAULT 0 CHECK (tourist_can_post_general IN (0, 1))`
+   - `market_categories_json TEXT NOT NULL DEFAULT '[]'` *(JSON array of `1..=20` unique `2..=32`-char plain-text labels matching `MARKET_LISTING_MAX_CUSTOM_CATEGORIES = 20` & live client `parse_nip11_json`!)*
+   - `avatar_image_url TEXT` *(nullable; pinned `https://<blossom_host>/blossom/<64-lower-hex>`)*
+   - `banner_image_url TEXT` *(nullable; pinned `https://<blossom_host>/blossom/<64-lower-hex>`)*
+   - `pinned_announcement_ids_json TEXT NOT NULL DEFAULT '[]'` *(JSON array of `0..=2` canonical 64-lower-hex event IDs)*
+   - `updated_by_pubkey TEXT NOT NULL CHECK (length(updated_by_pubkey) = 64)`
+   - `updated_at_unix INTEGER` *(SQLite)* / `BIGINT` *(PG)* `NOT NULL`
+2. **`townsquare_report_signals` (Privacy-First Hybrid Queue — ZERO `reporter_pubkey`, ZERO Free-Text PII):**
+   - `signal_id TEXT PRIMARY KEY NOT NULL CHECK (length(signal_id) >= 8 AND length(signal_id) <= 64)` *(prefix `rsg_<24lowerhex>`)*
+   - `target_event_id TEXT NOT NULL CHECK (length(target_event_id) = 64)`
+   - `category TEXT NOT NULL CHECK (category IN ('spam', 'scam', 'harassment', 'illegal', 'off_topic'))`
+   - `reporter_dedup_hash TEXT NOT NULL CHECK (length(reporter_dedup_hash) = 64)` *(salted `SHA-256("kijiji:report-signal:v1:" || community_slug || ":" || target_event_id || ":" || caller_pubkey)` — defeats duplicate flooding per member per post while NEVER storing `reporter_pubkey`!)*
+   - `status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'resolved', 'dismissed'))`
+   - `resolved_by_pubkey TEXT CHECK (resolved_by_pubkey IS NULL OR length(resolved_by_pubkey) = 64)`
+   - `resolved_at_unix INTEGER` *(SQLite)* / `BIGINT` *(PG)*
+   - `created_at_unix INTEGER` *(SQLite)* / `BIGINT` *(PG)* `NOT NULL`
+   - `UNIQUE (target_event_id, reporter_dedup_hash)`
+   - Index: `CREATE INDEX IF NOT EXISTS idx_townsquare_report_signals_status_target ON townsquare_report_signals (status, target_event_id, created_at_unix DESC);`
+3. **`admin_governance_sign_requests` (Expand-Only Sibling to `0006`'s `admin_sign_requests`):**
+   - `req_id TEXT PRIMARY KEY NOT NULL CHECK (length(req_id) >= 8 AND length(req_id) <= 64)` *(prefix `gsq_<24lowerhex>`)*
+   - `author_pubkey TEXT NOT NULL CHECK (length(author_pubkey) = 64)`
+   - `kind INTEGER NOT NULL CHECK (kind IN (1, 30078))`
+   - `target_slug TEXT NOT NULL CHECK (length(target_slug) >= 1 AND length(target_slug) <= 128)`
+   - `summary_label TEXT NOT NULL CHECK (length(summary_label) >= 1 AND length(summary_label) <= 128)`
+   - `tags_json TEXT NOT NULL`
+   - `content TEXT NOT NULL`
+   - `pin_after_publish INTEGER NOT NULL DEFAULT 0 CHECK (pin_after_publish IN (0, 1))` *(for `kind:1` announcements; MUST be `0` when `kind == 30078`)*
+   - `status TEXT NOT NULL CHECK (status IN ('pending', 'completed', 'cancelled', 'expired'))`
+   - `published_event_id TEXT CHECK (published_event_id IS NULL OR length(published_event_id) = 64)`
+   - `created_at_unix INTEGER` *(SQLite)* / `BIGINT` *(PG)* `NOT NULL`
+   - `expires_at_unix INTEGER` *(SQLite)* / `BIGINT` *(PG)* `NOT NULL CHECK (expires_at_unix > created_at_unix)`
+   - `updated_at_unix INTEGER` *(SQLite)* / `BIGINT` *(PG)* `NOT NULL`
+   - Index: `CREATE INDEX IF NOT EXISTS idx_admin_gov_sign_requests_author_status ON admin_governance_sign_requests (author_pubkey, status, created_at_unix DESC);`
+   - **Sovereign Exit:** `sovereign_export.rs` exports non-secret `community_profile_config` and explicitly **excludes** transient `townsquare_report_signals` and `admin_governance_sign_requests`.
+
+### 15.2 Tab 1 — Community Profile Endpoints, Live NIP-11 Overlay & `#general` Tourist Policy Enforcement
+All write endpoints enforce dual `NIP-98` or QR `Bearer + X-Kijiji-Csrf`, `Origin` + `Sec-Fetch-Site: same-origin`, zero query params, `FF_ADMIN_API_WRITES_ENABLED`, and `Cache-Control: no-store`:
+
+1. **`GET /api/v1/admin/profile`** (`Owner | BoardAdmin | Moderator | Educator` read):
+   - Returns `200 OK`: `{ "display_name": string, "description": string, "welcome_message": string, "contact": string, "default_language": string, "default_currency": string, "tourist_can_post_general": bool, "market_categories": [string], "avatar_image_url": string | null, "banner_image_url": string | null, "pinned_announcement_ids": [string], "updated_by_pubkey": string | null, "updated_at_unix": i64 | null }`.
+2. **`PUT /api/v1/admin/profile`** (**`Owner | BoardAdmin` ONLY**; `Moderator`/`Educator` `403`; `<= 16 KiB`):
+   - **Request JSON (`#[serde(deny_unknown_fields)]`):** `{ "display_name": string, "description": string, "welcome_message": string, "contact": string, "default_language": string, "default_currency": string, "tourist_can_post_general": bool, "market_categories": [string], "avatar_image_url"?: string | null, "banner_image_url"?: string | null }`.
+   - **Validation:** Zero-GPS (`contains_gps_pattern`) & `reject_raw_html_or_script` + no control/BiDi on all text fields; `display_name` `1..=64`; `description` & `welcome_message` `0..=500`; `contact` `0..=128`; `default_language` valid BCP-47/ISO tag (`2..=16` ASCII `[a-zA-Z0-9-]`); `default_currency` `3..=4` ASCII uppercase letters; `market_categories` validated via `core_protocol_engine::commerce::validate_community_market_categories` (**`1..=20` unique `2..=32`-char plain-text categories**, preserving `parse_nip11_json` compliance!); optional `avatar_image_url` / `banner_image_url` strictly pinned to `https://<active_blossom_host>/blossom/<64-lower-hex>` (`400 BLOSSOM_ORIGIN_INSECURE` otherwise).
+   - **Atomic Persistence & Live Propagation:** Upserts `community_profile_config (id = 1)` under `audit_log_write_lock`, appends **`ADMIN_PROFILE_UPDATED`** to `moderation_audit_log`, updates live `RelayAppState` `EffectiveCommunityProfileConfig` (hydrated on boot from DB if present), and refreshes active member ACLs (`refresh_community_groups_and_member_acls`) so:
+     - **`GET /` NIP-11** immediately reflects live `name`, `description`, `contact`, `welcome_message`, `default_language`, `default_currency`, `market_categories`, `avatar_image_url`, `banner_image_url`, and `tourist_can_post_general` at the top level while keeping `circular_economy_profile.directory_card` strictly 7 fields (`name`, `welcome_summary`, `supported_languages`, `local_currency`, etc. updated in place — zero `deny_unknown_fields` breakage!).
+     - **`ws_transport/mod.rs::build_member_channel_acl_policy`** reads live `tourist_can_post_general` (default `false`) so `Tourist` writes to `#general` fail closed (`RELAY_CHANNEL_ACL_DENIED`) whenever `false` and succeed only when explicitly enabled.
+   - **Response JSON (`200 OK`):** Same shape as `GET /api/v1/admin/profile`.
+3. **`POST /api/v1/admin/profile/media-upload`** (**`Owner | BoardAdmin` ONLY**; `FF_BLOSSOM_UPLOADS_ENABLED`; raw binary `image/jpeg|image/png|image/webp`, `<= 2 MiB`):
+   - Reuses exact `§14.1` #1 pipeline (`adapter_blossom_security::strip_image_metadata_strict`, Class `A` `CLEAN` in `blossom_blobs`, denylist/tombstone checks, `ADMIN_PROFILE_MEDIA_UPLOADED`), returning **`201 Created`**: `{ "sha256": "<64-lower-hex>", "url": "https://<blossom_host>/blossom/<64-lower-hex>", "mime": "image/jpeg|image/png|image/webp", "size_bytes": <u64> }`.
+4. **`GET /api/v1/admin/profile/media/{sha256}`** (`Owner | BoardAdmin | Moderator | Educator`):
+   - Exact same CSP-safe Class `A` `CLEAN` preview contract as `§14.1` #3 (`fetch` with RAM auth header -> `FileReader.readAsDataURL(blob)`, zero `/admin/*` CSP change).
+
+### 15.3 Tab 2 — Townsquare Moderation, Privacy-First Hybrid Report Signals & Official Announcements
+1. **Member Anonymous Report Signal (`POST /api/v1/townsquare/report-signal`):**
+   - Fresh single-use `NIP-98` (active non-banned non-`Tourist` member; `Tourist` -> `403 RELAY_CHANNEL_ACL_DENIED`; `<= 4 KiB`; `Cache-Control: no-store`).
+   - **Request JSON (`#[serde(deny_unknown_fields)]`):** `{ "target_event_id": "<64-lower-hex>", "category": "spam" | "scam" | "harassment" | "illegal" | "off_topic" }`.
+   - Verifies `target_event_id` exists in local `nostr_events` with `kind IN (1, 30402, 31922, 31923)` and non-private scope (`channel_scope IS NULL OR channel_scope IN ('general', 'announcements', 'discounts')` — strictly NEVER `kind:1059` or `#board-private`!). Enforces bounded volatile RAM per-member rate limit (**`<= 10` per `86_400 s`**, `ClockPort`, max `4_096` tracked pubkeys -> `429 RELAY_RATE_LIMITED`; zero reporter history in SQLite!). Inserts `townsquare_report_signals` with `signal_id = "rsg_<24lowerhex>"` and salted `reporter_dedup_hash` (`ON CONFLICT (target_event_id, reporter_dedup_hash) DO NOTHING`, returning uniform **`201 Created`**: `{ "status": "recorded" }`).
+2. **`GET /api/v1/admin/townsquare`** (`Owner | BoardAdmin | Moderator`; `Educator` `403`):
+   - Strictly queries ONLY public Townsquare events (`kind IN (1, 30402, 31922, 31923)` with `channel_scope IS NULL OR channel_scope IN ('general', 'announcements', 'discounts')` — **unconditionally EXCLUDING `kind:1059`, `kind:0`, `kind:3`, `kind:9`, `kind:30078`, `#board-private`, `#program-mothers`, `#merchants`, and `classroom-*`**!).
+   - **Exact Response JSON (`200 OK`):**
+     `{ "tourist_can_post_general": bool, "pinned_announcement_ids": ["<64hex>"], "announcements": [{ "event_id", "pubkey", "created_at", "content", "is_pinned" }], "reported_posts": [{ "event_id", "kind", "pubkey", "created_at", "channel_scope", "content_preview", "report_count", "categories": [string], "latest_report_at_unix" }], "recent_posts": [{ "event_id", "kind", "pubkey", "created_at", "channel_scope", "content_preview", "report_count" }], "pending_sign_requests": [...], "encrypted_reports_notice": string }`.
+3. **`POST /api/v1/admin/townsquare/posts/{event_id}/remove`** (`Owner | BoardAdmin | Moderator`; `Moderator` cannot remove Steward-authored posts -> `403`):
+   - **Request JSON (`#[serde(deny_unknown_fields)]`):** `{ "reason": "<1..=128 plain text>" }`.
+   - Inside ONE `audit_log_write_lock` transaction: verifies target exists in `nostr_events` as a removable public Townsquare event (`kind IN (1, 6, 7, 30402, 31922, 31923, 31925)` & non-private scope), deletes from `nostr_events`, records `backup_tombstone_ledger` (`TombstoneArtifactType::Event`, `event_id`), marks matching `pending` `townsquare_report_signals` as `status = 'resolved'`, removes `event_id` from `community_profile_config.pinned_announcement_ids_json` if pinned, and appends **`ADMIN_TOWNSQUARE_POST_REMOVED`** to hash-chained `moderation_audit_log`. Returns `200 OK`: `{ "event_id": "<64hex>", "removed": true, "resolved_signals": u64 }`.
+4. **`POST /api/v1/admin/townsquare/reports/{event_id}/dismiss`** (`Owner | BoardAdmin | Moderator`):
+   - **Request JSON (`#[serde(deny_unknown_fields)]`):** `{ "reason": "<1..=128 plain text>" }`.
+   - Marks `pending` `townsquare_report_signals` for `event_id` as `status = 'dismissed'`, appends **`ADMIN_TOWNSQUARE_REPORT_DISMISSED`**, returns `200 OK`: `{ "event_id": "<64hex>", "dismissed_signals": u64 }`.
+5. **`PUT /api/v1/admin/townsquare/policy`** (**`Owner | BoardAdmin` ONLY**):
+   - **Request JSON (`#[serde(deny_unknown_fields)]`):** `{ "tourist_can_post_general": bool }`.
+   - Atomically updates `community_profile_config.tourist_can_post_general`, refreshes live WS ACLs & NIP-11 overlay, appends **`ADMIN_TOWNSQUARE_POLICY_UPDATED`**, returns `200 OK`: `{ "tourist_can_post_general": bool }`.
+6. **`PUT /api/v1/admin/townsquare/announcements/pins`** (**`Owner | BoardAdmin` ONLY**):
+   - **Request JSON (`#[serde(deny_unknown_fields)]`):** `{ "event_ids": [0..=2 unique 64-hex event IDs] }`.
+   - Verifies every ID exists in local `nostr_events` as a `kind:1` `#announcements` event (`400` otherwise), updates `community_profile_config.pinned_announcement_ids_json`, appends **`ADMIN_ANNOUNCEMENT_PINS_UPDATED`**, returns `200 OK`: `{ "pinned_announcement_ids": [string] }`.
+7. **`POST /api/v1/admin/townsquare/announcements/publish`** (**`Owner | BoardAdmin` ONLY**; `<= 16 KiB`; NIP-07 direct publish):
+   - **Request JSON (`#[serde(deny_unknown_fields)]`):** `{ "event": NostrEventEnvelope, "pin"?: bool }`.
+   - Validates: `kind == 1`, `event.pubkey == caller_pubkey`, valid BIP-340 sig & NIP-01 ID, mandatory `["-"]`, `["h", "announcements"]`, `["t", "announcement"]` (no other `h`-tags!), non-empty sanitized `content` (`<= 4_096` bytes, Zero-GPS, zero raw HTML/script), not tombstoned. Persists in `nostr_events` (`channel_scope = 'announcements'`), optionally prepends to `pinned_announcement_ids_json` (retaining newest `<= 2`), broadcasts live via `broadcast_authorized_event`, appends **`ADMIN_ANNOUNCEMENT_PUBLISHED`**, returns `200 OK`: `{ "event_id": "<64hex>", "created_at": i64, "pinned": bool }`.
+
+### 15.4 Tab 3 — NIP-29 Group Chats & Unified Zero-Custody Governance Phone Signing Queue
+**Non-Negotiable E2EE Privacy Wall:** `/api/v1/admin/chats*` MUST **NEVER** query, list, inspect, or expose `kind:1059` (1-on-1 DMs or `private_e2ee` groups) or `#board-private`!
+
+1. **`GET /api/v1/admin/chats`** (`Owner | BoardAdmin | Moderator`; `Educator` `403`):
+   - Returns `200 OK`: `{ "official_channels": [{ "slug", "label", "allowed_summary", "message_count" }], "community_groups": [{ "slug", "name", "description", "access_mode": "open_community" | "invite_only", "creator_pubkey", "member_count": u64, "message_count": u64, "is_archived": bool, "archived_reason": string | null, "created_at_unix": i64, "updated_at_unix": i64 }], "pending_sign_requests": [...], "e2ee_boundary_notice": string }`. *(Official channels report metadata/counts ONLY — zero `#board-private` message content!)*
+2. **`POST /api/v1/admin/chats/groups/publish`** (**`Owner | BoardAdmin` ONLY**; `<= 16 KiB`; NIP-07 direct publish):
+   - **Request JSON (`#[serde(deny_unknown_fields)]`):** `{ "event": NostrEventEnvelope }`.
+   - Validates `event.kind == 30078`, `event.pubkey == caller_pubkey`, BIP-340 sig & ID, `["-"]`, zero `h`-tags, zero `expiration` tags, canonical `["d", "kijiji/group/group-..."]`, Zero-GPS, zero raw HTML/script, and passes existing `validate_incoming_community_group_event_30078` under `group_meta_write_lock` -> `audit_log_write_lock`. Persists in `nostr_events` (`channel_scope = Some(slug)`), runs fail-closed `refresh_community_groups_and_member_acls_locked`, broadcasts live, appends **`ADMIN_COMMUNITY_GROUP_PUBLISHED`**, returns `200 OK`: `{ "event_id": "<64hex>", "slug": string, "created_at": i64 }`.
+3. **`POST /api/v1/admin/chats/groups/{slug}/archive`** (`Owner | BoardAdmin | Moderator`) & **`POST /api/v1/admin/chats/groups/{slug}/restore`** (**`Owner | BoardAdmin` ONLY**; `Moderator` `403`):
+   - **Request JSON (`#[serde(deny_unknown_fields)]`):** `{ "reason": "<1..=128 plain text>" }`.
+   - Validates `is_valid_member_group_slug(slug)` and group exists (`404` otherwise). Inside `group_meta_write_lock` -> `audit_log_write_lock`: appends **`GROUP_ARCHIVED_BY_STEWARD`** (archive) or **`GROUP_RESTORED_BY_STEWARD`** (restore) with `target_ref = "group:<slug>"` to hash-chained `moderation_audit_log`, and runs fail-closed `refresh_community_groups_and_member_acls_locked` immediately (closing active WS subscriptions on archive!).
+   - **`SEC-D-03` Durable Replay Parity:** `refresh_community_groups_and_member_acls_locked` replays `moderation_audit_log` rows where `action IN ('GROUP_ARCHIVED_BY_STEWARD', 'GROUP_RESTORED_BY_STEWARD')` strictly ordered by `seq ASC`, so `Owner`/`BoardAdmin` restore cleanly unarchives across restarts while non-steward `kind:30078` writes remain permanently blocked from unarchiving a Steward-archived group!
+   - **Response JSON (`200 OK`):** `{ "slug": string, "is_archived": bool, "reason": string }`.
+4. **`GET /api/v1/admin/chats/groups/{slug}/messages`** (`Owner | BoardAdmin | Moderator`):
+   - Strictly enforces `is_valid_member_group_slug(slug)` (rejecting `board-private`, `program-mothers`, `merchants`, and all non-`group-*` slugs with `403 RELAY_CHANNEL_ACL_DENIED`). Returns up to `100` newest `kind:9` messages for `channel_scope = slug`: `{ "slug": string, "messages": [{ "event_id", "pubkey", "created_at", "content", "image_url": string | null }] }`.
+5. **`POST /api/v1/admin/chats/messages/{event_id}/remove`** (`Owner | BoardAdmin | Moderator`):
+   - **Request JSON (`#[serde(deny_unknown_fields)]`):** `{ "reason": "<1..=128 plain text>" }`.
+   - Inside `audit_log_write_lock`: verifies `event_id` exists in `nostr_events` with **`kind == 9`** AND **`channel_scope` passing `is_valid_member_group_slug`** (`403`/`404` on any non-`kind:9` or non-`group-*` event!), deletes from `nostr_events`, records `backup_tombstone_ledger` (`Event`, `event_id`), appends **`ADMIN_GROUP_MESSAGE_REMOVED`**, returns `200 OK`: `{ "event_id": "<64hex>", "slug": string, "removed": true }`.
+6. **Zero-Custody Governance Phone Signing Queue (`/api/v1/admin/governance/sign-requests/*` — `Owner | BoardAdmin` ONLY; `Moderator`/`Educator` `403`; `600 s` TTL; max `16` pending/pubkey; `gsq_<24lowerhex>`; `<= 16 KiB`):**
+   - **`POST /api/v1/admin/governance/sign-requests`** *(Admin `NIP-98` or QR `Bearer + X-Kijiji-Csrf`)*: Request `#[serde(deny_unknown_fields)] { "kind": 1 | 30078, "tags": [[string, ...]], "content": string, "summary_label": string, "pin_after_publish"?: bool }` -> pre-validates exact `§15.3` #7 (`kind:1` announcement) or `§15.4` #2 (`kind:30078` official group) rules BEFORE storing -> `201 Created { "req_id": "gsq_<24hex>", "kind": 1 | 30078, "target_slug": string, "summary_label": string, "pin_after_publish": bool, "status": "pending", "created_at_unix": i64, "expires_at_unix": i64 }`.
+   - **`GET /api/v1/admin/governance/sign-requests/pending`** *(Phone fresh `NIP-98` or Admin Bearer)*: strictly `author_pubkey == caller_pubkey AND status = 'pending' AND expires_at_unix > now` -> `200 OK { "requests": [{ "req_id", "kind", "target_slug", "summary_label", "tags", "content", "pin_after_publish", "created_at_unix", "expires_at_unix" }] }`.
+   - **`POST /api/v1/admin/governance/sign-requests/{req_id}/complete`** *(Phone fresh `NIP-98`)*: Request `#[serde(deny_unknown_fields)] { "signed_event": NostrEventEnvelope }` -> atomic ownership/expiry/byte-for-byte `(kind, tags, content)` match + BIP-340 sig + `pubkey == caller_pubkey` + exact `kind:1`/`kind:30078` validator -> publishes to `nostr_events`, applies `pin_after_publish` (`kind:1`) or `refresh_community_groups_and_member_acls_locked` (`kind:30078`), broadcasts live, marks `completed`, appends **`ADMIN_GOVERNANCE_PHONE_SIGNED`** -> `200 OK { "req_id": "gsq_<24hex>", "status": "completed", "event_id": "<64hex>", "kind": 1 | 30078, "target_slug": string }`.
+   - **`DELETE /api/v1/admin/governance/sign-requests/{req_id}`** *(Admin `NIP-98`, QR `Bearer + X-Kijiji-Csrf`, or Phone `NIP-98`)*: cancels author's own `pending` draft -> `200 OK { "req_id": "gsq_<24hex>", "status": "cancelled" }`.
+
+### 15.5 Mobile Flutter Client Polish & Runtime Commands (`0` New C-ABI Exports, `0` New Deps)
+1. **3 Additive `RuntimeCommand` Variants (`pca_runtime_dispatch_json`, `#[serde(deny_unknown_fields)]`, `0` new C-ABI exports):**
+   - `submit_townsquare_report_signal`: `{ "command": "submit_townsquare_report_signal", "target_event_id": "<64hex>", "category": "spam|scam|harassment|illegal|off_topic" }` -> dispatches best-effort anonymous `POST /api/v1/townsquare/report-signal` alongside the primary E2EE NIP-59 `kind:1984` confidential report (zero reporter PII).
+   - `load_pending_governance_sign_requests`: `{ "command": "load_pending_governance_sign_requests" }` -> queries `GET /api/v1/admin/governance/sign-requests/pending` via fresh `NIP-98`.
+   - `approve_and_sign_governance_request`: `{ "command": "approve_and_sign_governance_request", "req_id": "gsq_<24hex>", "kind": 1 | 30078, "tags": [[string, ...]], "content": string }` -> validates locally (BIP-340 signs strictly on-device; zero key leaves device!) and submits to `POST /api/v1/admin/governance/sign-requests/{req_id}/complete`.
+2. **Unified Workshop Pending Admin Signatures (`WorkshopAdminLoginSheet`):** Loads and displays BOTH Classroom (`srq_`, `Course`/`Lesson`) AND Governance (`gsq_`, `Announcement`/`Community Group`) pending requests in one unified **Pending Admin Signatures** section for `Owner | BoardAdmin | Educator` (Educator sees only `srq_`; `Owner`/`BoardAdmin` see both `srq_` and `gsq_`).
+3. **Townsquare X-Style Collapsible Scroll Header & Trending `like_count` Badge:**
+   - Smooth pixel-tracked collapse on scroll-down and immediate smooth reveal on scroll-up across the entire Townsquare espresso header (top bar + scope pill row + filter chips row), zero new packages, cleanly reset on tab/scope switch, honoring `MediaQuery.disableAnimationsOf`.
+   - Wires `like_count` returned by `load_international_trending_48h` directly into `TownsquarePostItem.likesCount` so Trending cards display accurate unique-pubkey like counts.
+
+### 15.6 Capabilities, Three-Surface R3.3 Redaction Parity & Verification Delta
+1. **Backwards-Compatible `AdminCapabilities` Extension (`#[serde(default)]`):** Adds `profile_read`, `profile_write`, `townsquare_read`, `townsquare_moderate`, `townsquare_announcements`, `chats_read`, `chats_moderate`, and `chats_manage` (`Owner`/`BoardAdmin`: all `true`; `Moderator`: `profile_read`, `townsquare_read`, `townsquare_moderate`, `chats_read`, `chats_moderate`; `Educator`: `profile_read` + Classroom only).
+2. **Three-Surface R3.3 Redaction Parity:** Synchronize **`gsq_<24lowerhex>`** (Class 7), **`rsg_<24lowerhex>`** (Class 13), and sensitive key **`reporter_dedup_hash`** (Class 13) across Stage-1 `crates/core-redaction/src/lib.rs`, Stage-2 `infra/compose/otel-collector.yaml`, AND Flutter `_scrubDiagnosticsR33`.
+3. **Verification Delta (`NEG-21` + `NEG-25` + Stage-6 Dual-Storage Parity):** Offline & dual-storage tests prove `0007_*` SQLite/PostgreSQL parity (`0` edits to `0001..0006`); Profile read/write RBAC, `1..=20` market categories, live NIP-11 overlay without breaking `DirectoryCard7Fields`, live `tourist_can_post_general` WS ACL enforcement, and `2 MiB` CSP-safe media preview; anonymous report signals (`0` `reporter_pubkey`, `UNIQUE` dedup, `10/24h` volatile RAM limit), Townsquare remove + tombstone + audit chain, Moderator non-steward restriction, announcement pins (`<= 2`) & NIP-07/Phone publishing; NIP-29 group list/publish/archive/restore (`seq ASC` `SEC-D-03` replay), `group-*`-only message view/remove (`0` `kind:1059` or `#board-private` leakage); Governance `gsq_` queue isolation & byte-for-byte completion; 3-surface R3.3 zero-leak verification; and Flutter scroll header, Trending `like_count`, hybrid report signal, and unified `srq_` + `gsq_` Workshop signing UI.

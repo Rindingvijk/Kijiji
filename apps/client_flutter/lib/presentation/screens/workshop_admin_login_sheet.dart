@@ -80,13 +80,18 @@ class _WorkshopAdminLoginSheetState extends State<WorkshopAdminLoginSheet> {
   AdminQrLoginPreview? _preview;
   AdminQrLoginResult? _approvalResult;
 
-  // Sprint F (`ADR-0006` §13.3): Zero-Custody Phone Signing Queue for Classroom
+  // Sprint F + Sprint H (`ADR-0006` §13.3 & §15.4): Unified Zero-Custody Phone Signing Queue
+  // for Classroom (`srq_`: Course/Lesson) & Governance (`gsq_`: Announcement/Community Group).
   List<PendingAdminSignRequestModel> _pendingSignRequests =
       const <PendingAdminSignRequestModel>[];
   bool _isLoadingSignRequests = false;
   String? _signingReqId;
   String? _signSuccessMessage;
   String? _signErrorMessage;
+
+  bool get _canSignAnyAdminRequests =>
+      widget.facade.canSignClassroomAdminRequests ||
+      widget.facade.canSignGovernanceAdminRequests;
 
   ScreenSecurityController? _activeScreenSecurity;
   bool _securityLockHeld = false;
@@ -124,13 +129,13 @@ class _WorkshopAdminLoginSheetState extends State<WorkshopAdminLoginSheet> {
         }
       });
     }
-    if (widget.facade.canSignClassroomAdminRequests) {
+    if (_canSignAnyAdminRequests) {
       _loadPendingSignRequests().ignore();
     }
   }
 
   Future<void> _loadPendingSignRequests() async {
-    if (!widget.facade.canSignClassroomAdminRequests || _isLoadingSignRequests) {
+    if (!_canSignAnyAdminRequests || _isLoadingSignRequests) {
       return;
     }
     setState(() {
@@ -138,19 +143,47 @@ class _WorkshopAdminLoginSheetState extends State<WorkshopAdminLoginSheet> {
       _signErrorMessage = null;
     });
     try {
-      final List<PendingAdminSignRequestModel> items =
-          await widget.facade.loadPendingAdminSignRequests();
+      final List<PendingAdminSignRequestModel> combined =
+          <PendingAdminSignRequestModel>[];
+      int failures = 0;
+      int attempts = 0;
+      if (widget.facade.canSignClassroomAdminRequests) {
+        attempts++;
+        try {
+          combined.addAll(await widget.facade.loadPendingAdminSignRequests());
+        } on Object {
+          failures++;
+        }
+      }
+      if (widget.facade.canSignGovernanceAdminRequests) {
+        attempts++;
+        try {
+          combined
+              .addAll(await widget.facade.loadPendingGovernanceSignRequests());
+        } on Object {
+          failures++;
+        }
+      }
+      combined.sort(
+        (PendingAdminSignRequestModel a, PendingAdminSignRequestModel b) =>
+            b.createdAtUnix.compareTo(a.createdAtUnix),
+      );
       if (!mounted) return;
       setState(() {
-        _pendingSignRequests = items;
+        _pendingSignRequests =
+            List<PendingAdminSignRequestModel>.unmodifiable(combined);
         _isLoadingSignRequests = false;
+        if (attempts > 0 && failures == attempts) {
+          _signErrorMessage =
+              'Could not refresh pending admin signatures right now.';
+        }
       });
     } on Object {
       if (!mounted) return;
       setState(() {
         _isLoadingSignRequests = false;
         _signErrorMessage =
-            'Could not refresh pending Classroom signatures right now.';
+            'Could not refresh pending admin signatures right now.';
       });
     }
   }
@@ -163,8 +196,9 @@ class _WorkshopAdminLoginSheetState extends State<WorkshopAdminLoginSheet> {
       _signSuccessMessage = null;
     });
     try {
-      final AdminSignCompleteResult res =
-          await widget.facade.approveAndSignAdminRequest(req);
+      final AdminSignCompleteResult res = req.isGovernance
+          ? await widget.facade.approveAndSignGovernanceRequest(req)
+          : await widget.facade.approveAndSignAdminRequest(req);
       if (!mounted) return;
       if (res.success) {
         setState(() {
@@ -172,10 +206,14 @@ class _WorkshopAdminLoginSheetState extends State<WorkshopAdminLoginSheet> {
           _pendingSignRequests = _pendingSignRequests
               .where((PendingAdminSignRequestModel r) => r.reqId != req.reqId)
               .toList(growable: false);
-          _signSuccessMessage = 'Signed & published to Classroom!';
+          _signSuccessMessage = req.isGovernance
+              ? (req.isAnnouncement
+                  ? 'Announcement signed & published!'
+                  : 'Community group signed & published!')
+              : 'Signed & published to Classroom!';
           _signErrorMessage = null;
         });
-        // Trigger community sync (best-effort) so Tab 3 Classroom reflects the published course immediately!
+        // Trigger community sync (best-effort) so Classroom / Townsquare / Chats reflect the event immediately!
         _syncClassroomAfterSign().ignore();
         widget.onClassroomEventSigned?.call();
       } else {
@@ -403,9 +441,9 @@ class _WorkshopAdminLoginSheetState extends State<WorkshopAdminLoginSheet> {
                               _buildConfirmSasStep()
                             else
                               _buildApprovedStep(),
-                            if (widget.facade.canSignClassroomAdminRequests) ...<Widget>[
+                            if (_canSignAnyAdminRequests) ...<Widget>[
                               const SizedBox(height: 18),
-                              _buildPendingClassroomSignaturesSection(),
+                              _buildPendingAdminSignaturesSection(),
                             ],
                           ],
                         ),
@@ -916,7 +954,7 @@ class _WorkshopAdminLoginSheetState extends State<WorkshopAdminLoginSheet> {
     );
   }
 
-  Widget _buildPendingClassroomSignaturesSection() {
+  Widget _buildPendingAdminSignaturesSection() {
     return Container(
       key: const Key('pending_admin_sign_requests_section'),
       padding: const EdgeInsets.all(18),
@@ -939,7 +977,7 @@ class _WorkshopAdminLoginSheetState extends State<WorkshopAdminLoginSheet> {
                 ),
                 child: const Center(
                   child: KijijiStiftIcon(
-                    StiftIconId.graduationCap,
+                    StiftIconId.key,
                     size: 18,
                     color: KijijiTokens.surfaceEspresso,
                   ),
@@ -951,7 +989,7 @@ class _WorkshopAdminLoginSheetState extends State<WorkshopAdminLoginSheet> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
                     Text(
-                      'Pending Admin Signatures (Classroom)',
+                      'Pending Admin Signatures',
                       style: TextStyle(
                         fontSize: 14.5,
                         fontWeight: FontWeight.w800,
@@ -959,7 +997,7 @@ class _WorkshopAdminLoginSheetState extends State<WorkshopAdminLoginSheet> {
                       ),
                     ),
                     Text(
-                      'Signed locally on this phone · Zero server key custody',
+                      'Courses, lessons, announcements & groups · Zero server key custody',
                       style: TextStyle(
                         fontSize: 11.5,
                         color: KijijiTokens.inkSecondary,
@@ -1074,7 +1112,7 @@ class _WorkshopAdminLoginSheetState extends State<WorkshopAdminLoginSheet> {
                 borderRadius: BorderRadius.circular(14),
               ),
               child: const Text(
-                'No pending Classroom drafts waiting for your signature. Queue a course or lesson in your Web Admin Dashboard to sign it here in 1 tap.',
+                'No pending drafts waiting for your signature. Queue a course, lesson, announcement, or group in your Web Admin Dashboard to sign it here in 1 tap.',
                 style: TextStyle(
                   fontSize: 12,
                   height: 1.4,
@@ -1112,7 +1150,7 @@ class _WorkshopAdminLoginSheetState extends State<WorkshopAdminLoginSheet> {
                 padding:
                     const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
                 decoration: BoxDecoration(
-                  color: req.isCourse
+                  color: (req.isCourse || req.isAnnouncement)
                       ? KijijiTokens.surfaceSunGold
                       : KijijiTokens.surfaceCardWhite,
                   borderRadius: BorderRadius.circular(999),
@@ -1121,7 +1159,13 @@ class _WorkshopAdminLoginSheetState extends State<WorkshopAdminLoginSheet> {
                   mainAxisSize: MainAxisSize.min,
                   children: <Widget>[
                     KijijiStiftIcon(
-                      req.isCourse ? StiftIconId.graduationCap : StiftIconId.book,
+                      req.isCourse
+                          ? StiftIconId.graduationCap
+                          : (req.isLesson
+                              ? StiftIconId.book
+                              : (req.isAnnouncement
+                                  ? StiftIconId.megaphone
+                                  : StiftIconId.people)),
                       size: 12,
                       color: KijijiTokens.surfaceEspresso,
                     ),
@@ -1137,10 +1181,30 @@ class _WorkshopAdminLoginSheetState extends State<WorkshopAdminLoginSheet> {
                   ],
                 ),
               ),
+              if (req.isAnnouncement && req.pinAfterPublish) ...<Widget>[
+                const SizedBox(width: 6),
+                Container(
+                  key: Key('pending_sign_pin_badge_${req.reqId}'),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                  decoration: BoxDecoration(
+                    color: KijijiTokens.surfaceEspresso,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: const Text(
+                    'Pin',
+                    style: TextStyle(
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w800,
+                      color: KijijiTokens.surfaceSunGold,
+                    ),
+                  ),
+                ),
+              ],
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  req.dSlug,
+                  req.targetSlug,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(

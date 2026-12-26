@@ -13,7 +13,10 @@
 
 pub use crate::db::init_sqlite_pool;
 use crate::{
-    admin_api::{is_admin_dashboard_eligible, mount_admin_routes, AdminApiState},
+    admin_api::{
+        is_admin_dashboard_eligible, mount_admin_routes, townsquare_report_signal_post_handler,
+        AdminApiState, EffectiveCommunityProfileConfig, TOWNSQUARE_REPORT_SIGNAL_MAX_BODY_BYTES,
+    },
     admission::{
         append_audit_log_in_tx, hash_validated_invite_code, issue_invite_in_tx,
         parse_grantable_role_str, redeem_invite_in_tx_for_community, revoke_invite_in_tx,
@@ -149,6 +152,8 @@ const MAX_COMMUNITY_GROUP_MEMBER_PUBKEYS: usize = 512;
 
 /// Durable `moderation_audit_log.action` marker for Steward NIP-29 group archival (`SEC-D-03`).
 const AUDIT_ACTION_GROUP_ARCHIVED_BY_STEWARD: &str = "GROUP_ARCHIVED_BY_STEWARD";
+/// Durable `moderation_audit_log.action` marker for Owner/BoardAdmin NIP-29 group restoration (`ADR-0006` §15.4).
+const AUDIT_ACTION_GROUP_RESTORED_BY_STEWARD: &str = "GROUP_RESTORED_BY_STEWARD";
 /// Durable `moderation_audit_log.reason_code` for Steward NIP-29 group archival (`SEC-D-03`).
 const AUDIT_REASON_STEWARD_GROUP_ARCHIVED: &str = "STEWARD_GROUP_ARCHIVED";
 
@@ -177,21 +182,54 @@ enum CommunityGroupAccessMode {
     InviteOnly,
 }
 
+impl CommunityGroupAccessMode {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenCommunity => "open_community",
+            Self::InviteOnly => "invite_only",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CommunityNip29GroupState {
     slug: String,
+    name: String,
+    description: String,
     creator_pubkey: String,
     access_mode: CommunityGroupAccessMode,
     member_pubkeys: BTreeSet<String>,
     archived: bool,
+    archived_reason: Option<String>,
     steward_archived_durable: bool,
     first_created_at_unix: i64,
+    updated_at_unix: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CommunityNip29GroupSnapshot {
+    pub slug: String,
+    pub name: String,
+    pub description: String,
+    pub access_mode: &'static str,
+    pub creator_pubkey: String,
+    pub member_count: u64,
+    pub is_archived: bool,
+    pub archived_reason: Option<String>,
+    pub created_at_unix: i64,
+    pub updated_at_unix: i64,
 }
 
 #[derive(Deserialize)]
 struct CommunityGroupMetaWire {
     #[serde(default)]
     slug: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    about: Option<String>,
     #[serde(default)]
     access_mode: Option<String>,
     #[serde(default)]
@@ -204,13 +242,32 @@ struct CommunityGroupMetaWire {
     member_pubkeys: Vec<String>,
 }
 
-struct ParsedCommunityGroupMeta {
-    slug: String,
+#[derive(Debug)]
+pub(crate) struct ParsedCommunityGroupMeta {
+    pub(crate) slug: String,
+    pub(crate) name: Option<String>,
+    pub(crate) description: Option<String>,
     bound_creator_pk: Option<String>,
     effective_creator_pk: String,
     access_mode: CommunityGroupAccessMode,
     member_pubkeys: BTreeSet<String>,
-    archived: bool,
+    pub(crate) archived: bool,
+}
+
+pub(crate) fn parse_community_group_meta_event_pub(
+    ev_pubkey: &str,
+    tags: &[Vec<String>],
+    content: &str,
+    author_is_steward: bool,
+    strict_member_pubkeys: bool,
+) -> Option<ParsedCommunityGroupMeta> {
+    parse_community_group_meta_event(
+        ev_pubkey,
+        tags,
+        content,
+        author_is_steward,
+        strict_member_pubkeys,
+    )
 }
 
 fn parse_community_group_meta_event(
@@ -326,8 +383,23 @@ fn parse_community_group_meta_event(
         }
     }
 
+    let parsed_name = wire
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let parsed_description = wire
+        .description
+        .as_deref()
+        .or(wire.about.as_deref())
+        .map(str::trim)
+        .map(ToString::to_string);
+
     Some(ParsedCommunityGroupMeta {
         slug: slug.to_string(),
+        name: parsed_name,
+        description: parsed_description,
         bound_creator_pk: bound_creator_pk.map(ToString::to_string),
         effective_creator_pk,
         access_mode,
@@ -753,6 +825,10 @@ pub struct RelayAppState {
     /// Live dynamic map config hydrated from DB `community_map_config` on boot (falling back to `map_config`)
     /// and updated atomically on `PUT /api/v1/admin/map/config` (`ADR-0007` §9.2).
     pub effective_map_config: RwLock<EffectiveMapConfig>,
+    /// Live dynamic community profile config hydrated from DB `community_profile_config` on boot
+    /// (falling back to `config.directory_card`) and updated atomically on profile/policy/pin writes
+    /// (`ADR-0006` §15.2).
+    pub effective_community_profile: RwLock<EffectiveCommunityProfileConfig>,
     /// ADR-0007 privacy-first bounding-box OSM raster tile proxy (`ClockPort` LRU + single-flight <= 64).
     pub map_tile_proxy: Arc<MapTileProxy>,
     /// ADR-0007 §9.1 mockable pure OpenStreetMap Overpass API sync client (`0` `reqwest`).
@@ -768,7 +844,7 @@ pub struct RelayAppState {
     /// Atomic write mutex serializing `kind:30078` community group metadata validation, persistence,
     /// durable Steward archival audit logging, and live ACL refresh (`SEC-D-02`, `SEC-D-03`).
     /// Lock ordering invariant: ALWAYS acquired BEFORE `audit_log_write_lock`.
-    group_meta_write_lock: tokio::sync::Mutex<()>,
+    pub(crate) group_meta_write_lock: tokio::sync::Mutex<()>,
     /// In-process write serialization lock held across DB commit + `subscriptions.apply_member_acl_update`
     /// on admission redeem, invite issue/revoke, `upsert_member_full`, and `revoke_member_access_live` (`SEC-M22B-SPEC-03`).
     pub(crate) audit_log_write_lock: tokio::sync::Mutex<()>,
@@ -962,6 +1038,8 @@ impl RelayAppState {
         let relay_https_origin = format!("https://{wss_host}");
         let map_tile_proxy = Arc::new(MapTileProxy::new(&map_config, clock.clone(), tile_upstream));
         let initial_effective_map = EffectiveMapConfig::from_env_fallback(&map_config);
+        let initial_effective_profile =
+            EffectiveCommunityProfileConfig::from_config_fallback(&config);
         let state = Arc::new(Self {
             pool,
             config,
@@ -978,6 +1056,7 @@ impl RelayAppState {
             metrics: RelayMetrics::new(),
             map_config,
             effective_map_config: RwLock::new(initial_effective_map),
+            effective_community_profile: RwLock::new(initial_effective_profile.clone()),
             map_tile_proxy,
             osm_overpass_sync,
             admin_api: AdminApiState::new(admin_extra_origins),
@@ -1051,6 +1130,29 @@ impl RelayAppState {
             }
         }
 
+        // Hydrate live dynamic `community_profile_config` singleton from DB if present (`ADR-0006` §15.2)
+        // BEFORE loading members into the ACL registry so `tourist_can_post_general` takes effect on boot!
+        if let Ok(Some(row)) = state
+            .pool
+            .fetch_optional(
+                "SELECT display_name, description, welcome_message, contact, default_language, \
+                        default_currency, tourist_can_post_general, market_categories_json, \
+                        avatar_image_url, banner_image_url, pinned_announcement_ids_json, \
+                        updated_by_pubkey, updated_at_unix \
+                 FROM community_profile_config WHERE id = 1 LIMIT 1",
+                &[],
+            )
+            .await
+        {
+            if let Some(hydrated_profile) = EffectiveCommunityProfileConfig::from_db_row(
+                &row,
+                &initial_effective_profile,
+                &state.blossom_host,
+            ) {
+                state.set_effective_community_profile(hydrated_profile);
+            }
+        }
+
         // Bootstrap configured OWNER_PUBKEY when starting on an empty community_members table (`CR-P4S1-09`)
         let member_count = state
             .pool
@@ -1095,6 +1197,53 @@ impl RelayAppState {
         if let Ok(mut guard) = self.effective_map_config.write() {
             guard.last_osm_sync_unix = Some(now_unix);
         }
+    }
+
+    #[must_use]
+    pub fn effective_community_profile_snapshot(&self) -> EffectiveCommunityProfileConfig {
+        self.effective_community_profile
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|e| e.into_inner().clone())
+    }
+
+    pub fn set_effective_community_profile(&self, next: EffectiveCommunityProfileConfig) {
+        if let Ok(mut guard) = self.effective_community_profile.write() {
+            *guard = next;
+        }
+    }
+
+    pub(crate) fn community_nip29_group_exists(&self, slug: &str) -> bool {
+        self.community_nip29_groups
+            .lock()
+            .is_ok_and(|groups| groups.contains_key(slug))
+    }
+
+    pub(crate) fn community_nip29_groups_snapshot(&self) -> Vec<CommunityNip29GroupSnapshot> {
+        self.community_nip29_groups
+            .lock()
+            .map(|groups| {
+                groups
+                    .values()
+                    .map(|g| CommunityNip29GroupSnapshot {
+                        slug: g.slug.clone(),
+                        name: g.name.clone(),
+                        description: g.description.clone(),
+                        access_mode: g.access_mode.as_str(),
+                        creator_pubkey: g.creator_pubkey.clone(),
+                        member_count: g.member_pubkeys.len() as u64,
+                        is_archived: g.archived,
+                        archived_reason: if g.archived {
+                            g.archived_reason.clone()
+                        } else {
+                            None
+                        },
+                        created_at_unix: g.first_created_at_unix,
+                        updated_at_unix: g.updated_at_unix,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     #[must_use]
@@ -1961,10 +2110,12 @@ impl RelayAppState {
                 }
             }
         }
+        let tourist_can_post_general =
+            self.effective_community_profile_snapshot().tourist_can_post_general;
         ChannelAclPolicy {
             allow_shop_manager_in_merchants: self.config.allow_shop_manager_in_merchants,
             enrolled_cohort_channels: enrolled_cohorts,
-            tourist_can_post_general: false,
+            tourist_can_post_general,
             open_community_groups,
             joined_invite_groups,
         }
@@ -2133,11 +2284,20 @@ impl RelayAppState {
         Ok((parsed, is_new_group))
     }
 
+    pub(crate) fn validate_incoming_community_group_event_30078_pub(
+        &self,
+        ev: &NostrEventEnvelope,
+        roles: &[CommunityRole],
+        now_unix: i64,
+    ) -> Result<(ParsedCommunityGroupMeta, bool), ErrorCode> {
+        self.validate_incoming_community_group_event_30078(ev, roles, now_unix)
+    }
+
     /// Hydrates active/archived member-created NIP-29 `group-*` definitions from `nostr_events`
-    /// (`kind = 30078`, `d`-tag prefix `kijiji/group/group-`) + durable Steward archival records
-    /// from `moderation_audit_log` (`SEC-D-03`), and atomically refreshes every admitted member's
-    /// [`ChannelAclPolicy`] in `self.subscriptions` under `audit_log_write_lock` (synchronously
-    /// closing live WS subscriptions for any archived or revoked group!).
+    /// (`kind = 30078`, `d`-tag prefix `kijiji/group/group-`) + durable Steward archival/restoration
+    /// records from `moderation_audit_log` (`SEC-D-03`, `ADR-0006` §15.4 #3), and atomically
+    /// refreshes every admitted member's [`ChannelAclPolicy`] in `self.subscriptions` under
+    /// `audit_log_write_lock` (synchronously closing live WS subscriptions for any archived or revoked group!).
     pub async fn refresh_community_groups_and_member_acls(
         &self,
         trace_id: &str,
@@ -2148,7 +2308,7 @@ impl RelayAppState {
     }
 
     /// Caller MUST hold `self.audit_log_write_lock`.
-    async fn refresh_community_groups_and_member_acls_locked(
+    pub(crate) async fn refresh_community_groups_and_member_acls_locked(
         &self,
         trace_id: &str,
     ) -> Result<(), DomainError> {
@@ -2199,13 +2359,17 @@ impl RelayAppState {
             active_members.push((pk, roles, cohorts));
         }
 
-        // SEC-D-03: Query durable Steward archival rows from hash-chained `moderation_audit_log`
-        // so archived groups stay permanently, monotonically archived even if the archiving
-        // Steward is later demoted, banned, or rotated out.
+        // SEC-D-03 & ADR-0006 §15.4 #3: Replay durable Steward archival AND Owner/BoardAdmin
+        // restoration rows from hash-chained `moderation_audit_log` strictly ordered by `seq ASC`,
+        // so `/restore` persists cleanly across restarts while non-steward `kind:30078` writes
+        // stay permanently blocked from unarchiving a Steward-archived group!
         let archived_audit_rows = self
             .pool
             .fetch_all(
-                "SELECT target_ref FROM moderation_audit_log WHERE action = 'GROUP_ARCHIVED_BY_STEWARD'",
+                "SELECT action, target_ref, reason_code, timestamp_unix \
+                 FROM moderation_audit_log \
+                 WHERE action IN ('GROUP_ARCHIVED_BY_STEWARD', 'GROUP_RESTORED_BY_STEWARD') \
+                 ORDER BY seq ASC",
                 &[],
             )
             .await
@@ -2216,14 +2380,24 @@ impl RelayAppState {
                     trace_id,
                 )
             })?;
-        let mut steward_archived_slugs: HashSet<String> = HashSet::new();
+        // slug -> (is_archived, archived_reason, audit_ts)
+        let mut steward_audit_state: HashMap<String, (bool, Option<String>, i64)> = HashMap::new();
         for row in archived_audit_rows {
-            let Ok(target_ref) = row.try_get_string("target_ref") else {
+            let (Ok(action), Ok(target_ref)) = (
+                row.try_get_string("action"),
+                row.try_get_string("target_ref"),
+            ) else {
                 continue;
             };
+            let reason_code = row.try_get_string("reason_code").ok();
+            let audit_ts = row.try_get_i64("timestamp_unix").unwrap_or(0);
             if let Some(slug) = target_ref.strip_prefix("group:") {
                 if !slug.starts_with('#') && is_valid_member_group_slug(slug) {
-                    steward_archived_slugs.insert(slug.to_string());
+                    if action == AUDIT_ACTION_GROUP_ARCHIVED_BY_STEWARD {
+                        steward_audit_state.insert(slug.to_string(), (true, reason_code, audit_ts));
+                    } else if action == AUDIT_ACTION_GROUP_RESTORED_BY_STEWARD {
+                        steward_audit_state.insert(slug.to_string(), (false, None, audit_ts));
+                    }
                 }
             }
         }
@@ -2289,45 +2463,75 @@ impl RelayAppState {
                         existing.creator_pubkey = bound_pk;
                     }
                 }
+                if let Some(n) = parsed.name {
+                    existing.name = n;
+                }
+                if let Some(d) = parsed.description {
+                    existing.description = d;
+                }
                 existing.access_mode = parsed.access_mode;
                 existing.member_pubkeys = parsed.member_pubkeys;
                 existing.member_pubkeys.insert(existing.creator_pubkey.clone());
                 existing.archived = parsed.archived;
+                existing.updated_at_unix = existing.updated_at_unix.max(created_at);
             } else if hydrated_groups.len() < MAX_TRACKED_COMMUNITY_NIP29_GROUPS {
+                let default_name = parsed.name.unwrap_or_else(|| parsed.slug.clone());
+                let default_desc = parsed.description.unwrap_or_default();
                 hydrated_groups.insert(
                     parsed.slug.clone(),
                     CommunityNip29GroupState {
                         slug: parsed.slug,
+                        name: default_name,
+                        description: default_desc,
                         creator_pubkey: parsed.effective_creator_pk,
                         access_mode: parsed.access_mode,
                         member_pubkeys: parsed.member_pubkeys,
                         archived: parsed.archived,
+                        archived_reason: None,
                         steward_archived_durable: false,
                         first_created_at_unix: created_at,
+                        updated_at_unix: created_at,
                     },
                 );
             }
         }
 
-        // SEC-D-03: Unconditionally enforce durable Steward archival from `moderation_audit_log`
-        // regardless of whether the archiving Steward was later demoted, banned, or rotated out!
-        for archived_slug in steward_archived_slugs {
-            if let Some(existing) = hydrated_groups.get_mut(&archived_slug) {
-                existing.archived = true;
-                existing.steward_archived_durable = true;
-            } else if hydrated_groups.len() < MAX_TRACKED_COMMUNITY_NIP29_GROUPS {
-                hydrated_groups.insert(
-                    archived_slug.clone(),
-                    CommunityNip29GroupState {
-                        slug: archived_slug,
-                        creator_pubkey: String::new(),
-                        access_mode: CommunityGroupAccessMode::InviteOnly,
-                        member_pubkeys: BTreeSet::new(),
-                        archived: true,
-                        steward_archived_durable: true,
-                        first_created_at_unix: 0,
-                    },
-                );
+        // SEC-D-03 & ADR-0006 §15.4 #3: Apply replayed Steward archive/restore audit state!
+        // - Latest action == GROUP_ARCHIVED_BY_STEWARD: unconditionally archived (survives Steward ban/demotion)
+        // - Latest action == GROUP_RESTORED_BY_STEWARD: restores group across restarts ONLY if no
+        //   later kind:30078 event superseded the restore (`CR-SH-M3` / `SEC-H-02`)!
+        for (audit_slug, (is_archived, archived_reason, audit_ts)) in steward_audit_state {
+            if is_archived {
+                if let Some(existing) = hydrated_groups.get_mut(&audit_slug) {
+                    existing.archived = true;
+                    existing.steward_archived_durable = true;
+                    existing.archived_reason = archived_reason;
+                    existing.updated_at_unix = existing.updated_at_unix.max(audit_ts);
+                } else if hydrated_groups.len() < MAX_TRACKED_COMMUNITY_NIP29_GROUPS {
+                    hydrated_groups.insert(
+                        audit_slug.clone(),
+                        CommunityNip29GroupState {
+                            slug: audit_slug.clone(),
+                            name: audit_slug,
+                            description: String::new(),
+                            creator_pubkey: String::new(),
+                            access_mode: CommunityGroupAccessMode::InviteOnly,
+                            member_pubkeys: BTreeSet::new(),
+                            archived: true,
+                            archived_reason,
+                            steward_archived_durable: true,
+                            first_created_at_unix: 0,
+                            updated_at_unix: audit_ts,
+                        },
+                    );
+                }
+            } else if let Some(existing) = hydrated_groups.get_mut(&audit_slug) {
+                if audit_ts >= existing.updated_at_unix {
+                    existing.archived = false;
+                    existing.steward_archived_durable = false;
+                    existing.archived_reason = None;
+                    existing.updated_at_unix = existing.updated_at_unix.max(audit_ts);
+                }
             }
         }
 
@@ -3021,6 +3225,8 @@ pub fn build_router(state: Arc<RelayAppState>) -> Router {
         ));
     let merchant_claims_me_route = get(crate::map_merchants::get_my_merchant_claim_handler)
         .delete(crate::map_merchants::delete_my_merchant_claim_handler);
+    let townsquare_report_signal_route = post(townsquare_report_signal_post_handler)
+        .layer(DefaultBodyLimit::max(TOWNSQUARE_REPORT_SIGNAL_MAX_BODY_BYTES));
     let router = Router::new()
         .route("/", get(root_nip11_or_ws))
         .route("/ws", get(ws_upgrade_handler))
@@ -3052,6 +3258,10 @@ pub fn build_router(state: Arc<RelayAppState>) -> Router {
         .route("/api/v1/merchants/me/storefront", storefront_me_route)
         .route("/api/v1/merchants/claims", merchant_claims_route)
         .route("/api/v1/merchants/claims/me", merchant_claims_me_route)
+        .route(
+            "/api/v1/townsquare/report-signal",
+            townsquare_report_signal_route,
+        )
         .route("/api/v1/pos-display/sessions", pos_display_create_route)
         .route(
             "/api/v1/pos-display/sessions/{token}",
@@ -3086,6 +3296,49 @@ async fn root_nip11_or_ws(
         return accept_ws_upgrade(upgrade, state);
     }
     let mut nip11 = state.nip11.clone();
+    let profile = state.effective_community_profile_snapshot();
+
+    // Update strictly 7-field `directory_card` in place without breaking `deny_unknown_fields` (`ADR-0006` §15.2)
+    nip11.circular_economy_profile.directory_card.name = profile.display_name.clone();
+    let fallback_welcome = state
+        .nip11
+        .circular_economy_profile
+        .directory_card
+        .welcome_summary
+        .as_str();
+    nip11
+        .circular_economy_profile
+        .directory_card
+        .welcome_summary = profile.directory_card_welcome_summary(fallback_welcome);
+    let mut langs = vec![profile.default_language.clone()];
+    for existing in &state
+        .nip11
+        .circular_economy_profile
+        .directory_card
+        .supported_languages
+    {
+        if !langs
+            .iter()
+            .any(|l| l.eq_ignore_ascii_case(existing.as_str()))
+            && langs.len() < 12
+        {
+            langs.push(existing.clone());
+        }
+    }
+    nip11
+        .circular_economy_profile
+        .directory_card
+        .supported_languages = langs;
+    if (3..=4).contains(&profile.default_currency.len())
+        && profile
+            .default_currency
+            .bytes()
+            .all(|b| b.is_ascii_uppercase())
+    {
+        nip11.circular_economy_profile.directory_card.local_currency =
+            profile.default_currency.clone();
+    }
+
     if let Ok((approx_member_count, verified_merchant_count)) =
         state.pool.fetch_live_directory_counts().await
     {
@@ -3098,7 +3351,57 @@ async fn root_nip11_or_ws(
             .directory_card
             .verified_merchant_count = verified_merchant_count;
     }
-    let body = serde_json::to_string(&nip11).unwrap_or_else(|_| "{}".to_string());
+
+    // Emit additive live top-level NIP-11 fields (`ADR-0006` §15.2) while preserving strict
+    // `CircularEconomyProfileV1` and `DirectoryCard7Fields` `deny_unknown_fields` compatibility!
+    let mut doc_val = serde_json::to_value(&nip11).unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(obj) = doc_val.as_object_mut() {
+        obj.insert(
+            "name".to_string(),
+            Value::String(profile.display_name.clone()),
+        );
+        obj.insert(
+            "description".to_string(),
+            Value::String(profile.description.clone()),
+        );
+        obj.insert("contact".to_string(), Value::String(profile.contact.clone()));
+        obj.insert(
+            "welcome_message".to_string(),
+            Value::String(profile.welcome_message.clone()),
+        );
+        obj.insert(
+            "default_language".to_string(),
+            Value::String(profile.default_language.clone()),
+        );
+        obj.insert(
+            "default_currency".to_string(),
+            Value::String(profile.default_currency.clone()),
+        );
+        obj.insert(
+            "market_categories".to_string(),
+            serde_json::to_value(&profile.market_categories).unwrap_or_else(|_| Value::Array(vec![])),
+        );
+        obj.insert(
+            "avatar_image_url".to_string(),
+            profile
+                .avatar_image_url
+                .clone()
+                .map_or(Value::Null, Value::String),
+        );
+        obj.insert(
+            "banner_image_url".to_string(),
+            profile
+                .banner_image_url
+                .clone()
+                .map_or(Value::Null, Value::String),
+        );
+        obj.insert(
+            "tourist_can_post_general".to_string(),
+            Value::Bool(profile.tourist_can_post_general),
+        );
+    }
+
+    let body = serde_json::to_string(&doc_val).unwrap_or_else(|_| "{}".to_string());
     (
         StatusCode::OK,
         [
@@ -5051,6 +5354,70 @@ pub(crate) async fn authenticate_nip98_for_merchant_claim_member_pub(
     let roles = match state.subscriptions.get_member_acl(&auth_ev.pubkey) {
         Some((roles, _)) => {
             if !crate::map_merchants::is_allowed_merchant_claim_member(&roles) {
+                return Err(auth_err(
+                    StatusCode::FORBIDDEN,
+                    ErrorCode::RelayChannelAclDenied,
+                ));
+            }
+            roles
+        }
+        None => {
+            if state.is_active_tourist(&auth_ev.pubkey).await {
+                return Err(auth_err(
+                    StatusCode::FORBIDDEN,
+                    ErrorCode::RelayChannelAclDenied,
+                ));
+            }
+            return Err(auth_err(
+                StatusCode::FORBIDDEN,
+                ErrorCode::RelayMembershipDenied,
+            ));
+        }
+    };
+
+    if !state.try_consume_blossom_http_quota(&auth_ev.pubkey, now) {
+        return Err(auth_err(
+            StatusCode::TOO_MANY_REQUESTS,
+            ErrorCode::RelayRateLimited,
+        ));
+    }
+
+    if !state.try_record_blossom_auth_id(&auth_ev.id, now) {
+        return Err(auth_err(
+            StatusCode::UNAUTHORIZED,
+            ErrorCode::RelayAuthChallengeFailed,
+        ));
+    }
+
+    Ok((auth_ev.pubkey, roles))
+}
+
+/// Authenticates `POST /api/v1/townsquare/report-signal` (`ADR-0006` §15.3 #1):
+/// - Fresh single-use `NIP-98` (`401 RELAY_AUTH_CHALLENGE_FAILED` if missing/invalid/replayed).
+/// - Active non-banned non-`Tourist` member ONLY.
+/// - Pure `CommunityRole::Tourist` DENIED `403 RELAY_CHANNEL_ACL_DENIED`.
+/// - Non-member or banned DENIED `403 RELAY_MEMBERSHIP_DENIED`.
+pub(crate) async fn authenticate_nip98_for_non_tourist_member_pub(
+    headers: &HeaderMap,
+    state: &RelayAppState,
+    expected_method: &str,
+    expected_path: &str,
+    expected_body_sha256: Option<&str>,
+) -> Result<(String, Vec<CommunityRole>), (StatusCode, Json<Value>)> {
+    let now = state.clock.now_unix();
+    let auth_ev = verify_nip98_envelope_and_sig(
+        headers,
+        now,
+        &state.relay_https_origin,
+        expected_method,
+        expected_path,
+        expected_body_sha256,
+        ErrorCode::RelayAuthChallengeFailed,
+    )?;
+
+    let roles = match state.subscriptions.get_member_acl(&auth_ev.pubkey) {
+        Some((roles, _)) => {
+            if !roles.iter().any(|r| *r != CommunityRole::Tourist) {
                 return Err(auth_err(
                     StatusCode::FORBIDDEN,
                     ErrorCode::RelayChannelAclDenied,

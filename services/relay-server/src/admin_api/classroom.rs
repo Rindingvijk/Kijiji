@@ -101,8 +101,8 @@ fn is_allowed_classroom_course_role(raw: &str) -> bool {
     )
 }
 
-/// Strict MIME allowlist for Classroom course covers (`ADR-0006` §14.1 #1), stripping optional `;...` params.
-fn parse_allowed_cover_mime(raw: &str) -> Option<&'static str> {
+/// Strict MIME allowlist for Classroom course covers & Profile media (`ADR-0006` §14.1 #1, §15.2 #3), stripping optional `;...` params.
+pub(super) fn parse_allowed_cover_mime(raw: &str) -> Option<&'static str> {
     let media_type = raw.split(';').next()?.trim().to_ascii_lowercase();
     match media_type.as_str() {
         "image/jpeg" => Some("image/jpeg"),
@@ -118,7 +118,7 @@ fn parse_allowed_cover_mime(raw: &str) -> Option<&'static str> {
 /// - Exact lowercase host match against `state.blossom_host`
 /// - Canonical `/blossom/<64-lower-hex>` path only
 /// - Zero query, fragment, userinfo, backslash, whitespace, control, or BiDi characters
-fn canonicalize_pinned_classroom_cover_url(
+pub(crate) fn canonicalize_pinned_classroom_cover_url(
     raw_url: &str,
     active_blossom_host: &str,
 ) -> Option<String> {

@@ -2033,6 +2033,10 @@ class CommunitySummaryModel {
     required this.isJoined,
     this.cityTemperatureCelsius = 23,
     this.marketCategories = marketListingCategories,
+    this.defaultLanguage,
+    this.touristCanPostGeneral = false,
+    this.avatarImageUrl,
+    this.bannerImageUrl,
   });
 
   final String id;
@@ -2057,6 +2061,18 @@ class CommunitySummaryModel {
   /// (falling back to the 12 default [marketListingCategories] when empty/absent).
   final List<String> marketCategories;
 
+  /// BCP-47 default community language hydrated from live NIP-11 (`ADR-0006 §15.2`).
+  final String? defaultLanguage;
+
+  /// Live policy toggle hydrated from NIP-11 (`tourist_can_post_general`, `ADR-0006 §15.2`).
+  final bool touristCanPostGeneral;
+
+  /// Optional pinned Blossom community avatar URL hydrated from live NIP-11 (`ADR-0006 §15.2`).
+  final String? avatarImageUrl;
+
+  /// Optional pinned Blossom community banner URL hydrated from live NIP-11 (`ADR-0006 §15.2`).
+  final String? bannerImageUrl;
+
   /// Effective non-empty Market categories for this community.
   List<String> get effectiveMarketCategories =>
       resolveMarketCategories(marketCategories);
@@ -2080,16 +2096,24 @@ class CommunitySummaryModel {
   CommunitySummaryModel copyWith({
     bool? isJoined,
     String? relayUrl,
+    String? blossomUrl,
     String? lnurlDomain,
     bool? isMockupFallbackDomain,
     int? cityTemperatureCelsius,
     List<String>? marketCategories,
+    String? localCurrency,
+    String? welcomeSummary,
+    String? defaultLanguage,
+    bool? touristCanPostGeneral,
+    String? avatarImageUrl,
+    String? bannerImageUrl,
   }) {
     return CommunitySummaryModel(
       id: id,
       name: name,
       shortName: shortName,
       relayUrl: relayUrl ?? this.relayUrl,
+      blossomUrl: blossomUrl ?? this.blossomUrl,
       lnurlDomain: lnurlDomain ?? this.lnurlDomain,
       addressRailMode: addressRailMode,
       isMockupFallbackDomain:
@@ -2097,14 +2121,19 @@ class CommunitySummaryModel {
       approxMemberCount: approxMemberCount,
       verifiedMerchantCount: verifiedMerchantCount,
       weatherCode: weatherCode,
-      localCurrency: localCurrency,
-      welcomeSummary: welcomeSummary,
+      localCurrency: localCurrency ?? this.localCurrency,
+      welcomeSummary: welcomeSummary ?? this.welcomeSummary,
       isJoined: isJoined ?? this.isJoined,
       cityTemperatureCelsius:
           cityTemperatureCelsius ?? this.cityTemperatureCelsius,
       marketCategories: marketCategories != null
           ? resolveMarketCategories(marketCategories)
           : this.marketCategories,
+      defaultLanguage: defaultLanguage ?? this.defaultLanguage,
+      touristCanPostGeneral:
+          touristCanPostGeneral ?? this.touristCanPostGeneral,
+      avatarImageUrl: avatarImageUrl ?? this.avatarImageUrl,
+      bannerImageUrl: bannerImageUrl ?? this.bannerImageUrl,
     );
   }
 }
@@ -4540,7 +4569,8 @@ class MerchantClaimSubmitResult {
   final String? traceId;
 }
 
-/// Pending Zero-Custody Classroom Phone Signing Request matching `ADR-0006` §13.3 #2 byte-for-byte.
+/// Pending Zero-Custody Admin Phone Signing Request matching `ADR-0006` §13.3 #2 (Classroom `srq_`)
+/// and §15.4 #6 (Governance `gsq_` for `kind:1` announcements & `kind:30078` official groups) byte-for-byte.
 class PendingAdminSignRequestModel {
   const PendingAdminSignRequestModel({
     required this.reqId,
@@ -4551,6 +4581,7 @@ class PendingAdminSignRequestModel {
     required this.content,
     required this.createdAtUnix,
     required this.expiresAtUnix,
+    this.pinAfterPublish = false,
   });
 
   final String reqId;
@@ -4561,10 +4592,34 @@ class PendingAdminSignRequestModel {
   final String content;
   final int createdAtUnix;
   final int expiresAtUnix;
+  final bool pinAfterPublish;
 
+  /// Canonical target slug alias matching `target_slug` on Governance sign requests (`gsq_`).
+  String get targetSlug => dSlug;
+
+  bool get isClassroom =>
+      reqId.startsWith('srq_') || kind == 30004 || kind == 30023;
+  bool get isGovernance =>
+      reqId.startsWith('gsq_') || kind == 1 || kind == 30078;
   bool get isCourse => kind == 30004;
   bool get isLesson => kind == 30023;
-  String get kindLabel => isCourse ? 'Course' : 'Lesson';
+  bool get isAnnouncement => kind == 1;
+  bool get isCommunityGroup => kind == 30078;
+
+  String get kindLabel {
+    switch (kind) {
+      case 30004:
+        return 'Course';
+      case 30023:
+        return 'Lesson';
+      case 1:
+        return 'Announcement';
+      case 30078:
+        return 'Community Group';
+      default:
+        return 'Draft';
+    }
+  }
 
   /// Raw `["role", "<slug>"]` tag values on a `kind:30004` course draft.
   List<String> get rawRoleTags {
@@ -4641,9 +4696,49 @@ class PendingAdminSignRequestModel {
       expiresAtUnix: (m['expires_at_unix'] as num?)?.toInt() ?? 0,
     );
   }
+
+  /// Parses a Governance phone signing request (`gsq_`, `kind:1` or `kind:30078`, `ADR-0006` §15.4 #6).
+  static PendingAdminSignRequestModel? fromGovernanceJson(Object? raw) {
+    if (raw is! Map<Object?, Object?>) return null;
+    final Map<String, dynamic> m = Map<String, dynamic>.from(raw);
+    final String reqId = (m['req_id'] ?? '').toString().trim();
+    final int kind = (m['kind'] as num?)?.toInt() ?? 0;
+    final String summaryLabel = (m['summary_label'] ?? '').toString().trim();
+    final String targetSlug =
+        (m['target_slug'] ?? m['d_slug'] ?? '').toString().trim();
+    if (!RegExp(r'^gsq_[0-9a-f]{24}$').hasMatch(reqId) ||
+        (kind != 1 && kind != 30078) ||
+        summaryLabel.isEmpty ||
+        targetSlug.isEmpty) {
+      return null;
+    }
+    final List<List<String>> parsedTags = <List<String>>[];
+    final Object? rawTags = m['tags'];
+    if (rawTags is List<dynamic>) {
+      for (final dynamic entry in rawTags) {
+        if (entry is List<dynamic>) {
+          parsedTags.add(entry.map((dynamic e) => e.toString()).toList());
+        }
+      }
+    }
+    final bool pinAfterPublish =
+        kind == 1 && (m['pin_after_publish'] == true || m['pin_after_publish'] == 1);
+    return PendingAdminSignRequestModel(
+      reqId: reqId,
+      kind: kind,
+      summaryLabel: summaryLabel,
+      dSlug: targetSlug,
+      tags: List<List<String>>.unmodifiable(parsedTags),
+      content: (m['content'] ?? '').toString(),
+      createdAtUnix: (m['created_at_unix'] as num?)?.toInt() ?? 0,
+      expiresAtUnix: (m['expires_at_unix'] as num?)?.toInt() ?? 0,
+      pinAfterPublish: pinAfterPublish,
+    );
+  }
 }
 
-/// Typed outcome of locally BIP-340 signing & publishing a Classroom phone signing request (`ADR-0006` §13.3).
+/// Typed outcome of locally BIP-340 signing & publishing a Classroom or Governance phone signing
+/// request (`ADR-0006` §13.3 & §15.4).
 class AdminSignCompleteResult {
   const AdminSignCompleteResult({
     required this.success,
@@ -4666,4 +4761,6 @@ class AdminSignCompleteResult {
   final String? dSlug;
   final String? errorCode;
   final String? traceId;
+
+  String? get targetSlug => dSlug;
 }

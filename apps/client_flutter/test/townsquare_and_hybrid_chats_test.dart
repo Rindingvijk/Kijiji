@@ -165,8 +165,10 @@ void main() {
       await tester.tap(find.byKey(const Key('townsquare_thread_close_btn')));
       await tester.pumpAndSettle();
 
-      // Bookmark + Saved filter
+      // Bookmark + reveal X-style collapsible Townsquare header + Saved filter
       await tester.tap(find.byKey(const Key('bookmark_post_ts_discount_1')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('dock_tab_townsquare')));
       await tester.pumpAndSettle();
       await tester.ensureVisible(
         find.byKey(const Key('townsquare_filter_saved')),

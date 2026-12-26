@@ -14,12 +14,29 @@
 //!   strict `Origin` + `Sec-Fetch-Site: same-origin` CSRF check (`403`), `Cache-Control: no-store`,
 //!   `X-Content-Type-Options: nosniff`, and hash-chained `moderation_audit_log` on every mutation.
 
+mod chats;
 mod classroom;
+mod governance_sign;
 mod merchant_claims;
+mod profile;
+mod townsquare;
 
+pub(crate) use classroom::canonicalize_pinned_classroom_cover_url;
+pub(crate) use profile::{
+    validate_bcp47_language_tag, validate_currency_code, validate_profile_text_field,
+};
 pub use classroom::{
     ADMIN_SIGN_REQUEST_TTL_SECONDS, CLASSROOM_ADMIN_MAX_BODY_BYTES, CLASSROOM_COVER_MAX_BYTES,
     MAX_PENDING_SIGN_REQUESTS_PER_PUBKEY,
+};
+pub use governance_sign::{
+    GOVERNANCE_ADMIN_MAX_BODY_BYTES, GOVERNANCE_SIGN_REQUEST_TTL_SECONDS,
+    MAX_PENDING_GOV_SIGN_REQUESTS_PER_PUBKEY,
+};
+pub use profile::{EffectiveCommunityProfileConfig, ADMIN_PROFILE_MEDIA_MAX_BYTES};
+pub use townsquare::{
+    townsquare_report_signal_post_handler, MAX_TOWNSQUARE_REPORTS_PER_24H,
+    TOWNSQUARE_REPORT_SIGNAL_MAX_BODY_BYTES,
 };
 
 use crate::{
@@ -118,7 +135,7 @@ impl AdminAuthMethod {
     }
 }
 
-/// Per-module capability flags derived live from active `community_members` roles (`ADR-0006` §4.3, §13.1).
+/// Per-module capability flags derived live from active `community_members` roles (`ADR-0006` §4.3, §13.1, §15.6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdminCapabilities {
     pub map_read: bool,
@@ -136,6 +153,22 @@ pub struct AdminCapabilities {
     pub classroom_read: bool,
     #[serde(default)]
     pub classroom_write: bool,
+    #[serde(default)]
+    pub profile_read: bool,
+    #[serde(default)]
+    pub profile_write: bool,
+    #[serde(default)]
+    pub townsquare_read: bool,
+    #[serde(default)]
+    pub townsquare_moderate: bool,
+    #[serde(default)]
+    pub townsquare_announcements: bool,
+    #[serde(default)]
+    pub chats_read: bool,
+    #[serde(default)]
+    pub chats_moderate: bool,
+    #[serde(default)]
+    pub chats_manage: bool,
 }
 
 /// Returns `true` strictly for the 4 Admin Dashboard eligible roles (`ADR-0006` §4.3, §12.3).
@@ -180,6 +213,14 @@ pub fn capabilities_for_roles(roles: &[CommunityRole]) -> AdminCapabilities {
         audit_log_read: owner_or_board || moderator,
         classroom_read: classroom_eligible,
         classroom_write: classroom_eligible,
+        profile_read: eligible,
+        profile_write: owner_or_board,
+        townsquare_read: owner_or_board || moderator,
+        townsquare_moderate: owner_or_board || moderator,
+        townsquare_announcements: owner_or_board,
+        chats_read: owner_or_board || moderator,
+        chats_moderate: owner_or_board || moderator,
+        chats_manage: owner_or_board,
     }
 }
 
@@ -278,6 +319,7 @@ pub struct AdminApiState {
     nip98_replay: Mutex<Nip98ReplayCache>,
     qr_challenge_ip_limiter: Mutex<AdminIpRateLimiter>,
     qr_poll_ip_limiter: Mutex<AdminIpRateLimiter>,
+    townsquare_report_limiter: Mutex<townsquare::TownsquareReportRateLimiter>,
     extra_allowed_origins: Vec<String>,
 }
 
@@ -310,6 +352,7 @@ impl AdminApiState {
             nip98_replay: Mutex::new(Nip98ReplayCache::new(ADMIN_NIP98_REPLAY_MAX_ENTRIES)),
             qr_challenge_ip_limiter: Mutex::new(AdminIpRateLimiter::default()),
             qr_poll_ip_limiter: Mutex::new(AdminIpRateLimiter::default()),
+            townsquare_report_limiter: Mutex::new(townsquare::TownsquareReportRateLimiter::default()),
             extra_allowed_origins,
         }
     }
@@ -1737,7 +1780,7 @@ async fn admin_me_handler(
             "capabilities": admin.capabilities,
             "auth_method": admin.auth_method.as_str(),
             "community_slug": state.config.community_slug,
-            "community_name": state.config.directory_card.name,
+            "community_name": state.effective_community_profile_snapshot().display_name,
             "relay_origin": state.relay_https_origin,
             "expires_at_unix": admin.expires_at_unix,
         }),
@@ -3417,13 +3460,16 @@ async fn admin_audit_log_get_handler(
     admin_json_ok(StatusCode::OK, &serde_json::json!({ "entries": entries }))
 }
 
-/// Mounts all Slice-1 & Slice-2 `/api/v1/admin/*` routes (`16 KiB` default body limit;
-/// route-scoped `64 KiB` for Classroom authoring & phone-signing endpoints; route-scoped
-/// `2 MiB` strictly for `POST /api/v1/admin/classroom/cover-upload`).
+/// Mounts all Slice-1, Slice-2 & Slice-3 `/api/v1/admin/*` routes (`16 KiB` default body limit;
+/// route-scoped `64 KiB` for Classroom JSON endpoints; route-scoped `16 KiB` for Governance
+/// phone-signing & other Admin JSON endpoints; route-scoped `2 MiB` strictly for
+/// `POST /api/v1/admin/classroom/cover-upload` and `POST /api/v1/admin/profile/media-upload`).
 pub fn mount_admin_routes(router: Router<Arc<RelayAppState>>) -> Router<Arc<RelayAppState>> {
     let limit = DefaultBodyLimit::max(ADMIN_API_MAX_BODY_BYTES);
     let classroom_limit = DefaultBodyLimit::max(CLASSROOM_ADMIN_MAX_BODY_BYTES);
     let classroom_cover_limit = DefaultBodyLimit::max(CLASSROOM_COVER_MAX_BYTES);
+    let profile_media_limit = DefaultBodyLimit::max(ADMIN_PROFILE_MEDIA_MAX_BYTES);
+    let governance_limit = DefaultBodyLimit::max(GOVERNANCE_ADMIN_MAX_BODY_BYTES);
     router
         .route(
             "/api/v1/admin/auth/challenge",
@@ -3541,6 +3587,83 @@ pub fn mount_admin_routes(router: Router<Arc<RelayAppState>>) -> Router<Arc<Rela
         .route(
             "/api/v1/admin/classroom/covers/{sha256}",
             get(classroom::admin_classroom_cover_get_handler),
+        )
+        .route(
+            "/api/v1/admin/profile",
+            get(profile::admin_profile_get_handler)
+                .put(profile::admin_profile_put_handler)
+                .layer(limit),
+        )
+        .route(
+            "/api/v1/admin/profile/media-upload",
+            post(profile::admin_profile_media_upload_handler).layer(profile_media_limit),
+        )
+        .route(
+            "/api/v1/admin/profile/media/{sha256}",
+            get(profile::admin_profile_media_get_handler),
+        )
+        .route(
+            "/api/v1/admin/townsquare",
+            get(townsquare::admin_townsquare_get_handler),
+        )
+        .route(
+            "/api/v1/admin/townsquare/posts/{event_id}/remove",
+            post(townsquare::admin_townsquare_post_remove_handler).layer(limit),
+        )
+        .route(
+            "/api/v1/admin/townsquare/reports/{event_id}/dismiss",
+            post(townsquare::admin_townsquare_report_dismiss_handler).layer(limit),
+        )
+        .route(
+            "/api/v1/admin/townsquare/policy",
+            put(townsquare::admin_townsquare_policy_put_handler).layer(limit),
+        )
+        .route(
+            "/api/v1/admin/townsquare/announcements/pins",
+            put(townsquare::admin_townsquare_announcements_pins_put_handler).layer(limit),
+        )
+        .route(
+            "/api/v1/admin/townsquare/announcements/publish",
+            post(townsquare::admin_townsquare_announcements_publish_handler).layer(limit),
+        )
+        .route("/api/v1/admin/chats", get(chats::admin_chats_get_handler))
+        .route(
+            "/api/v1/admin/chats/groups/publish",
+            post(chats::admin_chats_groups_publish_handler).layer(limit),
+        )
+        .route(
+            "/api/v1/admin/chats/groups/{slug}/archive",
+            post(chats::admin_chats_group_archive_handler).layer(limit),
+        )
+        .route(
+            "/api/v1/admin/chats/groups/{slug}/restore",
+            post(chats::admin_chats_group_restore_handler).layer(limit),
+        )
+        .route(
+            "/api/v1/admin/chats/groups/{slug}/messages",
+            get(chats::admin_chats_group_messages_get_handler),
+        )
+        .route(
+            "/api/v1/admin/chats/messages/{event_id}/remove",
+            post(chats::admin_chats_message_remove_handler).layer(limit),
+        )
+        .route(
+            "/api/v1/admin/governance/sign-requests",
+            post(governance_sign::admin_governance_sign_request_create_handler)
+                .layer(governance_limit),
+        )
+        .route(
+            "/api/v1/admin/governance/sign-requests/pending",
+            get(governance_sign::admin_governance_sign_requests_pending_handler),
+        )
+        .route(
+            "/api/v1/admin/governance/sign-requests/{req_id}/complete",
+            post(governance_sign::admin_governance_sign_request_complete_handler)
+                .layer(governance_limit),
+        )
+        .route(
+            "/api/v1/admin/governance/sign-requests/{req_id}",
+            delete(governance_sign::admin_governance_sign_request_delete_handler),
         )
 }
 
@@ -7041,5 +7164,1973 @@ mod tests {
             assert_eq!(st_bp, StatusCode::BAD_REQUEST, "{label} publish MUST be 400");
             assert_eq!(j_bp["error"], "BLOSSOM_ORIGIN_INSECURE", "{label} publish error code");
         }
+    }
+
+    async fn verify_full_audit_chain_in_state(state: &RelayAppState) {
+        let rows = state
+            .pool
+            .fetch_all(
+                "SELECT seq, prev_hash, steward_pubkey, action, target_ref, reason_code, \
+                        timestamp_unix, entry_hash \
+                 FROM moderation_audit_log ORDER BY seq ASC",
+                &[],
+            )
+            .await
+            .unwrap();
+        let entries: Vec<AuditLogEntry> = rows
+            .into_iter()
+            .map(|r| AuditLogEntry {
+                seq: r.try_get_i64("seq").unwrap() as u64,
+                prev_hash: r.try_get_string("prev_hash").unwrap(),
+                steward_pubkey: r.try_get_string("steward_pubkey").unwrap(),
+                action: r.try_get_string("action").unwrap(),
+                target_ref: r.try_get_string("target_ref").unwrap(),
+                reason_code: r.try_get_string("reason_code").unwrap(),
+                timestamp_unix: r.try_get_i64("timestamp_unix").unwrap(),
+                entry_hash: r.try_get_string("entry_hash").unwrap(),
+            })
+            .collect();
+        verify_audit_chain(&entries, "t-sprint-h-audit").unwrap();
+    }
+
+    async fn insert_raw_event_in_state(
+        state: &RelayAppState,
+        ev: &core_types::NostrEventEnvelope,
+        channel_scope: Option<&str>,
+    ) {
+        let tags_json = serde_json::to_string(&ev.tags).unwrap();
+        state
+            .pool
+            .execute(
+                "INSERT INTO nostr_events \
+                 (id, pubkey, created_at, kind, tags_json, content, sig, channel_scope, expiration_unix) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL)",
+                &[
+                    BindParam::Text(&ev.id),
+                    BindParam::Text(&ev.pubkey),
+                    BindParam::I64(ev.created_at),
+                    BindParam::I32(i32::from(ev.kind)),
+                    BindParam::Text(&tags_json),
+                    BindParam::Text(&ev.content),
+                    BindParam::Text(&ev.sig),
+                    BindParam::OptText(channel_scope),
+                ],
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn sprint_h_tab1_profile_live_nip11_market_categories_media_upload_and_tourist_ws_acl() {
+        use core_protocol_engine::{
+            channel_acl::check_community_event_write,
+            directory_and_gps::validate_nip11_compliance,
+        };
+        use core_types::CircularEconomyNip11V1;
+
+        let (state, app, clock, rng, _tiles, owner, board, moderator, educator, _merchant, _neighbor, _banned) =
+            build_sprint_e_harness(serde_json::json!({ "elements": [] })).await;
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+        let tourist = SeparatedKeyVault::generate_new(rng.as_ref(), "888888", "t-sh-tur").unwrap();
+        state
+            .upsert_member(
+                tourist.nostr_pubkey_hex64(),
+                &[CommunityRole::Tourist],
+                &[],
+                false,
+                "t-sh-tur-admit",
+            )
+            .await
+            .unwrap();
+
+        // 1. AdminCapabilities Slice-3 RBAC matrix (`ADR-0006` §15.6 #1)
+        let cap_owner = capabilities_for_roles(&[CommunityRole::Owner]);
+        let cap_board = capabilities_for_roles(&[CommunityRole::BoardAdmin]);
+        let cap_mod = capabilities_for_roles(&[CommunityRole::Moderator]);
+        let cap_edu = capabilities_for_roles(&[CommunityRole::Educator]);
+        for c in [cap_owner, cap_board] {
+            assert!(c.profile_read && c.profile_write);
+            assert!(c.townsquare_read && c.townsquare_moderate && c.townsquare_announcements);
+            assert!(c.chats_read && c.chats_moderate && c.chats_manage);
+        }
+        assert!(cap_mod.profile_read && !cap_mod.profile_write);
+        assert!(cap_mod.townsquare_read && cap_mod.townsquare_moderate && !cap_mod.townsquare_announcements);
+        assert!(cap_mod.chats_read && cap_mod.chats_moderate && !cap_mod.chats_manage);
+        assert!(cap_edu.profile_read && !cap_edu.profile_write);
+        assert!(!cap_edu.townsquare_read && !cap_edu.townsquare_moderate && !cap_edu.townsquare_announcements);
+        assert!(!cap_edu.chats_read && !cap_edu.chats_moderate && !cap_edu.chats_manage);
+
+        let (owner_tok, owner_csrf, _) = qr_login_helper(&app, &clock, &owner, "sh1-own", ip).await;
+        let (mod_tok, mod_csrf, _) = qr_login_helper(&app, &clock, &moderator, "sh1-mod", ip).await;
+        let (edu_tok, edu_csrf, _) = qr_login_helper(&app, &clock, &educator, "sh1-edu", ip).await;
+        let owner_b = format!("Bearer {owner_tok}");
+        let mod_b = format!("Bearer {mod_tok}");
+        let edu_b = format!("Bearer {edu_tok}");
+
+        // 2. GET /api/v1/admin/profile permitted for Owner, BoardAdmin, Moderator, Educator
+        for (label, b) in [("owner", &owner_b), ("mod", &mod_b), ("edu", &edu_b)] {
+            let (st, j) = send_admin_req(
+                &app,
+                Method::GET,
+                "/api/v1/admin/profile",
+                Some(b),
+                None,
+                None,
+                None,
+                "",
+                ip,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "GET /profile failed for {label}: {j}");
+            assert_eq!(j["display_name"], "Kijiji Sprint E Test");
+            assert_eq!(j["tourist_can_post_general"], false);
+            assert!(!j["market_categories"].as_array().unwrap().is_empty());
+        }
+        let _ = board;
+
+        // 3. POST /api/v1/admin/profile/media-upload RBAC, 2 MiB cap, EXIF strip & CSP-safe preview
+        let jpeg_with_exif = test_jpeg_with_exif_and_trailer(320, 200);
+        for (label, b, csrf) in [("mod", &mod_b, &mod_csrf), ("edu", &edu_b, &edu_csrf)] {
+            let r = send_admin_binary_req(
+                &app,
+                Method::POST,
+                "/api/v1/admin/profile/media-upload",
+                Some("image/jpeg"),
+                Some(b),
+                Some(csrf),
+                Some(TEST_ORIGIN),
+                Some("same-origin"),
+                jpeg_with_exif.clone(),
+                ip,
+            )
+            .await;
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "{label} MUST get 403 on profile media-upload");
+        }
+        let oversized = vec![0xFFu8; ADMIN_PROFILE_MEDIA_MAX_BYTES + 1];
+        let r_big = send_admin_binary_req(
+            &app,
+            Method::POST,
+            "/api/v1/admin/profile/media-upload",
+            Some("image/jpeg"),
+            Some(&owner_b),
+            Some(&owner_csrf),
+            Some(TEST_ORIGIN),
+            Some("same-origin"),
+            oversized,
+            ip,
+        )
+        .await;
+        assert_eq!(r_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let r_up = send_admin_binary_req(
+            &app,
+            Method::POST,
+            "/api/v1/admin/profile/media-upload",
+            Some("image/jpeg"),
+            Some(&owner_b),
+            Some(&owner_csrf),
+            Some(TEST_ORIGIN),
+            Some("same-origin"),
+            jpeg_with_exif,
+            ip,
+        )
+        .await;
+        assert_eq!(r_up.status(), StatusCode::CREATED);
+        let up_json: Value =
+            serde_json::from_slice(&r_up.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let media_sha = up_json["sha256"].as_str().unwrap().to_string();
+        let media_url = up_json["url"].as_str().unwrap().to_string();
+        assert_eq!(media_url, format!("{TEST_MEDIA}/blossom/{media_sha}"));
+
+        // GET /api/v1/admin/profile/media/{sha256} works for Educator with strict CSP + no-store
+        let r_prev = send_admin_binary_req(
+            &app,
+            Method::GET,
+            &format!("/api/v1/admin/profile/media/{media_sha}"),
+            None,
+            Some(&edu_b),
+            None,
+            None,
+            None,
+            Vec::new(),
+            ip,
+        )
+        .await;
+        assert_eq!(r_prev.status(), StatusCode::OK);
+        assert_eq!(
+            r_prev.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some("private, no-store")
+        );
+        assert_eq!(
+            r_prev.headers().get(header::CONTENT_SECURITY_POLICY).and_then(|v| v.to_str().ok()),
+            Some("default-src 'none'; sandbox")
+        );
+        assert_eq!(
+            r_prev.headers().get(header::X_CONTENT_TYPE_OPTIONS).and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+
+        // 4. PUT /api/v1/admin/profile RBAC + validation negatives
+        let valid_profile_payload = serde_json::json!({
+            "display_name": "Kimbo Village",
+            "description": "Self-hosted circular Bitcoin community.",
+            "welcome_message": "Karibu Kimbo! Respect neighbors and trade fairly.",
+            "contact": "stewards@kimbo.example",
+            "default_language": "sw",
+            "default_currency": "KES",
+            "tourist_can_post_general": true,
+            "market_categories": ["Solar & Energy", "Fresh Produce", "Tailoring"],
+            "avatar_image_url": media_url,
+            "banner_image_url": media_url,
+        });
+        for (label, b, csrf) in [("mod", &mod_b, &mod_csrf), ("edu", &edu_b, &edu_csrf)] {
+            let (st, _) = send_admin_req(
+                &app,
+                Method::PUT,
+                "/api/v1/admin/profile",
+                Some(b),
+                Some(csrf),
+                Some(TEST_ORIGIN),
+                Some("same-origin"),
+                &valid_profile_payload.to_string(),
+                ip,
+            )
+            .await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "{label} MUST get 403 on PUT /profile");
+        }
+
+        // Reject external avatar URL, empty categories, 21 categories, reserved category, GPS, HTML, unknown field
+        let twenty_one_cats: Vec<String> = (1..=21).map(|i| format!("Cat {i:02}")).collect();
+        for (label, bad_patch) in [
+            ("external-avatar", serde_json::json!({ "avatar_image_url": format!("https://evil.example/blossom/{media_sha}") })),
+            ("empty-cats", serde_json::json!({ "market_categories": [] })),
+            ("too-many-cats", serde_json::json!({ "market_categories": twenty_one_cats })),
+            ("reserved-cat", serde_json::json!({ "market_categories": ["Verified Shops"] })),
+            ("gps-desc", serde_json::json!({ "description": "Meet at -1.2921, 36.8219" })),
+            ("html-name", serde_json::json!({ "display_name": "<b>Kimbo</b>" })),
+            ("unknown-field", serde_json::json!({ "injected_extra": true })),
+        ] {
+            let mut bad = valid_profile_payload.clone();
+            for (k, v) in bad_patch.as_object().unwrap() {
+                bad.as_object_mut().unwrap().insert(k.clone(), v.clone());
+            }
+            let (st, _) = send_admin_req(
+                &app,
+                Method::PUT,
+                "/api/v1/admin/profile",
+                Some(&owner_b),
+                Some(&owner_csrf),
+                Some(TEST_ORIGIN),
+                Some("same-origin"),
+                &bad.to_string(),
+                ip,
+            )
+            .await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "PUT /profile MUST reject {label}");
+        }
+
+        // 5. Before enabling `tourist_can_post_general`, Tourist WS write to `#general` fails closed!
+        let tourist_general_note = tourist
+            .sign_nostr_event(
+                clock.now_unix(),
+                1,
+                vec![vec!["-".to_string()], vec!["h".to_string(), "general".to_string()]],
+                "Hello from visitor!".to_string(),
+                "t-tur-gen",
+            )
+            .unwrap();
+        let (t_roles_before, t_pol_before) = state
+            .subscriptions
+            .get_member_acl(tourist.nostr_pubkey_hex64())
+            .unwrap();
+        assert!(!t_pol_before.tourist_can_post_general);
+        assert_eq!(
+            check_community_event_write(&tourist_general_note, &t_roles_before, &t_pol_before, "t-acl-0")
+                .unwrap_err()
+                .code,
+            ErrorCode::RelayChannelAclDenied
+        );
+
+        // 6. Valid PUT /api/v1/admin/profile updates live NIP-11 AND live Tourist `#general` WS ACL!
+        let (st_put, j_put) = send_admin_req(
+            &app,
+            Method::PUT,
+            "/api/v1/admin/profile",
+            Some(&owner_b),
+            Some(&owner_csrf),
+            Some(TEST_ORIGIN),
+            Some("same-origin"),
+            &valid_profile_payload.to_string(),
+            ip,
+        )
+        .await;
+        assert_eq!(st_put, StatusCode::OK, "PUT /profile failed: {j_put}");
+        assert_eq!(j_put["display_name"], "Kimbo Village");
+        assert_eq!(j_put["tourist_can_post_general"], true);
+        assert_eq!(j_put["market_categories"], serde_json::json!(["Solar & Energy", "Fresh Produce", "Tailoring"]));
+
+        // Live Tourist ACL immediately permits `#general` plain kind:1 post!
+        let (t_roles_after, t_pol_after) = state
+            .subscriptions
+            .get_member_acl(tourist.nostr_pubkey_hex64())
+            .unwrap();
+        assert!(t_pol_after.tourist_can_post_general);
+        assert!(
+            check_community_event_write(&tourist_general_note, &t_roles_after, &t_pol_after, "t-acl-1")
+                .is_ok()
+        );
+
+        // GET / NIP-11 reflects live top-level overlay AND passes strict CircularEconomyNip11V1 + DirectoryCard7Fields!
+        let nip11_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/")
+                    .header(header::ACCEPT, "application/nostr+json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(nip11_resp.status(), StatusCode::OK);
+        let nip11_bytes = nip11_resp.into_body().collect().await.unwrap().to_bytes();
+        let nip11_text = String::from_utf8(nip11_bytes.to_vec()).unwrap();
+        assert!(!nip11_text.contains(owner.nostr_pubkey_hex64()), "NIP-11 must never leak pubkeys");
+        let nip11_val: Value = serde_json::from_str(&nip11_text).unwrap();
+        assert_eq!(nip11_val["name"], "Kimbo Village");
+        assert_eq!(nip11_val["description"], "Self-hosted circular Bitcoin community.");
+        assert_eq!(nip11_val["contact"], "stewards@kimbo.example");
+        assert_eq!(nip11_val["welcome_message"], "Karibu Kimbo! Respect neighbors and trade fairly.");
+        assert_eq!(nip11_val["default_language"], "sw");
+        assert_eq!(nip11_val["default_currency"], "KES");
+        assert_eq!(nip11_val["tourist_can_post_general"], true);
+        assert_eq!(nip11_val["avatar_image_url"], media_url);
+        assert_eq!(nip11_val["banner_image_url"], media_url);
+        assert_eq!(
+            nip11_val["market_categories"],
+            serde_json::json!(["Solar & Energy", "Fresh Produce", "Tailoring"])
+        );
+        assert_eq!(nip11_val["circular_economy_profile"]["directory_card"]["name"], "Kimbo Village");
+        let strict_doc: CircularEconomyNip11V1 = serde_json::from_slice(&nip11_bytes).unwrap();
+        assert!(validate_nip11_compliance(&strict_doc, "t-sh-nip11").is_ok());
+
+        // 7. PUT /api/v1/admin/townsquare/policy toggles tourist_can_post_general back to false live!
+        let (st_pol, j_pol) = send_admin_req(
+            &app,
+            Method::PUT,
+            "/api/v1/admin/townsquare/policy",
+            Some(&owner_b),
+            Some(&owner_csrf),
+            Some(TEST_ORIGIN),
+            Some("same-origin"),
+            &serde_json::json!({ "tourist_can_post_general": false }).to_string(),
+            ip,
+        )
+        .await;
+        assert_eq!(st_pol, StatusCode::OK);
+        assert_eq!(j_pol["tourist_can_post_general"], false);
+        let (t_roles_off, t_pol_off) = state
+            .subscriptions
+            .get_member_acl(tourist.nostr_pubkey_hex64())
+            .unwrap();
+        assert!(!t_pol_off.tourist_can_post_general);
+        assert_eq!(
+            check_community_event_write(&tourist_general_note, &t_roles_off, &t_pol_off, "t-acl-2")
+                .unwrap_err()
+                .code,
+            ErrorCode::RelayChannelAclDenied
+        );
+
+        verify_full_audit_chain_in_state(&state).await;
+    }
+
+    #[tokio::test]
+    async fn sprint_h_tab2_townsquare_hybrid_reports_moderation_hierarchy_and_announcements() {
+        let (state, app, clock, rng, _tiles, owner, _board, moderator, educator, merchant, neighbor, _banned) =
+            build_sprint_e_harness(serde_json::json!({ "elements": [] })).await;
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let now = clock.now_unix();
+
+        let tourist = SeparatedKeyVault::generate_new(rng.as_ref(), "888881", "t-sh2-tur").unwrap();
+        state
+            .upsert_member(
+                tourist.nostr_pubkey_hex64(),
+                &[CommunityRole::Tourist],
+                &[],
+                false,
+                "t-sh2-tur",
+            )
+            .await
+            .unwrap();
+
+        let (owner_tok, owner_csrf, _) = qr_login_helper(&app, &clock, &owner, "sh2-own", ip).await;
+        let (mod_tok, mod_csrf, _) = qr_login_helper(&app, &clock, &moderator, "sh2-mod", ip).await;
+        let (edu_tok, _edu_csrf, _) = qr_login_helper(&app, &clock, &educator, "sh2-edu", ip).await;
+        let owner_b = format!("Bearer {owner_tok}");
+        let mod_b = format!("Bearer {mod_tok}");
+        let edu_b = format!("Bearer {edu_tok}");
+
+        // Seed public Townsquare events + private E2EE / board-private events that MUST remain invisible
+        let neigh_post = neighbor
+            .sign_nostr_event(
+                now,
+                1,
+                vec![vec!["-".to_string()], vec!["h".to_string(), "general".to_string()]],
+                "Buy fresh mangoes at the north stall".to_string(),
+                "t-n-post",
+            )
+            .unwrap();
+        let owner_post = owner
+            .sign_nostr_event(
+                now + 1,
+                1,
+                vec![vec!["-".to_string()], vec!["h".to_string(), "general".to_string()]],
+                "Steward town hall recap".to_string(),
+                "t-o-post",
+            )
+            .unwrap();
+        let secret_dm = neighbor
+            .sign_nostr_event(
+                now + 2,
+                1059,
+                vec![vec!["p".to_string(), owner.nostr_pubkey_hex64().to_string()]],
+                "SECRET_DM_KIND_1059_CANARY".to_string(),
+                "t-dm",
+            )
+            .unwrap();
+        let board_priv_msg = owner
+            .sign_nostr_event(
+                now + 3,
+                9,
+                vec![vec!["-".to_string()], vec!["h".to_string(), "board-private".to_string()]],
+                "SECRET_BOARD_PRIVATE_CANARY".to_string(),
+                "t-bp",
+            )
+            .unwrap();
+        insert_raw_event_in_state(&state, &neigh_post, Some("general")).await;
+        insert_raw_event_in_state(&state, &owner_post, Some("general")).await;
+        insert_raw_event_in_state(&state, &secret_dm, None).await;
+        insert_raw_event_in_state(&state, &board_priv_msg, Some("board-private")).await;
+
+        // 1. POST /api/v1/townsquare/report-signal: Tourist -> 403, kind:1059 / board-private -> 404
+        let rep_body = serde_json::json!({
+            "target_event_id": neigh_post.id,
+            "category": "spam"
+        })
+        .to_string();
+        let tur_auth = sign_nip98_bearer_header(
+            &tourist,
+            TEST_ORIGIN,
+            "POST",
+            "/api/v1/townsquare/report-signal",
+            Some(rep_body.as_bytes()),
+            "sh2-tur-rep",
+            now,
+        );
+        let (st_tur, _) = send_admin_req(
+            &app,
+            Method::POST,
+            "/api/v1/townsquare/report-signal",
+            Some(&tur_auth),
+            None,
+            None,
+            None,
+            &rep_body,
+            ip,
+        )
+        .await;
+        assert_eq!(st_tur, StatusCode::FORBIDDEN);
+
+        for priv_id in [&secret_dm.id, &board_priv_msg.id] {
+            let b = serde_json::json!({ "target_event_id": priv_id, "category": "spam" }).to_string();
+            let a = sign_nip98_bearer_header(
+                &neighbor,
+                TEST_ORIGIN,
+                "POST",
+                "/api/v1/townsquare/report-signal",
+                Some(b.as_bytes()),
+                &format!("sh2-priv-{priv_id}"),
+                now,
+            );
+            let (st, _) = send_admin_req(
+                &app,
+                Method::POST,
+                "/api/v1/townsquare/report-signal",
+                Some(&a),
+                None,
+                None,
+                None,
+                &b,
+                ip,
+            )
+            .await;
+            assert_eq!(st, StatusCode::NOT_FOUND, "private event must return uniform 404");
+        }
+
+        // Valid Neighbor report + duplicate dedup + second reporter (Merchant) -> 2 unique signals, 0 pubkey stored!
+        for (nonce, vault, cat) in [
+            ("n-rep-1", &neighbor, "spam"),
+            ("n-rep-dup", &neighbor, "harassment"),
+            ("m-rep-1", &merchant, "scam"),
+        ] {
+            let b = serde_json::json!({ "target_event_id": neigh_post.id, "category": cat }).to_string();
+            let a = sign_nip98_bearer_header(
+                vault,
+                TEST_ORIGIN,
+                "POST",
+                "/api/v1/townsquare/report-signal",
+                Some(b.as_bytes()),
+                nonce,
+                now,
+            );
+            let (st, j) = send_admin_req(
+                &app,
+                Method::POST,
+                "/api/v1/townsquare/report-signal",
+                Some(&a),
+                None,
+                None,
+                None,
+                &b,
+                ip,
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED);
+            assert_eq!(j["status"], "recorded");
+        }
+        let stored_rows = state
+            .pool
+            .fetch_all(
+                "SELECT signal_id, reporter_dedup_hash, category FROM townsquare_report_signals",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(stored_rows.len(), 2, "duplicate report from same member must dedup to 1 row");
+        for row in &stored_rows {
+            let sid = row.try_get_string("signal_id").unwrap();
+            let dedup = row.try_get_string("reporter_dedup_hash").unwrap();
+            assert!(sid.starts_with("rsg_") && sid.len() == 28);
+            assert_ne!(dedup, neighbor.nostr_pubkey_hex64());
+            assert_ne!(dedup, merchant.nostr_pubkey_hex64());
+        }
+
+        // Volatile RAM rate limit (`<= 10/24h`): Neighbor already used 2 -> 8 more succeed, 11th returns 429!
+        for i in 0..9 {
+            let b = serde_json::json!({ "target_event_id": owner_post.id, "category": "off_topic" }).to_string();
+            let a = sign_nip98_bearer_header(
+                &neighbor,
+                TEST_ORIGIN,
+                "POST",
+                "/api/v1/townsquare/report-signal",
+                Some(b.as_bytes()),
+                &format!("n-rl-{i}"),
+                now,
+            );
+            let (st, _) = send_admin_req(
+                &app,
+                Method::POST,
+                "/api/v1/townsquare/report-signal",
+                Some(&a),
+                None,
+                None,
+                None,
+                &b,
+                ip,
+            )
+            .await;
+            if i < 8 {
+                assert_eq!(st, StatusCode::CREATED, "report #{i} within 10/24h cap must succeed");
+            } else {
+                assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "11th report in 24h MUST return 429");
+            }
+        }
+
+        // 2. GET /api/v1/admin/townsquare: Educator -> 403; Moderator & Owner -> 200; ZERO kind:1059/#board-private
+        let (st_edu, _) = send_admin_req(
+            &app,
+            Method::GET,
+            "/api/v1/admin/townsquare",
+            Some(&edu_b),
+            None,
+            None,
+            None,
+            "",
+            ip,
+        )
+        .await;
+        assert_eq!(st_edu, StatusCode::FORBIDDEN);
+
+        let (st_ts, j_ts) = send_admin_req(
+            &app,
+            Method::GET,
+            "/api/v1/admin/townsquare",
+            Some(&mod_b),
+            None,
+            None,
+            None,
+            "",
+            ip,
+        )
+        .await;
+        assert_eq!(st_ts, StatusCode::OK);
+        let ts_raw = j_ts.to_string();
+        assert!(!ts_raw.contains("SECRET_DM_KIND_1059_CANARY"));
+        assert!(!ts_raw.contains("SECRET_BOARD_PRIVATE_CANARY"));
+        let rep_entry = j_ts["reported_posts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["event_id"] == neigh_post.id)
+            .unwrap();
+        assert_eq!(rep_entry["report_count"], 2);
+
+        // 3. Moderator CANNOT remove Owner-authored post (`403`) or private events (`403`), CAN remove Neighbor post!
+        let (st_mod_own, _) = send_admin_req(
+            &app,
+            Method::POST,
+            &format!("/api/v1/admin/townsquare/posts/{}/remove", owner_post.id),
+            Some(&mod_b),
+            Some(&mod_csrf),
+            Some(TEST_ORIGIN),
+            Some("same-origin"),
+            &serde_json::json!({ "reason": "Unauthorized attempt" }).to_string(),
+            ip,
+        )
+        .await;
+        assert_eq!(st_mod_own, StatusCode::FORBIDDEN, "Moderator MUST NOT remove Owner-authored post");
+
+        let (st_mod_dm, _) = send_admin_req(
+            &app,
+            Method::POST,
+            &format!("/api/v1/admin/townsquare/posts/{}/remove", secret_dm.id),
+            Some(&mod_b),
+            Some(&mod_csrf),
+            Some(TEST_ORIGIN),
+            Some("same-origin"),
+            &serde_json::json!({ "reason": "Try dm" }).to_string(),
+            ip,
+        )
+        .await;
+        assert_eq!(st_mod_dm, StatusCode::FORBIDDEN);
+
+        let (st_rm, j_rm) = send_admin_req(
+            &app,
+            Method::POST,
+            &format!("/api/v1/admin/townsquare/posts/{}/remove", neigh_post.id),
+            Some(&mod_b),
+            Some(&mod_csrf),
+            Some(TEST_ORIGIN),
+            Some("same-origin"),
+            &serde_json::json!({ "reason": "Confirmed spam" }).to_string(),
+            ip,
+        )
+        .await;
+        assert_eq!(st_rm, StatusCode::OK, "Moderator removing neighbor post failed: {j_rm}");
+        assert_eq!(j_rm["removed"], true);
+        assert_eq!(j_rm["resolved_signals"], 2);
+        assert!(
+            crate::tombstone_ledger::is_tombstoned(
+                &state.pool,
+                crate::tombstone_ledger::TombstoneArtifactType::Event,
+                &neigh_post.id,
+                "t-check-tomb"
+            )
+            .await
+            .unwrap()
+        );
+
+        // 4. Dismiss report on owner_post
+        let (st_dis, j_dis) = send_admin_req(
+            &app,
+            Method::POST,
+            &format!("/api/v1/admin/townsquare/reports/{}/dismiss", owner_post.id),
+            Some(&mod_b),
+            Some(&mod_csrf),
+            Some(TEST_ORIGIN),
+            Some("same-origin"),
+            &serde_json::json!({ "reason": "False report" }).to_string(),
+            ip,
+        )
+        .await;
+        assert_eq!(st_dis, StatusCode::OK);
+        assert_eq!(j_dis["dismissed_signals"], 1);
+
+        // 5. Official Announcements Publish (NIP-07) + Pins (`<= 2`) + Unpin-on-remove
+        let mut ann_ids = Vec::new();
+        for idx in 0..3 {
+            let ann_ev = owner
+                .sign_nostr_event(
+                    now + 10 + idx,
+                    1,
+                    vec![
+                        vec!["-".to_string()],
+                        vec!["h".to_string(), "announcements".to_string()],
+                        vec!["t".to_string(), "announcement".to_string()],
+                    ],
+                    format!("Official community announcement #{idx}"),
+                    &format!("t-ann-{idx}"),
+                )
+                .unwrap();
+            let pub_body = serde_json::json!({ "event": ann_ev, "pin": true }).to_string();
+            let pub_auth = sign_nip98_bearer_header(
+                &owner,
+                TEST_ORIGIN,
+                "POST",
+                "/api/v1/admin/townsquare/announcements/publish",
+                Some(pub_body.as_bytes()),
+                &format!("sh2-ann-{idx}"),
+                now,
+            );
+            let (st_p, j_p) = send_admin_req(
+                &app,
+                Method::POST,
+                "/api/v1/admin/townsquare/announcements/publish",
+                Some(&pub_auth),
+                None,
+                Some(TEST_ORIGIN),
+                Some("same-origin"),
+                &pub_body,
+                ip,
+            )
+            .await;
+            assert_eq!(st_p, StatusCode::OK, "announcement publish #{idx} failed: {j_p}");
+            assert_eq!(j_p["pinned"], true);
+            ann_ids.push(j_p["event_id"].as_str().unwrap().to_string());
+        }
+        // Only newest 2 remain pinned!
+        assert_eq!(
+            state.effective_community_profile_snapshot().pinned_announcement_ids,
+            vec![ann_ids[2].clone(), ann_ids[1].clone()]
+        );
+
+        // PUT /pins rejects >2 IDs and non-announcement IDs (`400`), accepts 2 valid announcement IDs
+        let (st_pin_3, _) = send_admin_req(
+            &app,
+            Method::PUT,
+            "/api/v1/admin/townsquare/announcements/pins",
+            Some(&owner_b),
+            Some(&owner_csrf),
+            Some(TEST_ORIGIN),
+            Some("same-origin"),
+            &serde_json::json!({ "event_ids": ann_ids }).to_string(),
+            ip,
+        )
+        .await;
+        assert_eq!(st_pin_3, StatusCode::BAD_REQUEST);
+
+        let (st_pin_bad, _) = send_admin_req(
+            &app,
+            Method::PUT,
+            "/api/v1/admin/townsquare/announcements/pins",
+            Some(&owner_b),
+            Some(&owner_csrf),
+            Some(TEST_ORIGIN),
+            Some("same-origin"),
+            &serde_json::json!({ "event_ids": [owner_post.id] }).to_string(),
+            ip,
+        )
+        .await;
+        assert_eq!(st_pin_bad, StatusCode::BAD_REQUEST);
+
+        let (st_pin_ok, j_pin_ok) = send_admin_req(
+            &app,
+            Method::PUT,
+            "/api/v1/admin/townsquare/announcements/pins",
+            Some(&owner_b),
+            Some(&owner_csrf),
+            Some(TEST_ORIGIN),
+            Some("same-origin"),
+            &serde_json::json!({ "event_ids": [ann_ids[0], ann_ids[2]] }).to_string(),
+            ip,
+        )
+        .await;
+        assert_eq!(st_pin_ok, StatusCode::OK);
+        assert_eq!(j_pin_ok["pinned_announcement_ids"], serde_json::json!([ann_ids[0], ann_ids[2]]));
+
+        // Removing pinned announcement ann_ids[0] automatically unpins it!
+        let (st_rm_ann, _) = send_admin_req(
+            &app,
+            Method::POST,
+            &format!("/api/v1/admin/townsquare/posts/{}/remove", ann_ids[0]),
+            Some(&owner_b),
+            Some(&owner_csrf),
+            Some(TEST_ORIGIN),
+            Some("same-origin"),
+            &serde_json::json!({ "reason": "Superseded notice" }).to_string(),
+            ip,
+        )
+        .await;
+        assert_eq!(st_rm_ann, StatusCode::OK);
+        assert_eq!(
+            state.effective_community_profile_snapshot().pinned_announcement_ids,
+            vec![ann_ids[2].clone()]
+        );
+
+        verify_full_audit_chain_in_state(&state).await;
+    }
+
+    #[tokio::test]
+    async fn sprint_h_tab3_nip29_chats_e2ee_wall_seq_asc_archive_restore_and_governance_phone_sign_queue() {
+        let (state, app, clock, _rng, _tiles, owner, board, moderator, educator, _merchant, neighbor, _banned) =
+            build_sprint_e_harness(serde_json::json!({ "elements": [] })).await;
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let now = clock.now_unix();
+
+        let (owner_tok, owner_csrf, _) = qr_login_helper(&app, &clock, &owner, "sh3-own", ip).await;
+        let (board_tok, board_csrf, _) = qr_login_helper(&app, &clock, &board, "sh3-ba", ip).await;
+        let (mod_tok, mod_csrf, _) = qr_login_helper(&app, &clock, &moderator, "sh3-mod", ip).await;
+        let (edu_tok, edu_csrf, _) = qr_login_helper(&app, &clock, &educator, "sh3-edu", ip).await;
+        let owner_b = format!("Bearer {owner_tok}");
+        let board_b = format!("Bearer {board_tok}");
+        let mod_b = format!("Bearer {mod_tok}");
+        let edu_b = format!("Bearer {edu_tok}");
+
+        // Seed E2EE DM (kind:1059) and #board-private (kind:9) with unmistakable canaries
+        let dm_ev = neighbor
+            .sign_nostr_event(
+                now,
+                1059,
+                vec![vec!["p".to_string(), owner.nostr_pubkey_hex64().to_string()]],
+                "SECRET_E2EE_DM_CANARY_H3".to_string(),
+                "t-h3-dm",
+            )
+            .unwrap();
+        let bp_ev = owner
+            .sign_nostr_event(
+                now + 1,
+                9,
+                vec![vec!["-".to_string()], vec!["h".to_string(), "board-private".to_string()]],
+                "SECRET_BOARD_PRIVATE_CANARY_H3".to_string(),
+                "t-h3-bp",
+            )
+            .unwrap();
+        insert_raw_event_in_state(&state, &dm_ev, None).await;
+        insert_raw_event_in_state(&state, &bp_ev, Some("board-private")).await;
+
+        // 1. Strict E2EE Privacy Wall on /api/v1/admin/chats*
+        assert_eq!(
+            send_admin_req(&app, Method::GET, "/api/v1/admin/chats", Some(&edu_b), None, None, None, "", ip)
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        let (st_ch0, j_ch0) = send_admin_req(
+            &app,
+            Method::GET,
+            "/api/v1/admin/chats",
+            Some(&mod_b),
+            None,
+            None,
+            None,
+            "",
+            ip,
+        )
+        .await;
+        assert_eq!(st_ch0, StatusCode::OK);
+        let ch0_raw = j_ch0.to_string();
+        assert!(!ch0_raw.contains("SECRET_E2EE_DM_CANARY_H3"));
+        assert!(!ch0_raw.contains("SECRET_BOARD_PRIVATE_CANARY_H3"));
+        assert!(
+            !j_ch0["official_channels"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["slug"] == "board-private"),
+            "#board-private must NEVER be exposed on /api/v1/admin/chats"
+        );
+        for forbidden_slug in ["board-private", "program-mothers", "merchants", "general"] {
+            let (st_f, _) = send_admin_req(
+                &app,
+                Method::GET,
+                &format!("/api/v1/admin/chats/groups/{forbidden_slug}/messages"),
+                Some(&owner_b),
+                None,
+                None,
+                None,
+                "",
+                ip,
+            )
+            .await;
+            assert_eq!(st_f, StatusCode::FORBIDDEN, "GET messages for {forbidden_slug} MUST be 403");
+        }
+        for forbidden_ev in [&dm_ev.id, &bp_ev.id] {
+            let (st_rm, _) = send_admin_req(
+                &app,
+                Method::POST,
+                &format!("/api/v1/admin/chats/messages/{forbidden_ev}/remove"),
+                Some(&owner_b),
+                Some(&owner_csrf),
+                Some(TEST_ORIGIN),
+                Some("same-origin"),
+                &serde_json::json!({ "reason": "Try remove" }).to_string(),
+                ip,
+            )
+            .await;
+            assert_eq!(st_rm, StatusCode::FORBIDDEN, "removing kind:1059 or #board-private MUST be 403");
+        }
+
+        // 2. Publish official NIP-29 group via POST /api/v1/admin/chats/groups/publish
+        let group_slug = "group-farmers";
+        let grp_ev = owner
+            .sign_nostr_event(
+                now + 5,
+                30078,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["d".to_string(), format!("kijiji/group/{group_slug}")],
+                ],
+                serde_json::json!({
+                    "slug": group_slug,
+                    "name": "Farmers Circle",
+                    "description": "Local harvest coordination",
+                    "access_mode": "open_community",
+                    "archived": false,
+                })
+                .to_string(),
+                "t-h3-grp",
+            )
+            .unwrap();
+        let gp_body = serde_json::json!({ "event": grp_ev }).to_string();
+        let gp_auth = sign_nip98_bearer_header(
+            &owner,
+            TEST_ORIGIN,
+            "POST",
+            "/api/v1/admin/chats/groups/publish",
+            Some(gp_body.as_bytes()),
+            "sh3-grp-pub",
+            now,
+        );
+        let (st_gp, j_gp) = send_admin_req(
+            &app,
+            Method::POST,
+            "/api/v1/admin/chats/groups/publish",
+            Some(&gp_auth),
+            None,
+            Some(TEST_ORIGIN),
+            Some("same-origin"),
+            &gp_body,
+            ip,
+        )
+        .await;
+        assert_eq!(st_gp, StatusCode::OK, "group publish failed: {j_gp}");
+        assert_eq!(j_gp["slug"], group_slug);
+        assert!(state
+            .subscriptions
+            .get_member_acl(neighbor.nostr_pubkey_hex64())
+            .unwrap()
+            .1
+            .open_community_groups
+            .contains(&group_slug.to_string()));
+
+        // Seed Neighbor & Owner kind:9 messages inside group-farmers (with pinned Blossom imeta)
+        let img_sha = "a".repeat(64);
+        let img_url = format!("{TEST_MEDIA}/blossom/{img_sha}");
+        let n_msg = neighbor
+            .sign_nostr_event(
+                now + 6,
+                9,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["h".to_string(), group_slug.to_string()],
+                    vec![
+                        "imeta".to_string(),
+                        format!("url {img_url}"),
+                        "m image/jpeg".to_string(),
+                        format!("x {img_sha}"),
+                    ],
+                ],
+                "Fresh tomatoes ready!".to_string(),
+                "t-h3-nmsg",
+            )
+            .unwrap();
+        let o_msg = owner
+            .sign_nostr_event(
+                now + 7,
+                9,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["h".to_string(), group_slug.to_string()],
+                ],
+                "Welcome everyone!".to_string(),
+                "t-h3-omsg",
+            )
+            .unwrap();
+        insert_raw_event_in_state(&state, &n_msg, Some(group_slug)).await;
+        insert_raw_event_in_state(&state, &o_msg, Some(group_slug)).await;
+
+        let (st_msgs, j_msgs) = send_admin_req(
+            &app,
+            Method::GET,
+            &format!("/api/v1/admin/chats/groups/{group_slug}/messages"),
+            Some(&mod_b),
+            None,
+            None,
+            None,
+            "",
+            ip,
+        )
+        .await;
+        assert_eq!(st_msgs, StatusCode::OK);
+        let msgs = j_msgs["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        let n_msg_dto = msgs.iter().find(|m| m["event_id"] == n_msg.id).unwrap();
+        assert_eq!(n_msg_dto["image_url"], img_url);
+
+        // Moderator CANNOT remove Owner-authored group message -> 403; CAN remove Neighbor message -> 200
+        assert_eq!(
+            send_admin_req(
+                &app,
+                Method::POST,
+                &format!("/api/v1/admin/chats/messages/{}/remove", o_msg.id),
+                Some(&mod_b),
+                Some(&mod_csrf),
+                Some(TEST_ORIGIN),
+                Some("same-origin"),
+                &serde_json::json!({ "reason": "Try owner msg" }).to_string(),
+                ip,
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        let (st_rm_m, j_rm_m) = send_admin_req(
+            &app,
+            Method::POST,
+            &format!("/api/v1/admin/chats/messages/{}/remove", n_msg.id),
+            Some(&mod_b),
+            Some(&mod_csrf),
+            Some(TEST_ORIGIN),
+            Some("same-origin"),
+            &serde_json::json!({ "reason": "Off-topic ad" }).to_string(),
+            ip,
+        )
+        .await;
+        assert_eq!(st_rm_m, StatusCode::OK);
+        assert_eq!(j_rm_m["removed"], true);
+        assert_eq!(j_rm_m["slug"], group_slug);
+
+        // 3. Archive (Moderator allowed) -> Restore (Moderator DENIED 403, Owner allowed) + seq ASC SEC-D-03 replay!
+        let (st_arch, j_arch) = send_admin_req(
+            &app,
+            Method::POST,
+            &format!("/api/v1/admin/chats/groups/{group_slug}/archive"),
+            Some(&mod_b),
+            Some(&mod_csrf),
+            Some(TEST_ORIGIN),
+            Some("same-origin"),
+            &serde_json::json!({ "reason": "Temporary pause" }).to_string(),
+            ip,
+        )
+        .await;
+        assert_eq!(st_arch, StatusCode::OK);
+        assert_eq!(j_arch["is_archived"], true);
+        assert!(!state
+            .subscriptions
+            .get_member_acl(neighbor.nostr_pubkey_hex64())
+            .unwrap()
+            .1
+            .open_community_groups
+            .contains(&group_slug.to_string()));
+
+        // Moderator DENIED `/restore` -> 403!
+        assert_eq!(
+            send_admin_req(
+                &app,
+                Method::POST,
+                &format!("/api/v1/admin/chats/groups/{group_slug}/restore"),
+                Some(&mod_b),
+                Some(&mod_csrf),
+                Some(TEST_ORIGIN),
+                Some("same-origin"),
+                &serde_json::json!({ "reason": "Try restore" }).to_string(),
+                ip,
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+
+        // Non-steward `kind:30078` write remains BLOCKED from unarchiving a Steward-archived group!
+        let bad_unarch = neighbor
+            .sign_nostr_event(
+                now + 20,
+                30078,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["d".to_string(), format!("kijiji/group/{group_slug}")],
+                ],
+                serde_json::json!({ "slug": group_slug, "access_mode": "open_community", "archived": false }).to_string(),
+                "t-bad-unarch",
+            )
+            .unwrap();
+        assert_eq!(
+            state
+                .validate_incoming_community_group_event_30078_pub(
+                    &bad_unarch,
+                    &[CommunityRole::Neighbor],
+                    now + 20
+                )
+                .unwrap_err(),
+            ErrorCode::RelayChannelAclDenied
+        );
+
+        // Owner restores -> live ACL restored AND survives full refresh replay (`seq ASC`)!
+        let (st_res, j_res) = send_admin_req(
+            &app,
+            Method::POST,
+            &format!("/api/v1/admin/chats/groups/{group_slug}/restore"),
+            Some(&owner_b),
+            Some(&owner_csrf),
+            Some(TEST_ORIGIN),
+            Some("same-origin"),
+            &serde_json::json!({ "reason": "Reopened for harvest" }).to_string(),
+            ip,
+        )
+        .await;
+        assert_eq!(st_res, StatusCode::OK);
+        assert_eq!(j_res["is_archived"], false);
+        state
+            .refresh_community_groups_and_member_acls("t-h3-replay")
+            .await
+            .unwrap();
+        assert!(state
+            .subscriptions
+            .get_member_acl(neighbor.nostr_pubkey_hex64())
+            .unwrap()
+            .1
+            .open_community_groups
+            .contains(&group_slug.to_string()));
+
+        // 4. Zero-Custody Governance Phone Signing Queue (`gsq_<24lowerhex>`)
+        let ann_tags = vec![
+            vec!["-".to_string()],
+            vec!["h".to_string(), "announcements".to_string()],
+            vec!["t".to_string(), "announcement".to_string()],
+        ];
+        let ann_content = "Phone-signed community notice!".to_string();
+        let q_ann_body = serde_json::json!({
+            "kind": 1,
+            "tags": ann_tags,
+            "content": ann_content,
+            "summary_label": "Harvest Meeting Notice",
+            "pin_after_publish": true,
+        })
+        .to_string();
+
+        // Moderator & Educator DENIED 403!
+        for (b, csrf) in [(&mod_b, &mod_csrf), (&edu_b, &edu_csrf)] {
+            assert_eq!(
+                send_admin_req(
+                    &app,
+                    Method::POST,
+                    "/api/v1/admin/governance/sign-requests",
+                    Some(b),
+                    Some(csrf),
+                    Some(TEST_ORIGIN),
+                    Some("same-origin"),
+                    &q_ann_body,
+                    ip,
+                )
+                .await
+                .0,
+                StatusCode::FORBIDDEN
+            );
+        }
+
+        // Reject pin_after_publish=true on kind:30078 -> 400
+        let grp_tags = vec![
+            vec!["-".to_string()],
+            vec!["d".to_string(), "kijiji/group/group-solar".to_string()],
+        ];
+        let grp_content = serde_json::json!({
+            "slug": "group-solar",
+            "name": "Solar Builders",
+            "description": "Off-grid solar chat",
+            "access_mode": "open_community",
+            "archived": false,
+        })
+        .to_string();
+        assert_eq!(
+            send_admin_req(
+                &app,
+                Method::POST,
+                "/api/v1/admin/governance/sign-requests",
+                Some(&owner_b),
+                Some(&owner_csrf),
+                Some(TEST_ORIGIN),
+                Some("same-origin"),
+                &serde_json::json!({
+                    "kind": 30078,
+                    "tags": grp_tags,
+                    "content": grp_content,
+                    "summary_label": "Bad Pin Group",
+                    "pin_after_publish": true,
+                })
+                .to_string(),
+                ip,
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        // Owner queues BOTH kind:1 (pin=true) AND kind:30078 (pin=false)
+        let (st_q1, j_q1) = send_admin_req(
+            &app,
+            Method::POST,
+            "/api/v1/admin/governance/sign-requests",
+            Some(&owner_b),
+            Some(&owner_csrf),
+            Some(TEST_ORIGIN),
+            Some("same-origin"),
+            &q_ann_body,
+            ip,
+        )
+        .await;
+        assert_eq!(st_q1, StatusCode::CREATED);
+        let req_id_1 = j_q1["req_id"].as_str().unwrap().to_string();
+        assert!(req_id_1.starts_with("gsq_") && req_id_1.len() == 28);
+
+        let (st_q2, j_q2) = send_admin_req(
+            &app,
+            Method::POST,
+            "/api/v1/admin/governance/sign-requests",
+            Some(&owner_b),
+            Some(&owner_csrf),
+            Some(TEST_ORIGIN),
+            Some("same-origin"),
+            &serde_json::json!({
+                "kind": 30078,
+                "tags": grp_tags,
+                "content": grp_content,
+                "summary_label": "Solar Builders Group",
+                "pin_after_publish": false,
+            })
+            .to_string(),
+            ip,
+        )
+        .await;
+        assert_eq!(st_q2, StatusCode::CREATED);
+        let req_id_2 = j_q2["req_id"].as_str().unwrap().to_string();
+
+        // Cross-author isolation: BoardAdmin sees 0 of Owner's pending requests & gets 403 on complete & delete!
+        let (st_bp_list, j_bp_list) = send_admin_req(
+            &app,
+            Method::GET,
+            "/api/v1/admin/governance/sign-requests/pending",
+            Some(&board_b),
+            None,
+            None,
+            None,
+            "",
+            ip,
+        )
+        .await;
+        assert_eq!(st_bp_list, StatusCode::OK);
+        assert!(j_bp_list["requests"].as_array().unwrap().is_empty());
+
+        let board_signed = board
+            .sign_nostr_event(now + 30, 1, ann_tags.clone(), ann_content.clone(), "t-ba-hijack")
+            .unwrap();
+        let ba_comp_body = serde_json::json!({ "signed_event": board_signed }).to_string();
+        let ba_comp_path = format!("/api/v1/admin/governance/sign-requests/{req_id_1}/complete");
+        let ba_comp_auth = sign_nip98_bearer_header(
+            &board,
+            TEST_ORIGIN,
+            "POST",
+            &ba_comp_path,
+            Some(ba_comp_body.as_bytes()),
+            "sh3-ba-comp",
+            now,
+        );
+        assert_eq!(
+            send_admin_req(
+                &app,
+                Method::POST,
+                &ba_comp_path,
+                Some(&ba_comp_auth),
+                None,
+                None,
+                None,
+                &ba_comp_body,
+                ip,
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send_admin_req(
+                &app,
+                Method::DELETE,
+                &format!("/api/v1/admin/governance/sign-requests/{req_id_1}"),
+                Some(&board_b),
+                Some(&board_csrf),
+                Some(TEST_ORIGIN),
+                Some("same-origin"),
+                "",
+                ip,
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+
+        // Tampered content on Owner's /complete -> 400 ADMIN_SIGN_REQUEST_TAMPERED!
+        let tampered_ev = owner
+            .sign_nostr_event(
+                now + 31,
+                1,
+                ann_tags.clone(),
+                "TAMPERED ANNOUNCEMENT!".to_string(),
+                "t-tamper",
+            )
+            .unwrap();
+        let tamp_body = serde_json::json!({ "signed_event": tampered_ev }).to_string();
+        let tamp_auth = sign_nip98_bearer_header(
+            &owner,
+            TEST_ORIGIN,
+            "POST",
+            &ba_comp_path,
+            Some(tamp_body.as_bytes()),
+            "sh3-tamper",
+            now,
+        );
+        let (st_tamp, j_tamp) = send_admin_req(
+            &app,
+            Method::POST,
+            &ba_comp_path,
+            Some(&tamp_auth),
+            None,
+            None,
+            None,
+            &tamp_body,
+            ip,
+        )
+        .await;
+        assert_eq!(st_tamp, StatusCode::BAD_REQUEST);
+        assert_eq!(j_tamp["error"], "ADMIN_SIGN_REQUEST_TAMPERED");
+
+        // Owner completes exact kind:1 announcement draft -> 200 OK + pinned!
+        let exact_ann = owner
+            .sign_nostr_event(now + 32, 1, ann_tags.clone(), ann_content.clone(), "t-ok-ann")
+            .unwrap();
+        let ok1_body = serde_json::json!({ "signed_event": exact_ann }).to_string();
+        let ok1_auth = sign_nip98_bearer_header(
+            &owner,
+            TEST_ORIGIN,
+            "POST",
+            &ba_comp_path,
+            Some(ok1_body.as_bytes()),
+            "sh3-ok1",
+            now,
+        );
+        let (st_ok1, j_ok1) = send_admin_req(
+            &app,
+            Method::POST,
+            &ba_comp_path,
+            Some(&ok1_auth),
+            None,
+            None,
+            None,
+            &ok1_body,
+            ip,
+        )
+        .await;
+        assert_eq!(st_ok1, StatusCode::OK, "complete kind:1 failed: {j_ok1}");
+        assert_eq!(j_ok1["status"], "completed");
+        assert_eq!(j_ok1["event_id"], exact_ann.id);
+        assert!(state
+            .effective_community_profile_snapshot()
+            .pinned_announcement_ids
+            .contains(&exact_ann.id));
+
+        // Owner completes exact kind:30078 group draft (`group-solar`) -> 200 OK + live ACL refreshed!
+        let exact_grp = owner
+            .sign_nostr_event(now + 33, 30078, grp_tags.clone(), grp_content.clone(), "t-ok-grp")
+            .unwrap();
+        let ok2_path = format!("/api/v1/admin/governance/sign-requests/{req_id_2}/complete");
+        let ok2_body = serde_json::json!({ "signed_event": exact_grp }).to_string();
+        let ok2_auth = sign_nip98_bearer_header(
+            &owner,
+            TEST_ORIGIN,
+            "POST",
+            &ok2_path,
+            Some(ok2_body.as_bytes()),
+            "sh3-ok2",
+            now,
+        );
+        let (st_ok2, j_ok2) = send_admin_req(
+            &app,
+            Method::POST,
+            &ok2_path,
+            Some(&ok2_auth),
+            None,
+            None,
+            None,
+            &ok2_body,
+            ip,
+        )
+        .await;
+        assert_eq!(st_ok2, StatusCode::OK, "complete kind:30078 failed: {j_ok2}");
+        assert_eq!(j_ok2["target_slug"], "group-solar");
+        assert!(state
+            .subscriptions
+            .get_member_acl(neighbor.nostr_pubkey_hex64())
+            .unwrap()
+            .1
+            .open_community_groups
+            .contains(&"group-solar".to_string()));
+
+        // Expiry (600s TTL -> 410 Gone)
+        let (st_q3, j_q3) = send_admin_req(
+            &app,
+            Method::POST,
+            "/api/v1/admin/governance/sign-requests",
+            Some(&owner_b),
+            Some(&owner_csrf),
+            Some(TEST_ORIGIN),
+            Some("same-origin"),
+            &q_ann_body,
+            ip,
+        )
+        .await;
+        assert_eq!(st_q3, StatusCode::CREATED);
+        let req_id_3 = j_q3["req_id"].as_str().unwrap().to_string();
+        clock.advance_seconds(601);
+        let exp_now = clock.now_unix();
+        let exp_ev = owner
+            .sign_nostr_event(exp_now, 1, ann_tags, ann_content, "t-exp-ann")
+            .unwrap();
+        let exp_path = format!("/api/v1/admin/governance/sign-requests/{req_id_3}/complete");
+        let exp_body = serde_json::json!({ "signed_event": exp_ev }).to_string();
+        let exp_auth = sign_nip98_bearer_header(
+            &owner,
+            TEST_ORIGIN,
+            "POST",
+            &exp_path,
+            Some(exp_body.as_bytes()),
+            "sh3-exp",
+            exp_now,
+        );
+        let (st_exp, j_exp) = send_admin_req(
+            &app,
+            Method::POST,
+            &exp_path,
+            Some(&exp_auth),
+            None,
+            None,
+            None,
+            &exp_body,
+            ip,
+        )
+        .await;
+        assert_eq!(st_exp, StatusCode::GONE, "expired governance sign request MUST return 410: {j_exp}");
+
+        // Sovereign Exit exports community_profile_config and excludes transient report signals & sign requests
+        let bundle = crate::sovereign_export::export_community_bundle(
+            &state.pool,
+            &state.config.community_slug,
+            TEST_WSS,
+            &owner,
+            exp_now,
+            "t-sh3-export",
+        )
+        .await
+        .unwrap();
+        assert!(bundle.payload.community_profile_config.is_some());
+        let bundle_json = serde_json::to_string(&bundle).unwrap();
+        assert!(!bundle_json.contains(&req_id_1));
+        assert!(!bundle_json.contains(&req_id_2));
+
+        verify_full_audit_chain_in_state(&state).await;
+    }
+
+    #[tokio::test]
+    async fn sprint_h_round2_remediation_b3_m1_m2_m3_sec_h02_h03_h04_h05() {
+        use crate::sovereign_export::{
+            export_community_bundle, import_community_bundle_into_fresh_db,
+            ExportedCommunityProfileConfig, SovereignExportBundle,
+        };
+        use core_protocol_engine::moderation_and_blossom::sha256_hex as blob_sha256;
+
+        let (
+            state,
+            app,
+            clock,
+            _rng,
+            _tiles,
+            owner,
+            _board,
+            _moderator,
+            _educator,
+            _merchant,
+            neighbor,
+            _banned,
+        ) = build_sprint_e_harness(serde_json::json!({ "elements": [] })).await;
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+        let (owner_tok, owner_csrf, _) = qr_login_helper(&app, &clock, &owner, "sh-r2-own", ip).await;
+        let owner_b = format!("Bearer {owner_tok}");
+
+        // 1. CR-SH-B3 (Relay half): `default_currency: "SATS"` propagates into BOTH top-level NIP-11
+        //    AND `circular_economy_profile.directory_card.local_currency`!
+        let sample_sha = "a".repeat(64);
+        let pinned_media_url = format!("{TEST_MEDIA}/blossom/{sample_sha}");
+        let sats_profile = serde_json::json!({
+            "display_name": "Kimbo Sats Village",
+            "description": "Circular Bitcoin community using sats.",
+            "welcome_message": "Karibu Kimbo!",
+            "contact": "stewards@kimbo.example",
+            "default_language": "sw",
+            "default_currency": "SATS",
+            "tourist_can_post_general": false,
+            "market_categories": ["Solar & Energy", "Fresh Produce"],
+            "avatar_image_url": pinned_media_url,
+            "banner_image_url": pinned_media_url,
+        });
+        let (st_prof, j_prof) = send_admin_req(
+            &app,
+            Method::PUT,
+            "/api/v1/admin/profile",
+            Some(&owner_b),
+            Some(&owner_csrf),
+            Some(TEST_ORIGIN),
+            Some("same-origin"),
+            &sats_profile.to_string(),
+            ip,
+        )
+        .await;
+        assert_eq!(st_prof, StatusCode::OK, "PUT /profile with SATS failed: {j_prof}");
+        let nip11_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/")
+                    .header(header::ACCEPT, "application/nostr+json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(nip11_resp.status(), StatusCode::OK);
+        let nip11_val: Value =
+            serde_json::from_slice(&nip11_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(nip11_val["default_currency"], "SATS");
+        assert_eq!(
+            nip11_val["circular_economy_profile"]["directory_card"]["local_currency"],
+            "SATS"
+        );
+
+        // 2. CR-SH-M1 (Relay half): Official group description enforces <= 280 Unicode chars AND single-line!
+        let now = clock.now_unix();
+        for (label, bad_desc) in [
+            ("281-chars", "a".repeat(281)),
+            ("newline", "Line one\nLine two".to_string()),
+            ("carriage-return", "Line one\rLine two".to_string()),
+        ] {
+            let bad_content = serde_json::json!({
+                "name": "Clean Name",
+                "description": bad_desc,
+                "access_mode": "open_community",
+                "archived": false,
+            })
+            .to_string();
+            let bad_ev = owner
+                .sign_nostr_event(
+                    now,
+                    30078,
+                    vec![
+                        vec!["-".to_string()],
+                        vec!["d".to_string(), "kijiji/group/group-desc-bad".to_string()],
+                    ],
+                    bad_content,
+                    "t-r2-desc-bad",
+                )
+                .unwrap();
+            let (st_bad, j_bad) = send_admin_req(
+                &app,
+                Method::POST,
+                "/api/v1/admin/chats/groups/publish",
+                Some(&owner_b),
+                Some(&owner_csrf),
+                Some(TEST_ORIGIN),
+                Some("same-origin"),
+                &serde_json::json!({ "event": bad_ev }).to_string(),
+                ip,
+            )
+            .await;
+            assert_eq!(
+                st_bad,
+                StatusCode::BAD_REQUEST,
+                "group publish MUST reject {label} description: {j_bad}"
+            );
+            assert_eq!(j_bad["error"], "ADMIN_CHAT_GROUP_INVALID_DESCRIPTION");
+        }
+        let ok_280_content = serde_json::json!({
+            "name": "Boundary Group",
+            "description": "b".repeat(280),
+            "access_mode": "open_community",
+            "archived": false,
+        })
+        .to_string();
+        let ok_280_ev = owner
+            .sign_nostr_event(
+                now,
+                30078,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["d".to_string(), "kijiji/group/group-desc-ok".to_string()],
+                ],
+                ok_280_content,
+                "t-r2-desc-ok",
+            )
+            .unwrap();
+        let (st_ok_desc, j_ok_desc) = send_admin_req(
+            &app,
+            Method::POST,
+            "/api/v1/admin/chats/groups/publish",
+            Some(&owner_b),
+            Some(&owner_csrf),
+            Some(TEST_ORIGIN),
+            Some("same-origin"),
+            &serde_json::json!({ "event": ok_280_ev }).to_string(),
+            ip,
+        )
+        .await;
+        assert_eq!(
+            st_ok_desc,
+            StatusCode::OK,
+            "280-char single-line description MUST succeed: {j_ok_desc}"
+        );
+
+        // 3. CR-SH-M2 / SEC-H-04: Governance phone-signing JSON endpoints strictly cap body at 16 KiB!
+        assert_eq!(GOVERNANCE_ADMIN_MAX_BODY_BYTES, 16 * 1024);
+        let oversized_gov_body = vec![b'x'; GOVERNANCE_ADMIN_MAX_BODY_BYTES + 1];
+        let r_big_gov = send_admin_binary_req(
+            &app,
+            Method::POST,
+            "/api/v1/admin/governance/sign-requests",
+            Some("application/json"),
+            Some(&owner_b),
+            Some(&owner_csrf),
+            Some(TEST_ORIGIN),
+            Some("same-origin"),
+            oversized_gov_body,
+            ip,
+        )
+        .await;
+        assert_eq!(
+            r_big_gov.status(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "governance sign-requests MUST enforce 16 KiB body cap"
+        );
+
+        // 4. SEC-H-05: POST /api/v1/townsquare/report-signal rejects any non-empty query string (`400`)!
+        let rep_body = serde_json::json!({
+            "target_event_id": "c".repeat(64),
+            "category": "spam"
+        })
+        .to_string();
+        let (st_q_rep, j_q_rep) = send_admin_req(
+            &app,
+            Method::POST,
+            "/api/v1/townsquare/report-signal?unexpected=1",
+            None,
+            None,
+            None,
+            None,
+            &rep_body,
+            ip,
+        )
+        .await;
+        assert_eq!(st_q_rep, StatusCode::BAD_REQUEST);
+        assert_eq!(j_q_rep["error"], "ADMIN_QUERY_PARAMS_FORBIDDEN");
+
+        // 5. CR-SH-M3 / SEC-H-02: Steward archives -> Steward restores at T1 -> Creator self-archives
+        //    at T2 > T1 -> re-hydration preserves `archived == true` (NO resurrection!)
+        let neighbor_pk = neighbor.nostr_pubkey_hex64();
+        let creator_tag = hex::encode(
+            &Sha256::digest(format!("kijiji:group-owner:v1:{neighbor_pk}").as_bytes())[..10],
+        );
+        let creator_slug_owned = format!("group-harvest-{creator_tag}");
+        let creator_slug = creator_slug_owned.as_str();
+        let creator_d = format!("kijiji/group/{creator_slug}/{neighbor_pk}");
+        let creator_create_ev = neighbor
+            .sign_nostr_event(
+                now,
+                30078,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["d".to_string(), creator_d.clone()],
+                ],
+                serde_json::json!({
+                    "name": "Harvest Crew",
+                    "description": "Seasonal harvest coordination",
+                    "access_mode": "open_community",
+                    "archived": false,
+                })
+                .to_string(),
+                "t-r2-cr-create",
+            )
+            .unwrap();
+        let create_tags_json = serde_json::to_string(&creator_create_ev.tags).unwrap();
+        state
+            .pool
+            .execute(
+                "INSERT INTO nostr_events \
+                 (id, pubkey, created_at, kind, tags_json, content, sig, expiration_unix, channel_scope) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL)",
+                &[
+                    BindParam::Text(&creator_create_ev.id),
+                    BindParam::Text(&creator_create_ev.pubkey),
+                    BindParam::I64(creator_create_ev.created_at),
+                    BindParam::I32(i32::from(creator_create_ev.kind)),
+                    BindParam::Text(&create_tags_json),
+                    BindParam::Text(&creator_create_ev.content),
+                    BindParam::Text(&creator_create_ev.sig),
+                ],
+            )
+            .await
+            .unwrap();
+        let is_group_archived = |slug: &str| {
+            state
+                .community_nip29_groups_snapshot()
+                .into_iter()
+                .find(|g| g.slug == slug)
+                .unwrap()
+                .is_archived
+        };
+        state
+            .refresh_community_groups_and_member_acls("t-r2-hydrate-0")
+            .await
+            .unwrap();
+        assert!(!is_group_archived(creator_slug));
+
+        // Steward archives at T0 = now + 5
+        clock.advance_seconds(5);
+        let (st_arch, _) = send_admin_req(
+            &app,
+            Method::POST,
+            &format!("/api/v1/admin/chats/groups/{creator_slug}/archive"),
+            Some(&owner_b),
+            Some(&owner_csrf),
+            Some(TEST_ORIGIN),
+            Some("same-origin"),
+            &serde_json::json!({ "reason": "temporary review" }).to_string(),
+            ip,
+        )
+        .await;
+        assert_eq!(st_arch, StatusCode::OK);
+        assert!(is_group_archived(creator_slug));
+
+        // Steward restores at T1 = now + 10
+        clock.advance_seconds(5);
+        let (st_rest, _) = send_admin_req(
+            &app,
+            Method::POST,
+            &format!("/api/v1/admin/chats/groups/{creator_slug}/restore"),
+            Some(&owner_b),
+            Some(&owner_csrf),
+            Some(TEST_ORIGIN),
+            Some("same-origin"),
+            &serde_json::json!({ "reason": "review complete" }).to_string(),
+            ip,
+        )
+        .await;
+        assert_eq!(st_rest, StatusCode::OK);
+        assert!(!is_group_archived(creator_slug));
+
+        // Creator self-archives at T2 = now + 20 (> T1)
+        clock.advance_seconds(10);
+        let t2 = clock.now_unix();
+        let creator_archive_ev = neighbor
+            .sign_nostr_event(
+                t2,
+                30078,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["d".to_string(), creator_d.clone()],
+                ],
+                serde_json::json!({
+                    "name": "Harvest Crew",
+                    "description": "Season finished",
+                    "access_mode": "open_community",
+                    "archived": true,
+                })
+                .to_string(),
+                "t-r2-cr-arch",
+            )
+            .unwrap();
+        assert!(
+            state
+                .validate_incoming_community_group_event_30078_pub(
+                    &creator_archive_ev,
+                    &[CommunityRole::Neighbor],
+                    t2,
+                )
+                .is_ok(),
+            "creator MUST be permitted to self-archive restored group at T2 > T1"
+        );
+        let arch_tags_json = serde_json::to_string(&creator_archive_ev.tags).unwrap();
+        state
+            .pool
+            .execute(
+                "INSERT INTO nostr_events \
+                 (id, pubkey, created_at, kind, tags_json, content, sig, expiration_unix, channel_scope) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL)",
+                &[
+                    BindParam::Text(&creator_archive_ev.id),
+                    BindParam::Text(&creator_archive_ev.pubkey),
+                    BindParam::I64(creator_archive_ev.created_at),
+                    BindParam::I32(i32::from(creator_archive_ev.kind)),
+                    BindParam::Text(&arch_tags_json),
+                    BindParam::Text(&creator_archive_ev.content),
+                    BindParam::Text(&creator_archive_ev.sig),
+                ],
+            )
+            .await
+            .unwrap();
+
+        // Simulate restart / re-hydration: older Steward restore at T1 MUST NOT resurrect T2 self-archive!
+        state
+            .refresh_community_groups_and_member_acls("t-r2-hydrate-after-self-arch")
+            .await
+            .unwrap();
+        assert!(
+            is_group_archived(creator_slug),
+            "CR-SH-M3 / SEC-H-02: re-hydration MUST preserve creator self-archive at T2 > T1!"
+        );
+
+        // 6. SEC-H-03: Sovereign Import runs full defense-in-depth validation on community_profile_config!
+        let export_ts = clock.now_unix();
+        let valid_bundle = export_community_bundle(
+            &state.pool,
+            &state.config.community_slug,
+            TEST_WSS,
+            &owner,
+            export_ts,
+            "t-r2-exp",
+        )
+        .await
+        .unwrap();
+        let fresh_ok = crate::db::RelayDbPool::Sqlite(
+            init_sqlite_pool("sqlite::memory:").await.unwrap(),
+        );
+        import_community_bundle_into_fresh_db(
+            &fresh_ok,
+            &valid_bundle,
+            owner.nostr_pubkey_hex64(),
+            "t-r2-imp-ok",
+        )
+        .await
+        .expect("clean community_profile_config bundle MUST import cleanly");
+        let imported_row = fresh_ok
+            .fetch_optional(
+                "SELECT display_name, default_currency, avatar_image_url FROM community_profile_config WHERE id = 1",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            imported_row.try_get_string("display_name").unwrap(),
+            "Kimbo Sats Village"
+        );
+        assert_eq!(
+            imported_row.try_get_string("default_currency").unwrap(),
+            "SATS"
+        );
+        assert_eq!(
+            imported_row
+                .try_get_opt_string("avatar_image_url")
+                .unwrap()
+                .as_deref(),
+            Some(pinned_media_url.as_str())
+        );
+
+        // Helper to re-sign a mutated bundle payload with Owner's real key (testing defense-in-depth beyond sig!)
+        let resign_with_profile = |mut_fn: &dyn Fn(&mut ExportedCommunityProfileConfig)| -> SovereignExportBundle {
+            let mut b = valid_bundle.clone();
+            mut_fn(b.payload.community_profile_config.as_mut().unwrap());
+            let hash = blob_sha256(&serde_json::to_vec(&b.payload).unwrap());
+            b.manifest_sha256 = hash.clone();
+            b.manifest_event = owner
+                .sign_nostr_event(
+                    export_ts,
+                    30078,
+                    vec![
+                        vec!["d".to_string(), format!("sovereign-export:{}", b.payload.community_slug)],
+                        vec!["manifest_sha256".to_string(), hash],
+                    ],
+                    "sovereign-exit-manifest-v1".to_string(),
+                    "t-r2-resign",
+                )
+                .unwrap();
+            b
+        };
+
+        type ProfileMutator = fn(&mut ExportedCommunityProfileConfig);
+        let bad_cases: &[(&str, ProfileMutator)] = &[
+            ("gps-in-description", |p| {
+                p.description = "Meet at -1.2921, 36.8219".to_string();
+            }),
+            ("html-in-display-name", |p| {
+                p.display_name = "<script>alert(1)</script>".to_string();
+            }),
+            ("bidi-in-contact", |p| {
+                p.contact = "steward\u{202E}@kimbo.example".to_string();
+            }),
+            ("invalid-bcp47-lang", |p| {
+                p.default_language = "en--bad".to_string();
+            }),
+            ("lowercase-currency", |p| {
+                p.default_currency = "sats".to_string();
+            }),
+            ("reserved-market-category", |p| {
+                p.market_categories_json = serde_json::to_string(&vec!["Verified Shops"]).unwrap();
+            }),
+            ("http-avatar-url", |p| {
+                p.avatar_image_url =
+                    Some(format!("http://media.kijiji-e1.example/blossom/{}", "a".repeat(64)));
+            }),
+            ("relay-host-colliding-avatar-url", |p| {
+                p.avatar_image_url = Some(format!("{TEST_ORIGIN}/blossom/{}", "a".repeat(64)));
+            }),
+            ("non-blossom-path-banner-url", |p| {
+                p.banner_image_url = Some(format!("{TEST_MEDIA}/evil.svg"));
+            }),
+            ("mismatched-avatar-banner-hosts", |p| {
+                p.banner_image_url = Some(format!(
+                    "https://other-media.kijiji-e1.example/blossom/{}",
+                    "a".repeat(64)
+                ));
+            }),
+        ];
+
+        for (label, mutator) in bad_cases {
+            let bad_bundle = resign_with_profile(mutator);
+            let fresh_bad = init_sqlite_pool("sqlite::memory:").await.unwrap();
+            let err = import_community_bundle_into_fresh_db(
+                &fresh_bad,
+                &bad_bundle,
+                owner.nostr_pubkey_hex64(),
+                "t-r2-imp-bad",
+            )
+            .await
+            .expect_err(&format!("SEC-H-03 MUST reject {label}"));
+            assert_eq!(
+                err.code,
+                ErrorCode::ExportBundleIntegrityFailed,
+                "unexpected error code for {label}"
+            );
+        }
+
+        verify_full_audit_chain_in_state(&state).await;
     }
 }

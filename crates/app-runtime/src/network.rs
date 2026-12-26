@@ -15,11 +15,13 @@
 
 pub use adapter_relay_sync::http_client::{
     AdminQrApproveWireResponse, AdminQrResolveWireResponse, CompleteAdminSignRequestWireResponse,
-    HandlePutWireResponse, MapBoundingBoxWire, MapMerchantPinWire, MapMerchantSourceWire,
-    MapMerchantsWireResponse, MemberSelfProfileWireResult, MerchantClaimMeWireResponse,
-    MerchantClaimSubmitWireOutcome, MerchantClaimWithdrawWireResponse,
-    MerchantVerificationClaimWire, PendingAdminSignRequestWire,
-    PendingAdminSignRequestsWireResponse, PublicBtcFiatRateQuote,
+    CompleteGovernanceSignRequestWireResponse, HandlePutWireResponse, MapBoundingBoxWire,
+    MapMerchantPinWire, MapMerchantSourceWire, MapMerchantsWireResponse,
+    MemberSelfProfileWireResult, MerchantClaimMeWireResponse, MerchantClaimSubmitWireOutcome,
+    MerchantClaimWithdrawWireResponse, MerchantVerificationClaimWire, PendingAdminSignRequestWire,
+    PendingAdminSignRequestsWireResponse, PendingGovernanceSignRequestWire,
+    PendingGovernanceSignRequestsWireResponse, PublicBtcFiatRateQuote,
+    TownsquareReportSignalWireResponse,
 };
 use adapter_relay_sync::http_client::{
     AdmissionRedeemWireResult, BlossomFetchWireResult, BlossomUploadWireResult,
@@ -981,6 +983,80 @@ pub trait LiveNetworkTransport: Send + Sync {
         })
     }
 
+    /// Submits a privacy-first anonymous Townsquare report signal to
+    /// `POST https://<relay_host>/api/v1/townsquare/report-signal` (`ADR-0006` §15.3 #1).
+    #[allow(clippy::too_many_arguments)]
+    fn submit_townsquare_report_signal<'a>(
+        &'a self,
+        relay_wss_url: &'a str,
+        target_event_id: &'a str,
+        category: &'a str,
+        nip98_auth_json: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, TownsquareReportSignalWireResponse> {
+        let _ = (target_event_id, category, nip98_auth_json, cancel_rx);
+        Box::pin(async move {
+            let _ = adapter_relay_sync::http_client::validate_relay_origin_for_https(
+                relay_wss_url,
+                trace_id,
+            )?;
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-network feature not enabled"),
+            )
+        })
+    }
+
+    /// Fetches pending Governance phone signing requests belonging strictly to the caller via
+    /// `GET https://<relay_host>/api/v1/admin/governance/sign-requests/pending` (`ADR-0006` §15.4 #6).
+    fn fetch_pending_governance_sign_requests<'a>(
+        &'a self,
+        relay_wss_url: &'a str,
+        nip98_auth_json: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, PendingGovernanceSignRequestsWireResponse> {
+        let _ = (nip98_auth_json, cancel_rx);
+        Box::pin(async move {
+            let _ = adapter_relay_sync::http_client::validate_relay_origin_for_https(
+                relay_wss_url,
+                trace_id,
+            )?;
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-network feature not enabled"),
+            )
+        })
+    }
+
+    /// Submits a locally BIP-340-signed Governance event (`kind:1` announcement or `kind:30078`
+    /// official group) to complete a pending phone signing request via
+    /// `POST https://<relay_host>/api/v1/admin/governance/sign-requests/{req_id}/complete`
+    /// (`ADR-0006` §15.4 #6).
+    #[allow(clippy::too_many_arguments)]
+    fn complete_governance_sign_request<'a>(
+        &'a self,
+        relay_wss_url: &'a str,
+        req_id: &'a str,
+        signed_event_json: &'a str,
+        nip98_auth_json: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, CompleteGovernanceSignRequestWireResponse> {
+        let _ = (req_id, signed_event_json, nip98_auth_json, cancel_rx);
+        Box::pin(async move {
+            let _ = adapter_relay_sync::http_client::validate_relay_origin_for_https(
+                relay_wss_url,
+                trace_id,
+            )?;
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-network feature not enabled"),
+            )
+        })
+    }
+
     /// Fetches the caller's newest BIP-340-verified public `kind:3` contact list across configured
     /// public relays + `wss://purplepag.es` (`ADR-0006` §14.3; strictly zero private relays).
     fn fetch_public_follow_list_kind3<'a>(
@@ -1804,6 +1880,77 @@ impl LiveNetworkTransport for RustlsLiveNetworkTransport {
                 cancel_rx,
                 trace_id,
                 self.https.complete_admin_sign_request(
+                    relay_wss_url,
+                    req_id,
+                    signed_event_json,
+                    nip98_auth_json,
+                    trace_id,
+                ),
+            )
+            .await
+        })
+    }
+
+    fn submit_townsquare_report_signal<'a>(
+        &'a self,
+        relay_wss_url: &'a str,
+        target_event_id: &'a str,
+        category: &'a str,
+        nip98_auth_json: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, TownsquareReportSignalWireResponse> {
+        Box::pin(async move {
+            race_with_cancel(
+                cancel_rx,
+                trace_id,
+                self.https.submit_townsquare_report_signal(
+                    relay_wss_url,
+                    target_event_id,
+                    category,
+                    nip98_auth_json,
+                    trace_id,
+                ),
+            )
+            .await
+        })
+    }
+
+    fn fetch_pending_governance_sign_requests<'a>(
+        &'a self,
+        relay_wss_url: &'a str,
+        nip98_auth_json: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, PendingGovernanceSignRequestsWireResponse> {
+        Box::pin(async move {
+            race_with_cancel(
+                cancel_rx,
+                trace_id,
+                self.https.fetch_pending_governance_sign_requests(
+                    relay_wss_url,
+                    nip98_auth_json,
+                    trace_id,
+                ),
+            )
+            .await
+        })
+    }
+
+    fn complete_governance_sign_request<'a>(
+        &'a self,
+        relay_wss_url: &'a str,
+        req_id: &'a str,
+        signed_event_json: &'a str,
+        nip98_auth_json: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, CompleteGovernanceSignRequestWireResponse> {
+        Box::pin(async move {
+            race_with_cancel(
+                cancel_rx,
+                trace_id,
+                self.https.complete_governance_sign_request(
                     relay_wss_url,
                     req_id,
                     signed_event_json,

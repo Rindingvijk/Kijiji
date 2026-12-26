@@ -110,7 +110,7 @@ pub fn validate_directory_card(
     for lang in &card.supported_languages {
         validate_directory_text_field(lang, 16, trace_id)?;
     }
-    if card.local_currency.len() != 3
+    if !(3..=4).contains(&card.local_currency.len())
         || !card
             .local_currency
             .bytes()
@@ -668,5 +668,29 @@ mod tests {
             .code,
             ErrorCode::DirectoryPiiSchemaViolation
         );
+    }
+
+    #[test]
+    fn directory_card_local_currency_accepts_3_to_4_uppercase_ascii_including_sats() {
+        for ok_code in ["KES", "SATS"] {
+            let mut doc = sample_valid_nip11();
+            doc.circular_economy_profile.directory_card.local_currency = ok_code.to_string();
+            assert!(
+                validate_directory_card(&doc.circular_economy_profile.directory_card, "t-cur-ok")
+                    .is_ok(),
+                "directory_card.local_currency MUST accept {ok_code}"
+            );
+        }
+        for bad_code in ["AB", "ABCDE", "sat"] {
+            let mut doc = sample_valid_nip11();
+            doc.circular_economy_profile.directory_card.local_currency = bad_code.to_string();
+            assert_eq!(
+                validate_directory_card(&doc.circular_economy_profile.directory_card, "t-cur-bad")
+                    .unwrap_err()
+                    .code,
+                ErrorCode::DirectoryPiiSchemaViolation,
+                "directory_card.local_currency MUST reject {bad_code}"
+            );
+        }
     }
 }

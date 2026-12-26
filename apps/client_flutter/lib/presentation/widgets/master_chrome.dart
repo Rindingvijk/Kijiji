@@ -274,6 +274,8 @@ class EspressoMasterHeader extends StatelessWidget {
     this.onSyncPressed,
     this.isShopWalletTheme = false,
     this.unreadNotificationsCount = 0,
+    this.collapseProgress = 0.0,
+    this.collapsibleBodyKey,
   });
 
   final AppTab activeTab;
@@ -303,6 +305,12 @@ class EspressoMasterHeader extends StatelessWidget {
   /// Count of unread in-app notifications; renders a subtle dot on the header bell when `> 0`.
   final int unreadNotificationsCount;
 
+  /// Smooth X-style scroll collapse progress (`0.0` fully expanded -> `1.0` collapsed to safe-area only).
+  final double collapseProgress;
+
+  /// Optional key attached to the uncollapsed header body so callers can measure exact pixel height.
+  final GlobalKey? collapsibleBodyKey;
+
   @override
   Widget build(BuildContext context) {
     final String headerTitle = activeTab == AppTab.home
@@ -319,125 +327,151 @@ class EspressoMasterHeader extends StatelessWidget {
         ? KijijiTokens.surfaceEspresso
         : KijijiTokens.accentBitcoin;
 
+    final double clampedCollapse = collapseProgress.clamp(0.0, 1.0);
+    final Widget headerBody = Padding(
+      key: collapsibleBodyKey,
+      padding: const EdgeInsetsDirectional.fromSTEB(16, 6, 12, 14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          // Uniform Top Row across all 7 tabs (zero separate sync sub-row!)
+          Row(
+            children: <Widget>[
+              InteractiveHeaderWeatherSlot(
+                key: const Key('header_weather_slot'),
+                weatherCode: snapshot.cityWeatherCode,
+                temperatureCelsius: snapshot.cityTemperatureCelsius,
+                accentColor: weatherAccent,
+              ),
+              const SizedBox(width: 4),
+              Expanded(
+                child: Text(
+                  headerTitle,
+                  key: const Key('header_title'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w800,
+                    color: headerFg,
+                    letterSpacing: -0.1,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 4),
+              if (syncStatus != null)
+                KijijiSyncStatusPill(
+                  status: syncStatus!,
+                  onTap: effectiveSyncTap,
+                ),
+              SizedBox(
+                width: 44,
+                height: 44,
+                child: Align(
+                  alignment: AlignmentDirectional.centerEnd,
+                  child: IconButton(
+                    key: const Key('header_notifications_btn'),
+                    tooltip: AppStrings.tabLabel(language, 'notifications'),
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(
+                      minWidth: 44,
+                      minHeight: 44,
+                    ),
+                    icon: Stack(
+                      clipBehavior: Clip.none,
+                      children: <Widget>[
+                        KijijiStiftIcon(
+                          StiftIconId.bell,
+                          size: 23,
+                          color: headerFg,
+                        ),
+                        if (unreadNotificationsCount > 0)
+                          PositionedDirectional(
+                            top: -5,
+                            end: -6,
+                            child: Container(
+                              key: const Key(
+                                'header_notifications_unread_dot',
+                              ),
+                              constraints: const BoxConstraints(
+                                minWidth: 16,
+                                minHeight: 16,
+                              ),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 4,
+                                vertical: 1,
+                              ),
+                              decoration: BoxDecoration(
+                                color: KijijiTokens.accentBitcoin,
+                                borderRadius: BorderRadius.circular(999),
+                                border: Border.all(
+                                  color: headerBg,
+                                  width: 1.5,
+                                ),
+                              ),
+                              alignment: Alignment.center,
+                              child: Text(
+                                unreadNotificationsCount > 99
+                                    ? '99+'
+                                    : '$unreadNotificationsCount',
+                                key: const Key(
+                                  'header_notifications_unread_count',
+                                ),
+                                style: const TextStyle(
+                                  fontSize: 9.5,
+                                  height: 1.0,
+                                  fontWeight: FontWeight.w900,
+                                  color: KijijiTokens.surfaceEspresso,
+                                  fontFeatures: KijijiTokens.tabularFigures,
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                    onPressed: onNotificationsPressed,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          if (adaptiveContent != null) ...<Widget>[
+            const SizedBox(height: 12),
+            adaptiveContent!,
+          ],
+        ],
+      ),
+    );
+
+    final bool enableCollapseWrapper =
+        collapsibleBodyKey != null || clampedCollapse > 0.0;
+    final Widget safeBody = enableCollapseWrapper
+        ? ClipRect(
+            child: Align(
+              key: const Key('espresso_header_collapsible_body'),
+              alignment: Alignment.bottomCenter,
+              heightFactor: (1.0 - clampedCollapse).clamp(0.0, 1.0),
+              child: ExcludeFocus(
+                excluding: clampedCollapse >= 0.99,
+                child: IgnorePointer(
+                  ignoring: clampedCollapse >= 0.99,
+                  child: Opacity(
+                    opacity: (1.0 - (clampedCollapse * 0.92)).clamp(0.0, 1.0),
+                    child: headerBody,
+                  ),
+                ),
+              ),
+            ),
+          )
+        : headerBody;
+
     return ColoredBox(
       key: const Key('espresso_master_header'),
       color: headerBg,
       child: SafeArea(
         bottom: false,
-        child: Padding(
-          padding: const EdgeInsetsDirectional.fromSTEB(16, 6, 12, 14),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              // Uniform Top Row across all 7 tabs (zero separate sync sub-row!)
-              Row(
-                children: <Widget>[
-                  InteractiveHeaderWeatherSlot(
-                    key: const Key('header_weather_slot'),
-                    weatherCode: snapshot.cityWeatherCode,
-                    temperatureCelsius: snapshot.cityTemperatureCelsius,
-                    accentColor: weatherAccent,
-                  ),
-                  const SizedBox(width: 4),
-                  Expanded(
-                    child: Text(
-                      headerTitle,
-                      key: const Key('header_title'),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w800,
-                        color: headerFg,
-                        letterSpacing: -0.1,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 4),
-                  if (syncStatus != null)
-                    KijijiSyncStatusPill(
-                      status: syncStatus!,
-                      onTap: effectiveSyncTap,
-                    ),
-                  SizedBox(
-                    width: 44,
-                    height: 44,
-                    child: Align(
-                      alignment: AlignmentDirectional.centerEnd,
-                      child: IconButton(
-                        key: const Key('header_notifications_btn'),
-                        tooltip: AppStrings.tabLabel(language, 'notifications'),
-                        padding: EdgeInsets.zero,
-                        constraints: const BoxConstraints(
-                          minWidth: 44,
-                          minHeight: 44,
-                        ),
-                        icon: Stack(
-                          clipBehavior: Clip.none,
-                          children: <Widget>[
-                            KijijiStiftIcon(
-                              StiftIconId.bell,
-                              size: 23,
-                              color: headerFg,
-                            ),
-                            if (unreadNotificationsCount > 0)
-                              PositionedDirectional(
-                                top: -5,
-                                end: -6,
-                                child: Container(
-                                  key: const Key(
-                                    'header_notifications_unread_dot',
-                                  ),
-                                  constraints: const BoxConstraints(
-                                    minWidth: 16,
-                                    minHeight: 16,
-                                  ),
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 4,
-                                    vertical: 1,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: KijijiTokens.accentBitcoin,
-                                    borderRadius: BorderRadius.circular(999),
-                                    border: Border.all(
-                                      color: headerBg,
-                                      width: 1.5,
-                                    ),
-                                  ),
-                                  alignment: Alignment.center,
-                                  child: Text(
-                                    unreadNotificationsCount > 99
-                                        ? '99+'
-                                        : '$unreadNotificationsCount',
-                                    key: const Key(
-                                      'header_notifications_unread_count',
-                                    ),
-                                    style: const TextStyle(
-                                      fontSize: 9.5,
-                                      height: 1.0,
-                                      fontWeight: FontWeight.w900,
-                                      color: KijijiTokens.surfaceEspresso,
-                                      fontFeatures: KijijiTokens.tabularFigures,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                          ],
-                        ),
-                        onPressed: onNotificationsPressed,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-              if (adaptiveContent != null) ...<Widget>[
-                const SizedBox(height: 12),
-                adaptiveContent!,
-              ],
-            ],
-          ),
-        ),
+        child: safeBody,
       ),
     );
   }

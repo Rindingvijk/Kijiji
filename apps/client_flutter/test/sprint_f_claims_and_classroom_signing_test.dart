@@ -599,7 +599,7 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // Scroll down to Pending Admin Signatures (Classroom) section
+        // Scroll down to Pending Admin Signatures section
         final Finder section =
             find.byKey(const Key('pending_admin_sign_requests_section'));
         await tester.scrollUntilVisible(
@@ -609,7 +609,7 @@ void main() {
         );
         expect(section, findsOneWidget);
         expect(
-          find.text('Pending Admin Signatures (Classroom)'),
+          find.text('Pending Admin Signatures'),
           findsOneWidget,
         );
 

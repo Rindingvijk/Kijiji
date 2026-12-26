@@ -226,6 +226,7 @@ pub fn classify_forbidden_key(key: &str) -> Option<RedactionClass> {
         &k,
         &[
             "reporter_pubkey",
+            "reporter_dedup_hash",
             "report_note",
             "blind_hmac_secret",
             "hmac_bucket_key",
@@ -433,6 +434,7 @@ pub fn scrub_text_value(value: &str) -> ScrubOutcome {
         || contains_hex_prefixed_token(&lower, "qch_", 16)
         || contains_hex_prefixed_token(&lower, "mcl_", 24)
         || contains_hex_prefixed_token(&lower, "srq_", 24)
+        || contains_hex_prefixed_token(&lower, "gsq_", 24)
     {
         push_unique(&mut matched, RedactionClass::InviteOrPosPairingCode);
         non_uri_match = true;
@@ -490,10 +492,12 @@ pub fn scrub_text_value(value: &str) -> ScrubOutcome {
         non_uri_match = true;
     }
 
-    // Class 13: NIP-56 report rumor markers & blind HMAC bucket keys
+    // Class 13: NIP-56 report rumor markers, blind HMAC bucket keys & Sprint H report signals
     if contains_json_kind(&lower, "1984")
         || lower.contains("reporter_pubkey=")
         || lower.contains("blind_hmac_secret=")
+        || contains_key_value_marker(&lower, "reporter_dedup_hash")
+        || contains_hex_prefixed_token(&lower, "rsg_", 24)
     {
         push_unique(&mut matched, RedactionClass::Nip56ReporterOrHmacKey);
         non_uri_match = true;
@@ -1632,6 +1636,102 @@ mod tests {
         assert!(
             otel_yaml.contains("srq_[0-9a-f]{24}"),
             "Stage-2 otel-collector.yaml must scrub srq_<24hex> sign request IDs"
+        );
+    }
+
+    #[test]
+    fn sprint_h_gsq_rsg_reporter_dedup_two_stage_r33_redaction_parity() {
+        // 1. Stage-1 Class 13 key classification + RedactionGate halt on `reporter_dedup_hash`
+        for key in [
+            "reporter_dedup_hash",
+            "REPORTER_DEDUP_HASH",
+            "signal.reporter_dedup_hash",
+        ] {
+            assert_eq!(
+                classify_forbidden_key(key),
+                Some(RedactionClass::Nip56ReporterOrHmacKey),
+                "expected Nip56ReporterOrHmacKey for {key}"
+            );
+            let gate = RedactionGate::new();
+            let err = gate
+                .emit(sample_record(
+                    key,
+                    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                ))
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::TelemetryRedactionBreach);
+            assert!(gate.is_redaction_halt_tripped());
+            assert!(gate.assert_zero_deny_list_leaks().is_ok());
+        }
+
+        // 2. Stage-1 Class 13 free-text & JSON scrubbing for `reporter_dedup_hash` and `rsg_<24hex>`
+        for sample in [
+            "reporter_dedup_hash=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "REPORTER_DEDUP_HASH: deadbeef0123456789abcdef",
+            r#"{"reporter_dedup_hash":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#,
+            "rsg_0123456789abcdef01234567",
+            "signal_id=RSG_FEDCBA9876543210FEDCBA98",
+            r#"{"signal_id":"rsg_abcdef0123456789abcdef01"}"#,
+        ] {
+            let out = scrub_text_value(sample);
+            assert!(out.had_leak(), "expected Class 13 leak for {sample}");
+            assert!(
+                out.matched_classes
+                    .contains(&RedactionClass::Nip56ReporterOrHmacKey),
+                "expected Nip56ReporterOrHmacKey for {sample}, got {:?}",
+                out.matched_classes
+            );
+            assert_eq!(out.scrubbed, REDACTED_TOKEN);
+        }
+
+        // 3. Stage-1 Class 7 scrubbing for `gsq_<24hex>`
+        for sample in [
+            "gsq_0123456789abcdef01234567",
+            "req_id=GSQ_FEDCBA9876543210FEDCBA98",
+            r#"{"req_id":"gsq_abcdef0123456789abcdef01"}"#,
+        ] {
+            let out = scrub_text_value(sample);
+            assert!(out.had_leak(), "expected Class 7 leak for {sample}");
+            assert!(
+                out.matched_classes
+                    .contains(&RedactionClass::InviteOrPosPairingCode),
+                "expected InviteOrPosPairingCode for {sample}, got {:?}",
+                out.matched_classes
+            );
+            assert_eq!(out.scrubbed, REDACTED_TOKEN);
+        }
+
+        // Benign strings must not false-positive
+        for benign in [
+            "report_status=recorded",
+            "governance_queue_depth=2",
+            "gsq_short",
+            "rsg_short",
+            "my_gsq_0123456789abcdef01234567",
+            "my_rsg_0123456789abcdef01234567",
+        ] {
+            let out = scrub_text_value(benign);
+            assert!(!out.had_leak(), "unexpected false positive on {benign:?}");
+            assert_eq!(out.scrubbed, benign);
+        }
+
+        // 4. Stage-2 `infra/compose/otel-collector.yaml` parity verification (zero runtime FS I/O per DAG-01)
+        let otel_yaml = include_str!("../../../infra/compose/otel-collector.yaml");
+        assert!(
+            otel_yaml.contains("|reporter_dedup_hash|"),
+            "Stage-2 otel-collector.yaml delete_matching_keys must drop reporter_dedup_hash"
+        );
+        assert!(
+            otel_yaml.contains("gsq_[0-9a-f]{24}"),
+            "Stage-2 otel-collector.yaml must scrub gsq_<24hex> governance sign request IDs"
+        );
+        assert!(
+            otel_yaml.contains("rsg_[0-9a-f]{24}"),
+            "Stage-2 otel-collector.yaml must scrub rsg_<24hex> townsquare report signal IDs"
+        );
+        assert!(
+            otel_yaml.contains("reporter_pubkey|reporter_dedup_hash|blind_hmac_secret|hmac_bucket_key"),
+            "Stage-2 otel-collector.yaml must scrub inline/JSON reporter_dedup_hash values"
         );
     }
 }

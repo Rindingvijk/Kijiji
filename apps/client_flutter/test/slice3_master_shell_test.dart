@@ -269,7 +269,9 @@ void main() {
     );
     expect(find.text('ARTICLE · 4 MIN READ'), findsOneWidget);
 
-    // Chats scope shows seeded hybrid groups (empty live sticker covered by live_community_mode_test)
+    // Reveal X-style collapsible Townsquare header after scrolling down, then tap Chats scope
+    await tester.tap(find.byKey(const Key('dock_tab_townsquare')));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('townsquare_chats_pill')));
     await tester.pumpAndSettle();
     expect(

@@ -306,6 +306,16 @@ pub struct CommunityStateDto {
     pub p2p_listing_expiry_days: u32,
     #[serde(default = "default_market_categories")]
     pub market_categories: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub welcome_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_language: Option<String>,
+    #[serde(default)]
+    pub tourist_can_post_general: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_image_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub banner_image_url: Option<String>,
 }
 
 /// Read-only snapshot of a single profile slot (`Personal` or `Shop`) + bound Lightning Address state.

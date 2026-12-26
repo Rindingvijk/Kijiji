@@ -6,6 +6,10 @@
 //! tombstones & denylists while purging any pre-existing target rows covered by imported tombstones!
 
 use crate::{
+    admin_api::{
+        canonicalize_pinned_classroom_cover_url, validate_bcp47_language_tag,
+        validate_currency_code, validate_profile_text_field,
+    },
     db::{BindParam, RelayDbPoolRef},
     tombstone_ledger::{
         list_tombstones, record_tombstone_in_tx, TombstoneArtifactType, TombstoneEntry,
@@ -14,7 +18,8 @@ use crate::{
 use core_custody::{is_canonical_lower_hex, verify_nostr_event_signature, SeparatedKeyVault};
 use core_protocol_engine::{
     channel_acl::extract_event_channel_scopes,
-    directory_and_gps::enforce_zero_gps_on_event,
+    commerce::validate_community_market_categories,
+    directory_and_gps::{enforce_zero_gps_on_event, parse_and_validate_bare_https_origin},
     moderation_and_blossom::{sha256_hex, verify_audit_chain, AuditLogEntry},
     nip42::canonicalize_wss_relay_url,
     nip57::{parse_addressable_coord, KIND_ZAP_RECEIPT},
@@ -98,6 +103,23 @@ pub struct ExportedDenylistEntry {
     pub added_at_unix: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportedCommunityProfileConfig {
+    pub display_name: String,
+    pub description: String,
+    pub welcome_message: String,
+    pub contact: String,
+    pub default_language: String,
+    pub default_currency: String,
+    pub tourist_can_post_general: bool,
+    pub market_categories_json: String,
+    pub avatar_image_url: Option<String>,
+    pub banner_image_url: Option<String>,
+    pub pinned_announcement_ids_json: String,
+    pub updated_by_pubkey: String,
+    pub updated_at_unix: i64,
+}
+
 /// Deterministic content payload covered by `manifest_sha256` and `manifest_event` Schnorr signature.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SovereignExportPayload {
@@ -117,6 +139,8 @@ pub struct SovereignExportPayload {
     pub released_handle_cooldowns: Vec<ExportedReleasedHandleCooldownRecord>,
     #[serde(default)]
     pub zap_receipt_payments: Vec<ExportedZapReceiptPaymentRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub community_profile_config: Option<ExportedCommunityProfileConfig>,
     pub audit_log_chain: Vec<AuditLogEntry>,
     pub tombstones: Vec<TombstoneEntry>,
 }
@@ -137,6 +161,87 @@ pub struct ImportSummary {
     pub skipped_tombstoned_events: usize,
     pub skipped_tombstoned_blobs: usize,
     pub imported_audit_entries: usize,
+}
+
+fn validate_imported_profile_media_url(
+    raw: Option<&str>,
+    wss_host: &str,
+    tombstoned_blobs: &HashSet<String>,
+    denylisted_blobs: &HashSet<String>,
+    trace_id: &str,
+) -> Result<Option<(String, String)>, DomainError> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    if s.is_empty() || s != s.trim() || s.len() > 2048 {
+        return Err(export_err(
+            trace_id,
+            "invalid community_profile_config media URL in bundle",
+        ));
+    }
+    let Some(without_scheme) = s.strip_prefix("https://") else {
+        return Err(export_err(
+            trace_id,
+            "community_profile_config media URL must use lowercase https://",
+        ));
+    };
+    let Some((authority, _rest_path)) = without_scheme.split_once('/') else {
+        return Err(export_err(
+            trace_id,
+            "community_profile_config media URL missing /blossom/<sha256> path",
+        ));
+    };
+    let origin = format!("https://{authority}");
+    let host_lower = parse_and_validate_bare_https_origin(&origin, trace_id).map_err(|_| {
+        export_err(
+            trace_id,
+            "community_profile_config media URL failed bare HTTPS public FQDN validation",
+        )
+    })?;
+    if authority != host_lower && authority != format!("{host_lower}:443") {
+        return Err(export_err(
+            trace_id,
+            "community_profile_config media URL authority must use canonical lowercase host",
+        ));
+    }
+    if host_lower == wss_host {
+        return Err(export_err(
+            trace_id,
+            "community_profile_config Blossom media host must not collide with relay WSS host",
+        ));
+    }
+    let Some(canonical_url) = canonicalize_pinned_classroom_cover_url(s, &host_lower) else {
+        return Err(export_err(
+            trace_id,
+            "community_profile_config media URL must match pinned https://<host>/blossom/<64hex>",
+        ));
+    };
+    let Some((_, digest)) = canonical_url.rsplit_once("/blossom/") else {
+        return Err(export_err(
+            trace_id,
+            "community_profile_config media URL missing canonical blossom digest",
+        ));
+    };
+    if tombstoned_blobs.contains(digest) || denylisted_blobs.contains(digest) {
+        return Ok(None);
+    }
+    Ok(Some((canonical_url, host_lower)))
+}
+
+struct ValidatedImportedCommunityProfile {
+    display_name: String,
+    description: String,
+    welcome_message: String,
+    contact: String,
+    default_language: String,
+    default_currency: String,
+    tourist_can_post_general: bool,
+    market_categories_json: String,
+    avatar_image_url: Option<String>,
+    banner_image_url: Option<String>,
+    pinned_announcement_ids_json: String,
+    updated_by_pubkey: String,
+    updated_at_unix: i64,
 }
 
 fn export_err(trace_id: &str, detail: &'static str) -> DomainError {
@@ -563,6 +668,72 @@ pub async fn export_community_bundle<'a>(
         });
     }
 
+    // 3c. Non-secret singleton community_profile_config (`ADR-0006` §15.1);
+    //     explicitly EXCLUDES transient `townsquare_report_signals` and `admin_governance_sign_requests`!
+    let profile_row = pool
+        .fetch_optional(
+            "SELECT display_name, description, welcome_message, contact, default_language, \
+                    default_currency, tourist_can_post_general, market_categories_json, \
+                    avatar_image_url, banner_image_url, pinned_announcement_ids_json, \
+                    updated_by_pubkey, updated_at_unix \
+             FROM community_profile_config WHERE id = 1 LIMIT 1",
+            &[],
+        )
+        .await
+        .map_err(|_| export_err(trace_id, "failed querying community_profile_config"))?;
+    let community_profile_config = match profile_row {
+        Some(row) => Some(ExportedCommunityProfileConfig {
+            display_name: row
+                .try_get_string("display_name")
+                .map_err(|_| export_err(trace_id, "failed decoding profile display_name"))?,
+            description: row
+                .try_get_string("description")
+                .map_err(|_| export_err(trace_id, "failed decoding profile description"))?,
+            welcome_message: row
+                .try_get_string("welcome_message")
+                .map_err(|_| export_err(trace_id, "failed decoding profile welcome_message"))?,
+            contact: row
+                .try_get_string("contact")
+                .map_err(|_| export_err(trace_id, "failed decoding profile contact"))?,
+            default_language: row
+                .try_get_string("default_language")
+                .map_err(|_| export_err(trace_id, "failed decoding profile default_language"))?,
+            default_currency: row
+                .try_get_string("default_currency")
+                .map_err(|_| export_err(trace_id, "failed decoding profile default_currency"))?,
+            tourist_can_post_general: row
+                .try_get_i32("tourist_can_post_general")
+                .map_err(|_| {
+                    export_err(trace_id, "failed decoding profile tourist_can_post_general")
+                })?
+                != 0,
+            market_categories_json: row.try_get_string("market_categories_json").map_err(|_| {
+                export_err(trace_id, "failed decoding profile market_categories_json")
+            })?,
+            avatar_image_url: row
+                .try_get_opt_string("avatar_image_url")
+                .map_err(|_| export_err(trace_id, "failed decoding profile avatar_image_url"))?,
+            banner_image_url: row
+                .try_get_opt_string("banner_image_url")
+                .map_err(|_| export_err(trace_id, "failed decoding profile banner_image_url"))?,
+            pinned_announcement_ids_json: row
+                .try_get_string("pinned_announcement_ids_json")
+                .map_err(|_| {
+                    export_err(
+                        trace_id,
+                        "failed decoding profile pinned_announcement_ids_json",
+                    )
+                })?,
+            updated_by_pubkey: row
+                .try_get_string("updated_by_pubkey")
+                .map_err(|_| export_err(trace_id, "failed decoding profile updated_by_pubkey"))?,
+            updated_at_unix: row
+                .try_get_i64("updated_at_unix")
+                .map_err(|_| export_err(trace_id, "failed decoding profile updated_at_unix"))?,
+        }),
+        None => None,
+    };
+
     // 4. Audit log chain
     let audit_rows = pool
         .fetch_all(
@@ -619,6 +790,7 @@ pub async fn export_community_bundle<'a>(
         community_handles,
         released_handle_cooldowns,
         zap_receipt_payments,
+        community_profile_config,
         audit_log_chain,
         tombstones,
     };
@@ -939,6 +1111,167 @@ pub async fn import_community_bundle_into_fresh_db<'a>(
         }
     }
 
+    let validated_profile = if let Some(ref prof) = bundle.payload.community_profile_config {
+        let canonical_wss =
+            canonicalize_wss_relay_url(&bundle.payload.canonical_wss_url, trace_id).map_err(
+                |_| export_err(trace_id, "bundle canonical_wss_url is not a valid wss:// URL"),
+            )?;
+        let wss_authority = canonical_wss
+            .strip_prefix("wss://")
+            .and_then(|rest| rest.split('/').next())
+            .unwrap_or("");
+        let wss_host = wss_authority
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        let display_name = validate_profile_text_field(&prof.display_name, 1, 64, false)
+            .map_err(|_| {
+                export_err(
+                    trace_id,
+                    "invalid community_profile_config display_name in bundle",
+                )
+            })?;
+        let description = validate_profile_text_field(&prof.description, 0, 500, true)
+            .map_err(|_| {
+                export_err(
+                    trace_id,
+                    "invalid community_profile_config description in bundle",
+                )
+            })?;
+        let welcome_message = validate_profile_text_field(&prof.welcome_message, 0, 500, true)
+            .map_err(|_| {
+                export_err(
+                    trace_id,
+                    "invalid community_profile_config welcome_message in bundle",
+                )
+            })?;
+        let contact = validate_profile_text_field(&prof.contact, 0, 128, false).map_err(|_| {
+            export_err(
+                trace_id,
+                "invalid community_profile_config contact in bundle",
+            )
+        })?;
+        let Some(default_language) = validate_bcp47_language_tag(&prof.default_language) else {
+            return Err(export_err(
+                trace_id,
+                "invalid community_profile_config default_language in bundle",
+            ));
+        };
+        let Some(default_currency) = validate_currency_code(&prof.default_currency) else {
+            return Err(export_err(
+                trace_id,
+                "invalid community_profile_config default_currency in bundle",
+            ));
+        };
+        if !is_canonical_lower_hex(&prof.updated_by_pubkey, 64) || prof.updated_at_unix < 0 {
+            return Err(export_err(
+                trace_id,
+                "invalid community_profile_config updated_by_pubkey or timestamp in bundle",
+            ));
+        }
+
+        let raw_cats: Vec<String> = serde_json::from_str(&prof.market_categories_json)
+            .map_err(|_| {
+                export_err(
+                    trace_id,
+                    "invalid community_profile_config market_categories_json in bundle",
+                )
+            })?;
+        let validated_cats = validate_community_market_categories(&raw_cats, trace_id).map_err(
+            |_| {
+                export_err(
+                    trace_id,
+                    "community_profile_config market_categories failed validation in bundle",
+                )
+            },
+        )?;
+        let market_categories_json = serde_json::to_string(&validated_cats).map_err(|_| {
+            export_err(
+                trace_id,
+                "failed serializing validated market_categories_json",
+            )
+        })?;
+
+        let raw_pins: Vec<String> = serde_json::from_str(&prof.pinned_announcement_ids_json)
+            .map_err(|_| {
+                export_err(
+                    trace_id,
+                    "invalid community_profile_config pinned_announcement_ids_json in bundle",
+                )
+            })?;
+        if raw_pins.len() > 2 {
+            return Err(export_err(
+                trace_id,
+                "community_profile_config pinned_announcement_ids exceeds max 2",
+            ));
+        }
+        let mut seen_pins = HashSet::with_capacity(2);
+        let mut sanitized_pins = Vec::with_capacity(raw_pins.len());
+        for pin_id in raw_pins {
+            if !is_canonical_lower_hex(&pin_id, 64) || !seen_pins.insert(pin_id.clone()) {
+                return Err(export_err(
+                    trace_id,
+                    "invalid or duplicate pinned_announcement_ids entry in bundle",
+                ));
+            }
+            if !tombstoned_events.contains(&pin_id) {
+                sanitized_pins.push(pin_id);
+            }
+        }
+        let pinned_announcement_ids_json =
+            serde_json::to_string(&sanitized_pins).map_err(|_| {
+                export_err(
+                    trace_id,
+                    "failed serializing sanitized pinned_announcement_ids_json",
+                )
+            })?;
+
+        let avatar_validated = validate_imported_profile_media_url(
+            prof.avatar_image_url.as_deref(),
+            &wss_host,
+            &tombstoned_blobs,
+            &denylisted_blobs,
+            trace_id,
+        )?;
+        let banner_validated = validate_imported_profile_media_url(
+            prof.banner_image_url.as_deref(),
+            &wss_host,
+            &tombstoned_blobs,
+            &denylisted_blobs,
+            trace_id,
+        )?;
+        if let (Some((_, ref avatar_host)), Some((_, ref banner_host))) =
+            (&avatar_validated, &banner_validated)
+        {
+            if avatar_host != banner_host {
+                return Err(export_err(
+                    trace_id,
+                    "community_profile_config avatar and banner URLs must pin the same Blossom host",
+                ));
+            }
+        }
+
+        Some(ValidatedImportedCommunityProfile {
+            display_name,
+            description,
+            welcome_message,
+            contact,
+            default_language,
+            default_currency,
+            tourist_can_post_general: prof.tourist_can_post_general,
+            market_categories_json,
+            avatar_image_url: avatar_validated.map(|(u, _)| u),
+            banner_image_url: banner_validated.map(|(u, _)| u),
+            pinned_announcement_ids_json,
+            updated_by_pubkey: prof.updated_by_pubkey.clone(),
+            updated_at_unix: prof.updated_at_unix,
+        })
+    } else {
+        None
+    };
+
     let mut verified_blobs: Vec<(&ExportedBlobIndexEntry, Vec<u8>)> = Vec::new();
     let mut skipped_tombstoned_blobs = 0usize;
     for entry in &bundle.payload.blossom_index {
@@ -1176,6 +1509,48 @@ pub async fn import_community_bundle_into_fresh_db<'a>(
         )
         .await
         .map_err(|_| export_err(trace_id, "failed importing zap_receipt_payments"))?;
+    }
+
+    if let Some(ref prof) = validated_profile {
+        tx.execute(
+            "INSERT INTO community_profile_config \
+             (id, display_name, description, welcome_message, contact, default_language, \
+              default_currency, tourist_can_post_general, market_categories_json, \
+              avatar_image_url, banner_image_url, pinned_announcement_ids_json, \
+              updated_by_pubkey, updated_at_unix) \
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) \
+             ON CONFLICT (id) DO UPDATE SET \
+             display_name = excluded.display_name, \
+             description = excluded.description, \
+             welcome_message = excluded.welcome_message, \
+             contact = excluded.contact, \
+             default_language = excluded.default_language, \
+             default_currency = excluded.default_currency, \
+             tourist_can_post_general = excluded.tourist_can_post_general, \
+             market_categories_json = excluded.market_categories_json, \
+             avatar_image_url = excluded.avatar_image_url, \
+             banner_image_url = excluded.banner_image_url, \
+             pinned_announcement_ids_json = excluded.pinned_announcement_ids_json, \
+             updated_by_pubkey = excluded.updated_by_pubkey, \
+             updated_at_unix = excluded.updated_at_unix",
+            &[
+                BindParam::Text(&prof.display_name),
+                BindParam::Text(&prof.description),
+                BindParam::Text(&prof.welcome_message),
+                BindParam::Text(&prof.contact),
+                BindParam::Text(&prof.default_language),
+                BindParam::Text(&prof.default_currency),
+                BindParam::I32(i32::from(prof.tourist_can_post_general)),
+                BindParam::Text(&prof.market_categories_json),
+                BindParam::OptText(prof.avatar_image_url.as_deref()),
+                BindParam::OptText(prof.banner_image_url.as_deref()),
+                BindParam::Text(&prof.pinned_announcement_ids_json),
+                BindParam::Text(&prof.updated_by_pubkey),
+                BindParam::I64(prof.updated_at_unix),
+            ],
+        )
+        .await
+        .map_err(|_| export_err(trace_id, "failed importing community_profile_config"))?;
     }
 
     for (entry, raw_bytes) in &verified_blobs {

@@ -5,6 +5,10 @@
   const HEX128_RE = /^[0-9a-f]{128}$/;
   const CLAIM_ID_RE = /^mcl_[0-9a-f]{24}$/;
   const SIGN_REQ_ID_RE = /^srq_[0-9a-f]{24}$/;
+  const GOV_SIGN_REQ_ID_RE = /^gsq_[0-9a-f]{24}$/;
+  const LANGUAGE_TAG_RE = /^[a-zA-Z0-9-]{2,16}$/;
+  const CURRENCY_CODE_RE = /^[A-Z]{3,4}$/;
+  const MEMBER_GROUP_SUFFIX_RE = /^[a-z0-9][a-z0-9-]*$/;
   const ALLOWED_COVER_MIMES = new Set(["image/jpeg", "image/png", "image/webp"]);
   const MAX_COVER_BYTES = 2 * 1024 * 1024;
   const BLOSSOM_COVER_URL_RE =
@@ -154,6 +158,124 @@
       throw new AdminApiError("req_id must match srq_<24 lowercase hex>", 400, "INVALID_SIGN_REQUEST_ID");
     }
     return clean;
+  }
+
+  function assertGovernanceSignRequestId(raw) {
+    if (typeof raw !== "string") {
+      throw new AdminApiError("req_id must match gsq_<24 lowercase hex>", 400, "INVALID_GOV_SIGN_REQUEST_ID");
+    }
+    const clean = raw.trim().toLowerCase();
+    if (!GOV_SIGN_REQ_ID_RE.test(clean)) {
+      throw new AdminApiError("req_id must match gsq_<24 lowercase hex>", 400, "INVALID_GOV_SIGN_REQUEST_ID");
+    }
+    return clean;
+  }
+
+  function assertMemberGroupSlug(raw) {
+    if (typeof raw !== "string") {
+      throw new AdminApiError("Group slug must match group-<2..32 lowercase chars>", 400, "INVALID_GROUP_SLUG");
+    }
+    const clean = raw.trim().toLowerCase();
+    if (clean.startsWith("#") || clean.length < 8 || clean.length > 38 || !clean.startsWith("group-")) {
+      throw new AdminApiError("Group slug must match group-<2..32 lowercase chars>", 400, "INVALID_GROUP_SLUG");
+    }
+    const suffix = clean.slice(6);
+    if (
+      suffix.length < 2 ||
+      suffix.length > 32 ||
+      suffix.includes("--") ||
+      suffix.endsWith("-") ||
+      !MEMBER_GROUP_SUFFIX_RE.test(suffix)
+    ) {
+      throw new AdminApiError("Group slug must match group-<2..32 lowercase chars>", 400, "INVALID_GROUP_SLUG");
+    }
+    return clean;
+  }
+
+  function assertModerationReason(raw, fieldLabel) {
+    const clean = String(raw || "").trim();
+    if (!clean || clean.length > 128) {
+      throw new AdminApiError(
+        (fieldLabel || "Moderation reason") + " is required (1 to 128 characters)",
+        400,
+        "INVALID_REASON",
+      );
+    }
+    return clean;
+  }
+
+  function assertGovernanceKind(rawKind) {
+    const k = Math.trunc(Number(rawKind));
+    if (k !== 1 && k !== 30078) {
+      throw new AdminApiError(
+        "Governance event kind must be 1 (announcement) or 30078 (community group)",
+        400,
+        "INVALID_GOVERNANCE_KIND",
+      );
+    }
+    return k;
+  }
+
+  function sanitizeSignedEventOfKind(rawEvent, expectedKind, invalidKindCode, invalidKindMsg) {
+    if (!rawEvent || typeof rawEvent !== "object") {
+      throw new AdminApiError("Signed Nostr event object is required", 400, "INVALID_SIGNED_EVENT");
+    }
+    const id = assertHex64(rawEvent.id, "event.id");
+    const pubkey = assertHex64(rawEvent.pubkey, "event.pubkey");
+    const sig = typeof rawEvent.sig === "string" ? rawEvent.sig.trim().toLowerCase() : "";
+    if (!HEX128_RE.test(sig)) {
+      throw new AdminApiError("event.sig must be a 128-character hex Schnorr signature", 400, "INVALID_SIGNED_EVENT");
+    }
+    const kind = Math.trunc(Number(rawEvent.kind));
+    if (kind !== expectedKind) {
+      throw new AdminApiError(invalidKindMsg, 400, invalidKindCode);
+    }
+    const createdAt = Math.trunc(Number(rawEvent.created_at));
+    if (!Number.isFinite(createdAt) || createdAt <= 0) {
+      throw new AdminApiError("event.created_at must be a positive Unix timestamp", 400, "INVALID_SIGNED_EVENT");
+    }
+    const tags = normalizeEventTags(rawEvent.tags);
+    const content = typeof rawEvent.content === "string" ? rawEvent.content : String(rawEvent.content ?? "");
+    return { id, pubkey, created_at: createdAt, kind, tags, content, sig };
+  }
+
+  function validateOptionalBlossomUrl(rawUrl, fieldLabel) {
+    if (rawUrl === null || rawUrl === undefined) return null;
+    if (typeof rawUrl !== "string") {
+      throw new AdminApiError(fieldLabel + " must be a canonical Blossom HTTPS URL or null", 400, "BLOSSOM_ORIGIN_INSECURE");
+    }
+    const trimmed = rawUrl.trim();
+    if (!trimmed) return null;
+    const parsed = parseBlossomCoverUrl(trimmed);
+    if (!parsed) {
+      throw new AdminApiError(fieldLabel + " must be a canonical Blossom HTTPS URL (/blossom/<64-hex>)", 400, "BLOSSOM_ORIGIN_INSECURE");
+    }
+    return parsed.url;
+  }
+
+  function validateMarketCategoriesPayload(rawCategories) {
+    if (!Array.isArray(rawCategories) || rawCategories.length < 1 || rawCategories.length > 20) {
+      throw new AdminApiError("market_categories must contain 1 to 20 unique categories", 400, "INVALID_MARKET_CATEGORIES");
+    }
+    const out = [];
+    const seen = new Set();
+    for (let i = 0; i < rawCategories.length; i += 1) {
+      if (typeof rawCategories[i] !== "string") {
+        throw new AdminApiError("Each market category must be a string", 400, "INVALID_MARKET_CATEGORIES");
+      }
+      const trimmed = rawCategories[i].trim();
+      const charCount = Array.from(trimmed).length;
+      if (charCount < 2 || charCount > 32) {
+        throw new AdminApiError("Each market category must be 2 to 32 characters", 400, "INVALID_MARKET_CATEGORIES");
+      }
+      const key = trimmed.toLowerCase();
+      if (seen.has(key)) {
+        throw new AdminApiError("Duplicate market category is not allowed: " + trimmed, 400, "INVALID_MARKET_CATEGORIES");
+      }
+      seen.add(key);
+      out.push(trimmed);
+    }
+    return out;
   }
 
   function assertCoordsE5(latE5, lonE5) {
@@ -442,9 +564,208 @@
       return data;
     }
 
+    async function uploadBlossomImageBinary(apiPath, file, label) {
+      const noun = label || "cover image";
+      if (!file || typeof file !== "object") {
+        throw new AdminApiError("Choose a JPEG, PNG, or WebP " + noun, 400, "INVALID_COVER_FILE");
+      }
+      const mime = normalizeCoverMime(file.type);
+      if (!ALLOWED_COVER_MIMES.has(mime)) {
+        throw new AdminApiError(
+          "Image must be JPEG, PNG, or WebP (image/jpeg, image/png, or image/webp)",
+          400,
+          "INVALID_COVER_MIME",
+        );
+      }
+      const declaredSize = Number(file.size);
+      if (!Number.isFinite(declaredSize) || declaredSize <= 0) {
+        throw new AdminApiError("Image file must not be empty", 400, "INVALID_COVER_SIZE");
+      }
+      if (declaredSize > MAX_COVER_BYTES) {
+        throw new AdminApiError("Image must be 2 MB (2,097,152 bytes) or smaller", 413, "COVER_TOO_LARGE");
+      }
+
+      const bodyBytes = await readFileArrayBuffer(file);
+      if (bodyBytes.byteLength <= 0) {
+        throw new AdminApiError("Image file must not be empty", 400, "INVALID_COVER_SIZE");
+      }
+      if (bodyBytes.byteLength > MAX_COVER_BYTES) {
+        throw new AdminApiError("Image must be 2 MB (2,097,152 bytes) or smaller", 413, "COVER_TOO_LARGE");
+      }
+
+      const headers = {
+        Accept: "application/json",
+        "Content-Type": mime,
+      };
+
+      if (authMethod === "nip07" && hasNip07Extension()) {
+        headers.Authorization = await signNip98Header("POST", apiPath, bodyBytes);
+        if (csrfToken) {
+          headers["X-Kijiji-Csrf"] = csrfToken;
+        }
+      } else {
+        if (sessionToken) {
+          headers.Authorization = "Bearer " + sessionToken;
+        }
+        if (csrfToken) {
+          headers["X-Kijiji-Csrf"] = csrfToken;
+        }
+      }
+
+      let response;
+      try {
+        response = await root.fetch(apiPath, {
+          method: "POST",
+          headers,
+          body: bodyBytes,
+          cache: "no-store",
+          credentials: "same-origin",
+          referrerPolicy: "no-referrer",
+        });
+      } catch {
+        throw new AdminApiError(
+          "Could not reach community relay server to upload " + noun + ".",
+          0,
+          "NETWORK_ERROR",
+        );
+      }
+
+      const data = await parseJsonSafe(response);
+      if (!response.ok) {
+        const errCode = (data && (data.error || data.code)) || "HTTP_" + String(response.status);
+        const errMsg =
+          (data && (data.message || data.detail || data.error)) ||
+          "Image upload failed with status " + String(response.status);
+        if (response.status === 401) {
+          wipeSession();
+          if (onSessionExpired) {
+            onSessionExpired(String(errMsg));
+          }
+        }
+        throw new AdminApiError(String(errMsg), response.status, String(errCode));
+      }
+
+      if (!data || typeof data !== "object") {
+        throw new AdminApiError("Relay returned an invalid image upload response", 502, "INVALID_COVER_RESPONSE");
+      }
+      const sha256 = assertStrictLowerHex64(data.sha256, "image.sha256");
+      const parsedUrl = parseBlossomCoverUrl(data.url);
+      if (!parsedUrl || parsedUrl.sha256 !== sha256) {
+        throw new AdminApiError(
+          "Relay returned an invalid or mismatched Blossom image URL",
+          502,
+          "INVALID_COVER_URL",
+        );
+      }
+      const respMime = normalizeCoverMime(data.mime);
+      if (!ALLOWED_COVER_MIMES.has(respMime)) {
+        throw new AdminApiError(
+          "Relay returned an unsupported image MIME type",
+          502,
+          "INVALID_COVER_MIME",
+        );
+      }
+      const sizeBytes = Math.trunc(Number(data.size_bytes));
+      if (!Number.isFinite(sizeBytes) || sizeBytes <= 0 || sizeBytes > MAX_COVER_BYTES) {
+        throw new AdminApiError(
+          "Relay returned an invalid image size_bytes value",
+          502,
+          "INVALID_COVER_SIZE",
+        );
+      }
+
+      return {
+        sha256,
+        url: parsedUrl.url,
+        mime: respMime,
+        size_bytes: sizeBytes,
+      };
+    }
+
+    async function fetchBlossomImageDataUrl(apiPrefix, sha256, fieldLabel) {
+      const cleanSha = assertStrictLowerHex64(sha256, fieldLabel || "image.sha256");
+      const apiPath = apiPrefix + cleanSha;
+      const headers = {
+        Accept: "image/*",
+      };
+
+      if (sessionToken) {
+        headers.Authorization = "Bearer " + sessionToken;
+      } else if (hasNip07Extension()) {
+        headers.Authorization = await signNip98Header("GET", apiPath, "");
+      }
+
+      let response;
+      try {
+        response = await root.fetch(apiPath, {
+          method: "GET",
+          headers,
+          cache: "no-store",
+          credentials: "same-origin",
+          referrerPolicy: "no-referrer",
+        });
+      } catch {
+        throw new AdminApiError(
+          "Could not reach community relay server to load image preview.",
+          0,
+          "NETWORK_ERROR",
+        );
+      }
+
+      if (!response.ok) {
+        const data = typeof response.text === "function" ? await parseJsonSafe(response) : null;
+        const errCode = (data && (data.error || data.code)) || "HTTP_" + String(response.status);
+        const errMsg =
+          (data && (data.message || data.detail || data.error)) ||
+          "Image fetch failed with status " + String(response.status);
+        if (response.status === 401) {
+          wipeSession();
+          if (onSessionExpired) {
+            onSessionExpired(String(errMsg));
+          }
+        }
+        throw new AdminApiError(String(errMsg), response.status, String(errCode));
+      }
+
+      const headerContentType =
+        response.headers && typeof response.headers.get === "function"
+          ? response.headers.get("content-type")
+          : null;
+      if (headerContentType) {
+        const ctMime = normalizeCoverMime(headerContentType);
+        if (!ALLOWED_COVER_MIMES.has(ctMime)) {
+          throw new AdminApiError(
+            "Unsupported image MIME type: " + ctMime,
+            415,
+            "INVALID_COVER_MIME",
+          );
+        }
+      }
+
+      if (typeof response.blob !== "function") {
+        throw new AdminApiError("Invalid image response body", 502, "INVALID_COVER_RESPONSE");
+      }
+      const blob = await response.blob();
+      if (!blob || typeof blob !== "object") {
+        throw new AdminApiError("Relay returned empty image", 502, "INVALID_COVER_RESPONSE");
+      }
+      if (typeof blob.size === "number") {
+        if (blob.size <= 0) {
+          throw new AdminApiError("Relay returned empty image", 502, "INVALID_COVER_SIZE");
+        }
+        if (blob.size > MAX_COVER_BYTES) {
+          throw new AdminApiError("Image exceeds 2 MB limit", 413, "COVER_TOO_LARGE");
+        }
+      }
+
+      return readBlobAsSafeImageDataUrl(blob);
+    }
+
     return {
       hasNip07Extension,
       signNostrEventNip07,
+      assertGovernanceSignRequestId,
+      assertMemberGroupSlug,
       isAuthenticated() {
         return Boolean(sessionToken);
       },
@@ -716,200 +1037,205 @@
 
       // Classroom Course Cover Upload & CSP-Safe Same-Origin Preview (ADR-0006 §14.1)
       async uploadClassroomCover(file) {
-        if (!file || typeof file !== "object") {
-          throw new AdminApiError("Choose a JPEG, PNG, or WebP cover image", 400, "INVALID_COVER_FILE");
-        }
-        const mime = normalizeCoverMime(file.type);
-        if (!ALLOWED_COVER_MIMES.has(mime)) {
-          throw new AdminApiError(
-            "Cover image must be JPEG, PNG, or WebP (image/jpeg, image/png, or image/webp)",
-            400,
-            "INVALID_COVER_MIME",
-          );
-        }
-        const declaredSize = Number(file.size);
-        if (!Number.isFinite(declaredSize) || declaredSize <= 0) {
-          throw new AdminApiError("Cover image file must not be empty", 400, "INVALID_COVER_SIZE");
-        }
-        if (declaredSize > MAX_COVER_BYTES) {
-          throw new AdminApiError("Cover image must be 2 MB (2,097,152 bytes) or smaller", 413, "COVER_TOO_LARGE");
-        }
-
-        const bodyBytes = await readFileArrayBuffer(file);
-        if (bodyBytes.byteLength <= 0) {
-          throw new AdminApiError("Cover image file must not be empty", 400, "INVALID_COVER_SIZE");
-        }
-        if (bodyBytes.byteLength > MAX_COVER_BYTES) {
-          throw new AdminApiError("Cover image must be 2 MB (2,097,152 bytes) or smaller", 413, "COVER_TOO_LARGE");
-        }
-
-        const apiPath = "/api/v1/admin/classroom/cover-upload";
-        const headers = {
-          Accept: "application/json",
-          "Content-Type": mime,
-        };
-
-        if (authMethod === "nip07" && hasNip07Extension()) {
-          headers.Authorization = await signNip98Header("POST", apiPath, bodyBytes);
-          if (csrfToken) {
-            headers["X-Kijiji-Csrf"] = csrfToken;
-          }
-        } else {
-          if (sessionToken) {
-            headers.Authorization = "Bearer " + sessionToken;
-          }
-          if (csrfToken) {
-            headers["X-Kijiji-Csrf"] = csrfToken;
-          }
-        }
-
-        let response;
-        try {
-          response = await root.fetch(apiPath, {
-            method: "POST",
-            headers,
-            body: bodyBytes,
-            cache: "no-store",
-            credentials: "same-origin",
-            referrerPolicy: "no-referrer",
-          });
-        } catch {
-          throw new AdminApiError(
-            "Could not reach community relay server to upload cover image.",
-            0,
-            "NETWORK_ERROR",
-          );
-        }
-
-        const data = await parseJsonSafe(response);
-        if (!response.ok) {
-          const errCode = (data && (data.error || data.code)) || "HTTP_" + String(response.status);
-          const errMsg =
-            (data && (data.message || data.detail || data.error)) ||
-            "Cover upload failed with status " + String(response.status);
-          if (response.status === 401) {
-            wipeSession();
-            if (onSessionExpired) {
-              onSessionExpired(String(errMsg));
-            }
-          }
-          throw new AdminApiError(String(errMsg), response.status, String(errCode));
-        }
-
-        if (!data || typeof data !== "object") {
-          throw new AdminApiError("Relay returned an invalid cover upload response", 502, "INVALID_COVER_RESPONSE");
-        }
-        const sha256 = assertStrictLowerHex64(data.sha256, "cover.sha256");
-        const parsedUrl = parseBlossomCoverUrl(data.url);
-        if (!parsedUrl || parsedUrl.sha256 !== sha256) {
-          throw new AdminApiError(
-            "Relay returned an invalid or mismatched Blossom cover URL",
-            502,
-            "INVALID_COVER_URL",
-          );
-        }
-        const respMime = normalizeCoverMime(data.mime);
-        if (!ALLOWED_COVER_MIMES.has(respMime)) {
-          throw new AdminApiError(
-            "Relay returned an unsupported cover MIME type",
-            502,
-            "INVALID_COVER_MIME",
-          );
-        }
-        const sizeBytes = Math.trunc(Number(data.size_bytes));
-        if (!Number.isFinite(sizeBytes) || sizeBytes <= 0 || sizeBytes > MAX_COVER_BYTES) {
-          throw new AdminApiError(
-            "Relay returned an invalid cover size_bytes value",
-            502,
-            "INVALID_COVER_SIZE",
-          );
-        }
-
-        return {
-          sha256,
-          url: parsedUrl.url,
-          mime: respMime,
-          size_bytes: sizeBytes,
-        };
+        return uploadBlossomImageBinary("/api/v1/admin/classroom/cover-upload", file, "cover image");
       },
 
       async fetchClassroomCoverDataUrl(sha256) {
-        const cleanSha = assertStrictLowerHex64(sha256, "cover.sha256");
-        const apiPath = "/api/v1/admin/classroom/covers/" + cleanSha;
-        const headers = {
-          Accept: "image/*",
-        };
+        return fetchBlossomImageDataUrl("/api/v1/admin/classroom/covers/", sha256, "cover.sha256");
+      },
 
-        if (sessionToken) {
-          headers.Authorization = "Bearer " + sessionToken;
-        } else if (hasNip07Extension()) {
-          headers.Authorization = await signNip98Header("GET", apiPath, "");
+      // Community Profile, Live NIP-11 Overlay & CSP-Safe Media (ADR-0006 §15.2)
+      async getCommunityProfile() {
+        return request("GET", "/api/v1/admin/profile", null);
+      },
+
+      async putCommunityProfile(payload) {
+        const src = payload && typeof payload === "object" ? payload : {};
+        const displayName = String(src.display_name || "").trim();
+        if (!displayName || Array.from(displayName).length > 64) {
+          throw new AdminApiError("display_name is required (1 to 64 characters)", 400, "INVALID_DISPLAY_NAME");
         }
-
-        let response;
-        try {
-          response = await root.fetch(apiPath, {
-            method: "GET",
-            headers,
-            cache: "no-store",
-            credentials: "same-origin",
-            referrerPolicy: "no-referrer",
-          });
-        } catch {
-          throw new AdminApiError(
-            "Could not reach community relay server to load cover preview.",
-            0,
-            "NETWORK_ERROR",
-          );
+        const description = String(src.description ?? "").trim();
+        if (Array.from(description).length > 500) {
+          throw new AdminApiError("description must be at most 500 characters", 400, "INVALID_DESCRIPTION");
         }
+        const welcomeMessage = String(src.welcome_message ?? "").trim();
+        if (Array.from(welcomeMessage).length > 500) {
+          throw new AdminApiError("welcome_message must be at most 500 characters", 400, "INVALID_WELCOME_MESSAGE");
+        }
+        const contact = String(src.contact ?? "").trim();
+        if (Array.from(contact).length > 128) {
+          throw new AdminApiError("contact must be at most 128 characters", 400, "INVALID_CONTACT");
+        }
+        const defaultLanguage = String(src.default_language || "").trim();
+        if (!LANGUAGE_TAG_RE.test(defaultLanguage)) {
+          throw new AdminApiError("default_language must be a valid 2-16 character language tag", 400, "INVALID_LANGUAGE");
+        }
+        const defaultCurrency = String(src.default_currency || "").trim().toUpperCase();
+        if (!CURRENCY_CODE_RE.test(defaultCurrency)) {
+          throw new AdminApiError("default_currency must be 3 to 4 uppercase ASCII letters", 400, "INVALID_CURRENCY");
+        }
+        const marketCategories = validateMarketCategoriesPayload(src.market_categories);
+        const avatarImageUrl = validateOptionalBlossomUrl(src.avatar_image_url, "avatar_image_url");
+        const bannerImageUrl = validateOptionalBlossomUrl(src.banner_image_url, "banner_image_url");
 
-        if (!response.ok) {
-          const data = typeof response.text === "function" ? await parseJsonSafe(response) : null;
-          const errCode = (data && (data.error || data.code)) || "HTTP_" + String(response.status);
-          const errMsg =
-            (data && (data.message || data.detail || data.error)) ||
-            "Cover fetch failed with status " + String(response.status);
-          if (response.status === 401) {
-            wipeSession();
-            if (onSessionExpired) {
-              onSessionExpired(String(errMsg));
-            }
+        return request("PUT", "/api/v1/admin/profile", {
+          display_name: displayName,
+          description,
+          welcome_message: welcomeMessage,
+          contact,
+          default_language: defaultLanguage,
+          default_currency: defaultCurrency,
+          tourist_can_post_general: Boolean(src.tourist_can_post_general),
+          market_categories: marketCategories,
+          avatar_image_url: avatarImageUrl,
+          banner_image_url: bannerImageUrl,
+        });
+      },
+
+      async uploadProfileMedia(file) {
+        return uploadBlossomImageBinary("/api/v1/admin/profile/media-upload", file, "profile image");
+      },
+
+      async fetchProfileMediaDataUrl(sha256) {
+        return fetchBlossomImageDataUrl("/api/v1/admin/profile/media/", sha256, "media.sha256");
+      },
+
+      // Townsquare Moderation, Hybrid Reports & Official Announcements (ADR-0006 §15.3)
+      async getAdminTownsquare() {
+        return request("GET", "/api/v1/admin/townsquare", null);
+      },
+
+      async removeTownsquarePost(eventId, reason) {
+        const cleanHex = assertHex64(eventId, "event_id");
+        const cleanReason = assertModerationReason(reason, "Removal reason");
+        return request("POST", "/api/v1/admin/townsquare/posts/" + cleanHex + "/remove", {
+          reason: cleanReason,
+        });
+      },
+
+      async dismissTownsquareReport(eventId, reason) {
+        const cleanHex = assertHex64(eventId, "event_id");
+        const cleanReason = assertModerationReason(reason, "Dismissal reason");
+        return request("POST", "/api/v1/admin/townsquare/reports/" + cleanHex + "/dismiss", {
+          reason: cleanReason,
+        });
+      },
+
+      async putTownsquarePolicy(touristCanPostGeneral) {
+        const enabled =
+          touristCanPostGeneral && typeof touristCanPostGeneral === "object"
+            ? Boolean(touristCanPostGeneral.tourist_can_post_general)
+            : Boolean(touristCanPostGeneral);
+        return request("PUT", "/api/v1/admin/townsquare/policy", {
+          tourist_can_post_general: enabled,
+        });
+      },
+
+      async putAnnouncementPins(eventIds) {
+        if (!Array.isArray(eventIds) || eventIds.length > 2) {
+          throw new AdminApiError("Pinned announcements must contain 0 to 2 unique event IDs", 400, "INVALID_ANNOUNCEMENT_PINS");
+        }
+        const cleanIds = [];
+        const seen = new Set();
+        for (let i = 0; i < eventIds.length; i += 1) {
+          const hex = assertHex64(eventIds[i], "event_ids[" + String(i) + "]");
+          if (seen.has(hex)) {
+            throw new AdminApiError("Duplicate event_id in announcement pins", 400, "INVALID_ANNOUNCEMENT_PINS");
           }
-          throw new AdminApiError(String(errMsg), response.status, String(errCode));
+          seen.add(hex);
+          cleanIds.push(hex);
         }
+        return request("PUT", "/api/v1/admin/townsquare/announcements/pins", {
+          event_ids: cleanIds,
+        });
+      },
 
-        const headerContentType =
-          response.headers && typeof response.headers.get === "function"
-            ? response.headers.get("content-type")
-            : null;
-        if (headerContentType) {
-          const ctMime = normalizeCoverMime(headerContentType);
-          if (!ALLOWED_COVER_MIMES.has(ctMime)) {
-            throw new AdminApiError(
-              "Unsupported cover image MIME type: " + ctMime,
-              415,
-              "INVALID_COVER_MIME",
-            );
-          }
-        }
+      async publishTownsquareAnnouncement(signedEvent, pin) {
+        const cleanEvent = sanitizeSignedEventOfKind(
+          signedEvent,
+          1,
+          "INVALID_ANNOUNCEMENT_KIND",
+          "Announcement event kind must be 1",
+        );
+        return request("POST", "/api/v1/admin/townsquare/announcements/publish", {
+          event: cleanEvent,
+          pin: Boolean(pin),
+        });
+      },
 
-        if (typeof response.blob !== "function") {
-          throw new AdminApiError("Invalid cover response body", 502, "INVALID_COVER_RESPONSE");
-        }
-        const blob = await response.blob();
-        if (!blob || typeof blob !== "object") {
-          throw new AdminApiError("Relay returned empty cover image", 502, "INVALID_COVER_RESPONSE");
-        }
-        if (typeof blob.size === "number") {
-          if (blob.size <= 0) {
-            throw new AdminApiError("Relay returned empty cover image", 502, "INVALID_COVER_SIZE");
-          }
-          if (blob.size > MAX_COVER_BYTES) {
-            throw new AdminApiError("Cover image exceeds 2 MB limit", 413, "COVER_TOO_LARGE");
-          }
-        }
+      // NIP-29 Community Group Chats Management (ADR-0006 §15.4)
+      async getAdminChats() {
+        return request("GET", "/api/v1/admin/chats", null);
+      },
 
-        return readBlobAsSafeImageDataUrl(blob);
+      async publishOfficialGroup(signedEvent) {
+        const cleanEvent = sanitizeSignedEventOfKind(
+          signedEvent,
+          30078,
+          "INVALID_GROUP_EVENT_KIND",
+          "Official community group metadata event kind must be 30078",
+        );
+        return request("POST", "/api/v1/admin/chats/groups/publish", {
+          event: cleanEvent,
+        });
+      },
+
+      async archiveCommunityGroup(slug, reason) {
+        const cleanSlug = assertMemberGroupSlug(slug);
+        const cleanReason = assertModerationReason(reason, "Archive reason");
+        return request("POST", "/api/v1/admin/chats/groups/" + cleanSlug + "/archive", {
+          reason: cleanReason,
+        });
+      },
+
+      async restoreCommunityGroup(slug, reason) {
+        const cleanSlug = assertMemberGroupSlug(slug);
+        const cleanReason = assertModerationReason(reason, "Restore reason");
+        return request("POST", "/api/v1/admin/chats/groups/" + cleanSlug + "/restore", {
+          reason: cleanReason,
+        });
+      },
+
+      async getGroupMessages(slug) {
+        const cleanSlug = assertMemberGroupSlug(slug);
+        return request("GET", "/api/v1/admin/chats/groups/" + cleanSlug + "/messages", null);
+      },
+
+      async removeGroupMessage(eventId, reason) {
+        const cleanHex = assertHex64(eventId, "event_id");
+        const cleanReason = assertModerationReason(reason, "Removal reason");
+        return request("POST", "/api/v1/admin/chats/messages/" + cleanHex + "/remove", {
+          reason: cleanReason,
+        });
+      },
+
+      // Zero-Custody Governance Phone Signing Queue (gsq_<24lowerhex>, ADR-0006 §15.4 #6)
+      async createGovernanceSignRequest(draft) {
+        const src = draft && typeof draft === "object" ? draft : {};
+        const kind = assertGovernanceKind(src.kind);
+        const tags = normalizeEventTags(src.tags);
+        const content = typeof src.content === "string" ? src.content : String(src.content ?? "");
+        const summaryLabel = String(src.summary_label || "").trim();
+        if (!summaryLabel || summaryLabel.length > 128) {
+          throw new AdminApiError("summary_label is required (1 to 128 characters)", 400, "INVALID_SUMMARY_LABEL");
+        }
+        return request("POST", "/api/v1/admin/governance/sign-requests", {
+          kind,
+          tags,
+          content,
+          summary_label: summaryLabel,
+          pin_after_publish: kind === 1 ? Boolean(src.pin_after_publish) : false,
+        });
+      },
+
+      async getPendingGovernanceSignRequests() {
+        return request("GET", "/api/v1/admin/governance/sign-requests/pending", null);
+      },
+
+      async cancelGovernanceSignRequest(reqId) {
+        const cleanId = assertGovernanceSignRequestId(reqId);
+        return request("DELETE", "/api/v1/admin/governance/sign-requests/" + cleanId, null);
       },
 
       // Members & Invites endpoints
@@ -970,6 +1296,8 @@
     createAdminApi,
     hasNip07Extension,
     signNostrEventNip07,
+    assertGovernanceSignRequestId,
+    assertMemberGroupSlug,
     readImageFileAsDataUrl: readBlobAsSafeImageDataUrl,
     isSafeImageDataUrl,
     parseBlossomCoverUrl,

@@ -1055,6 +1055,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   final Map<String, int> _cachedRepostCounts = <String, int>{};
   final Set<String> _cachedLikedPostIds = <String>{};
   final Map<String, int> _cachedLikeCounts = <String, int>{};
+  final Map<String, int> _cachedTrendingLikeCounts = <String, int>{};
   String _cachedPublicBlossomServerUrl =
       AppRuntimeFacade.defaultPublicBlossomServerUrl;
   bool _cachedShowInternationalImages = true;
@@ -1484,6 +1485,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     _cachedRepostCounts.clear();
     _cachedLikedPostIds.clear();
     _cachedLikeCounts.clear();
+    _cachedTrendingLikeCounts.clear();
     _cachedEventRsvpCounts.clear();
     _cachedEventGoingIds.clear();
     _cachedRepliesByPost.clear();
@@ -3421,6 +3423,13 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       }
     }
 
+    final int resolvedLikesCount = _resolvePostLikesCount(
+      postId: id,
+      isInternational: isInternational,
+      cachedLikeCounts: _cachedLikeCounts,
+      cachedTrendingLikeCounts: _cachedTrendingLikeCounts,
+    );
+
     return TownsquarePostItem(
       id: id,
       kind: postKind,
@@ -3435,7 +3444,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       body: content,
       repliesCount: postReplies.length,
       repostsCount: _cachedRepostCounts[id] ?? 0,
-      likesCount: _cachedLikeCounts[id] ?? 0,
+      likesCount: resolvedLikesCount,
       zapsSats: _rustPostZapDeltas[id] ?? 0,
       hasPhoto: resolvedImageRefs.isNotEmpty ||
           cachedPhotos.isNotEmpty ||
@@ -3511,6 +3520,159 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   PrivateDmMessage parseDmMapForTest(Map<String, dynamic> map) =>
       _parseDmMap(map);
 
+  static int _extractTrendingItemLikeCount(Map<String, dynamic> item) {
+    final int raw = (item['like_count'] as num?)?.toInt() ??
+        (item['likes_count'] as num?)?.toInt() ??
+        0;
+    return raw < 0 ? 0 : raw;
+  }
+
+  static int _resolvePostLikesCount({
+    required String postId,
+    required bool isInternational,
+    required Map<String, int> cachedLikeCounts,
+    required Map<String, int> cachedTrendingLikeCounts,
+  }) {
+    final int? authoritative = cachedLikeCounts[postId];
+    if (authoritative != null) {
+      return authoritative < 0 ? 0 : authoritative;
+    }
+    if (isInternational) {
+      final int? trending = cachedTrendingLikeCounts[postId];
+      if (trending != null) {
+        return trending < 0 ? 0 : trending;
+      }
+    }
+    return 0;
+  }
+
+  static int _applyTrendingBatchLikeCount({
+    required String postId,
+    required int wireLikeCount,
+    required Map<String, int> cachedLikeCounts,
+    required Map<String, int> cachedTrendingLikeCounts,
+  }) {
+    final int normalized = wireLikeCount < 0 ? 0 : wireLikeCount;
+    cachedTrendingLikeCounts[postId] = normalized;
+    cachedLikeCounts[postId] = normalized;
+    return normalized;
+  }
+
+  static int _applyToggleLikeOutcome({
+    required String postId,
+    required TownsquareScope scope,
+    required bool active,
+    required bool wasActive,
+    int? authoritativeCount,
+    required Map<String, int> cachedLikeCounts,
+    required Map<String, int> cachedTrendingLikeCounts,
+  }) {
+    final int nextCount;
+    if (authoritativeCount != null) {
+      nextCount = authoritativeCount < 0 ? 0 : authoritativeCount;
+    } else {
+      final int prev = cachedLikeCounts[postId] ??
+          (scope == TownsquareScope.international
+              ? cachedTrendingLikeCounts[postId]
+              : null) ??
+          0;
+      if (active != wasActive) {
+        nextCount = active ? prev + 1 : (prev > 0 ? prev - 1 : 0);
+      } else {
+        nextCount = prev < 0 ? 0 : prev;
+      }
+    }
+    cachedLikeCounts[postId] = nextCount;
+    if (scope == TownsquareScope.international ||
+        cachedTrendingLikeCounts.containsKey(postId)) {
+      cachedTrendingLikeCounts[postId] = nextCount;
+    }
+    return nextCount;
+  }
+
+  static void _reconcileLikeCountCachesAfterStateRefresh({
+    required Map<String, int> rustLikeCounts,
+    required Map<String, int> cachedLikeCounts,
+    required Map<String, int> cachedTrendingLikeCounts,
+  }) {
+    cachedLikeCounts
+      ..clear()
+      ..addAll(rustLikeCounts);
+    for (final String postId in cachedTrendingLikeCounts.keys.toList()) {
+      final int? rustCount = cachedLikeCounts[postId];
+      if (rustCount != null) {
+        cachedTrendingLikeCounts[postId] = rustCount < 0 ? 0 : rustCount;
+      } else {
+        final int preserved = cachedTrendingLikeCounts[postId] ?? 0;
+        cachedLikeCounts[postId] = preserved < 0 ? 0 : preserved;
+      }
+    }
+  }
+
+  @visibleForTesting
+  static int extractTrendingItemLikeCountForTest(Map<String, dynamic> item) =>
+      _extractTrendingItemLikeCount(item);
+
+  @visibleForTesting
+  static int resolvePostLikesCountForTest({
+    required String postId,
+    required bool isInternational,
+    required Map<String, int> cachedLikeCounts,
+    required Map<String, int> cachedTrendingLikeCounts,
+  }) =>
+      _resolvePostLikesCount(
+        postId: postId,
+        isInternational: isInternational,
+        cachedLikeCounts: cachedLikeCounts,
+        cachedTrendingLikeCounts: cachedTrendingLikeCounts,
+      );
+
+  @visibleForTesting
+  static int applyTrendingBatchLikeCountForTest({
+    required String postId,
+    required int wireLikeCount,
+    required Map<String, int> cachedLikeCounts,
+    required Map<String, int> cachedTrendingLikeCounts,
+  }) =>
+      _applyTrendingBatchLikeCount(
+        postId: postId,
+        wireLikeCount: wireLikeCount,
+        cachedLikeCounts: cachedLikeCounts,
+        cachedTrendingLikeCounts: cachedTrendingLikeCounts,
+      );
+
+  @visibleForTesting
+  static int applyToggleLikeOutcomeForTest({
+    required String postId,
+    required TownsquareScope scope,
+    required bool active,
+    required bool wasActive,
+    int? authoritativeCount,
+    required Map<String, int> cachedLikeCounts,
+    required Map<String, int> cachedTrendingLikeCounts,
+  }) =>
+      _applyToggleLikeOutcome(
+        postId: postId,
+        scope: scope,
+        active: active,
+        wasActive: wasActive,
+        authoritativeCount: authoritativeCount,
+        cachedLikeCounts: cachedLikeCounts,
+        cachedTrendingLikeCounts: cachedTrendingLikeCounts,
+      );
+
+  @visibleForTesting
+  static void reconcileLikeCountCachesAfterStateRefreshForTest({
+    required Map<String, int> rustLikeCounts,
+    required Map<String, int> cachedLikeCounts,
+    required Map<String, int> cachedTrendingLikeCounts,
+  }) =>
+      _reconcileLikeCountCachesAfterStateRefresh(
+        rustLikeCounts: rustLikeCounts,
+        cachedLikeCounts: cachedLikeCounts,
+        cachedTrendingLikeCounts: cachedTrendingLikeCounts,
+      );
+
   void _refreshTownsquareStateFromRust() {
     if (_disposed || _disposing || _handle == nullptr) return;
     final Map<String, dynamic> resp = dispatchRuntimeCommandJson(
@@ -3580,18 +3742,23 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     _cachedLikedPostIds
       ..clear()
       ..addAll(_parseStringList(dto['liked_post_ids']));
-    _cachedLikeCounts.clear();
+    final Map<String, int> freshRustLikeCounts = <String, int>{};
     if (dto['like_counts'] is Map<dynamic, dynamic>) {
       (dto['like_counts'] as Map<dynamic, dynamic>).forEach(
         (dynamic k, dynamic v) {
           final String key = k.toString().trim();
           final int? count = (v as num?)?.toInt();
           if (key.isNotEmpty && count != null) {
-            _cachedLikeCounts[key] = count;
+            freshRustLikeCounts[key] = count < 0 ? 0 : count;
           }
         },
       );
     }
+    _reconcileLikeCountCachesAfterStateRefresh(
+      rustLikeCounts: freshRustLikeCounts,
+      cachedLikeCounts: _cachedLikeCounts,
+      cachedTrendingLikeCounts: _cachedTrendingLikeCounts,
+    );
 
     _cachedEventRsvpCounts.clear();
     _cachedEventGoingIds.clear();
@@ -4208,17 +4375,19 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       } else {
         _cachedLikedPostIds.remove(postId);
       }
-      if (count != null) {
-        _cachedLikeCounts[postId] = count < 0 ? 0 : count;
-      } else if (active != wasActive) {
-        final int prev = _cachedLikeCounts[postId] ?? 0;
-        _cachedLikeCounts[postId] =
-            active ? prev + 1 : (prev > 0 ? prev - 1 : 0);
-      }
+      final int resolvedCount = _applyToggleLikeOutcome(
+        postId: postId,
+        scope: scope,
+        active: active,
+        wasActive: wasActive,
+        authoritativeCount: count,
+        cachedLikeCounts: _cachedLikeCounts,
+        cachedTrendingLikeCounts: _cachedTrendingLikeCounts,
+      );
       return TownsquareActionResult(
         success: true,
         message: active ? 'Liked.' : 'Like removed.',
-        count: _cachedLikeCounts[postId] ?? count,
+        count: resolvedCount,
         active: active,
         traceId: traceId,
       );
@@ -7432,13 +7601,17 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
                     as num?)
                 ?.toInt() ??
                 24,
-        localCurrency: _nonEmptyString(map['local_currency']) ??
+        localCurrency: _nonEmptyString(map['default_currency']) ??
+            _nonEmptyString(map['local_currency']) ??
             _nonEmptyString(map['fiat_currency']) ??
             'KES',
-        welcomeSummary:
+        welcomeSummary: _nonEmptyString(map['welcome_message']) ??
+            _nonEmptyString(map['welcome_summary']) ??
             'Join a community to connect with neighbors and local merchants.',
         isJoined: false,
         marketCategories: parsedMarketCategories,
+        defaultLanguage: _nonEmptyString(map['default_language']),
+        touristCanPostGeneral: map['tourist_can_post_general'] == true,
       );
     }
 
@@ -7481,15 +7654,37 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
                 as num?)
             ?.toInt() ??
             (liveMode ? 24 : (id.toLowerCase().contains('kilifi') ? 29 : 23));
-    final String localCurrency = _nonEmptyString(map['local_currency']) ??
+    final String localCurrency = _nonEmptyString(map['default_currency']) ??
+        _nonEmptyString(map['local_currency']) ??
         _nonEmptyString(map['fiat_currency']) ??
         'KES';
-    final String welcomeSummary = _nonEmptyString(map['welcome_summary']) ??
+    final String welcomeSummary = _nonEmptyString(map['welcome_message']) ??
+        _nonEmptyString(map['welcome_summary']) ??
         'Private Bitcoin circular economy community for local neighbors and merchants.';
     final bool isJoined =
         (map['is_joined'] as bool?) ?? (relayUrl.isNotEmpty && isJoinedDefault);
 
     final String? blossomUrl = _nonEmptyString(map['blossom_url']);
+    final String? defaultLanguage = _nonEmptyString(map['default_language']);
+    final bool touristCanPostGeneral = map['tourist_can_post_general'] == true;
+    String? sanitizeCommunityImage(Object? raw) {
+      final String? candidate = _nonEmptyString(raw);
+      if (candidate == null) return null;
+      final String? viaBlossom = AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+        candidate,
+        allowedBlossomOriginUrl: blossomUrl,
+      );
+      if (viaBlossom != null) return viaBlossom;
+      final Uri? relayUri = Uri.tryParse(relayUrl);
+      if (relayUri != null && relayUri.host.trim().isNotEmpty) {
+        return AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+          candidate,
+          allowedBlossomOriginUrl: 'https://${relayUri.host.trim()}',
+        );
+      }
+      return null;
+    }
+
     return CommunitySummaryModel(
       id: id,
       name: name,
@@ -7507,6 +7702,10 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       welcomeSummary: welcomeSummary,
       isJoined: isJoined,
       marketCategories: parsedMarketCategories,
+      defaultLanguage: defaultLanguage,
+      touristCanPostGeneral: touristCanPostGeneral,
+      avatarImageUrl: sanitizeCommunityImage(map['avatar_image_url']),
+      bannerImageUrl: sanitizeCommunityImage(map['banner_image_url']),
     );
   }
 
@@ -7639,7 +7838,13 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         }
       }
       _cachedActiveBlossomUrl = _nonEmptyString(activeCommMap['blossom_url']);
-      _cachedActiveCommunity = _parseCommunityMap(activeCommMap);
+      final CommunitySummaryModel parsedActive =
+          _parseCommunityMap(activeCommMap);
+      _cachedActiveCommunity = parsedActive;
+      if (activeCommMap['tourist_can_post_general'] is bool) {
+        _cachedTouristCanPostGeneral =
+            activeCommMap['tourist_can_post_general'] as bool;
+      }
     } else {
       _cachedActiveCommunity = null;
       _cachedActiveBlossomUrl = null;
@@ -8327,7 +8532,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
           if (item == null) continue;
           final Map<String, dynamic>? ev = _tryDecodeJsonMap(item['event']);
           if (ev == null) continue;
-          final int likeCount = (item['like_count'] as num?)?.toInt() ?? 0;
+          final int likeCount = _extractTrendingItemLikeCount(item);
           final Map<String, dynamic> enriched = Map<String, dynamic>.of(ev);
           final String? authorName = _nonEmptyString(item['author_name']);
           final String? authorPic = _nonEmptyString(item['author_picture_url']);
@@ -8347,12 +8552,12 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
               _cachedHiddenPostIds.contains(parsed.id)) {
             continue;
           }
-          final int effectiveLikes = likeCount > parsed.likesCount
-              ? likeCount
-              : parsed.likesCount;
-          if (effectiveLikes > (_cachedLikeCounts[parsed.id] ?? 0)) {
-            _cachedLikeCounts[parsed.id] = effectiveLikes;
-          }
+          final int effectiveLikes = _applyTrendingBatchLikeCount(
+            postId: parsed.id,
+            wireLikeCount: likeCount,
+            cachedLikeCounts: _cachedLikeCounts,
+            cachedTrendingLikeCounts: _cachedTrendingLikeCounts,
+          );
           posts.add(parsed.copyWith(likesCount: effectiveLikes));
         }
       }
@@ -12686,6 +12891,15 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         roles.contains('educator');
   }
 
+  @override
+  bool get canSignGovernanceAdminRequests {
+    final Set<String> roles = loadActiveMemberRoles()
+        .map((String r) => r.trim().toLowerCase())
+        .where((String r) => r.isNotEmpty)
+        .toSet();
+    return roles.contains('owner') || roles.contains('board_admin');
+  }
+
   static String _friendlyMerchantClaimErrorMessage(String code) {
     switch (code) {
       case 'MERCHANT_SHOP_ALREADY_CLAIMED':
@@ -12902,6 +13116,134 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         message: ok
             ? 'Signed & published to Classroom!'
             : 'Could not complete Classroom signature.',
+        traceId: traceId,
+      );
+    } on RuntimeCommandException catch (e) {
+      return AdminSignCompleteResult(
+        success: false,
+        errorCode: e.errorCode,
+        message: e.message,
+        traceId: e.traceId ?? traceId,
+      );
+    } on Object {
+      return AdminSignCompleteResult(
+        success: false,
+        errorCode: 'RELAY_UNREACHABLE',
+        message: 'Could not reach your community server to publish signature.',
+        traceId: traceId,
+      );
+    }
+  }
+
+  @override
+  Future<bool> submitTownsquareReportSignal({
+    required String targetEventId,
+    required String category,
+  }) async {
+    _ensureOpen();
+    if (isActiveMemberTourist) {
+      return false;
+    }
+    final String cleanTarget = targetEventId.trim().toLowerCase();
+    final String cleanCat = category.trim().toLowerCase();
+    if (!RegExp(r'^[0-9a-f]{64}$').hasMatch(cleanTarget) ||
+        cleanCat.isEmpty) {
+      return false;
+    }
+    _guardNoNul(cleanTarget, 'targetEventId');
+    _guardNoNul(cleanCat, 'category');
+    final String traceId = 'dart-ffi-ts-report-signal-${_cmdCounter++}';
+    try {
+      final Map<String, dynamic> resp = await _dispatchAsyncJsonCommand(
+        <String, dynamic>{
+          'command': 'submit_townsquare_report_signal',
+          'target_event_id': cleanTarget,
+          'category': cleanCat,
+        },
+        traceId,
+      );
+      return resp['status'] == 'ok';
+    } on Object {
+      // Strictly best-effort: never fails or surfaces errors over the primary E2EE NIP-59 report!
+      return false;
+    }
+  }
+
+  @override
+  Future<List<PendingAdminSignRequestModel>>
+      loadPendingGovernanceSignRequests() async {
+    _ensureOpen();
+    if (!canSignGovernanceAdminRequests) {
+      return const <PendingAdminSignRequestModel>[];
+    }
+    final String traceId = 'dart-ffi-gov-sign-pending-${_cmdCounter++}';
+    try {
+      final Map<String, dynamic> resp = await _dispatchAsyncJsonCommand(
+        const <String, dynamic>{
+          'command': 'load_pending_governance_sign_requests',
+        },
+        traceId,
+      );
+      final Map<String, dynamic> dto = _parseOkJsonPayload(resp, traceId);
+      final Object? rawList = dto['requests'];
+      if (rawList is! List<dynamic>) {
+        return const <PendingAdminSignRequestModel>[];
+      }
+      final List<PendingAdminSignRequestModel> out =
+          <PendingAdminSignRequestModel>[];
+      for (final dynamic item in rawList) {
+        final PendingAdminSignRequestModel? parsed =
+            PendingAdminSignRequestModel.fromGovernanceJson(item);
+        if (parsed != null) {
+          out.add(parsed);
+        }
+      }
+      return List<PendingAdminSignRequestModel>.unmodifiable(out);
+    } on Object {
+      return const <PendingAdminSignRequestModel>[];
+    }
+  }
+
+  @override
+  Future<AdminSignCompleteResult> approveAndSignGovernanceRequest(
+    PendingAdminSignRequestModel request,
+  ) async {
+    _ensureOpen();
+    _guardNoNul(request.reqId, 'reqId');
+    _guardNoNul(request.content, 'content');
+    for (final List<String> tag in request.tags) {
+      for (final String elem in tag) {
+        _guardNoNul(elem, 'tags');
+      }
+    }
+    final String traceId = 'dart-ffi-gov-sign-complete-${_cmdCounter++}';
+    try {
+      final Map<String, dynamic> resp = await _dispatchAsyncJsonCommand(
+        <String, dynamic>{
+          'command': 'approve_and_sign_governance_request',
+          'req_id': request.reqId,
+          'kind': request.kind,
+          'tags': request.tags,
+          'content': request.content,
+        },
+        traceId,
+      );
+      final Map<String, dynamic> dto = _parseOkJsonPayload(resp, traceId);
+      final String status = _nonEmptyString(dto['status']) ?? '';
+      final String? eventId = _nonEmptyString(dto['event_id']);
+      final bool ok = status == 'completed' && eventId != null;
+      return AdminSignCompleteResult(
+        success: ok,
+        reqId: _nonEmptyString(dto['req_id']) ?? request.reqId,
+        status: status,
+        eventId: eventId,
+        kind: (dto['kind'] as num?)?.toInt() ?? request.kind,
+        dSlug: _nonEmptyString(dto['target_slug']) ?? request.targetSlug,
+        message: ok
+            ? (request.isAnnouncement
+                ? 'Announcement signed & published!'
+                : 'Community group signed & published!')
+            : 'Could not complete governance signature.',
         traceId: traceId,
       );
     } on RuntimeCommandException catch (e) {

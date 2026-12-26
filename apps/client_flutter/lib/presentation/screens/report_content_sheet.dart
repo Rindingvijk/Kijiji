@@ -20,6 +20,7 @@ Future<void> showReportContentSheet({
   required AppRuntimeFacade facade,
   required String targetRef,
   required String targetLabel,
+  bool isTownsquarePost = false,
 }) {
   return showRoundedCommunitySheet<void>(
     context: context,
@@ -28,6 +29,7 @@ Future<void> showReportContentSheet({
         facade: facade,
         targetRef: targetRef,
         targetLabel: targetLabel,
+        isTownsquarePost: isTownsquarePost,
       );
     },
   );
@@ -39,11 +41,34 @@ class ReportContentSheet extends StatefulWidget {
     required this.facade,
     required this.targetRef,
     required this.targetLabel,
+    this.isTownsquarePost = false,
   });
 
   final AppRuntimeFacade facade;
   final String targetRef;
   final String targetLabel;
+  final bool isTownsquarePost;
+
+  /// Maps confidential NIP-56/59 report categories to canonical Sprint H §15.3
+  /// privacy-first Townsquare report-signal categories (`spam|scam|harassment|illegal|off_topic`).
+  static String mapCategoryToSignalCategory(String category) {
+    switch (category.trim().toLowerCase()) {
+      case 'spam':
+        return 'spam';
+      case 'scam_or_phishing':
+      case 'scam':
+      case 'impersonation':
+        return 'scam';
+      case 'harassment':
+        return 'harassment';
+      case 'csam_or_illegal':
+      case 'illegal':
+        return 'illegal';
+      case 'off_topic':
+      default:
+        return 'off_topic';
+    }
+  }
 
   @override
   State<ReportContentSheet> createState() => _ReportContentSheetState();
@@ -87,6 +112,18 @@ class _ReportContentSheetState extends State<ReportContentSheet> {
       category: _selectedCategory,
       targetRef: widget.targetRef,
     );
+    if (res.success && widget.isTownsquarePost) {
+      // Sprint H (`ADR-0006` §15.3 & §15.5): fire best-effort anonymous report signal
+      // right alongside the primary 100% E2EE NIP-59 report (0 reporter PII; never fails E2EE report!).
+      final String signalCat =
+          ReportContentSheet.mapCategoryToSignalCategory(_selectedCategory);
+      widget.facade
+          .submitTownsquareReportSignal(
+            targetEventId: widget.targetRef,
+            category: signalCat,
+          )
+          .then<void>((_) {}, onError: (_) {});
+    }
     setState(() => _result = res);
   }
 

@@ -82,7 +82,8 @@ class SovereignCommunityApp extends StatefulWidget {
   State<SovereignCommunityApp> createState() => _SovereignCommunityAppState();
 }
 
-class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
+class _SovereignCommunityAppState extends State<SovereignCommunityApp>
+    with SingleTickerProviderStateMixin {
   late AppLanguage _language = widget.initialLanguage;
   AppTab _activeTab = AppTab.home;
   TownsquareScope _townsquareScope = TownsquareScope.community;
@@ -105,6 +106,13 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
       TextEditingController();
   final TextEditingController _marketSearchController = TextEditingController();
   final GlobalKey<NavigatorState> _navigatorKey = GlobalKey<NavigatorState>();
+  final GlobalKey _townsquareHeaderBodyKey = GlobalKey();
+  late final AnimationController _townsquareHeaderController =
+      AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 160),
+    value: 0.0,
+  );
   bool _sensitiveTabLockHeld = false;
   ScreenSecurityController? _tabSecurityController;
   StreamSubscription<String>? _adminLoginDeepLinkSub;
@@ -188,8 +196,118 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
     controller?.releaseSensitiveLock().ignore();
   }
 
+  bool get _isTownsquareHeaderCollapsible =>
+      _activeTab == AppTab.townsquare &&
+      (_townsquareScope == TownsquareScope.community ||
+          _townsquareScope == TownsquareScope.international);
+
+  double _measuredTownsquareHeaderHeight() {
+    final RenderObject? ro =
+        _townsquareHeaderBodyKey.currentContext?.findRenderObject();
+    if (ro is RenderBox && ro.hasSize && ro.size.height > 24.0) {
+      return ro.size.height;
+    }
+    return 156.0;
+  }
+
+  bool _shouldDisableAnimations() {
+    if (!mounted) return true;
+    final BuildContext effectiveContext =
+        _navigatorKey.currentContext ?? context;
+    return MediaQuery.maybeDisableAnimationsOf(effectiveContext) ??
+        WidgetsBinding
+            .instance.platformDispatcher.accessibilityFeatures.disableAnimations;
+  }
+
+  void _resetTownsquareHeader({bool animate = true}) {
+    if (_townsquareHeaderController.value <= 0.0 &&
+        !_townsquareHeaderController.isAnimating) {
+      return;
+    }
+    final bool disableAnimations = _shouldDisableAnimations();
+    if (!animate || disableAnimations) {
+      _townsquareHeaderController.value = 0.0;
+    } else {
+      _townsquareHeaderController.animateTo(
+        0.0,
+        duration: const Duration(milliseconds: 160),
+        curve: Curves.easeOutCubic,
+      );
+    }
+  }
+
+  bool _handleTownsquareScrollNotification(ScrollNotification notification) {
+    if (!_isTownsquareHeaderCollapsible) return false;
+    if (notification.metrics.axis != Axis.vertical) return false;
+    if (notification.depth != 0) return false;
+
+    final double pixels = notification.metrics.pixels;
+    final double maxExtent = notification.metrics.maxScrollExtent;
+
+    if (notification is ScrollStartNotification) {
+      if (_townsquareHeaderController.isAnimating) {
+        _townsquareHeaderController.stop();
+      }
+      return false;
+    }
+
+    if (notification is ScrollUpdateNotification) {
+      final double delta = notification.scrollDelta ?? 0.0;
+      if (delta == 0.0) return false;
+      if (pixels <= 0.0) {
+        if (_townsquareHeaderController.value != 0.0) {
+          _townsquareHeaderController.value = 0.0;
+        }
+        return false;
+      }
+      if (pixels > maxExtent && delta < 0.0) {
+        return false;
+      }
+      if (maxExtent <= 0.0) {
+        return false;
+      }
+      final double headerHeight = _measuredTownsquareHeaderHeight();
+      final double next =
+          (_townsquareHeaderController.value + (delta / headerHeight))
+              .clamp(0.0, 1.0);
+      if ((next - _townsquareHeaderController.value).abs() > 0.0001) {
+        _townsquareHeaderController.value = next;
+      }
+      return false;
+    }
+
+    if (notification is ScrollEndNotification) {
+      final double current = _townsquareHeaderController.value;
+      final double target =
+          pixels <= 8.0 ? 0.0 : (current >= 0.5 ? 1.0 : 0.0);
+      if ((current - target).abs() > 0.001) {
+        final bool disableAnimations = _shouldDisableAnimations();
+        if (disableAnimations) {
+          _townsquareHeaderController.value = target;
+        } else {
+          _townsquareHeaderController.animateTo(
+            target,
+            duration: const Duration(milliseconds: 160),
+            curve: Curves.easeOutCubic,
+          );
+        }
+      }
+      return false;
+    }
+
+    return false;
+  }
+
   void _selectTab(AppTab tab) {
-    setState(() => _activeTab = tab);
+    final bool reselectedTownsquare =
+        tab == AppTab.townsquare && _activeTab == AppTab.townsquare;
+    final bool switchedTab = tab != _activeTab;
+    if (switchedTab) {
+      _resetTownsquareHeader(animate: false);
+      setState(() => _activeTab = tab);
+    } else if (reselectedTownsquare) {
+      _resetTownsquareHeader(animate: true);
+    }
     _syncSensitiveTabSecurityLock();
     if (tab == AppTab.wallet) {
       _maybeRefreshWalletFiatRate();
@@ -245,6 +363,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
     final bool enteringInternational =
         scope == TownsquareScope.international &&
             _townsquareScope != TownsquareScope.international;
+    _resetTownsquareHeader(animate: scope != TownsquareScope.dms);
     setState(() {
       _townsquareScope = scope;
       if (enteringInternational) {
@@ -552,6 +671,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
     _townsquareQuery = '';
     _townsquareSearchController.clear();
     _internationalTrendingPosts = null;
+    _resetTownsquareHeader(animate: false);
     await lockCallback();
   }
 
@@ -560,6 +680,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
     _adminLoginDeepLinkSub?.cancel();
     _adminLoginDeepLinkSub = null;
     _releaseSensitiveTabSecurityLock();
+    _townsquareHeaderController.dispose();
     _townsquareSearchController.dispose();
     _marketSearchController.dispose();
     super.dispose();
@@ -631,27 +752,52 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           unreadNotificationsCount = 0;
         }
 
+        final Widget? adaptiveHeaderContent =
+            _buildAdaptiveHeaderContent(context, snapshot);
+        final SyncStatusDto? effectiveSync = _effectiveSyncStatus();
         final Widget mainColumn = ColoredBox(
           color: isShopWalletHeader
               ? KijijiTokens.surfaceSunGold
               : KijijiTokens.surfaceEspresso,
           child: Column(
             children: <Widget>[
-              EspressoMasterHeader(
-                activeTab: _activeTab,
-                snapshot: snapshot,
-                language: _language,
-                isShopWalletTheme: isShopWalletHeader,
-                unreadNotificationsCount: unreadNotificationsCount,
-                syncStatus: _effectiveSyncStatus(),
-                onTapSyncStatus: () {
-                  _handleSyncRefresh().ignore();
-                  _openCommunitiesRelaysSheet(context);
-                },
-                onNotificationsPressed: () =>
-                    _openNotificationsScreen(context, snapshot),
-                adaptiveContent: _buildAdaptiveHeaderContent(context, snapshot),
-              ),
+              if (_isTownsquareHeaderCollapsible)
+                AnimatedBuilder(
+                  animation: _townsquareHeaderController,
+                  builder: (BuildContext _, Widget? __) => EspressoMasterHeader(
+                    activeTab: _activeTab,
+                    snapshot: snapshot,
+                    language: _language,
+                    isShopWalletTheme: isShopWalletHeader,
+                    unreadNotificationsCount: unreadNotificationsCount,
+                    syncStatus: effectiveSync,
+                    collapseProgress: _townsquareHeaderController.value,
+                    collapsibleBodyKey: _townsquareHeaderBodyKey,
+                    onTapSyncStatus: () {
+                      _handleSyncRefresh().ignore();
+                      _openCommunitiesRelaysSheet(context);
+                    },
+                    onNotificationsPressed: () =>
+                        _openNotificationsScreen(context, snapshot),
+                    adaptiveContent: adaptiveHeaderContent,
+                  ),
+                )
+              else
+                EspressoMasterHeader(
+                  activeTab: _activeTab,
+                  snapshot: snapshot,
+                  language: _language,
+                  isShopWalletTheme: isShopWalletHeader,
+                  unreadNotificationsCount: unreadNotificationsCount,
+                  syncStatus: effectiveSync,
+                  onTapSyncStatus: () {
+                    _handleSyncRefresh().ignore();
+                    _openCommunitiesRelaysSheet(context);
+                  },
+                  onNotificationsPressed: () =>
+                      _openNotificationsScreen(context, snapshot),
+                  adaptiveContent: adaptiveHeaderContent,
+                ),
               Expanded(
                 child: ClipRRect(
                   borderRadius: const BorderRadius.vertical(
@@ -769,6 +915,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
         if (peerPk != null && peerPk.isNotEmpty) {
           widget.facade.markChatThreadRead(peerPk);
         }
+        _resetTownsquareHeader(animate: false);
         setState(() {
           _activeTab = AppTab.townsquare;
           _townsquareScope = TownsquareScope.dms;
@@ -782,6 +929,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
         if (gid != null && gid.isNotEmpty) {
           widget.facade.markChatThreadRead(gid);
         }
+        _resetTownsquareHeader(animate: false);
         setState(() {
           _activeTab = AppTab.townsquare;
           _townsquareScope = TownsquareScope.dms;
@@ -796,6 +944,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           }
         }
       case AppNotificationKind.townsquarePost:
+        _resetTownsquareHeader(animate: false);
         setState(() {
           _activeTab = AppTab.townsquare;
           _townsquareScope = TownsquareScope.community;
@@ -819,6 +968,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           }
         }
       case AppNotificationKind.eventRsvp:
+        _resetTownsquareHeader(animate: false);
         setState(() {
           _activeTab = AppTab.townsquare;
           _townsquareScope = TownsquareScope.community;
@@ -826,6 +976,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
         });
         _syncSensitiveTabSecurityLock();
       case AppNotificationKind.merchantClaim:
+        _resetTownsquareHeader(animate: false);
         setState(() {
           _activeTab = AppTab.market;
           _marketSection = MarketSection.merchants;
@@ -837,6 +988,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
           _openAdminDashboardLoginSheet(context);
           break;
         }
+        _resetTownsquareHeader(animate: false);
         setState(() {
           _activeTab = AppTab.classroom;
         });
@@ -2234,6 +2386,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             onRefreshFiatRate: () =>
                 _refreshFiatRatesSilently(force: true).ignore(),
             onOpenDms: () {
+              _resetTownsquareHeader(animate: false);
               setState(() {
                 _activeTab = AppTab.townsquare;
                 _townsquareScope = TownsquareScope.dms;
@@ -2277,6 +2430,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             },
             onOpenTownsquare: () => _selectTab(AppTab.townsquare),
             onOpenTownsquareEvents: () {
+              _resetTownsquareHeader(animate: false);
               setState(() {
                 _activeTab = AppTab.townsquare;
                 _townsquareScope = TownsquareScope.community;
@@ -2409,17 +2563,19 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             .where((TownsquarePostItem p) => p.isGoing)
             .map((TownsquarePostItem p) => p.id)
             .toSet();
-        return RefreshIndicator(
-          key: const Key('kijiji_pull_to_refresh'),
-          color: KijijiTokens.accentBitcoin,
-          onRefresh: () async {
-            if (_townsquareScope == TownsquareScope.international &&
-                _internationalFilter == InternationalFilter.trending) {
-              await _loadInternationalTrending48h(forceRefresh: true);
-            }
-            await _handleSyncRefresh();
-          },
-          child: TownsquareTabBody(
+        return NotificationListener<ScrollNotification>(
+          onNotification: _handleTownsquareScrollNotification,
+          child: RefreshIndicator(
+            key: const Key('kijiji_pull_to_refresh'),
+            color: KijijiTokens.accentBitcoin,
+            onRefresh: () async {
+              if (_townsquareScope == TownsquareScope.international &&
+                  _internationalFilter == InternationalFilter.trending) {
+                await _loadInternationalTrending48h(forceRefresh: true);
+              }
+              await _handleSyncRefresh();
+            },
+            child: TownsquareTabBody(
             scope: _townsquareScope,
             filter: _townsquareFilter,
             internationalFilter: _internationalFilter,
@@ -2519,6 +2675,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             onClaimDeal: (TownsquarePostItem post) =>
                 _handleMerchantDealCta(context, post, snapshot),
             onBackToCommunity: () {
+              _resetTownsquareHeader(animate: true);
               setState(() {
                 _townsquareScope = TownsquareScope.community;
                 _townsquareFilter = TownsquareFilter.all;
@@ -2547,6 +2704,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
               context,
               targetRef: post.id,
               targetLabel: '${post.authorName}: ${post.body}',
+              isTownsquarePost: !post.isInternational,
             ),
             onOpenPrivateDm: (String? peerPubkey) =>
                 _openPrivateDmsSheet(context, initialPeerPubkey: peerPubkey),
@@ -2557,6 +2715,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             showInternationalImages: widget.facade.showInternationalImages,
             privateCommunityHosts: widget.facade.privateCommunityHosts,
           ),
+        ),
         );
       case AppTab.workshop:
         final WorkshopSnapshot workshopSnapshot =
@@ -2637,6 +2796,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                   : null,
           onLockAndWipeWebSession: widget.facade.isWebSurface
               ? () {
+                  _resetTownsquareHeader(animate: false);
                   setState(() {
                     widget.facade.lockAndWipeWebSession();
                     _lastWalletOperation = null;
@@ -2656,6 +2816,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
                 }
               : null,
           onCommunityLeft: () {
+            _resetTownsquareHeader(animate: false);
             setState(() {
               _lastWalletOperation = null;
               _marketQuery = '';
@@ -2672,6 +2833,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
             _openCommunitiesRelaysSheet(context);
           },
           onResetToOnboarding: () async {
+            _resetTownsquareHeader(animate: false);
             _lastWalletOperation = null;
             _marketQuery = '';
             _marketSearchController.clear();
@@ -3298,12 +3460,14 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
     BuildContext context, {
     required String targetRef,
     required String targetLabel,
+    bool isTownsquarePost = false,
   }) {
     showReportContentSheet(
       context: context,
       facade: widget.facade,
       targetRef: targetRef,
       targetLabel: targetLabel,
+      isTownsquarePost: isTownsquarePost,
     ).ignore();
   }
 
@@ -3446,6 +3610,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
       );
       return;
     }
+    _resetTownsquareHeader(animate: false);
     setState(() {
       _activeTab = AppTab.market;
       _marketSection = MarketSection.merchants;
@@ -3528,7 +3693,24 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp> {
       scope: postScope,
     );
     if (res.success) {
-      setState(() {});
+      setState(() {
+        if (post.isInternational && _internationalTrendingPosts != null) {
+          _internationalTrendingPosts = _internationalTrendingPosts!
+              .map((TownsquarePostItem item) {
+                if (item.id != post.id) return item;
+                final bool nextLiked = res.active ?? !item.isLikedByMe;
+                final int optimisticCount = nextLiked
+                    ? item.likesCount + 1
+                    : (item.likesCount > 0 ? item.likesCount - 1 : 0);
+                final int nextCount = res.count ?? optimisticCount;
+                return item.copyWith(
+                  isLikedByMe: nextLiked,
+                  likesCount: nextCount,
+                );
+              })
+              .toList(growable: false);
+        }
+      });
       _triggerPostPublishSync();
     } else {
       _showTownsquareNoticeSnackBar(context, res.message);

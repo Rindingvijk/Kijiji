@@ -139,6 +139,53 @@
 
   const SAFE_COVER_SRC_RE = /^assets\/[a-z0-9][a-z0-9_-]*\.(?:png|jpg|jpeg|webp)$/;
 
+  // Canonical 12-item default community market categories (`crates/core-protocol-engine/src/commerce.rs`)
+  const DEFAULT_MARKET_CATEGORIES = Object.freeze([
+    "Food & Groceries",
+    "Fresh Produce",
+    "Clothing & Shoes",
+    "Goods",
+    "Home & Living",
+    "Electronics",
+    "Tools & Hardware",
+    "Services",
+    "Crafts",
+    "Health & Beauty",
+    "Bikes & Transport",
+    "Other",
+  ]);
+  const RESERVED_MARKET_CATEGORY_KEYWORDS = Object.freeze([
+    "verified",
+    "official",
+    "steward",
+    "admin",
+    "moderator",
+  ]);
+  const MARKET_CATEGORIES_MIN = 1;
+  const MARKET_CATEGORIES_MAX = 20;
+  const LANGUAGE_PRESETS = Object.freeze(["en", "sw", "nl", "fr", "es", "de", "pt", "ar"]);
+  const CURRENCY_PRESETS = Object.freeze(["KES", "USD", "EUR", "TZS", "UGX", "ZAR", "SATS"]);
+  const REPORT_CATEGORY_META = Object.freeze({
+    spam: { label: "Spam", cls: "pill pill-bitcoin" },
+    scam: { label: "Scam", cls: "pill pill-danger" },
+    harassment: { label: "Harassment", cls: "pill pill-danger" },
+    illegal: { label: "Illegal", cls: "pill pill-danger" },
+    off_topic: { label: "Off-Topic", cls: "pill pill-neutral" },
+  });
+  const MEMBER_GROUP_SUFFIX_RE = /^[a-z0-9][a-z0-9-]*$/;
+  const RESERVED_OFFICIAL_CHANNEL_SLUGS = new Set([
+    "general",
+    "announcements",
+    "discounts",
+    "board-private",
+    "program-mothers",
+    "merchants",
+  ]);
+  const DEFAULT_E2EE_BOUNDARY_NOTICE =
+    "End-to-End Encrypted Privacy Boundary: 1-on-1 direct messages (NIP-17), private E2EE groups, and #board-private contents are completely invisible to this server and never appear here.";
+  const DEFAULT_ENCRYPTED_REPORTS_NOTICE =
+    "Anonymous report counts appear here so stewards can act quickly. Full confidential E2EE member reports (kind:1984) stay encrypted on Steward phones.";
+
   function parseBlossomCoverUrl(rawUrl) {
     if (typeof rawUrl !== "string") return null;
     const trimmed = rawUrl.trim();
@@ -238,39 +285,6 @@
   }
 
   const PLANNED_MODULES = Object.freeze({
-    profile: {
-      title: "Community Profile",
-      icon: "home-heart",
-      lead: "Shape how your community appears to members and visitors across the Kijiji app and web.",
-      features: [
-        { title: "Identity & Branding", desc: "Community name, short description, cover banner, and avatar." },
-        { title: "Relay Metadata", desc: "Public discovery details and operator contact information." },
-        { title: "Onboarding Welcome", desc: "Friendly welcome message shown to new members on first sign-in." },
-        { title: "Language & Region", desc: "Default community language and local currency display." },
-      ],
-    },
-    townsquare: {
-      title: "Townsquare",
-      icon: "megaphone",
-      lead: "Publish official community announcements and moderate the local board with clear audit trails.",
-      features: [
-        { title: "Official Announcements", desc: "Create and pin up to 2 official community announcements." },
-        { title: "Visitor Posting Policy", desc: "Control whether visiting tourists may post in general Townsquare." },
-        { title: "Post Moderation Log", desc: "Hide or remove spam posts with a required moderation reason." },
-        { title: "Confidential Reports", desc: "Review member reports submitted inside the local community feed." },
-      ],
-    },
-    chats: {
-      title: "Group Chats",
-      icon: "chat-bubble",
-      lead: "Oversee official role channels and member-created community groups while keeping private DMs strictly encrypted.",
-      features: [
-        { title: "Official Role Channels", desc: "View Merchants, Program, Board, and Classroom group channels." },
-        { title: "Community Groups", desc: "Inspect open or invite-only community groups created by members." },
-        { title: "Emergency Archive", desc: "Archive abusive or spam public groups with an audited reason." },
-        { title: "Private E2EE Boundary", desc: "End-to-end encrypted private chats remain invisible to the relay." },
-      ],
-    },
     workshop: {
       title: "Workshop Toolbox",
       icon: "wrench",
@@ -1723,6 +1737,554 @@
     };
   }
 
+  // ==================== SLICE 3 PURE NORMALIZERS, VALIDATORS & GOVERNANCE BUILDERS ====================
+
+  const SHA256_K = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ];
+
+  function sha256HexSync(utf8Text) {
+    const src = new TextEncoder().encode(String(utf8Text || ""));
+    const bitLen = src.length * 8;
+    const padLen = ((src.length + 9 + 63) >> 6) << 6;
+    const buf = new Uint8Array(padLen);
+    buf.set(src);
+    buf[src.length] = 0x80;
+    const view = new DataView(buf.buffer);
+    view.setUint32(padLen - 8, Math.floor(bitLen / 0x100000000), false);
+    view.setUint32(padLen - 4, bitLen >>> 0, false);
+
+    let h0 = 0x6a09e667;
+    let h1 = 0xbb67ae85;
+    let h2 = 0x3c6ef372;
+    let h3 = 0xa54ff53a;
+    let h4 = 0x510e527f;
+    let h5 = 0x9b05688c;
+    let h6 = 0x1f83d9ab;
+    let h7 = 0x5be0cd19;
+    const w = new Int32Array(64);
+
+    for (let offset = 0; offset < padLen; offset += 64) {
+      for (let i = 0; i < 16; i += 1) {
+        w[i] = view.getInt32(offset + i * 4, false);
+      }
+      for (let i = 16; i < 64; i += 1) {
+        const s0 = ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^ ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >>> 3);
+        const s1 = ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^ ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >>> 10);
+        w[i] = (w[i - 16] + s0 + w[i - 7] + s1) | 0;
+      }
+      let a = h0;
+      let b = h1;
+      let c = h2;
+      let d = h3;
+      let e = h4;
+      let f = h5;
+      let g = h6;
+      let h = h7;
+      for (let i = 0; i < 64; i += 1) {
+        const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+        const ch = (e & f) ^ (~e & g);
+        const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) | 0;
+        const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+        const maj = (a & b) ^ (a & c) ^ (b & c);
+        const temp2 = (S0 + maj) | 0;
+        h = g;
+        g = f;
+        f = e;
+        e = (d + temp1) | 0;
+        d = c;
+        c = b;
+        b = a;
+        a = (temp1 + temp2) | 0;
+      }
+      h0 = (h0 + a) | 0;
+      h1 = (h1 + b) | 0;
+      h2 = (h2 + c) | 0;
+      h3 = (h3 + d) | 0;
+      h4 = (h4 + e) | 0;
+      h5 = (h5 + f) | 0;
+      h6 = (h6 + g) | 0;
+      h7 = (h7 + h) | 0;
+    }
+
+    return [h0, h1, h2, h3, h4, h5, h6, h7]
+      .map(function (v) {
+        return (v >>> 0).toString(16).padStart(8, "0");
+      })
+      .join("");
+  }
+
+  function computeCreatorSlugTag(creatorPubkey) {
+    const clean = String(creatorPubkey || "").trim().toLowerCase();
+    if (!HEX64_RE.test(clean)) return "";
+    return sha256HexSync("kijiji:group-owner:v1:" + clean).slice(0, 20);
+  }
+
+  function normalizeGroupSlugPrefix(raw) {
+    let s = String(raw || "").trim().toLowerCase();
+    if (s.startsWith("#")) s = s.slice(1);
+    if (s.startsWith("group-")) s = s.slice(6);
+    let prefix = "";
+    let prevDash = false;
+    for (let i = 0; i < s.length; i += 1) {
+      const ch = s[i];
+      if ((ch >= "a" && ch <= "z") || (ch >= "0" && ch <= "9")) {
+        prefix += ch;
+        prevDash = false;
+      } else if (prefix.length > 0 && !prevDash) {
+        prefix += "-";
+        prevDash = true;
+      }
+      if (prefix.length >= 11) break;
+    }
+    while (prefix.endsWith("-")) {
+      prefix = prefix.slice(0, -1);
+    }
+    return prefix || "c";
+  }
+
+  function isValidMemberGroupSlug(rawSlug) {
+    if (typeof rawSlug !== "string") return false;
+    const ch = rawSlug.startsWith("#") ? rawSlug.slice(1) : rawSlug;
+    if (ch.length < 8 || ch.length > 38) return false;
+    if (RESERVED_OFFICIAL_CHANNEL_SLUGS.has(ch) || ch.startsWith("classroom-")) return false;
+    if (!ch.startsWith("group-")) return false;
+    const suffix = ch.slice(6);
+    if (suffix.length < 2 || suffix.length > 32 || suffix.includes("--") || suffix.endsWith("-")) {
+      return false;
+    }
+    return MEMBER_GROUP_SUFFIX_RE.test(suffix);
+  }
+
+  function buildOfficialGroupSlugPreview(rawInput, creatorPubkey) {
+    const prefix = normalizeGroupSlugPrefix(rawInput);
+    const tag = computeCreatorSlugTag(creatorPubkey);
+    if (!tag) return "group-" + prefix + "-<creator_tag>";
+    return "group-" + prefix + "-" + tag;
+  }
+
+  function hasForbiddenControlOrBidi(text, allowNewlines) {
+    const s = String(text || "");
+    for (let i = 0; i < s.length; i += 1) {
+      const code = s.charCodeAt(i);
+      if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) {
+        if (allowNewlines && (code === 0x0a || code === 0x0d || code === 0x09)) {
+          continue;
+        }
+        return true;
+      }
+      if (
+        (code >= 0x200b && code <= 0x200f) ||
+        (code >= 0x202a && code <= 0x202e) ||
+        (code >= 0x2066 && code <= 0x2069) ||
+        code === 0xfeff
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function containsGpsPattern(text) {
+    const lower = String(text || "").toLowerCase();
+    if (
+      lower.includes("geo:") ||
+      lower.includes("maps.google.com") ||
+      lower.includes("goo.gl/maps") ||
+      lower.includes("openstreetmap.org")
+    ) {
+      return true;
+    }
+    const parts = lower.split(",");
+    for (let i = 0; i + 1 < parts.length; i += 1) {
+      const leftMatches = parts[i].match(/-?\d+\.\d+/g);
+      const rightMatch = parts[i + 1].match(/^\s*(-?\d+\.\d+)/);
+      if (leftMatches && leftMatches.length > 0 && rightMatch) {
+        const lat = Number(leftMatches[leftMatches.length - 1]);
+        const lon = Number(rightMatch[1]);
+        if (Number.isFinite(lat) && Number.isFinite(lon) && lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function validateSingleMarketCategory(raw) {
+    const rawStr = String(raw ?? "");
+    if (containsGpsPattern(rawStr)) {
+      return { ok: false, reason: "GPS coordinates or map URLs are not allowed in market categories." };
+    }
+    if (hasForbiddenControlOrBidi(rawStr, false)) {
+      return { ok: false, reason: "Control or invisible Unicode characters are not allowed in market categories." };
+    }
+    if (rawStr.includes("<") || rawStr.includes(">") || !detectRawHtmlOrScript(rawStr).ok) {
+      return { ok: false, reason: "HTML or angle brackets are not allowed in market categories." };
+    }
+    const trimmed = rawStr.trim();
+    const charCount = Array.from(trimmed).length;
+    if (charCount < 2 || charCount > 32 || Array.from(rawStr).length > 32) {
+      return { ok: false, reason: "Each market category must be 2 to 32 characters." };
+    }
+    const lower = trimmed.toLowerCase();
+    for (let i = 0; i < RESERVED_MARKET_CATEGORY_KEYWORDS.length; i += 1) {
+      if (lower.includes(RESERVED_MARKET_CATEGORY_KEYWORDS[i])) {
+        return {
+          ok: false,
+          reason:
+            'Market categories cannot contain reserved trust/governance keywords ("' +
+            RESERVED_MARKET_CATEGORY_KEYWORDS[i] +
+            '").',
+        };
+      }
+    }
+    return { ok: true, value: trimmed };
+  }
+
+  function validateMarketCategories(rawList) {
+    if (!Array.isArray(rawList) || rawList.length < MARKET_CATEGORIES_MIN || rawList.length > MARKET_CATEGORIES_MAX) {
+      return { ok: false, reason: "Provide between 1 and 20 unique market categories." };
+    }
+    const out = [];
+    const seen = new Set();
+    for (let i = 0; i < rawList.length; i += 1) {
+      const check = validateSingleMarketCategory(rawList[i]);
+      if (!check.ok) return check;
+      const key = check.value.toLowerCase();
+      if (seen.has(key)) {
+        return { ok: false, reason: 'Duplicate category "' + check.value + '" is not allowed.' };
+      }
+      seen.add(key);
+      out.push(check.value);
+    }
+    return { ok: true, categories: out };
+  }
+
+  function normalizeCommunityProfile(raw) {
+    const src = raw && typeof raw === "object" ? raw : {};
+    const parsedAvatar = parseBlossomCoverUrl(src.avatar_image_url);
+    const parsedBanner = parseBlossomCoverUrl(src.banner_image_url);
+    const rawCats = Array.isArray(src.market_categories)
+      ? src.market_categories.map(function (c) { return String(c || "").trim(); }).filter(Boolean)
+      : [];
+    const categories = rawCats.length > 0 ? rawCats.slice(0, MARKET_CATEGORIES_MAX) : DEFAULT_MARKET_CATEGORIES.slice();
+    const pinned = Array.isArray(src.pinned_announcement_ids)
+      ? src.pinned_announcement_ids
+          .map(function (id) { return String(id || "").trim().toLowerCase(); })
+          .filter(function (id) { return HEX64_RE.test(id); })
+          .slice(0, 2)
+      : [];
+    return {
+      display_name: String(src.display_name || "Kijiji Community").trim() || "Kijiji Community",
+      description: String(src.description || ""),
+      welcome_message: String(src.welcome_message || ""),
+      contact: String(src.contact || ""),
+      default_language: String(src.default_language || "en").trim() || "en",
+      default_currency: String(src.default_currency || "KES").trim().toUpperCase() || "KES",
+      tourist_can_post_general: Boolean(src.tourist_can_post_general),
+      market_categories: categories,
+      avatar_image_url: parsedAvatar ? parsedAvatar.url : null,
+      banner_image_url: parsedBanner ? parsedBanner.url : null,
+      pinned_announcement_ids: pinned,
+      updated_by_pubkey: src.updated_by_pubkey ? String(src.updated_by_pubkey).toLowerCase() : null,
+      updated_at_unix: typeof src.updated_at_unix === "number" ? src.updated_at_unix : null,
+    };
+  }
+
+  function normalizeGovernanceSignRequest(item) {
+    const src = item && typeof item === "object" ? item : {};
+    const kind = Number(src.kind) === 30078 ? 30078 : 1;
+    return {
+      req_id: String(src.req_id || ""),
+      kind,
+      target_slug: String(src.target_slug || ""),
+      summary_label: String(src.summary_label || ""),
+      tags: Array.isArray(src.tags) ? src.tags : [],
+      content: String(src.content || ""),
+      pin_after_publish: kind === 1 ? Boolean(src.pin_after_publish) : false,
+      created_at_unix: Number(src.created_at_unix || 0),
+      expires_at_unix: Number(src.expires_at_unix || 0),
+    };
+  }
+
+  function normalizeAdminTownsquare(res) {
+    const payload = res && typeof res === "object" ? res : {};
+    const pinned = Array.isArray(payload.pinned_announcement_ids)
+      ? payload.pinned_announcement_ids
+          .map(function (id) { return String(id || "").trim().toLowerCase(); })
+          .filter(function (id) { return HEX64_RE.test(id); })
+          .slice(0, 2)
+      : [];
+    const pinnedSet = new Set(pinned);
+    const announcements = (Array.isArray(payload.announcements) ? payload.announcements : []).map(function (a) {
+      const s = a && typeof a === "object" ? a : {};
+      const evId = String(s.event_id || "").toLowerCase();
+      return {
+        event_id: evId,
+        pubkey: String(s.pubkey || "").toLowerCase(),
+        created_at: Number(s.created_at || 0),
+        content: String(s.content || ""),
+        is_pinned: Boolean(s.is_pinned || pinnedSet.has(evId)),
+      };
+    });
+    const reportedPosts = (Array.isArray(payload.reported_posts) ? payload.reported_posts : []).map(function (r) {
+      const s = r && typeof r === "object" ? r : {};
+      return {
+        event_id: String(s.event_id || "").toLowerCase(),
+        kind: Number(s.kind || 1),
+        pubkey: String(s.pubkey || "").toLowerCase(),
+        created_at: Number(s.created_at || 0),
+        channel_scope: s.channel_scope ? String(s.channel_scope) : "general",
+        content_preview: String(s.content_preview || ""),
+        report_count: Math.max(0, Number(s.report_count || 0)),
+        categories: Array.isArray(s.categories)
+          ? s.categories.map(function (c) { return String(c || "").toLowerCase(); }).filter(Boolean)
+          : [],
+        latest_report_at_unix: Number(s.latest_report_at_unix || 0),
+      };
+    });
+    const recentPosts = (Array.isArray(payload.recent_posts) ? payload.recent_posts : []).map(function (p) {
+      const s = p && typeof p === "object" ? p : {};
+      return {
+        event_id: String(s.event_id || "").toLowerCase(),
+        kind: Number(s.kind || 1),
+        pubkey: String(s.pubkey || "").toLowerCase(),
+        created_at: Number(s.created_at || 0),
+        channel_scope: s.channel_scope ? String(s.channel_scope) : "general",
+        content_preview: String(s.content_preview || ""),
+        report_count: Math.max(0, Number(s.report_count || 0)),
+      };
+    });
+    const pendingReqs = (Array.isArray(payload.pending_sign_requests) ? payload.pending_sign_requests : []).map(
+      normalizeGovernanceSignRequest,
+    );
+    return {
+      tourist_can_post_general: Boolean(payload.tourist_can_post_general),
+      pinned_announcement_ids: pinned,
+      announcements,
+      reported_posts: reportedPosts,
+      recent_posts: recentPosts,
+      pending_sign_requests: pendingReqs,
+      encrypted_reports_notice:
+        typeof payload.encrypted_reports_notice === "string" && payload.encrypted_reports_notice.trim()
+          ? payload.encrypted_reports_notice.trim()
+          : DEFAULT_ENCRYPTED_REPORTS_NOTICE,
+    };
+  }
+
+  function normalizeAdminChats(res) {
+    const payload = res && typeof res === "object" ? res : {};
+    const officialChannels = (Array.isArray(payload.official_channels) ? payload.official_channels : []).map(function (ch) {
+      const s = ch && typeof ch === "object" ? ch : {};
+      return {
+        slug: String(s.slug || ""),
+        label: String(s.label || s.slug || ""),
+        allowed_summary: String(s.allowed_summary || ""),
+        message_count: Math.max(0, Number(s.message_count || 0)),
+      };
+    });
+    const communityGroups = (Array.isArray(payload.community_groups) ? payload.community_groups : []).map(function (g) {
+      const s = g && typeof g === "object" ? g : {};
+      const modeRaw = String(s.access_mode || "open_community").trim().toLowerCase();
+      return {
+        slug: String(s.slug || ""),
+        name: String(s.name || s.slug || "Community Group"),
+        description: String(s.description || ""),
+        access_mode: modeRaw === "invite_only" ? "invite_only" : "open_community",
+        creator_pubkey: String(s.creator_pubkey || "").toLowerCase(),
+        member_count: Math.max(0, Number(s.member_count || 0)),
+        message_count: Math.max(0, Number(s.message_count || 0)),
+        is_archived: Boolean(s.is_archived),
+        archived_reason: s.archived_reason ? String(s.archived_reason) : null,
+        created_at_unix: Number(s.created_at_unix || 0),
+        updated_at_unix: Number(s.updated_at_unix || 0),
+      };
+    });
+    const pendingReqs = (Array.isArray(payload.pending_sign_requests) ? payload.pending_sign_requests : []).map(
+      normalizeGovernanceSignRequest,
+    );
+    return {
+      official_channels: officialChannels,
+      community_groups: communityGroups,
+      pending_sign_requests: pendingReqs,
+      e2ee_boundary_notice:
+        typeof payload.e2ee_boundary_notice === "string" && payload.e2ee_boundary_notice.trim()
+          ? payload.e2ee_boundary_notice.trim()
+          : DEFAULT_E2EE_BOUNDARY_NOTICE,
+    };
+  }
+
+  function normalizeGroupMessage(item) {
+    const s = item && typeof item === "object" ? item : {};
+    const parsedImg = parseBlossomCoverUrl(s.image_url);
+    return {
+      event_id: String(s.event_id || "").toLowerCase(),
+      pubkey: String(s.pubkey || "").toLowerCase(),
+      created_at: Number(s.created_at || 0),
+      content: String(s.content || ""),
+      image_url: parsedImg ? parsedImg.url : null,
+    };
+  }
+
+  function buildAnnouncementEventDraft(input) {
+    const src = input && typeof input === "object" ? input : {};
+    const content = String(src.content || "").trim();
+    if (!content) {
+      throw new Error("Announcement message cannot be empty.");
+    }
+    const byteLen = new TextEncoder().encode(content).byteLength;
+    if (byteLen > 4096) {
+      throw new Error("Announcement message must be 4,096 bytes or smaller.");
+    }
+    if (hasForbiddenControlOrBidi(content, true)) {
+      throw new Error("Control or invisible BiDi characters are not allowed in announcements.");
+    }
+    if (containsGpsPattern(content)) {
+      throw new Error("GPS coordinates or map URLs are not allowed in announcements (Zero-GPS policy).");
+    }
+    const htmlCheck = detectRawHtmlOrScript(content);
+    if (!htmlCheck.ok) {
+      throw new Error("Announcement body: " + htmlCheck.reason);
+    }
+
+    const createdAt =
+      typeof src.createdAt === "number" && Number.isFinite(src.createdAt) && src.createdAt > 0
+        ? Math.trunc(src.createdAt)
+        : Math.floor(Date.now() / 1000);
+    const firstLine = content.split("\n")[0] || "Community Announcement";
+    const summaryLabel = sanitizeSummaryLabel("Announcement: ", firstLine, "announcements");
+
+    return {
+      event: {
+        kind: 1,
+        created_at: createdAt,
+        tags: [
+          ["-"],
+          ["h", "announcements"],
+          ["t", "announcement"],
+        ],
+        content,
+      },
+      summary_label: summaryLabel,
+      pin_after_publish: Boolean(src.pin),
+    };
+  }
+
+  function buildOfficialGroupEventDraft(input) {
+    const src = input && typeof input === "object" ? input : {};
+    const name = String(src.name || "").trim();
+    if (!name || Array.from(name).length > 64) {
+      throw new Error("Group name is required (1 to 64 characters).");
+    }
+    const description = String(src.description || "").replace(/\r?\n+/g, " ").trim();
+    if (Array.from(description).length > 280) {
+      throw new Error("Group description must be at most 280 characters.");
+    }
+    for (const [label, val] of [
+      ["Group name", name],
+      ["Group description", description],
+    ]) {
+      if (hasForbiddenControlOrBidi(val, false)) {
+        throw new Error(label + " cannot contain control or invisible Unicode characters.");
+      }
+      if (containsGpsPattern(val)) {
+        throw new Error(label + " cannot contain GPS coordinates or map URLs (Zero-GPS policy).");
+      }
+      if (val.includes("<") || val.includes(">") || !detectRawHtmlOrScript(val).ok) {
+        throw new Error(label + " cannot contain raw HTML or script tags.");
+      }
+    }
+
+    const creatorPubkey = String(src.creatorPubkey || "").trim().toLowerCase();
+    if (!HEX64_RE.test(creatorPubkey)) {
+      throw new Error("A valid 64-character steward public key is required to create an official group.");
+    }
+
+    const rawMode = String(src.accessMode ?? src.access_mode ?? "open_community").trim().toLowerCase();
+    let accessMode;
+    if (rawMode === "open" || rawMode === "open_community") {
+      accessMode = "open_community";
+    } else if (rawMode === "invite_only") {
+      accessMode = "invite_only";
+    } else {
+      throw new Error('Access mode must be "open_community" or "invite_only".');
+    }
+
+    const slugSeed = String(src.slugPrefix ?? src.slug ?? "").trim() || name;
+    const prefix = normalizeGroupSlugPrefix(slugSeed);
+    const creatorTag = computeCreatorSlugTag(creatorPubkey);
+    const slug = "group-" + prefix + "-" + creatorTag;
+    if (!isValidMemberGroupSlug(slug)) {
+      throw new Error("Derived group slug is invalid: " + slug);
+    }
+
+    const createdAt =
+      typeof src.createdAt === "number" && Number.isFinite(src.createdAt) && src.createdAt > 0
+        ? Math.trunc(src.createdAt)
+        : Math.floor(Date.now() / 1000);
+
+    const payloadObj = {
+      slug,
+      name,
+      description,
+      access_mode: accessMode,
+      archived: false,
+      creator_pubkey: creatorPubkey,
+      member_pubkeys: [creatorPubkey],
+      updated_at_unix: createdAt,
+    };
+
+    const summaryLabel = sanitizeSummaryLabel("Group: ", name, slug);
+
+    return {
+      event: {
+        kind: 30078,
+        created_at: createdAt,
+        tags: [
+          ["-"],
+          ["d", "kijiji/group/" + slug + "/" + creatorPubkey],
+        ],
+        content: JSON.stringify(payloadObj),
+      },
+      slug,
+      summary_label: summaryLabel,
+      pin_after_publish: false,
+    };
+  }
+
+  function filterGovernanceSignRequestsForTab(requests, tab) {
+    const list = Array.isArray(requests) ? requests : [];
+    const expectedKind = tab === "townsquare" ? 1 : tab === "chats" ? 30078 : null;
+    if (expectedKind === null) return [];
+    return list.filter(function (req) {
+      return req && Number(req.kind) === expectedKind;
+    });
+  }
+
+  function makeBlankGroupDraft() {
+    return {
+      name: "",
+      slugPrefix: "",
+      slugTouched: false,
+      description: "",
+      accessMode: "open_community",
+    };
+  }
+
+  function formatTownsquareKindLabel(kind) {
+    const k = Number(kind);
+    if (k === 30402) return "Market Listing";
+    if (k === 31922 || k === 31923) return "Community Event";
+    return "Note";
+  }
+
   function formatCountdownSeconds(expiresAtUnix) {
     const rem = Math.max(0, Math.floor(Number(expiresAtUnix || 0) - Date.now() / 1000));
     const mins = Math.floor(rem / 60);
@@ -1835,6 +2397,61 @@
       auditEntries: [],
       auditLoaded: false,
       auditLoading: false,
+
+      // Slice 3: Community Profile, Townsquare Moderation & NIP-29 Group Chats (volatile RAM only)
+      communityProfile: null,
+      profileDraft: null,
+      profileLoaded: false,
+      profileLoading: false,
+      profileSaving: false,
+      profileCategoryInput: "",
+      profileMediaCache: new Map(),
+      profileMediaInFlight: new Map(),
+      profileMediaFailed: new Set(),
+      profileMediaEpoch: 0,
+      profileMediaUploading: { avatar: false, banner: false },
+      profileMediaError: { avatar: null, banner: null },
+      profileMediaLocalPreview: { avatar: null, banner: null },
+      profileMediaSeq: { avatar: 0, banner: 0 },
+
+      townsquareLoaded: false,
+      townsquareLoading: false,
+      townsquarePolicySaving: false,
+      townsquareTouristCanPost: false,
+      townsquarePinnedIds: [],
+      townsquareAnnouncements: [],
+      townsquareReportedPosts: [],
+      townsquareRecentPosts: [],
+      townsquareEncryptedNotice: DEFAULT_ENCRYPTED_REPORTS_NOTICE,
+      townsquareSearch: "",
+      townsquareKindFilter: "all", // "all" | "1" | "30402" | "events"
+      townsquareAnnouncementBody: "",
+      townsquareAnnouncementPin: false,
+      townsquarePublishing: false,
+      townsquareActionTarget: null, // { type: "remove" | "dismiss", eventId, label }
+      townsquareActionReason: "",
+      townsquareActionBusy: false,
+
+      chatsLoaded: false,
+      chatsLoading: false,
+      chatsOfficialChannels: [],
+      chatsCommunityGroups: [],
+      chatsE2eeNotice: DEFAULT_E2EE_BOUNDARY_NOTICE,
+      chatsFilter: "all", // "all" | "active" | "archived"
+      chatsSearch: "",
+      chatsInspectSlug: null,
+      chatsInspectMessages: [],
+      chatsInspectLoading: false,
+      chatsGroupAction: null, // { type: "archive" | "restore" | "remove_msg", targetId, slug, label }
+      chatsGroupActionReason: "",
+      chatsGroupActionBusy: false,
+      chatsCreateModalOpen: false,
+      chatsCreateDraft: makeBlankGroupDraft(),
+      chatsPublishing: false,
+
+      pendingGovernanceSignRequests: [],
+      govSignPollTimer: null,
+      govSignTickTimer: null,
     };
 
     const api = root.KijijiApi.createAdminApi({
@@ -1903,6 +2520,17 @@
       }
     }
 
+    function stopGovSignPollTimers() {
+      if (state.govSignPollTimer) {
+        window.clearInterval(state.govSignPollTimer);
+        state.govSignPollTimer = null;
+      }
+      if (state.govSignTickTimer) {
+        window.clearInterval(state.govSignTickTimer);
+        state.govSignTickTimer = null;
+      }
+    }
+
     function destroyMapPickers() {
       if (state.mainMapPicker) {
         state.mainMapPicker.destroy();
@@ -1924,6 +2552,7 @@
 
     function clearDashboardVolatileData() {
       stopSignPollTimers();
+      stopGovSignPollTimers();
       destroyMapPickers();
       state.qrChallenge = null;
       state.mapConfig = null;
@@ -1980,6 +2609,54 @@
       state.confirmRevokeInvite = null;
       state.auditEntries = [];
       state.auditLoaded = false;
+      state.communityProfile = null;
+      state.profileDraft = null;
+      state.profileLoaded = false;
+      state.profileLoading = false;
+      state.profileSaving = false;
+      state.profileCategoryInput = "";
+      state.profileMediaEpoch += 1;
+      state.profileMediaCache.clear();
+      state.profileMediaInFlight.clear();
+      state.profileMediaFailed.clear();
+      state.profileMediaUploading = { avatar: false, banner: false };
+      state.profileMediaError = { avatar: null, banner: null };
+      state.profileMediaLocalPreview = { avatar: null, banner: null };
+      state.profileMediaSeq = { avatar: 0, banner: 0 };
+      state.townsquareLoaded = false;
+      state.townsquareLoading = false;
+      state.townsquarePolicySaving = false;
+      state.townsquareTouristCanPost = false;
+      state.townsquarePinnedIds = [];
+      state.townsquareAnnouncements = [];
+      state.townsquareReportedPosts = [];
+      state.townsquareRecentPosts = [];
+      state.townsquareEncryptedNotice = DEFAULT_ENCRYPTED_REPORTS_NOTICE;
+      state.townsquareSearch = "";
+      state.townsquareKindFilter = "all";
+      state.townsquareAnnouncementBody = "";
+      state.townsquareAnnouncementPin = false;
+      state.townsquarePublishing = false;
+      state.townsquareActionTarget = null;
+      state.townsquareActionReason = "";
+      state.townsquareActionBusy = false;
+      state.chatsLoaded = false;
+      state.chatsLoading = false;
+      state.chatsOfficialChannels = [];
+      state.chatsCommunityGroups = [];
+      state.chatsE2eeNotice = DEFAULT_E2EE_BOUNDARY_NOTICE;
+      state.chatsFilter = "all";
+      state.chatsSearch = "";
+      state.chatsInspectSlug = null;
+      state.chatsInspectMessages = [];
+      state.chatsInspectLoading = false;
+      state.chatsGroupAction = null;
+      state.chatsGroupActionReason = "";
+      state.chatsGroupActionBusy = false;
+      state.chatsCreateModalOpen = false;
+      state.chatsCreateDraft = makeBlankGroupDraft();
+      state.chatsPublishing = false;
+      state.pendingGovernanceSignRequests = [];
       state.homeRefreshing = false;
       state.activeTab = "home";
       state.loginMethod = "qr";
@@ -1998,6 +2675,9 @@
         closeShopInviteModal();
       } else if (state.approvingClaim && !state.claimActionBusy) {
         closeClaimApproveModal();
+      } else if (state.chatsCreateModalOpen && !state.chatsPublishing) {
+        state.chatsCreateModalOpen = false;
+        render();
       }
     });
 
@@ -2012,26 +2692,57 @@
       const isBoardAdmin = roles.includes("board_admin");
       const isModerator = roles.includes("moderator");
       const isEducator = roles.includes("educator");
-      const classroomFallback = isOwner || isBoardAdmin || isEducator;
+      const ownerOrBoard = isOwner || isBoardAdmin;
+      const stewardFallback = ownerOrBoard || isModerator;
+      const eligibleFallback = stewardFallback || isEducator;
+      const classroomFallback = ownerOrBoard || isEducator;
       return {
         roles,
         isOwner,
         isBoardAdmin,
         isModerator,
         isEducator,
-        canWriteMap: caps ? Boolean(caps.map_write) : isOwner || isBoardAdmin,
-        canWriteMerchants: caps ? Boolean(caps.merchants_write) : isOwner || isBoardAdmin,
+        canReadProfile:
+          caps && typeof caps.profile_read === "boolean" ? Boolean(caps.profile_read) : eligibleFallback,
+        canWriteProfile:
+          caps && typeof caps.profile_write === "boolean" ? Boolean(caps.profile_write) : ownerOrBoard,
+        canReadTownsquare:
+          caps && typeof caps.townsquare_read === "boolean" ? Boolean(caps.townsquare_read) : stewardFallback,
+        canModerateTownsquare:
+          caps && typeof caps.townsquare_moderate === "boolean" ? Boolean(caps.townsquare_moderate) : stewardFallback,
+        canPublishAnnouncements:
+          caps && typeof caps.townsquare_announcements === "boolean"
+            ? Boolean(caps.townsquare_announcements)
+            : ownerOrBoard,
+        canReadChats:
+          caps && typeof caps.chats_read === "boolean" ? Boolean(caps.chats_read) : stewardFallback,
+        canModerateChats:
+          caps && typeof caps.chats_moderate === "boolean" ? Boolean(caps.chats_moderate) : stewardFallback,
+        canManageChats:
+          caps && typeof caps.chats_manage === "boolean" ? Boolean(caps.chats_manage) : ownerOrBoard,
+        canWriteMap: caps ? Boolean(caps.map_write) : ownerOrBoard,
+        canWriteMerchants: caps ? Boolean(caps.merchants_write) : ownerOrBoard,
         canReadClassroom:
           caps && typeof caps.classroom_read === "boolean" ? Boolean(caps.classroom_read) : classroomFallback,
         canWriteClassroom:
           caps && typeof caps.classroom_write === "boolean" ? Boolean(caps.classroom_write) : classroomFallback,
-        canViewMembers: caps ? Boolean(caps.members_read) : isOwner || isBoardAdmin || isModerator,
-        canManageRoles: caps ? Boolean(caps.members_manage_roles) : isOwner || isBoardAdmin,
-        canViewInvites: caps ? Boolean(caps.invites_read) : isOwner || isBoardAdmin || isModerator,
-        canManageInvites: caps ? Boolean(caps.invites_write) : isOwner || isBoardAdmin,
-        canBanNonStewards: caps ? Boolean(caps.members_ban) : isOwner || isBoardAdmin || isModerator,
-        canViewAudit: caps ? Boolean(caps.audit_log_read) : isOwner || isBoardAdmin || isModerator,
+        canViewMembers: caps ? Boolean(caps.members_read) : stewardFallback,
+        canManageRoles: caps ? Boolean(caps.members_manage_roles) : ownerOrBoard,
+        canViewInvites: caps ? Boolean(caps.invites_read) : stewardFallback,
+        canManageInvites: caps ? Boolean(caps.invites_write) : ownerOrBoard,
+        canBanNonStewards: caps ? Boolean(caps.members_ban) : stewardFallback,
+        canViewAudit: caps ? Boolean(caps.audit_log_read) : stewardFallback,
       };
+    }
+
+    function getCommunityDisplayName() {
+      if (state.communityProfile && state.communityProfile.display_name) {
+        return state.communityProfile.display_name;
+      }
+      if (state.me && state.me.community_name) {
+        return state.me.community_name;
+      }
+      return "Kijiji Community";
     }
 
     function getPendingClaimsCount() {
@@ -2400,6 +3111,194 @@
       }
     }
 
+    function cloneProfileToDraft(profile) {
+      return {
+        display_name: profile.display_name,
+        description: profile.description,
+        welcome_message: profile.welcome_message,
+        contact: profile.contact,
+        default_language: profile.default_language,
+        default_currency: profile.default_currency,
+        tourist_can_post_general: Boolean(profile.tourist_can_post_general),
+        market_categories: Array.isArray(profile.market_categories)
+          ? profile.market_categories.slice()
+          : DEFAULT_MARKET_CATEGORIES.slice(),
+        avatar_image_url: profile.avatar_image_url || null,
+        banner_image_url: profile.banner_image_url || null,
+      };
+    }
+
+    async function loadCommunityProfile(silent) {
+      const perms = getPermissions();
+      if (!perms.canReadProfile) return;
+      state.profileLoading = true;
+      try {
+        const res = await api.getCommunityProfile();
+        const norm = normalizeCommunityProfile(res);
+        state.communityProfile = norm;
+        state.profileDraft = cloneProfileToDraft(norm);
+        state.townsquareTouristCanPost = norm.tourist_can_post_general;
+        state.profileLoaded = true;
+        state.profileMediaFailed.clear();
+      } catch (err) {
+        if (!silent) {
+          showToast(err ? err.message : "Could not load community profile", "danger");
+        }
+      } finally {
+        state.profileLoading = false;
+      }
+    }
+
+    function syncGovSignPendingPolling() {
+      stopGovSignPollTimers();
+      const tab = state.activeTab;
+      const expectedKind = tab === "townsquare" ? 1 : tab === "chats" ? 30078 : null;
+      const visibleForTab = filterGovernanceSignRequestsForTab(state.pendingGovernanceSignRequests, tab);
+      if (state.view !== "dashboard" || expectedKind === null || visibleForTab.length === 0) {
+        return;
+      }
+
+      state.govSignTickTimer = window.setInterval(function () {
+        if (state.view !== "dashboard" || state.activeTab !== tab) {
+          stopGovSignPollTimers();
+          return;
+        }
+        const nodes = document.querySelectorAll("[data-gov-sign-expires]");
+        for (let i = 0; i < nodes.length; i += 1) {
+          const exp = Number(nodes[i].getAttribute("data-gov-sign-expires") || 0);
+          nodes[i].textContent = "Expires in " + formatCountdownSeconds(exp);
+        }
+      }, 1000);
+
+      state.govSignPollTimer = window.setInterval(async function () {
+        if (state.view !== "dashboard" || state.activeTab !== tab) {
+          stopGovSignPollTimers();
+          return;
+        }
+        const prevForTab = filterGovernanceSignRequestsForTab(state.pendingGovernanceSignRequests, tab);
+        const prevIds = new Set(prevForTab.map(function (r) { return r.req_id; }));
+        try {
+          const res = await api.getPendingGovernanceSignRequests();
+          const allNextReqs = (Array.isArray(res && res.requests) ? res.requests : []).map(
+            normalizeGovernanceSignRequest,
+          );
+          const nextForTab = filterGovernanceSignRequestsForTab(allNextReqs, tab);
+          const nextIds = new Set(nextForTab.map(function (r) { return r.req_id; }));
+          let resolvedAny = false;
+          for (const prevId of prevIds) {
+            if (!nextIds.has(prevId)) {
+              resolvedAny = true;
+              break;
+            }
+          }
+          state.pendingGovernanceSignRequests = nextForTab;
+          if (resolvedAny) {
+            if (tab === "townsquare") {
+              await loadTownsquare(true);
+            } else if (tab === "chats") {
+              await loadChats(true);
+            }
+            showToast("Phone signature received \u2014 published live!", "positive");
+            syncGovSignPendingPolling();
+            render();
+            return;
+          }
+          if (nextForTab.length === 0) {
+            stopGovSignPollTimers();
+            render();
+            return;
+          }
+          const slotId = tab === "townsquare" ? "townsquare-gov-pending-slot" : "chats-gov-pending-slot";
+          const slot = document.getElementById(slotId);
+          if (slot) {
+            const strip = renderGovernancePendingStrip(tab);
+            if (strip) {
+              slot.replaceChildren(strip);
+            } else {
+              slot.replaceChildren();
+            }
+          }
+        } catch {
+          // Keep polling quietly on transient hiccups; 401 triggers onSessionExpired
+        }
+      }, 3000);
+    }
+
+    async function loadTownsquare(silent) {
+      const perms = getPermissions();
+      if (!perms.canReadTownsquare) return;
+      state.townsquareLoading = true;
+      try {
+        const res = await api.getAdminTownsquare();
+        const norm = normalizeAdminTownsquare(res);
+        state.townsquareTouristCanPost = norm.tourist_can_post_general;
+        state.townsquarePinnedIds = norm.pinned_announcement_ids;
+        state.townsquareAnnouncements = norm.announcements;
+        state.townsquareReportedPosts = norm.reported_posts;
+        state.townsquareRecentPosts = norm.recent_posts;
+        state.townsquareEncryptedNotice = norm.encrypted_reports_notice;
+        state.pendingGovernanceSignRequests = filterGovernanceSignRequestsForTab(
+          norm.pending_sign_requests,
+          "townsquare",
+        );
+        state.townsquareLoaded = true;
+      } catch (err) {
+        if (!silent) {
+          showToast(err ? err.message : "Could not load Townsquare moderation data", "danger");
+        }
+      } finally {
+        state.townsquareLoading = false;
+        syncGovSignPendingPolling();
+      }
+    }
+
+    async function loadChats(silent) {
+      const perms = getPermissions();
+      if (!perms.canReadChats) return;
+      state.chatsLoading = true;
+      try {
+        const res = await api.getAdminChats();
+        const norm = normalizeAdminChats(res);
+        state.chatsOfficialChannels = norm.official_channels;
+        state.chatsCommunityGroups = norm.community_groups;
+        state.chatsE2eeNotice = norm.e2ee_boundary_notice;
+        state.pendingGovernanceSignRequests = filterGovernanceSignRequestsForTab(
+          norm.pending_sign_requests,
+          "chats",
+        );
+        state.chatsLoaded = true;
+      } catch (err) {
+        if (!silent) {
+          showToast(err ? err.message : "Could not load NIP-29 group chats", "danger");
+        }
+      } finally {
+        state.chatsLoading = false;
+        syncGovSignPendingPolling();
+      }
+    }
+
+    async function loadGroupMessagesForSlug(slug) {
+      state.chatsInspectSlug = slug;
+      state.chatsInspectLoading = true;
+      state.chatsInspectMessages = [];
+      render();
+      try {
+        const res = await api.getGroupMessages(slug);
+        if (state.chatsInspectSlug !== slug) return;
+        const rawMsgs = Array.isArray(res && res.messages) ? res.messages : [];
+        state.chatsInspectMessages = rawMsgs.map(normalizeGroupMessage);
+      } catch (err) {
+        if (state.chatsInspectSlug === slug) {
+          showToast(err ? err.message : "Could not load group messages", "danger");
+        }
+      } finally {
+        if (state.chatsInspectSlug === slug) {
+          state.chatsInspectLoading = false;
+          render();
+        }
+      }
+    }
+
     async function loadHomeOverview(silent) {
       const isSilent = silent === true;
       const perms = getPermissions();
@@ -2407,6 +3306,12 @@
       if (!isSilent) render();
       try {
         const jobs = [loadMapAndMerchants()];
+        if (perms.canReadProfile) {
+          jobs.push(loadCommunityProfile(true));
+        }
+        if (perms.canReadTownsquare) {
+          jobs.push(loadTownsquare(true));
+        }
         if (perms.canReadClassroom) {
           jobs.push(loadClassroom(true));
         }
@@ -2426,6 +3331,15 @@
       const perms = getPermissions();
       if (tab === "home") {
         await loadHomeOverview(false);
+        render();
+      } else if (tab === "profile" && perms.canReadProfile) {
+        await loadCommunityProfile(false);
+        render();
+      } else if (tab === "townsquare" && perms.canReadTownsquare) {
+        await loadTownsquare(false);
+        render();
+      } else if (tab === "chats" && perms.canReadChats) {
+        await loadChats(false);
         render();
       } else if (tab === "map") {
         await loadMapAndMerchants();
@@ -2461,6 +3375,7 @@
       if (state.activeTab === tab) return;
       destroyMapPickers();
       stopSignPollTimers();
+      stopGovSignPollTimers();
       state.activeTab = tab;
       render();
       loadTabData(tab);
@@ -2723,6 +3638,7 @@
     function getNavGroups(perms) {
       const pendingClaimsCount = perms.canWriteMerchants ? getPendingClaimsCount() : 0;
       const pendingSignsCount = perms.canReadClassroom ? state.pendingSignRequests.length : 0;
+      const pendingReportedPostsCount = perms.canReadTownsquare ? state.townsquareReportedPosts.length : 0;
 
       const groups = [
         {
@@ -2734,7 +3650,14 @@
         {
           heading: "Community",
           items: [
-            { id: "profile", label: "Profile", icon: "home-heart", visible: true, badge: 0, planned: true },
+            {
+              id: "profile",
+              label: "Profile",
+              icon: "home-heart",
+              visible: perms.canReadProfile,
+              badge: 0,
+              planned: false,
+            },
             { id: "map", label: "Map & Location", icon: "map", visible: true, badge: 0, planned: false },
             {
               id: "merchants",
@@ -2754,8 +3677,23 @@
               badgeLabel: "pending phone signatures",
               planned: false,
             },
-            { id: "townsquare", label: "Townsquare", icon: "megaphone", visible: true, badge: 0, planned: true },
-            { id: "chats", label: "Chats", icon: "chat-bubble", visible: true, badge: 0, planned: true },
+            {
+              id: "townsquare",
+              label: "Townsquare",
+              icon: "megaphone",
+              visible: perms.canReadTownsquare,
+              badge: pendingReportedPostsCount,
+              badgeLabel: "reported posts pending review",
+              planned: false,
+            },
+            {
+              id: "chats",
+              label: "Chats",
+              icon: "chat-bubble",
+              visible: perms.canReadChats,
+              badge: 0,
+              planned: false,
+            },
             { id: "workshop", label: "Workshop", icon: "wrench", visible: true, badge: 0, planned: true },
           ],
         },
@@ -2822,7 +3760,7 @@
         el("div", { className: "sidebar-brand" }, [
           el("div", { className: "brand-medallion" }, iconEl("kijiji-k", "icon-lg")),
           el("div", { className: "brand-text" }, [
-            el("h1", { className: "brand-title", text: me.community_name || "Kijiji Community" }),
+            el("h1", { className: "brand-title", text: getCommunityDisplayName() }),
             el("span", {
               className: "brand-subtitle",
               text: formatRelayHost(me.relay_origin || window.location.origin),
@@ -2970,7 +3908,13 @@
         {
           type: "button",
           className: "btn btn-secondary btn-sm",
-          disabled: state.homeRefreshing || state.classroomLoading || state.auditLoading,
+          disabled:
+            state.homeRefreshing ||
+            state.classroomLoading ||
+            state.auditLoading ||
+            state.profileLoading ||
+            state.townsquareLoading ||
+            state.chatsLoading,
         },
         [
           iconEl("refresh", "icon-sm"),
@@ -2998,6 +3942,7 @@
           toggleBtn,
           el("div", { className: "shell-heading-group" }, [
             el("h2", { className: "shell-page-heading", text: activeMeta.label }),
+            el("p", { className: "shell-page-subtitle", text: getCommunityDisplayName() }),
           ]),
         ]),
         el("div", { className: "shell-topbar-right" }, rightItems),
@@ -3188,7 +4133,7 @@
         el("div", { className: "kv-list" }, [
           el("div", { className: "kv-row" }, [
             el("span", { className: "kv-label", text: "Community" }),
-            el("span", { className: "kv-value", text: me.community_name || "Kijiji Community" }),
+            el("span", { className: "kv-value", text: getCommunityDisplayName() }),
           ]),
           el("div", { className: "kv-row" }, [
             el("span", { className: "kv-label", text: "Relay" }),
@@ -3229,6 +4174,29 @@
         actionTiles.push(tile);
       };
 
+      if (perms.canReadTownsquare) {
+        const repCount = state.townsquareReportedPosts.length;
+        addActionTile(
+          "megaphone",
+          repCount > 0 ? "Review Reports" : "Townsquare",
+          repCount > 0 ? String(repCount) + " reported post" + (repCount === 1 ? "" : "s") : "Announcements & moderation",
+          function () {
+            switchTab("townsquare");
+          },
+          repCount,
+        );
+      }
+      if (perms.canWriteProfile) {
+        addActionTile(
+          "home-heart",
+          "Community Profile",
+          "Branding, NIP-11 & categories.",
+          function () {
+            switchTab("profile");
+          },
+          0,
+        );
+      }
       if (perms.canWriteClassroom) {
         addActionTile(
           "graduation-cap",
@@ -8660,12 +9628,2318 @@
       return wrap;
     }
 
+    // ==================== TAB: COMMUNITY PROFILE (ADR-0006 §15.2) ====================
+
+    function ensureProfileMediaDataUrl(sha256) {
+      if (!HEX64_RE.test(sha256)) return Promise.resolve(null);
+      if (state.profileMediaCache.has(sha256)) {
+        return Promise.resolve(state.profileMediaCache.get(sha256));
+      }
+      if (state.profileMediaFailed.has(sha256)) {
+        return Promise.resolve(null);
+      }
+      if (state.profileMediaInFlight.has(sha256)) {
+        return state.profileMediaInFlight.get(sha256);
+      }
+      const epoch = state.profileMediaEpoch;
+      const job = api
+        .fetchProfileMediaDataUrl(sha256)
+        .then(function (dataUrl) {
+          state.profileMediaInFlight.delete(sha256);
+          if (epoch !== state.profileMediaEpoch) return null;
+          if (isSafeImageDataUrl(dataUrl)) {
+            if (state.profileMediaCache.size >= 32) {
+              const oldestKey = state.profileMediaCache.keys().next().value;
+              if (oldestKey) state.profileMediaCache.delete(oldestKey);
+            }
+            state.profileMediaCache.set(sha256, dataUrl);
+            state.profileMediaFailed.delete(sha256);
+            return dataUrl;
+          }
+          state.profileMediaFailed.add(sha256);
+          return null;
+        })
+        .catch(function () {
+          state.profileMediaInFlight.delete(sha256);
+          if (epoch === state.profileMediaEpoch) {
+            state.profileMediaFailed.add(sha256);
+          }
+          return null;
+        });
+      state.profileMediaInFlight.set(sha256, job);
+      return job;
+    }
+
+    function cacheProfileMediaDataUrl(sha256, dataUrl) {
+      if (!HEX64_RE.test(sha256) || !isSafeImageDataUrl(dataUrl)) return;
+      if (state.profileMediaCache.size >= 32) {
+        const oldestKey = state.profileMediaCache.keys().next().value;
+        if (oldestKey) state.profileMediaCache.delete(oldestKey);
+      }
+      state.profileMediaCache.set(sha256, dataUrl);
+      state.profileMediaFailed.delete(sha256);
+    }
+
+    async function uploadProfileMediaSlot(slot, selectedFile) {
+      const urlField = slot === "avatar" ? "avatar_image_url" : "banner_image_url";
+      const label = slot === "avatar" ? "Community avatar" : "Community banner";
+      if (!state.profileDraft) return;
+
+      const mime =
+        typeof selectedFile.type === "string" ? selectedFile.type.split(";")[0].trim().toLowerCase() : "";
+      if (!ALLOWED_COVER_MIMES.has(mime)) {
+        state.profileMediaError[slot] = label + " must be JPEG, PNG, or WebP.";
+        showToast(state.profileMediaError[slot], "danger");
+        render();
+        return;
+      }
+      const sizeNum = Number(selectedFile.size);
+      if (!Number.isFinite(sizeNum) || sizeNum <= 0 || sizeNum > MAX_COVER_BYTES) {
+        state.profileMediaError[slot] = label + " must be between 1 byte and 2 MB.";
+        showToast(state.profileMediaError[slot], "danger");
+        render();
+        return;
+      }
+
+      const seq = (state.profileMediaSeq[slot] || 0) + 1;
+      state.profileMediaSeq[slot] = seq;
+      const epoch = state.profileMediaEpoch;
+      const prevUrl = state.profileDraft[urlField];
+      const prevPreview = state.profileMediaLocalPreview[slot];
+
+      state.profileMediaUploading[slot] = true;
+      state.profileMediaError[slot] = null;
+      render();
+
+      let localDataUrl = null;
+      try {
+        localDataUrl = await readCoverFileAsSafeDataUrl(selectedFile);
+      } catch (readErr) {
+        if (state.profileMediaSeq[slot] !== seq || epoch !== state.profileMediaEpoch) return;
+        state.profileMediaUploading[slot] = false;
+        state.profileMediaError[slot] = readErr ? readErr.message : "Could not preview image.";
+        showToast(state.profileMediaError[slot], "danger");
+        render();
+        return;
+      }
+
+      if (state.profileMediaSeq[slot] !== seq || epoch !== state.profileMediaEpoch) return;
+      state.profileMediaLocalPreview[slot] = localDataUrl;
+      render();
+
+      try {
+        const uploaded = await api.uploadProfileMedia(selectedFile);
+        if (state.profileMediaSeq[slot] !== seq || epoch !== state.profileMediaEpoch) return;
+        if (state.profileDraft) {
+          state.profileDraft[urlField] = uploaded.url;
+        }
+        cacheProfileMediaDataUrl(uploaded.sha256, localDataUrl);
+        state.profileMediaUploading[slot] = false;
+        state.profileMediaError[slot] = null;
+        showToast(label + " uploaded \u2014 click Save Community Profile to apply", "positive");
+      } catch (uploadErr) {
+        if (state.profileMediaSeq[slot] !== seq || epoch !== state.profileMediaEpoch) return;
+        if (state.profileDraft) {
+          state.profileDraft[urlField] = prevUrl;
+        }
+        state.profileMediaLocalPreview[slot] = prevPreview;
+        state.profileMediaUploading[slot] = false;
+        state.profileMediaError[slot] = uploadErr ? uploadErr.message : "Could not upload image.";
+        showToast(state.profileMediaError[slot], "danger");
+      } finally {
+        if (state.profileMediaSeq[slot] === seq && epoch === state.profileMediaEpoch) {
+          render();
+        }
+      }
+    }
+
+    function renderProfileMediaPanel(perms, draft, slot) {
+      const isAvatar = slot === "avatar";
+      const urlField = isAvatar ? "avatar_image_url" : "banner_image_url";
+      const currentUrl = draft[urlField];
+      const localPreview = state.profileMediaLocalPreview[slot];
+      const uploading = Boolean(state.profileMediaUploading[slot]);
+      const errText = state.profileMediaError[slot];
+      const titleText = isAvatar ? "Community Avatar" : "Community Banner";
+      const hintText = isAvatar
+        ? "Square emblem shown in directory cards and navigation (JPEG, PNG, or WebP up to 2 MB)."
+        : "Wide header image shown on your community profile (JPEG, PNG, or WebP up to 2 MB).";
+
+      const frame = el("div", { className: isAvatar ? "profile-avatar-frame" : "profile-banner-frame" });
+      if (isSafeImageDataUrl(localPreview)) {
+        frame.appendChild(createSafeImageEl(localPreview, titleText + " preview", "profile-media-img"));
+      } else if (currentUrl) {
+        const sha = extractBlossomCoverSha256(currentUrl);
+        if (sha) {
+          const cached = state.profileMediaCache.get(sha);
+          if (isSafeImageDataUrl(cached)) {
+            frame.appendChild(createSafeImageEl(cached, titleText + " preview", "profile-media-img"));
+          } else {
+            const expectedUrl = currentUrl;
+            const epoch = state.profileMediaEpoch;
+            frame.appendChild(
+              el("span", {
+                className: "profile-media-empty",
+                text: state.profileMediaFailed.has(sha) ? "Preview unavailable" : "Loading preview\u2026",
+              }),
+            );
+            ensureProfileMediaDataUrl(sha).then(function (dataUrl) {
+              if (
+                !frame.isConnected ||
+                epoch !== state.profileMediaEpoch ||
+                !state.profileDraft ||
+                state.profileDraft[urlField] !== expectedUrl
+              ) {
+                return;
+              }
+              if (isSafeImageDataUrl(dataUrl)) {
+                frame.replaceChildren(createSafeImageEl(dataUrl, titleText + " preview", "profile-media-img"));
+              } else {
+                frame.replaceChildren(el("span", { className: "profile-media-empty", text: "Preview unavailable" }));
+              }
+            });
+          }
+        }
+      } else {
+        frame.appendChild(
+          el("div", { className: "profile-media-empty" }, [
+            iconEl("image", "icon-lg"),
+            el("span", { text: isAvatar ? "No avatar" : "No banner" }),
+          ]),
+        );
+      }
+
+      const controls = [];
+      if (perms.canWriteProfile) {
+        const fileIn = el("input", {
+          id: "profile-media-input-" + slot,
+          className: "course-cover-file-input",
+          type: "file",
+          accept: "image/jpeg,image/png,image/webp",
+          disabled: uploading || state.profileSaving,
+        });
+        fileIn.addEventListener("change", function () {
+          const file = fileIn.files && fileIn.files[0];
+          fileIn.value = "";
+          if (!file) return;
+          uploadProfileMediaSlot(slot, file);
+        });
+        controls.push(fileIn);
+
+        if (currentUrl || localPreview) {
+          const rmBtn = el(
+            "button",
+            {
+              type: "button",
+              className: "btn btn-danger btn-sm",
+              disabled: uploading || state.profileSaving,
+            },
+            [iconEl("trash", "icon-sm icon-danger"), "Remove"],
+          );
+          rmBtn.addEventListener("click", function () {
+            state.profileMediaSeq[slot] = (state.profileMediaSeq[slot] || 0) + 1;
+            draft[urlField] = null;
+            state.profileMediaLocalPreview[slot] = null;
+            state.profileMediaUploading[slot] = false;
+            state.profileMediaError[slot] = null;
+            render();
+          });
+          controls.push(el("div", { className: "btn-row" }, [rmBtn]));
+        }
+      }
+
+      if (uploading) {
+        controls.push(el("span", { className: "pill pill-gold" }, [iconEl("clock", "icon-sm"), "Uploading\u2026"]));
+      } else if (currentUrl) {
+        const sha = extractBlossomCoverSha256(currentUrl);
+        controls.push(
+          el("span", { className: "pill pill-positive mono" }, [
+            iconEl("check-circle", "icon-sm icon-positive"),
+            sha ? "Blossom " + shortHex(sha, 8, 6) : "Attached",
+          ]),
+        );
+      }
+
+      if (errText) {
+        controls.push(
+          el("div", { className: "banner banner-danger", role: "alert" }, [
+            iconEl("warning", "icon-sm icon-danger"),
+            el("span", { text: errText }),
+          ]),
+        );
+      }
+
+      const panel = el("div", { className: "profile-media-card" }, [
+        el("div", null, [
+          el("strong", { text: titleText }),
+          el("div", { className: "field-hint", text: hintText }),
+        ]),
+      ]);
+      if (isAvatar) {
+        panel.appendChild(
+          el("div", { className: "profile-avatar-row" }, [
+            frame,
+            el("div", { className: "course-cover-controls" }, controls),
+          ]),
+        );
+      } else {
+        panel.appendChild(frame);
+        panel.appendChild(el("div", { className: "course-cover-controls" }, controls));
+      }
+      return panel;
+    }
+
+    function renderProfileTab(perms) {
+      const wrap = el("div", { className: "stack-lg" });
+
+      if (!perms.canWriteProfile) {
+        wrap.appendChild(
+          el("div", { className: "banner banner-info" }, [
+            iconEl("shield", "icon-sm"),
+            el("span", {
+              text: "Read-only preview. Only Owner or Board Admin roles can update community profile settings, media, or market categories.",
+            }),
+          ]),
+        );
+      }
+
+      if (!state.profileLoaded || !state.profileDraft) {
+        wrap.appendChild(
+          el("section", { className: "card empty-state" }, [
+            iconEl("home-heart", "icon-xl"),
+            el("p", { text: state.profileLoading ? "Loading community profile\u2026" : "Community profile not loaded yet." }),
+          ]),
+        );
+        return wrap;
+      }
+
+      const draft = state.profileDraft;
+      const saved = state.communityProfile;
+      const disabled = !perms.canWriteProfile || state.profileSaving;
+
+      // Card 1: Identity & Discovery Form
+      const idCard = el("section", { className: "card form-stack" });
+      idCard.appendChild(
+        el("div", { className: "card-header" }, [
+          el("div", null, [
+            el("h3", { className: "card-title" }, [iconEl("home-heart"), "Community Identity & NIP-11 Discovery"]),
+            el("p", {
+              className: "card-subtitle",
+              text: "Changes propagate immediately to the live NIP-11 relay document and Kijiji app discovery cards.",
+            }),
+          ]),
+          saved && saved.updated_at_unix
+            ? el("span", {
+                className: "pill pill-neutral",
+                text: "Updated " + formatUnixTime(saved.updated_at_unix),
+              })
+            : null,
+        ]),
+      );
+
+      const nameIn = el("input", {
+        id: "profile-display-name",
+        className: "input",
+        type: "text",
+        maxlength: "64",
+        required: true,
+        disabled,
+        placeholder: "e.g. Kimbo Circular Village",
+        value: draft.display_name,
+      });
+      nameIn.addEventListener("input", function () {
+        draft.display_name = nameIn.value;
+      });
+
+      const contactIn = el("input", {
+        id: "profile-contact",
+        className: "input",
+        type: "text",
+        maxlength: "128",
+        disabled,
+        placeholder: "e.g. stewards@community.example or npub1\u2026",
+        value: draft.contact,
+      });
+      contactIn.addEventListener("input", function () {
+        draft.contact = contactIn.value;
+      });
+
+      const descIn = el("textarea", {
+        id: "profile-description",
+        className: "textarea",
+        rows: "3",
+        maxlength: "500",
+        disabled,
+        placeholder: "Short description shown on public directory cards (0\u2013500 chars, no GPS coordinates).",
+      });
+      descIn.value = draft.description;
+      descIn.addEventListener("input", function () {
+        draft.description = descIn.value;
+      });
+
+      const welcomeIn = el("textarea", {
+        id: "profile-welcome",
+        className: "textarea",
+        rows: "3",
+        maxlength: "500",
+        disabled,
+        placeholder: "Friendly welcome message greeted to newly admitted members (0\u2013500 chars).",
+      });
+      welcomeIn.value = draft.welcome_message;
+      welcomeIn.addEventListener("input", function () {
+        draft.welcome_message = welcomeIn.value;
+      });
+
+      const langIn = el("input", {
+        id: "profile-language",
+        className: "input input-mono",
+        type: "text",
+        maxlength: "16",
+        disabled,
+        placeholder: "en",
+        value: draft.default_language,
+      });
+      langIn.addEventListener("input", function () {
+        draft.default_language = langIn.value.trim();
+      });
+
+      const langChips = el(
+        "div",
+        { className: "quick-chip-row" },
+        LANGUAGE_PRESETS.map(function (code) {
+          const btn = el("button", {
+            type: "button",
+            className: draft.default_language.toLowerCase() === code ? "quick-chip is-active" : "quick-chip",
+            disabled,
+            text: code,
+          });
+          btn.addEventListener("click", function () {
+            draft.default_language = code;
+            render();
+          });
+          return btn;
+        }),
+      );
+
+      const currIn = el("input", {
+        id: "profile-currency",
+        className: "input input-mono",
+        type: "text",
+        maxlength: "4",
+        disabled,
+        placeholder: "KES",
+        value: draft.default_currency,
+      });
+      currIn.addEventListener("input", function () {
+        draft.default_currency = currIn.value.toUpperCase();
+      });
+
+      const currChips = el(
+        "div",
+        { className: "quick-chip-row" },
+        CURRENCY_PRESETS.map(function (code) {
+          const btn = el("button", {
+            type: "button",
+            className: draft.default_currency.toUpperCase() === code ? "quick-chip is-active" : "quick-chip",
+            disabled,
+            text: code,
+          });
+          btn.addEventListener("click", function () {
+            draft.default_currency = code;
+            render();
+          });
+          return btn;
+        }),
+      );
+
+      idCard.appendChild(
+        el("div", { className: "form-grid-2" }, [
+          el("div", { className: "field" }, [
+            el("label", { for: "profile-display-name", text: "Community Name (1\u201364 chars)" }),
+            nameIn,
+          ]),
+          el("div", { className: "field" }, [
+            el("label", { for: "profile-contact", text: "Operator Contact (optional, max 128 chars)" }),
+            contactIn,
+          ]),
+        ]),
+      );
+
+      idCard.appendChild(
+        el("div", { className: "field" }, [
+          el("label", { for: "profile-description", text: "Community Description (max 500 chars)" }),
+          descIn,
+        ]),
+      );
+
+      idCard.appendChild(
+        el("div", { className: "field" }, [
+          el("label", { for: "profile-welcome", text: "Member Welcome Message (max 500 chars)" }),
+          welcomeIn,
+        ]),
+      );
+
+      idCard.appendChild(
+        el("div", { className: "form-grid-2" }, [
+          el("div", { className: "field" }, [
+            el("label", { for: "profile-language", text: "Default Language (BCP-47, 2\u201316 chars)" }),
+            langIn,
+            langChips,
+          ]),
+          el("div", { className: "field" }, [
+            el("label", { for: "profile-currency", text: "Default Currency (3\u20134 uppercase letters)" }),
+            currIn,
+            currChips,
+          ]),
+        ]),
+      );
+
+      wrap.appendChild(idCard);
+
+      // Card 2: Community Avatar & Banner Media
+      const mediaCard = el("section", { className: "card form-stack" });
+      mediaCard.appendChild(
+        el("div", { className: "card-header" }, [
+          el("div", null, [
+            el("h3", { className: "card-title" }, [iconEl("image"), "Community Avatar & Banner"]),
+            el("p", {
+              className: "card-subtitle",
+              text: "Stored on your community Blossom server with automatic EXIF metadata stripping.",
+            }),
+          ]),
+        ]),
+      );
+      mediaCard.appendChild(
+        el("div", { className: "profile-media-grid" }, [
+          renderProfileMediaPanel(perms, draft, "avatar"),
+          renderProfileMediaPanel(perms, draft, "banner"),
+        ]),
+      );
+      wrap.appendChild(mediaCard);
+
+      // Card 3: Custom Market Categories Builder (1..=20)
+      const catCard = el("section", { className: "card form-stack" });
+      const cats = Array.isArray(draft.market_categories) ? draft.market_categories : [];
+
+      const resetCatsBtn = perms.canWriteProfile
+        ? el(
+            "button",
+            {
+              type: "button",
+              className: "btn btn-ghost btn-sm",
+              disabled,
+            },
+            [iconEl("refresh", "icon-sm"), "Reset to Defaults"],
+          )
+        : null;
+      if (resetCatsBtn) {
+        resetCatsBtn.addEventListener("click", function () {
+          draft.market_categories = DEFAULT_MARKET_CATEGORIES.slice();
+          state.profileCategoryInput = "";
+          render();
+          showToast("Restored 12 canonical default market categories (unsaved)", "info");
+        });
+      }
+
+      catCard.appendChild(
+        el("div", { className: "card-header" }, [
+          el("div", null, [
+            el("h3", { className: "card-title" }, [iconEl("list"), "Custom Market Categories"]),
+            el("p", {
+              className: "card-subtitle",
+              text: "Members choose from this ordered list when posting local Market listings (1 to 20 unique categories, 2\u201332 chars each).",
+            }),
+          ]),
+          el("div", { className: "btn-row" }, [
+            el("span", {
+              className: cats.length >= MARKET_CATEGORIES_MAX ? "pill pill-bitcoin" : "pill pill-neutral",
+              text: String(cats.length) + " / " + String(MARKET_CATEGORIES_MAX),
+            }),
+            resetCatsBtn,
+          ]),
+        ]),
+      );
+
+      if (perms.canWriteProfile) {
+        const addCatIn = el("input", {
+          id: "profile-add-category",
+          className: "input",
+          type: "text",
+          maxlength: "32",
+          disabled: disabled || cats.length >= MARKET_CATEGORIES_MAX,
+          placeholder:
+            cats.length >= MARKET_CATEGORIES_MAX
+              ? "Maximum of 20 categories reached"
+              : "Add a category (e.g. Solar & Energy, Books, Seeds\u2026)",
+          value: state.profileCategoryInput,
+        });
+        addCatIn.addEventListener("input", function () {
+          state.profileCategoryInput = addCatIn.value;
+        });
+
+        const addCategoryAction = function () {
+          if (cats.length >= MARKET_CATEGORIES_MAX) {
+            showToast("Maximum of 20 market categories allowed", "danger");
+            return;
+          }
+          const check = validateSingleMarketCategory(state.profileCategoryInput);
+          if (!check.ok) {
+            showToast(check.reason, "danger");
+            return;
+          }
+          const lower = check.value.toLowerCase();
+          if (cats.some(function (c) { return c.toLowerCase() === lower; })) {
+            showToast('Category "' + check.value + '" already exists', "danger");
+            return;
+          }
+          draft.market_categories.push(check.value);
+          state.profileCategoryInput = "";
+          render();
+        };
+
+        addCatIn.addEventListener("keydown", function (evt) {
+          if (evt.key === "Enter") {
+            evt.preventDefault();
+            addCategoryAction();
+          }
+        });
+
+        const addCatBtn = el(
+          "button",
+          {
+            type: "button",
+            className: "btn btn-secondary",
+            disabled: disabled || cats.length >= MARKET_CATEGORIES_MAX,
+          },
+          [iconEl("plus", "icon-sm"), "Add Category"],
+        );
+        addCatBtn.addEventListener("click", addCategoryAction);
+
+        catCard.appendChild(el("div", { className: "category-add-row" }, [addCatIn, addCatBtn]));
+      }
+
+      const catList = el("div", { className: "category-list" });
+      for (let i = 0; i < cats.length; i += 1) {
+        const label = cats[i];
+        const rowActions = [];
+        if (perms.canWriteProfile) {
+          const upBtn = el(
+            "button",
+            {
+              type: "button",
+              className: "notion-icon-btn",
+              title: "Move up",
+              "aria-label": "Move " + label + " up",
+              disabled: disabled || i === 0,
+            },
+            iconEl("arrow-up", "icon-sm"),
+          );
+          upBtn.addEventListener("click", function () {
+            if (i <= 0) return;
+            const tmp = draft.market_categories[i - 1];
+            draft.market_categories[i - 1] = draft.market_categories[i];
+            draft.market_categories[i] = tmp;
+            render();
+          });
+
+          const downBtn = el(
+            "button",
+            {
+              type: "button",
+              className: "notion-icon-btn",
+              title: "Move down",
+              "aria-label": "Move " + label + " down",
+              disabled: disabled || i === cats.length - 1,
+            },
+            iconEl("arrow-down", "icon-sm"),
+          );
+          downBtn.addEventListener("click", function () {
+            if (i >= draft.market_categories.length - 1) return;
+            const tmp = draft.market_categories[i + 1];
+            draft.market_categories[i + 1] = draft.market_categories[i];
+            draft.market_categories[i] = tmp;
+            render();
+          });
+
+          const delBtn = el(
+            "button",
+            {
+              type: "button",
+              className: "notion-icon-btn",
+              title: cats.length <= MARKET_CATEGORIES_MIN ? "At least 1 category is required" : "Remove category",
+              "aria-label": "Remove " + label,
+              disabled: disabled || cats.length <= MARKET_CATEGORIES_MIN,
+            },
+            iconEl("trash", "icon-sm icon-danger"),
+          );
+          delBtn.addEventListener("click", function () {
+            if (draft.market_categories.length <= MARKET_CATEGORIES_MIN) {
+              showToast("At least 1 market category is required", "danger");
+              return;
+            }
+            draft.market_categories.splice(i, 1);
+            render();
+          });
+          rowActions.push(upBtn, downBtn, delBtn);
+        }
+
+        catList.appendChild(
+          el("div", { className: "category-item" }, [
+            el("div", { className: "category-item-left" }, [
+              el("span", { className: "category-index", text: String(i + 1) }),
+              el("span", { className: "category-label", text: label }),
+            ]),
+            rowActions.length > 0 ? el("div", { className: "notion-block-actions" }, rowActions) : null,
+          ]),
+        );
+      }
+      catCard.appendChild(catList);
+      wrap.appendChild(catCard);
+
+      // Save Action Bar (Owner | BoardAdmin)
+      if (perms.canWriteProfile) {
+        const mediaBusy = Boolean(state.profileMediaUploading.avatar || state.profileMediaUploading.banner);
+        const saveBtn = el(
+          "button",
+          {
+            type: "button",
+            className: "btn btn-primary",
+            disabled: state.profileSaving || mediaBusy,
+          },
+          [
+            iconEl("check-circle", "icon-sm"),
+            state.profileSaving
+              ? "Saving Profile\u2026"
+              : mediaBusy
+                ? "Waiting for media upload\u2026"
+                : "Save Community Profile",
+          ],
+        );
+        saveBtn.addEventListener("click", async function () {
+          if (state.profileSaving || mediaBusy) return;
+          const displayName = String(draft.display_name || "").trim();
+          const description = String(draft.description || "").trim();
+          const welcomeMsg = String(draft.welcome_message || "").trim();
+          const contact = String(draft.contact || "").trim();
+          const defaultLang = String(draft.default_language || "").trim();
+          const defaultCurr = String(draft.default_currency || "").trim().toUpperCase();
+
+          if (!displayName || Array.from(displayName).length > 64) {
+            showToast("Community Name is required (1 to 64 characters)", "danger");
+            return;
+          }
+          for (const [label, val] of [
+            ["Community Name", displayName],
+            ["Description", description],
+            ["Welcome Message", welcomeMsg],
+            ["Contact", contact],
+          ]) {
+            if (hasForbiddenControlOrBidi(val, label === "Description" || label === "Welcome Message")) {
+              showToast(label + " contains forbidden control or invisible characters", "danger");
+              return;
+            }
+            if (containsGpsPattern(val)) {
+              showToast(label + " cannot include GPS coordinates or map URLs", "danger");
+              return;
+            }
+            if (!detectRawHtmlOrScript(val).ok) {
+              showToast(label + " cannot include raw HTML or scripts", "danger");
+              return;
+            }
+          }
+          const catCheck = validateMarketCategories(draft.market_categories);
+          if (!catCheck.ok) {
+            showToast(catCheck.reason, "danger");
+            return;
+          }
+
+          state.profileSaving = true;
+          render();
+          try {
+            const updated = await api.putCommunityProfile({
+              display_name: displayName,
+              description,
+              welcome_message: welcomeMsg,
+              contact,
+              default_language: defaultLang,
+              default_currency: defaultCurr,
+              tourist_can_post_general: Boolean(draft.tourist_can_post_general),
+              market_categories: catCheck.categories,
+              avatar_image_url: draft.avatar_image_url || null,
+              banner_image_url: draft.banner_image_url || null,
+            });
+            const norm = normalizeCommunityProfile(updated);
+            state.communityProfile = norm;
+            state.profileDraft = cloneProfileToDraft(norm);
+            state.townsquareTouristCanPost = norm.tourist_can_post_general;
+            state.profileMediaLocalPreview = { avatar: null, banner: null };
+            showToast("Community profile saved \u2014 live NIP-11 relay info updated!", "positive");
+          } catch (err) {
+            showToast(err ? err.message : "Could not save community profile", "danger");
+          } finally {
+            state.profileSaving = false;
+            render();
+          }
+        });
+
+        wrap.appendChild(
+          el("section", { className: "card" }, [
+            el("div", { className: "wizard-footer" }, [
+              el("span", {
+                className: "field-hint",
+                text: "Saving immediately updates your relay NIP-11 document and member app discovery card.",
+              }),
+              saveBtn,
+            ]),
+          ]),
+        );
+      }
+
+      return wrap;
+    }
+
+    // ==================== SHARED GOVERNANCE PHONE SIGNING STRIP (gsq_) ====================
+
+    async function cancelGovernanceSignReq(reqId) {
+      try {
+        await api.cancelGovernanceSignRequest(reqId);
+        showToast("Cancelled pending phone signature request", "positive");
+        if (state.activeTab === "townsquare") {
+          await loadTownsquare(false);
+        } else if (state.activeTab === "chats") {
+          await loadChats(false);
+        } else {
+          const res = await api.getPendingGovernanceSignRequests();
+          state.pendingGovernanceSignRequests = (Array.isArray(res && res.requests) ? res.requests : []).map(
+            normalizeGovernanceSignRequest,
+          );
+          syncGovSignPendingPolling();
+        }
+        render();
+      } catch (err) {
+        showToast(err ? err.message : "Could not cancel governance signature request", "danger");
+      }
+    }
+
+    function renderGovernancePendingStrip(targetTab) {
+      const tab = targetTab || state.activeTab;
+      const filtered = filterGovernanceSignRequestsForTab(state.pendingGovernanceSignRequests, tab);
+      if (filtered.length === 0) return null;
+
+      const box = el("section", { className: "pending-sign-card", role: "status" });
+      const checkBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
+        iconEl("refresh", "icon-sm"),
+        "Check Now",
+      ]);
+      checkBtn.addEventListener("click", function () {
+        if (tab === "townsquare") {
+          loadTownsquare(false).then(render);
+        } else {
+          loadChats(false).then(render);
+        }
+      });
+
+      box.appendChild(
+        el("div", { className: "card-header" }, [
+          el("div", null, [
+            el("h3", { className: "card-title" }, [
+              iconEl("phone"),
+              "Pending Governance Signatures on Your Phone (" + String(filtered.length) + ")",
+            ]),
+            el("p", {
+              className: "card-subtitle",
+              text: "Open Workshop \u2192 Admin Dashboard Login in your Kijiji phone app to sign with your own key. Auto-checking every 3 seconds\u2026",
+            }),
+          ]),
+          checkBtn,
+        ]),
+      );
+
+      for (let i = 0; i < filtered.length; i += 1) {
+        const req = filtered[i];
+        const kindLabel = req.kind === 30078 ? "Official Group (30078)" : "Announcement (kind:1)";
+        const cancelBtn = el("button", { type: "button", className: "btn btn-danger btn-sm" }, [
+          iconEl("close", "icon-sm icon-danger"),
+          "Cancel",
+        ]);
+        cancelBtn.addEventListener("click", function () {
+          cancelGovernanceSignReq(req.req_id);
+        });
+
+        const pills = [
+          el("span", { className: "pill pill-gold", text: kindLabel }),
+          el("strong", { text: req.summary_label || req.target_slug }),
+        ];
+        if (req.kind === 1 && req.pin_after_publish) {
+          pills.push(el("span", { className: "pill pill-bitcoin", text: "Pin on publish" }));
+        }
+
+        box.appendChild(
+          el("div", { className: "pending-sign-item" }, [
+            el("div", null, [
+              el("div", { className: "merchant-meta" }, pills),
+              el("div", {
+                className: "field-hint mono",
+                "data-gov-sign-expires": String(req.expires_at_unix),
+                text: "Expires in " + formatCountdownSeconds(req.expires_at_unix),
+              }),
+            ]),
+            cancelBtn,
+          ]),
+        );
+      }
+
+      return box;
+    }
+
+    function renderAuthorChip(pubkeyHex) {
+      const handle = findMemberHandleByPubkey(pubkeyHex);
+      const fullNpub = pubkeyHexToNpub(pubkeyHex || "");
+      const shortNpub = formatNpubShort(fullNpub || pubkeyHex || "");
+      const copyBtn = el(
+        "button",
+        {
+          type: "button",
+          className: "btn btn-ghost btn-sm",
+          title: "Copy author npub (" + (fullNpub || pubkeyHex || "") + ")",
+        },
+        [iconEl("copy", "icon-sm"), handle ? "@" + handle + " \u00B7 " + shortNpub : shortNpub],
+      );
+      copyBtn.addEventListener("click", function () {
+        copyText(fullNpub || pubkeyHex || "", "Author npub");
+      });
+      return copyBtn;
+    }
+
+    // ==================== TAB: TOWNSQUARE MODERATION & ANNOUNCEMENTS (ADR-0006 §15.3) ====================
+
+    function renderTownsquareReasonDrawer(target, onConfirm) {
+      const isRemove = target.type === "remove";
+      const presets = isRemove
+        ? ["Spam or commercial flooding", "Scam or malicious link", "Harassment or abusive content", "Off-topic violation"]
+        : ["Reviewed \u2014 follows community guidelines", "Duplicate or false report"];
+
+      const drawer = el("div", {
+        className: isRemove ? "inline-reason-drawer inline-reason-drawer-danger" : "inline-reason-drawer",
+      });
+
+      const reasonIn = el("input", {
+        className: "input",
+        type: "text",
+        maxlength: "128",
+        required: true,
+        disabled: state.townsquareActionBusy,
+        placeholder: isRemove
+          ? "Required audit reason for removing this post (1\u2013128 chars)\u2026"
+          : "Required audit reason for dismissing reports (1\u2013128 chars)\u2026",
+        value: state.townsquareActionReason,
+      });
+      reasonIn.addEventListener("input", function () {
+        state.townsquareActionReason = reasonIn.value;
+      });
+
+      const chips = el(
+        "div",
+        { className: "quick-chip-row" },
+        presets.map(function (p) {
+          const btn = el("button", {
+            type: "button",
+            className: "quick-chip",
+            disabled: state.townsquareActionBusy,
+            text: p,
+          });
+          btn.addEventListener("click", function () {
+            state.townsquareActionReason = p;
+            reasonIn.value = p;
+          });
+          return btn;
+        }),
+      );
+
+      const confirmBtn = el(
+        "button",
+        {
+          type: "button",
+          className: isRemove ? "btn btn-danger-solid btn-sm" : "btn btn-primary btn-sm",
+          disabled: state.townsquareActionBusy,
+        },
+        [
+          iconEl(isRemove ? "trash" : "check-circle", "icon-sm"),
+          state.townsquareActionBusy
+            ? "Saving\u2026"
+            : isRemove
+              ? "Confirm Remove Post"
+              : "Confirm Dismiss Reports",
+        ],
+      );
+      confirmBtn.addEventListener("click", onConfirm);
+
+      const cancelBtn = el(
+        "button",
+        {
+          type: "button",
+          className: "btn btn-ghost btn-sm",
+          disabled: state.townsquareActionBusy,
+          text: "Cancel",
+        },
+      );
+      cancelBtn.addEventListener("click", function () {
+        state.townsquareActionTarget = null;
+        state.townsquareActionReason = "";
+        render();
+      });
+
+      drawer.appendChild(
+        el("strong", {
+          text: isRemove
+            ? "Remove Post from Townsquare (logged to hash-chained audit trail)"
+            : "Dismiss Pending Reports (logged to hash-chained audit trail)",
+        }),
+      );
+      drawer.appendChild(reasonIn);
+      drawer.appendChild(chips);
+      drawer.appendChild(el("div", { className: "btn-row" }, [confirmBtn, cancelBtn]));
+      return drawer;
+    }
+
+    async function executeTownsquareModerationAction() {
+      const target = state.townsquareActionTarget;
+      if (!target || state.townsquareActionBusy) return;
+      const reason = String(state.townsquareActionReason || "").trim();
+      if (!reason || reason.length > 128) {
+        showToast("Enter an audit reason between 1 and 128 characters", "danger");
+        return;
+      }
+      state.townsquareActionBusy = true;
+      render();
+      try {
+        if (target.type === "remove") {
+          await api.removeTownsquarePost(target.eventId, reason);
+          showToast("Post removed and tombstoned in audit log", "positive");
+        } else {
+          await api.dismissTownsquareReport(target.eventId, reason);
+          showToast("Pending report signals dismissed", "positive");
+        }
+        state.townsquareActionTarget = null;
+        state.townsquareActionReason = "";
+        await loadTownsquare(false);
+      } catch (err) {
+        if (err && err.status === 403) {
+          showToast(
+            err.message || "Action forbidden: Moderators cannot remove Steward-authored posts.",
+            "danger",
+          );
+        } else {
+          showToast(err ? err.message : "Moderation action failed", "danger");
+        }
+      } finally {
+        state.townsquareActionBusy = false;
+        render();
+      }
+    }
+
+    async function publishAnnouncementAction(mode) {
+      if (state.townsquarePublishing) return;
+      let built;
+      try {
+        built = buildAnnouncementEventDraft({
+          content: state.townsquareAnnouncementBody,
+          pin: state.townsquareAnnouncementPin,
+        });
+      } catch (err) {
+        showToast(err ? err.message : "Check announcement message text", "danger");
+        return;
+      }
+
+      state.townsquarePublishing = true;
+      render();
+      try {
+        if (mode === "nip07") {
+          const signed = await api.signNostrEventNip07(built.event);
+          await api.publishTownsquareAnnouncement(signed, built.pin_after_publish);
+          showToast("Official announcement signed and published live!", "positive");
+        } else {
+          await api.createGovernanceSignRequest({
+            kind: 1,
+            tags: built.event.tags,
+            content: built.event.content,
+            summary_label: built.summary_label,
+            pin_after_publish: built.pin_after_publish,
+          });
+          showToast(
+            "Announcement queued \u2014 open Workshop \u2192 Admin Dashboard Login on your Kijiji phone to sign",
+            "positive",
+          );
+        }
+        state.townsquareAnnouncementBody = "";
+        state.townsquareAnnouncementPin = false;
+        await loadTownsquare(false);
+      } catch (err) {
+        showToast(err ? err.message : "Could not publish announcement", "danger");
+      } finally {
+        state.townsquarePublishing = false;
+        render();
+      }
+    }
+
+    function renderTownsquareTab(perms) {
+      const wrap = el("div", { className: "stack-lg" });
+
+      if (!state.townsquareLoaded && state.townsquareLoading) {
+        wrap.appendChild(
+          el("section", { className: "card empty-state" }, [
+            iconEl("megaphone", "icon-xl"),
+            el("p", { text: "Loading Townsquare moderation queue & announcements\u2026" }),
+          ]),
+        );
+        return wrap;
+      }
+
+      // 1. Top Policy Bar + Confidential E2EE Reports Notice
+      const policyCard = el("section", { className: "card form-stack" });
+      const touristToggle = el("input", {
+        id: "townsquare-tourist-policy",
+        type: "checkbox",
+        checked: state.townsquareTouristCanPost,
+        disabled: !perms.canPublishAnnouncements || state.townsquarePolicySaving,
+      });
+      touristToggle.addEventListener("change", async function () {
+        if (!perms.canPublishAnnouncements || state.townsquarePolicySaving) return;
+        const nextVal = touristToggle.checked;
+        state.townsquarePolicySaving = true;
+        render();
+        try {
+          const res = await api.putTownsquarePolicy(nextVal);
+          const applied = Boolean(res && res.tourist_can_post_general);
+          state.townsquareTouristCanPost = applied;
+          if (state.communityProfile) state.communityProfile.tourist_can_post_general = applied;
+          if (state.profileDraft) state.profileDraft.tourist_can_post_general = applied;
+          showToast(
+            applied
+              ? "Visiting Tourists can now post in #general"
+              : "Visiting Tourists restricted to read-only in #general",
+            "positive",
+          );
+        } catch (err) {
+          showToast(err ? err.message : "Could not update #general Tourist posting policy", "danger");
+        } finally {
+          state.townsquarePolicySaving = false;
+          render();
+        }
+      });
+
+      policyCard.appendChild(
+        el("div", { className: "card-header" }, [
+          el("h3", { className: "card-title" }, [iconEl("shield"), "Townsquare Policy"]),
+          el("span", {
+            className: state.townsquareTouristCanPost ? "pill pill-positive" : "pill pill-neutral",
+            text: state.townsquareTouristCanPost ? "Tourists Can Post in #general" : "Members Only in #general",
+          }),
+        ]),
+      );
+
+      policyCard.appendChild(
+        el("label", { className: "toggle-row", for: "townsquare-tourist-policy" }, [
+          el("div", null, [
+            el("div", { className: "toggle-title" }, [
+              iconEl("tourist", "icon-sm"),
+              "Allow visiting Tourists to post in #general",
+            ]),
+            el("div", {
+              className: "toggle-desc",
+              text: perms.canPublishAnnouncements
+                ? "Applies immediately to live WebSocket ACLs and NIP-11 relay info."
+                : "Managed by Owner or Board Admin roles.",
+            }),
+          ]),
+          touristToggle,
+        ]),
+      );
+
+      policyCard.appendChild(
+        el("div", { className: "banner banner-info" }, [
+          iconEl("info", "icon-sm"),
+          el("span", { text: state.townsquareEncryptedNotice }),
+        ]),
+      );
+      wrap.appendChild(policyCard);
+
+      // Pending Governance Phone Signatures Slot
+      const pendingSlot = el("div", { id: "townsquare-gov-pending-slot" });
+      const pendingStrip = renderGovernancePendingStrip("townsquare");
+      if (pendingStrip) pendingSlot.appendChild(pendingStrip);
+      wrap.appendChild(pendingSlot);
+
+      // 2. Highlighted Reported Posts Queue
+      const reportedCard = el("section", { className: "card reported-queue-card form-stack" });
+      reportedCard.appendChild(
+        el("div", { className: "card-header" }, [
+          el("div", null, [
+            el("h3", { className: "card-title" }, [
+              iconEl("warning", state.townsquareReportedPosts.length > 0 ? "icon-danger" : ""),
+              "Reported Posts Queue",
+            ]),
+            el("p", {
+              className: "card-subtitle",
+              text: "Anonymous member report signals sorted by priority. Removing a post tombstones it and resolves all pending reports.",
+            }),
+          ]),
+          el("span", {
+            className: state.townsquareReportedPosts.length > 0 ? "pill pill-danger" : "pill pill-positive",
+            text:
+              state.townsquareReportedPosts.length > 0
+                ? String(state.townsquareReportedPosts.length) + " waiting"
+                : "Queue clear",
+          }),
+        ]),
+      );
+
+      if (state.townsquareReportedPosts.length === 0) {
+        reportedCard.appendChild(
+          el("div", { className: "empty-state" }, [
+            iconEl("check-circle", "icon-xl icon-positive"),
+            el("p", { text: "No reported Townsquare posts waiting for review." }),
+          ]),
+        );
+      } else {
+        const list = el("div", { className: "stack-md" });
+        for (let i = 0; i < state.townsquareReportedPosts.length; i += 1) {
+          const item = state.townsquareReportedPosts[i];
+          const badges = [
+            el("span", {
+              className: "pill pill-danger",
+              text: String(item.report_count) + " report" + (item.report_count === 1 ? "" : "s"),
+            }),
+            el("span", { className: "pill pill-neutral", text: formatTownsquareKindLabel(item.kind) }),
+            el("span", { className: "pill pill-neutral mono", text: "#" + item.channel_scope }),
+          ];
+          for (let c = 0; c < item.categories.length; c += 1) {
+            const cat = item.categories[c];
+            const meta = REPORT_CATEGORY_META[cat] || { label: cat, cls: "pill pill-neutral" };
+            badges.push(el("span", { className: meta.cls, text: meta.label }));
+          }
+
+          const row = el("article", { className: "reported-post-item" }, [
+            el("div", { className: "merchant-head" }, [
+              el("div", { className: "merchant-meta" }, badges),
+              el("span", {
+                className: "field-hint",
+                text: item.latest_report_at_unix
+                  ? "Reported " + formatUnixTime(item.latest_report_at_unix)
+                  : formatUnixTime(item.created_at),
+              }),
+            ]),
+            el("div", { className: "merchant-meta" }, [
+              renderAuthorChip(item.pubkey),
+              el("span", { className: "field-hint mono", text: "id: " + shortHex(item.event_id, 8, 6) }),
+            ]),
+            el("div", { className: "post-content-box", text: item.content_preview || "(empty content)" }),
+          ]);
+
+          if (perms.canModerateTownsquare) {
+            const rmBtn = el("button", { type: "button", className: "btn btn-danger btn-sm" }, [
+              iconEl("trash", "icon-sm icon-danger"),
+              "Remove Post",
+            ]);
+            rmBtn.addEventListener("click", function () {
+              state.townsquareActionTarget = { type: "remove", eventId: item.event_id };
+              state.townsquareActionReason = "";
+              render();
+            });
+
+            const dismissBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
+              iconEl("check-circle", "icon-sm"),
+              "Dismiss Reports",
+            ]);
+            dismissBtn.addEventListener("click", function () {
+              state.townsquareActionTarget = { type: "dismiss", eventId: item.event_id };
+              state.townsquareActionReason = "";
+              render();
+            });
+
+            row.appendChild(el("div", { className: "btn-row" }, [rmBtn, dismissBtn]));
+
+            if (state.townsquareActionTarget && state.townsquareActionTarget.eventId === item.event_id) {
+              row.appendChild(
+                renderTownsquareReasonDrawer(state.townsquareActionTarget, executeTownsquareModerationAction),
+              );
+            }
+          }
+
+          list.appendChild(row);
+        }
+        reportedCard.appendChild(list);
+      }
+      wrap.appendChild(reportedCard);
+
+      // 3. Official Announcements Section
+      const annCard = el("section", { className: "card form-stack" });
+      annCard.appendChild(
+        el("div", { className: "card-header" }, [
+          el("div", null, [
+            el("h3", { className: "card-title" }, [iconEl("megaphone"), "Official Announcements (#announcements)"]),
+            el("p", {
+              className: "card-subtitle",
+              text: "Pin up to 2 official community announcements to the top of Townsquare.",
+            }),
+          ]),
+          el("span", {
+            className: "pill pill-gold",
+            text: String(state.townsquarePinnedIds.length) + " / 2 pinned",
+          }),
+        ]),
+      );
+
+      if (perms.canPublishAnnouncements) {
+        const composer = el("div", { className: "composer-card" });
+        const bodyTa = el("textarea", {
+          id: "announcement-composer-body",
+          className: "textarea",
+          rows: "3",
+          maxlength: "4096",
+          disabled: state.townsquarePublishing,
+          placeholder: "Write an official community announcement (plain text, zero HTML or GPS coordinates)\u2026",
+        });
+        bodyTa.value = state.townsquareAnnouncementBody;
+        bodyTa.addEventListener("input", function () {
+          state.townsquareAnnouncementBody = bodyTa.value;
+        });
+
+        const pinCb = el("input", {
+          id: "announcement-composer-pin",
+          type: "checkbox",
+          checked: state.townsquareAnnouncementPin,
+          disabled: state.townsquarePublishing,
+        });
+        pinCb.addEventListener("change", function () {
+          state.townsquareAnnouncementPin = pinCb.checked;
+        });
+
+        const hasNip07 = api.hasNip07Extension();
+        const nip07Btn = el(
+          "button",
+          {
+            type: "button",
+            className: "btn btn-primary",
+            disabled: state.townsquarePublishing || !hasNip07,
+            title: hasNip07
+              ? "Sign with your browser NIP-07 extension and publish immediately"
+              : "No NIP-07 browser extension detected \u2014 use Send to Kijiji Phone",
+          },
+          [
+            iconEl("key", "icon-sm"),
+            state.townsquarePublishing ? "Publishing\u2026" : "Sign & Publish (NIP-07)",
+          ],
+        );
+        nip07Btn.addEventListener("click", function () {
+          publishAnnouncementAction("nip07");
+        });
+
+        const phoneBtn = el(
+          "button",
+          {
+            type: "button",
+            className: "btn btn-espresso",
+            disabled: state.townsquarePublishing,
+          },
+          [
+            iconEl("phone", "icon-sm icon-on-dark"),
+            state.townsquarePublishing ? "Sending\u2026" : "Send to Kijiji Phone",
+          ],
+        );
+        phoneBtn.addEventListener("click", function () {
+          publishAnnouncementAction("phone");
+        });
+
+        composer.appendChild(el("strong", { text: "New Official Announcement" }));
+        composer.appendChild(bodyTa);
+        composer.appendChild(
+          el("label", { className: "toggle-row", for: "announcement-composer-pin" }, [
+            el("div", null, [
+              el("div", { className: "toggle-title", text: "Pin immediately" }),
+              el("div", {
+                className: "toggle-desc",
+                text: "Prepends this announcement to pinned Townsquare notices (retaining newest 2).",
+              }),
+            ]),
+            pinCb,
+          ]),
+        );
+        composer.appendChild(el("div", { className: "btn-row" }, [nip07Btn, phoneBtn]));
+        annCard.appendChild(composer);
+      }
+
+      if (state.townsquareAnnouncements.length === 0) {
+        annCard.appendChild(
+          el("div", { className: "empty-state" }, [
+            el("p", { text: "No official announcements published yet." }),
+          ]),
+        );
+      } else {
+        const annList = el("div", { className: "stack-md" });
+        for (let i = 0; i < state.townsquareAnnouncements.length; i += 1) {
+          const ann = state.townsquareAnnouncements[i];
+          const isPinned = Boolean(ann.is_pinned || state.townsquarePinnedIds.includes(ann.event_id));
+          const cardCls = isPinned ? "announcement-card announcement-card-pinned" : "announcement-card";
+
+          const actions = [];
+          if (perms.canPublishAnnouncements) {
+            const atLimit = !isPinned && state.townsquarePinnedIds.length >= 2;
+            const pinBtn = el(
+              "button",
+              {
+                type: "button",
+                className: isPinned ? "btn btn-secondary btn-sm" : "btn btn-primary btn-sm",
+                disabled: atLimit,
+                title: atLimit ? "Maximum 2 pinned announcements \u2014 unpin one first" : "",
+              },
+              [isPinned ? "Unpin" : "Pin to Top"],
+            );
+            pinBtn.addEventListener("click", async function () {
+              const nextPins = isPinned
+                ? state.townsquarePinnedIds.filter(function (id) { return id !== ann.event_id; })
+                : [ann.event_id].concat(state.townsquarePinnedIds).slice(0, 2);
+              try {
+                const res = await api.putAnnouncementPins(nextPins);
+                state.townsquarePinnedIds = Array.isArray(res && res.pinned_announcement_ids)
+                  ? res.pinned_announcement_ids
+                  : nextPins;
+                showToast(isPinned ? "Announcement unpinned" : "Announcement pinned to top", "positive");
+                await loadTownsquare(true);
+                render();
+              } catch (err) {
+                showToast(err ? err.message : "Could not update pinned announcements", "danger");
+              }
+            });
+            actions.push(pinBtn);
+          }
+
+          if (perms.canModerateTownsquare) {
+            const rmBtn = el("button", { type: "button", className: "btn btn-danger btn-sm" }, [
+              iconEl("trash", "icon-sm icon-danger"),
+              "Remove",
+            ]);
+            rmBtn.addEventListener("click", function () {
+              state.townsquareActionTarget = { type: "remove", eventId: ann.event_id };
+              state.townsquareActionReason = "";
+              render();
+            });
+            actions.push(rmBtn);
+          }
+
+          const itemEl = el("article", { className: cardCls }, [
+            el("div", { className: "merchant-head" }, [
+              el("div", { className: "merchant-meta" }, [
+                isPinned ? el("span", { className: "pill pill-gold", text: "Pinned" }) : null,
+                renderAuthorChip(ann.pubkey),
+              ]),
+              el("span", { className: "field-hint", text: formatUnixTime(ann.created_at) }),
+            ]),
+            el("div", { className: "post-content-box", text: ann.content }),
+            actions.length > 0 ? el("div", { className: "btn-row" }, actions) : null,
+          ]);
+
+          if (state.townsquareActionTarget && state.townsquareActionTarget.eventId === ann.event_id) {
+            itemEl.appendChild(
+              renderTownsquareReasonDrawer(state.townsquareActionTarget, executeTownsquareModerationAction),
+            );
+          }
+          annList.appendChild(itemEl);
+        }
+        annCard.appendChild(annList);
+      }
+      wrap.appendChild(annCard);
+
+      // 4. Recent Community Posts Feed
+      const feedCard = el("section", { className: "card form-stack" });
+      feedCard.appendChild(
+        el("div", { className: "card-header" }, [
+          el("div", null, [
+            el("h3", { className: "card-title" }, [iconEl("list"), "Recent Community Posts"]),
+            el("p", {
+              className: "card-subtitle",
+              text: "Public local Townsquare notes, market listings, and calendar events (private channels and DMs are excluded).",
+            }),
+          ]),
+          el("span", {
+            className: "pill pill-neutral",
+            text: String(state.townsquareRecentPosts.length) + " posts",
+          }),
+        ]),
+      );
+
+      const searchIn = el("input", {
+        id: "townsquare-search-input",
+        className: "input toolbar-search",
+        type: "search",
+        placeholder: "Filter by content, author npub, or channel\u2026",
+        value: state.townsquareSearch,
+      });
+      searchIn.addEventListener("input", function () {
+        state.townsquareSearch = searchIn.value;
+        render();
+        const refocused = document.getElementById("townsquare-search-input");
+        if (refocused) {
+          refocused.focus();
+          refocused.setSelectionRange(refocused.value.length, refocused.value.length);
+        }
+      });
+
+      const kindFilters = [
+        { id: "all", label: "All" },
+        { id: "1", label: "Notes (1)" },
+        { id: "30402", label: "Market (30402)" },
+        { id: "events", label: "Events (31922/23)" },
+      ];
+      const filterPills = el(
+        "div",
+        { className: "pill-group" },
+        kindFilters.map(function (kf) {
+          const btn = el("button", {
+            type: "button",
+            className: state.townsquareKindFilter === kf.id ? "filter-pill is-active" : "filter-pill",
+            text: kf.label,
+          });
+          btn.addEventListener("click", function () {
+            state.townsquareKindFilter = kf.id;
+            render();
+          });
+          return btn;
+        }),
+      );
+      feedCard.appendChild(el("div", { className: "toolbar" }, [searchIn, filterPills]));
+
+      const q = state.townsquareSearch.trim().toLowerCase();
+      const filteredPosts = state.townsquareRecentPosts.filter(function (p) {
+        if (state.townsquareKindFilter === "1" && p.kind !== 1) return false;
+        if (state.townsquareKindFilter === "30402" && p.kind !== 30402) return false;
+        if (state.townsquareKindFilter === "events" && p.kind !== 31922 && p.kind !== 31923) return false;
+        if (!q) return true;
+        const npub = pubkeyHexToNpub(p.pubkey);
+        const handle = findMemberHandleByPubkey(p.pubkey) || "";
+        return (
+          p.content_preview.toLowerCase().includes(q) ||
+          p.channel_scope.toLowerCase().includes(q) ||
+          p.pubkey.includes(q) ||
+          npub.toLowerCase().includes(q) ||
+          handle.toLowerCase().includes(q)
+        );
+      });
+
+      if (filteredPosts.length === 0) {
+        feedCard.appendChild(
+          el("div", { className: "empty-state" }, [
+            el("p", {
+              text:
+                state.townsquareRecentPosts.length === 0
+                  ? "No public Townsquare posts found on this relay."
+                  : "No posts match your current search or filter.",
+            }),
+          ]),
+        );
+      } else {
+        const postList = el("div", { className: "stack-md" });
+        for (let i = 0; i < filteredPosts.length; i += 1) {
+          const post = filteredPosts[i];
+          const pills = [
+            el("span", { className: "pill pill-neutral", text: formatTownsquareKindLabel(post.kind) }),
+            el("span", { className: "pill pill-neutral mono", text: "#" + post.channel_scope }),
+          ];
+          if (post.report_count > 0) {
+            pills.push(
+              el("span", {
+                className: "pill pill-danger",
+                text: String(post.report_count) + " report" + (post.report_count === 1 ? "" : "s"),
+              }),
+            );
+          }
+
+          const rmBtn = perms.canModerateTownsquare
+            ? el("button", { type: "button", className: "btn btn-danger btn-sm" }, [
+                iconEl("trash", "icon-sm icon-danger"),
+                "Remove Post",
+              ])
+            : null;
+          if (rmBtn) {
+            rmBtn.addEventListener("click", function () {
+              state.townsquareActionTarget = { type: "remove", eventId: post.event_id };
+              state.townsquareActionReason = "";
+              render();
+            });
+          }
+
+          const postEl = el("article", { className: "post-feed-item" }, [
+            el("div", { className: "merchant-head" }, [
+              el("div", { className: "merchant-meta" }, pills),
+              el("span", { className: "field-hint", text: formatUnixTime(post.created_at) }),
+            ]),
+            el("div", { className: "merchant-meta" }, [
+              renderAuthorChip(post.pubkey),
+              el("span", { className: "field-hint mono", text: "id: " + shortHex(post.event_id, 8, 6) }),
+            ]),
+            el("div", { className: "post-content-box", text: post.content_preview || "(empty content)" }),
+            rmBtn ? el("div", { className: "btn-row" }, [rmBtn]) : null,
+          ]);
+
+          if (
+            state.townsquareActionTarget &&
+            state.townsquareActionTarget.eventId === post.event_id &&
+            state.townsquareActionTarget.type === "remove"
+          ) {
+            postEl.appendChild(
+              renderTownsquareReasonDrawer(state.townsquareActionTarget, executeTownsquareModerationAction),
+            );
+          }
+          postList.appendChild(postEl);
+        }
+        feedCard.appendChild(postList);
+      }
+      wrap.appendChild(feedCard);
+
+      return wrap;
+    }
+
+    // ==================== TAB: NIP-29 GROUP CHATS (ADR-0006 §15.4) ====================
+
+    function renderChatsReasonDrawer(actionObj, onConfirm) {
+      const isArchive = actionObj.type === "archive";
+      const isRestore = actionObj.type === "restore";
+      const isRemoveMsg = actionObj.type === "remove_msg";
+      const presets = isArchive
+        ? ["Spam or off-topic flooding", "Abusive or unsafe group activity", "Duplicate or abandoned group"]
+        : isRestore
+          ? ["Board review approved restoration", "Archived in error"]
+          : ["Spam message", "Harassment or abuse", "Scam or malicious link"];
+
+      const drawer = el("div", {
+        className: isRestore ? "inline-reason-drawer" : "inline-reason-drawer inline-reason-drawer-danger",
+      });
+
+      const reasonIn = el("input", {
+        className: "input",
+        type: "text",
+        maxlength: "128",
+        required: true,
+        disabled: state.chatsGroupActionBusy,
+        placeholder: "Required audit reason (1\u2013128 chars)\u2026",
+        value: state.chatsGroupActionReason,
+      });
+      reasonIn.addEventListener("input", function () {
+        state.chatsGroupActionReason = reasonIn.value;
+      });
+
+      const chips = el(
+        "div",
+        { className: "quick-chip-row" },
+        presets.map(function (p) {
+          const btn = el("button", {
+            type: "button",
+            className: "quick-chip",
+            disabled: state.chatsGroupActionBusy,
+            text: p,
+          });
+          btn.addEventListener("click", function () {
+            state.chatsGroupActionReason = p;
+            reasonIn.value = p;
+          });
+          return btn;
+        }),
+      );
+
+      const confirmLabel = isArchive
+        ? "Confirm Emergency Archive"
+        : isRestore
+          ? "Confirm Restore Group"
+          : "Confirm Remove Message";
+
+      const confirmBtn = el(
+        "button",
+        {
+          type: "button",
+          className: isRestore ? "btn btn-positive btn-sm" : "btn btn-danger-solid btn-sm",
+          disabled: state.chatsGroupActionBusy,
+        },
+        [
+          iconEl(isRestore ? "check-circle" : isRemoveMsg ? "trash" : "block", "icon-sm"),
+          state.chatsGroupActionBusy ? "Saving\u2026" : confirmLabel,
+        ],
+      );
+      confirmBtn.addEventListener("click", onConfirm);
+
+      const cancelBtn = el("button", {
+        type: "button",
+        className: "btn btn-ghost btn-sm",
+        disabled: state.chatsGroupActionBusy,
+        text: "Cancel",
+      });
+      cancelBtn.addEventListener("click", function () {
+        state.chatsGroupAction = null;
+        state.chatsGroupActionReason = "";
+        render();
+      });
+
+      drawer.appendChild(el("strong", { text: actionObj.label || confirmLabel }));
+      drawer.appendChild(reasonIn);
+      drawer.appendChild(chips);
+      drawer.appendChild(el("div", { className: "btn-row" }, [confirmBtn, cancelBtn]));
+      return drawer;
+    }
+
+    async function executeChatsAction() {
+      const act = state.chatsGroupAction;
+      if (!act || state.chatsGroupActionBusy) return;
+      const reason = String(state.chatsGroupActionReason || "").trim();
+      if (!reason || reason.length > 128) {
+        showToast("Enter an audit reason between 1 and 128 characters", "danger");
+        return;
+      }
+      state.chatsGroupActionBusy = true;
+      render();
+      try {
+        if (act.type === "archive") {
+          await api.archiveCommunityGroup(act.slug, reason);
+          showToast("Group archived and active subscriptions closed", "positive");
+          await loadChats(false);
+        } else if (act.type === "restore") {
+          await api.restoreCommunityGroup(act.slug, reason);
+          showToast("Community group restored", "positive");
+          await loadChats(false);
+        } else if (act.type === "remove_msg") {
+          await api.removeGroupMessage(act.targetId, reason);
+          showToast("Message removed and tombstoned in audit log", "positive");
+          if (state.chatsInspectSlug) {
+            await loadGroupMessagesForSlug(state.chatsInspectSlug);
+          }
+          await loadChats(true);
+        }
+        state.chatsGroupAction = null;
+        state.chatsGroupActionReason = "";
+      } catch (err) {
+        showToast(err ? err.message : "Could not complete chat moderation action", "danger");
+      } finally {
+        state.chatsGroupActionBusy = false;
+        render();
+      }
+    }
+
+    async function publishOfficialGroupAction(mode) {
+      if (state.chatsPublishing) return;
+      const creatorPubkey = (state.me && state.me.pubkey) || "";
+      let built;
+      try {
+        built = buildOfficialGroupEventDraft({
+          name: state.chatsCreateDraft.name,
+          slugPrefix: state.chatsCreateDraft.slugTouched ? state.chatsCreateDraft.slugPrefix : "",
+          description: state.chatsCreateDraft.description,
+          accessMode: state.chatsCreateDraft.accessMode,
+          creatorPubkey,
+        });
+      } catch (err) {
+        showToast(err ? err.message : "Check group name, slug, and description", "danger");
+        return;
+      }
+
+      state.chatsPublishing = true;
+      render();
+      try {
+        if (mode === "nip07") {
+          const signed = await api.signNostrEventNip07(built.event);
+          await api.publishOfficialGroup(signed);
+          showToast("Official group signed and published live!", "positive");
+        } else {
+          await api.createGovernanceSignRequest({
+            kind: 30078,
+            tags: built.event.tags,
+            content: built.event.content,
+            summary_label: built.summary_label,
+            pin_after_publish: false,
+          });
+          showToast(
+            "Group queued \u2014 open Workshop \u2192 Admin Dashboard Login on your Kijiji phone to sign",
+            "positive",
+          );
+        }
+        state.chatsCreateModalOpen = false;
+        state.chatsCreateDraft = makeBlankGroupDraft();
+        await loadChats(false);
+      } catch (err) {
+        showToast(err ? err.message : "Could not publish community group", "danger");
+      } finally {
+        state.chatsPublishing = false;
+        render();
+      }
+    }
+
+    function renderCreateGroupModal(perms) {
+      if (!state.chatsCreateModalOpen || !perms.canManageChats) return null;
+      const d = state.chatsCreateDraft;
+      const creatorPubkey = (state.me && state.me.pubkey) || "";
+      const slugSeed = d.slugTouched && d.slugPrefix.trim() ? d.slugPrefix : d.name;
+      const previewSlug = buildOfficialGroupSlugPreview(slugSeed, creatorPubkey);
+      const dTagPreview = HEX64_RE.test(creatorPubkey.toLowerCase())
+        ? "kijiji/group/" + previewSlug + "/" + creatorPubkey.toLowerCase()
+        : "kijiji/group/" + previewSlug;
+
+      const closeBtn = el(
+        "button",
+        {
+          type: "button",
+          className: "btn btn-ghost btn-sm",
+          disabled: state.chatsPublishing,
+          "aria-label": "Close modal",
+        },
+        iconEl("close", "icon-sm"),
+      );
+      closeBtn.addEventListener("click", function () {
+        if (state.chatsPublishing) return;
+        state.chatsCreateModalOpen = false;
+        render();
+      });
+
+      const slugPreviewNode = el("span", { className: "slug-preview-value", text: previewSlug });
+      const dTagPreviewNode = el("span", { className: "field-hint mono", text: "d-tag: " + dTagPreview });
+      const updateSlugPreview = function () {
+        const nextSeed = d.slugTouched && d.slugPrefix.trim() ? d.slugPrefix : d.name;
+        const nextSlug = buildOfficialGroupSlugPreview(nextSeed, creatorPubkey);
+        slugPreviewNode.textContent = nextSlug;
+        dTagPreviewNode.textContent =
+          "d-tag: " +
+          (HEX64_RE.test(creatorPubkey.toLowerCase())
+            ? "kijiji/group/" + nextSlug + "/" + creatorPubkey.toLowerCase()
+            : "kijiji/group/" + nextSlug);
+      };
+
+      const nameIn = el("input", {
+        id: "create-group-name",
+        className: "input",
+        type: "text",
+        maxlength: "64",
+        required: true,
+        disabled: state.chatsPublishing,
+        placeholder: "e.g. Farmers Market Growers",
+        value: d.name,
+      });
+      nameIn.addEventListener("input", function () {
+        d.name = nameIn.value;
+        if (!d.slugTouched) {
+          d.slugPrefix = normalizeGroupSlugPrefix(d.name);
+        }
+        updateSlugPreview();
+      });
+
+      const prefixIn = el("input", {
+        id: "create-group-slug-prefix",
+        className: "input input-mono",
+        type: "text",
+        maxlength: "11",
+        disabled: state.chatsPublishing,
+        placeholder: "e.g. farmers (auto from name, max 11 chars)",
+        value: d.slugTouched ? d.slugPrefix : "",
+      });
+      prefixIn.addEventListener("input", function () {
+        d.slugTouched = prefixIn.value.trim().length > 0;
+        d.slugPrefix = prefixIn.value;
+        updateSlugPreview();
+      });
+
+      const descIn = el("textarea", {
+        id: "create-group-desc",
+        className: "textarea",
+        rows: "3",
+        maxlength: "280",
+        disabled: state.chatsPublishing,
+        placeholder: "Single-line description of this NIP-29 group (0\u2013280 chars; line breaks collapse to spaces)\u2026",
+      });
+      descIn.value = d.description;
+      descIn.addEventListener("input", function () {
+        d.description = descIn.value;
+      });
+      descIn.addEventListener("blur", function () {
+        const collapsed = descIn.value.replace(/\r?\n+/g, " ").trim();
+        d.description = collapsed;
+        descIn.value = collapsed;
+      });
+
+      const modeSel = el("select", {
+        id: "create-group-mode",
+        className: "select",
+        disabled: state.chatsPublishing,
+      }, [
+        el("option", {
+          value: "open_community",
+          selected: d.accessMode === "open_community",
+          text: "Open Community (any admitted community member may join & chat)",
+        }),
+        el("option", {
+          value: "invite_only",
+          selected: d.accessMode === "invite_only",
+          text: "Invite Only (only creator and explicitly added members may join)",
+        }),
+      ]);
+      modeSel.addEventListener("change", function () {
+        d.accessMode = modeSel.value === "invite_only" ? "invite_only" : "open_community";
+      });
+
+      const hasNip07 = api.hasNip07Extension();
+      const nip07Btn = el(
+        "button",
+        {
+          type: "button",
+          className: "btn btn-primary",
+          disabled: state.chatsPublishing || !hasNip07,
+          title: hasNip07
+            ? "Sign kind:30078 group metadata with NIP-07 and publish immediately"
+            : "No NIP-07 extension detected \u2014 use Send to Kijiji Phone",
+        },
+        [
+          iconEl("key", "icon-sm"),
+          state.chatsPublishing ? "Publishing\u2026" : "Sign & Publish (NIP-07)",
+        ],
+      );
+      nip07Btn.addEventListener("click", function () {
+        publishOfficialGroupAction("nip07");
+      });
+
+      const phoneBtn = el(
+        "button",
+        {
+          type: "button",
+          className: "btn btn-espresso",
+          disabled: state.chatsPublishing,
+        },
+        [
+          iconEl("phone", "icon-sm icon-on-dark"),
+          state.chatsPublishing ? "Sending\u2026" : "Send to Kijiji Phone",
+        ],
+      );
+      phoneBtn.addEventListener("click", function () {
+        publishOfficialGroupAction("phone");
+      });
+
+      const dialog = el("div", { className: "modal-dialog", role: "dialog", "aria-modal": "true" }, [
+        el("div", { className: "modal-header" }, [
+          el("div", null, [
+            el("h3", { className: "card-title" }, [iconEl("chat-bubble"), "Create Official Community Group"]),
+            el("p", {
+              className: "card-subtitle",
+              text: "Publishes a signed NIP-78 (kind:30078) NIP-29 group definition directly to your community relay.",
+            }),
+          ]),
+          closeBtn,
+        ]),
+        el("div", { className: "form-stack" }, [
+          el("div", { className: "field" }, [
+            el("label", { for: "create-group-name", text: "Group Name (1\u201364 chars)" }),
+            nameIn,
+          ]),
+          el("div", { className: "field" }, [
+            el("label", { for: "create-group-slug-prefix", text: "Slug Prefix (optional, up to 11 chars)" }),
+            prefixIn,
+          ]),
+          el("div", { className: "slug-preview-box" }, [
+            el("span", { className: "field-hint", text: "Canonical Group Slug Preview (SEC-SB-02A creator-bound):" }),
+            slugPreviewNode,
+            dTagPreviewNode,
+          ]),
+          el("div", { className: "field" }, [
+            el("label", { for: "create-group-desc", text: "Description (optional, max 280 chars)" }),
+            descIn,
+          ]),
+          el("div", { className: "field" }, [
+            el("label", { for: "create-group-mode", text: "Access Mode" }),
+            modeSel,
+          ]),
+        ]),
+        el("div", { className: "btn-row" }, [nip07Btn, phoneBtn]),
+      ]);
+
+      const backdrop = el("div", { className: "modal-backdrop" }, dialog);
+      backdrop.addEventListener("click", function (evt) {
+        if (evt.target === backdrop && !state.chatsPublishing) {
+          state.chatsCreateModalOpen = false;
+          render();
+        }
+      });
+      return backdrop;
+    }
+
+    function renderChatsTab(perms) {
+      const wrap = el("div", { className: "stack-lg" });
+
+      // 1. Non-Negotiable E2EE Privacy Boundary Notice Banner
+      wrap.appendChild(
+        el("section", { className: "e2ee-boundary-banner", role: "note" }, [
+          el("div", { className: "e2ee-boundary-icon" }, iconEl("shield", "icon-lg icon-on-dark")),
+          el("div", null, [
+            el("h3", { className: "e2ee-boundary-title", text: "End-to-End Encrypted Privacy Boundary" }),
+            el("p", { className: "e2ee-boundary-text", text: state.chatsE2eeNotice }),
+          ]),
+        ]),
+      );
+
+      // Pending Governance Phone Signatures Slot
+      const pendingSlot = el("div", { id: "chats-gov-pending-slot" });
+      const pendingStrip = renderGovernancePendingStrip("chats");
+      if (pendingStrip) pendingSlot.appendChild(pendingStrip);
+      wrap.appendChild(pendingSlot);
+
+      if (!state.chatsLoaded && state.chatsLoading) {
+        wrap.appendChild(
+          el("section", { className: "card empty-state" }, [
+            iconEl("chat-bubble", "icon-xl"),
+            el("p", { text: "Loading NIP-29 official channels and community groups\u2026" }),
+          ]),
+        );
+        return wrap;
+      }
+
+      // 2. Official Role Channels Card (Read-Only Reference)
+      const officialCard = el("section", { className: "card form-stack" });
+      officialCard.appendChild(
+        el("div", { className: "card-header" }, [
+          el("div", null, [
+            el("h3", { className: "card-title" }, [iconEl("shield"), "Official Role Channels"]),
+            el("p", {
+              className: "card-subtitle",
+              text: "Built-in community channels enforced by server ACLs. Metadata and counts only (#board-private messages are never inspected here).",
+            }),
+          ]),
+          el("span", { className: "pill pill-neutral", text: "Read-only reference" }),
+        ]),
+      );
+
+      if (state.chatsOfficialChannels.length === 0) {
+        officialCard.appendChild(
+          el("p", { className: "field-hint", text: "Official channel metadata will appear once loaded from the relay." }),
+        );
+      } else {
+        const chGrid = el("div", { className: "official-channels-grid" });
+        for (let i = 0; i < state.chatsOfficialChannels.length; i += 1) {
+          const ch = state.chatsOfficialChannels[i];
+          const cleanSlug = String(ch.slug || "").replace(/^#+/, "");
+          const isBoardPrivate = cleanSlug === "board-private";
+          const rawLabel = String(ch.label || "").trim();
+          const showSecondaryLabel =
+            rawLabel !== "" && rawLabel.replace(/^#+/, "").toLowerCase() !== cleanSlug.toLowerCase();
+          chGrid.appendChild(
+            el("div", { className: "official-channel-tile" }, [
+              el("div", { className: "merchant-head" }, [
+                el("strong", { className: "mono", text: "#" + cleanSlug }),
+                el("span", {
+                  className: isBoardPrivate ? "pill pill-espresso" : "pill pill-neutral",
+                  text: isBoardPrivate
+                    ? "Private \u00B7 " + String(ch.message_count)
+                    : String(ch.message_count) + " msg" + (ch.message_count === 1 ? "" : "s"),
+                }),
+              ]),
+              showSecondaryLabel ? el("span", { className: "toggle-title", text: rawLabel }) : null,
+              el("span", { className: "field-hint", text: ch.allowed_summary }),
+            ]),
+          );
+        }
+        officialCard.appendChild(chGrid);
+      }
+      wrap.appendChild(officialCard);
+
+      // 3. Community Groups List
+      const groupsCard = el("section", { className: "card form-stack" });
+      const newGroupBtn = perms.canManageChats
+        ? el("button", { type: "button", className: "btn btn-primary" }, [
+            iconEl("plus", "icon-sm"),
+            "New Official Group",
+          ])
+        : null;
+      if (newGroupBtn) {
+        newGroupBtn.addEventListener("click", function () {
+          state.chatsCreateDraft = makeBlankGroupDraft();
+          state.chatsCreateModalOpen = true;
+          render();
+        });
+      }
+
+      groupsCard.appendChild(
+        el("div", { className: "card-header" }, [
+          el("div", null, [
+            el("h3", { className: "card-title" }, [
+              iconEl("chat-bubble"),
+              "NIP-29 Community Groups (" + String(state.chatsCommunityGroups.length) + ")",
+            ]),
+            el("p", {
+              className: "card-subtitle",
+              text: "Inspect messages in member/official group-* channels, archive abusive groups, or restore archived groups.",
+            }),
+          ]),
+          newGroupBtn,
+        ]),
+      );
+
+      const searchIn = el("input", {
+        id: "chats-search-input",
+        className: "input toolbar-search",
+        type: "search",
+        placeholder: "Search groups by name, slug, or creator npub\u2026",
+        value: state.chatsSearch,
+      });
+      searchIn.addEventListener("input", function () {
+        state.chatsSearch = searchIn.value;
+        render();
+        const refocused = document.getElementById("chats-search-input");
+        if (refocused) {
+          refocused.focus();
+          refocused.setSelectionRange(refocused.value.length, refocused.value.length);
+        }
+      });
+
+      const statusFilters = [
+        { id: "all", label: "All" },
+        { id: "active", label: "Active" },
+        { id: "archived", label: "Archived" },
+      ];
+      const filterPills = el(
+        "div",
+        { className: "pill-group" },
+        statusFilters.map(function (sf) {
+          const btn = el("button", {
+            type: "button",
+            className: state.chatsFilter === sf.id ? "filter-pill is-active" : "filter-pill",
+            text: sf.label,
+          });
+          btn.addEventListener("click", function () {
+            state.chatsFilter = sf.id;
+            render();
+          });
+          return btn;
+        }),
+      );
+      groupsCard.appendChild(el("div", { className: "toolbar" }, [searchIn, filterPills]));
+
+      const q = state.chatsSearch.trim().toLowerCase();
+      const filteredGroups = state.chatsCommunityGroups.filter(function (g) {
+        if (state.chatsFilter === "active" && g.is_archived) return false;
+        if (state.chatsFilter === "archived" && !g.is_archived) return false;
+        if (!q) return true;
+        const npub = pubkeyHexToNpub(g.creator_pubkey);
+        return (
+          g.name.toLowerCase().includes(q) ||
+          g.slug.toLowerCase().includes(q) ||
+          g.description.toLowerCase().includes(q) ||
+          g.creator_pubkey.includes(q) ||
+          npub.toLowerCase().includes(q)
+        );
+      });
+
+      if (filteredGroups.length === 0) {
+        groupsCard.appendChild(
+          el("div", { className: "empty-state" }, [
+            iconEl("chat-bubble", "icon-xl"),
+            el("p", {
+              text:
+                state.chatsCommunityGroups.length === 0
+                  ? "No NIP-29 community groups yet. Create an official group to get started."
+                  : "No community groups match your current filter.",
+            }),
+          ]),
+        );
+      } else {
+        const list = el("div", { className: "stack-md" });
+        for (let i = 0; i < filteredGroups.length; i += 1) {
+          const g = filteredGroups[i];
+          const isInspecting = state.chatsInspectSlug === g.slug;
+          const cardCls = g.is_archived ? "group-card group-card-archived" : "group-card";
+
+          const badges = [
+            el("span", {
+              className: g.is_archived ? "pill pill-danger" : "pill pill-positive",
+              text: g.is_archived ? "Archived" : "Active",
+            }),
+            el("span", {
+              className: g.access_mode === "invite_only" ? "pill pill-gold" : "pill pill-neutral",
+              text: g.access_mode === "invite_only" ? "Invite Only" : "Open Community",
+            }),
+            el("span", { className: "pill pill-neutral mono", text: g.slug }),
+            el("span", {
+              className: "pill pill-neutral",
+              text: String(g.message_count) + " message" + (g.message_count === 1 ? "" : "s"),
+            }),
+            el("span", {
+              className: "pill pill-neutral",
+              text: String(g.member_count) + " member" + (g.member_count === 1 ? "" : "s"),
+            }),
+          ];
+
+          const actionBtns = [];
+          const inspectBtn = el(
+            "button",
+            {
+              type: "button",
+              className: isInspecting ? "btn btn-primary btn-sm" : "btn btn-secondary btn-sm",
+            },
+            [iconEl("eye", "icon-sm"), isInspecting ? "Hide Messages" : "Inspect Messages"],
+          );
+          inspectBtn.addEventListener("click", function () {
+            if (state.chatsInspectSlug === g.slug) {
+              state.chatsInspectSlug = null;
+              state.chatsInspectMessages = [];
+              render();
+            } else {
+              loadGroupMessagesForSlug(g.slug);
+            }
+          });
+          actionBtns.push(inspectBtn);
+
+          if (!g.is_archived && perms.canModerateChats) {
+            const archiveBtn = el("button", { type: "button", className: "btn btn-danger btn-sm" }, [
+              iconEl("block", "icon-sm icon-danger"),
+              "Emergency Archive",
+            ]);
+            archiveBtn.addEventListener("click", function () {
+              state.chatsGroupAction = {
+                type: "archive",
+                slug: g.slug,
+                targetId: g.slug,
+                label: "Emergency Archive " + g.name + " (" + g.slug + ")",
+              };
+              state.chatsGroupActionReason = "";
+              render();
+            });
+            actionBtns.push(archiveBtn);
+          }
+
+          if (g.is_archived && perms.canManageChats) {
+            const restoreBtn = el("button", { type: "button", className: "btn btn-positive btn-sm" }, [
+              iconEl("check-circle", "icon-sm icon-positive"),
+              "Restore Group",
+            ]);
+            restoreBtn.addEventListener("click", function () {
+              state.chatsGroupAction = {
+                type: "restore",
+                slug: g.slug,
+                targetId: g.slug,
+                label: "Restore Community Group " + g.name + " (" + g.slug + ")",
+              };
+              state.chatsGroupActionReason = "";
+              render();
+            });
+            actionBtns.push(restoreBtn);
+          }
+
+          const gCard = el("article", { className: cardCls }, [
+            el("div", { className: "merchant-head" }, [
+              el("h4", { className: "merchant-name", text: g.name }),
+              el("span", { className: "field-hint", text: "Updated " + formatUnixTime(g.updated_at_unix || g.created_at_unix) }),
+            ]),
+            el("div", { className: "merchant-meta" }, badges),
+            g.description ? el("p", { className: "merchant-detail-line", text: g.description }) : null,
+            g.is_archived && g.archived_reason
+              ? el("div", { className: "banner banner-danger" }, [
+                  iconEl("block", "icon-sm icon-danger"),
+                  el("span", { text: "Archived reason: " + g.archived_reason }),
+                ])
+              : null,
+            el("div", { className: "merchant-meta" }, [
+              el("span", { className: "field-hint", text: "Creator:" }),
+              renderAuthorChip(g.creator_pubkey),
+            ]),
+            el("div", { className: "btn-row" }, actionBtns),
+          ]);
+
+          if (
+            state.chatsGroupAction &&
+            state.chatsGroupAction.slug === g.slug &&
+            (state.chatsGroupAction.type === "archive" || state.chatsGroupAction.type === "restore")
+          ) {
+            gCard.appendChild(renderChatsReasonDrawer(state.chatsGroupAction, executeChatsAction));
+          }
+
+          // Inline Messages Inspector Drawer (kind:9 messages only)
+          if (isInspecting) {
+            const drawer = el("div", { className: "group-messages-drawer" });
+            const reloadMsgsBtn = el("button", { type: "button", className: "btn btn-ghost btn-sm" }, [
+              iconEl("refresh", "icon-sm"),
+              "Reload",
+            ]);
+            reloadMsgsBtn.addEventListener("click", function () {
+              loadGroupMessagesForSlug(g.slug);
+            });
+
+            drawer.appendChild(
+              el("div", { className: "merchant-head" }, [
+                el("strong", {
+                  text: "Recent Messages in #" + g.slug + " (kind:9, up to 100 newest)",
+                }),
+                reloadMsgsBtn,
+              ]),
+            );
+
+            if (state.chatsInspectLoading) {
+              drawer.appendChild(el("p", { className: "field-hint", text: "Loading group messages\u2026" }));
+            } else if (state.chatsInspectMessages.length === 0) {
+              drawer.appendChild(el("p", { className: "field-hint", text: "No kind:9 messages recorded in this group yet." }));
+            } else {
+              for (let mIdx = 0; mIdx < state.chatsInspectMessages.length; mIdx += 1) {
+                const msg = state.chatsInspectMessages[mIdx];
+                const rmMsgBtn = perms.canModerateChats
+                  ? el("button", { type: "button", className: "btn btn-danger btn-sm" }, [
+                      iconEl("trash", "icon-sm icon-danger"),
+                      "Remove Message",
+                    ])
+                  : null;
+                if (rmMsgBtn) {
+                  rmMsgBtn.addEventListener("click", function () {
+                    state.chatsGroupAction = {
+                      type: "remove_msg",
+                      slug: g.slug,
+                      targetId: msg.event_id,
+                      label: "Remove kind:9 Message " + shortHex(msg.event_id, 8, 6),
+                    };
+                    state.chatsGroupActionReason = "";
+                    render();
+                  });
+                }
+
+                const msgRow = el("div", { className: "group-msg-row" }, [
+                  el("div", { className: "merchant-head" }, [
+                    el("div", { className: "merchant-meta" }, [
+                      renderAuthorChip(msg.pubkey),
+                      msg.image_url
+                        ? el("span", { className: "pill pill-neutral", text: "Image attachment" })
+                        : null,
+                    ]),
+                    el("span", { className: "field-hint", text: formatUnixTime(msg.created_at) }),
+                  ]),
+                  el("div", { className: "post-content-box", text: msg.content || "(empty message)" }),
+                  rmMsgBtn ? el("div", { className: "btn-row" }, [rmMsgBtn]) : null,
+                ]);
+
+                if (
+                  state.chatsGroupAction &&
+                  state.chatsGroupAction.type === "remove_msg" &&
+                  state.chatsGroupAction.targetId === msg.event_id
+                ) {
+                  msgRow.appendChild(renderChatsReasonDrawer(state.chatsGroupAction, executeChatsAction));
+                }
+                drawer.appendChild(msgRow);
+              }
+            }
+            gCard.appendChild(drawer);
+          }
+
+          list.appendChild(gCard);
+        }
+        groupsCard.appendChild(list);
+      }
+      wrap.appendChild(groupsCard);
+
+      return wrap;
+    }
+
     // ==================== MAIN RENDER ====================
 
     function render() {
       if (state.view === "login") {
         destroyMapPickers();
         stopSignPollTimers();
+        stopGovSignPollTimers();
         appRoot.replaceChildren(renderLoginView());
         return;
       }
@@ -8682,6 +11956,12 @@
 
       if (state.activeTab === "home") {
         main.appendChild(renderHomeTab(perms));
+      } else if (state.activeTab === "profile" && perms.canReadProfile) {
+        main.appendChild(renderProfileTab(perms));
+      } else if (state.activeTab === "townsquare" && perms.canReadTownsquare) {
+        main.appendChild(renderTownsquareTab(perms));
+      } else if (state.activeTab === "chats" && perms.canReadChats) {
+        main.appendChild(renderChatsTab(perms));
       } else if (state.activeTab === "map") {
         main.appendChild(renderMapTab(perms));
       } else if (state.activeTab === "merchants") {
@@ -8711,6 +11991,9 @@
       const claimModal = renderClaimApproveModal(perms);
       if (claimModal) shell.appendChild(claimModal);
 
+      const groupModal = renderCreateGroupModal(perms);
+      if (groupModal) shell.appendChild(groupModal);
+
       appRoot.replaceChildren(shell);
     }
 
@@ -8724,6 +12007,9 @@
     CLASSROOM_ROLES,
     COURSE_COVER_PRESETS,
     NOTION_BLOCK_TYPES,
+    DEFAULT_MARKET_CATEGORIES,
+    MARKET_CATEGORIES_MIN,
+    MARKET_CATEGORIES_MAX,
     normalizeMapConfig,
     normalizeVerifiedMerchant,
     normalizeOsmMerchant,
@@ -8735,11 +12021,28 @@
     normalizeClassroomLesson,
     normalizeSignRequest,
     normalizeClassroomResponse,
+    normalizeCommunityProfile,
+    normalizeGovernanceSignRequest,
+    normalizeAdminTownsquare,
+    normalizeAdminChats,
+    normalizeGroupMessage,
     extractOsmSyncCounts,
     buildMapPins,
     slugifyClassroomId,
     isValidClassroomSlug,
     detectRawHtmlOrScript,
+    hasForbiddenControlOrBidi,
+    containsGpsPattern,
+    validateSingleMarketCategory,
+    validateMarketCategories,
+    sha256HexSync,
+    computeCreatorSlugTag,
+    normalizeGroupSlugPrefix,
+    isValidMemberGroupSlug,
+    buildOfficialGroupSlugPreview,
+    buildAnnouncementEventDraft,
+    buildOfficialGroupEventDraft,
+    filterGovernanceSignRequestsForTab,
     parseSafeMarkdownBlocks,
     renderSafeMarkdownPreview,
     sanitizeImportedMarkdown,

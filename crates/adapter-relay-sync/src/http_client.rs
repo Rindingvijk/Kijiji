@@ -12,6 +12,8 @@
 //!   into non-test production binaries (`SEC-P5S3-SPEC-01`).
 
 use core_protocol_engine::{
+    channel_acl::{is_valid_member_group_slug, validate_event_location_zero_gps},
+    classroom::reject_raw_html_or_script,
     commerce::{
         default_market_listing_categories, validate_community_market_categories,
         validate_market_p2p_expiry_days,
@@ -55,8 +57,12 @@ pub const FIAT_RATES_MAX_BODY_BYTES: usize = 64 * 1024;
 pub const MEMBER_SELF_PROFILE_MAX_BODY_BYTES: usize = 64 * 1024;
 /// Maximum HTTP request body size for `POST /api/v1/merchants/claims` (`4 KiB`, `ADR-0007` §10.3).
 pub const MERCHANT_CLAIM_MAX_REQUEST_BYTES: usize = 4 * 1024;
+/// Maximum HTTP request body size for `POST /api/v1/townsquare/report-signal` (`4 KiB`, `ADR-0006` §15.3 #1).
+pub const TOWNSQUARE_REPORT_SIGNAL_MAX_REQUEST_BYTES: usize = 4 * 1024;
 /// Maximum HTTP request body size for Classroom Admin `/complete` (`64 KiB`, `ADR-0006` §13.1).
 pub const CLASSROOM_ADMIN_MAX_BODY_BYTES: usize = 64 * 1024;
+/// Maximum HTTP request body size for Governance Admin `/complete` (`16 KiB`, `ADR-0006` §15.4 #6).
+pub const GOVERNANCE_ADMIN_MAX_BODY_BYTES: usize = 16 * 1024;
 /// Maximum HTTP response body size for `GET /api/v1/admin/classroom/sign-requests/pending` (`512 KiB`, `ADR-0006` §13.3).
 pub const ADMIN_SIGN_REQUESTS_PENDING_MAX_BODY_BYTES: usize = 512 * 1024;
 /// Maximum pending phone signing requests accepted per educator/admin (`16`, `ADR-0006` §13.3).
@@ -95,6 +101,8 @@ pub const ADMIN_QR_LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
 pub const MERCHANT_CLAIMS_TIMEOUT: Duration = Duration::from_secs(10);
 /// Single end-to-end deadline for `/api/v1/admin/classroom/sign-requests/*` (`10 s`, `ADR-0006` §13.3).
 pub const ADMIN_SIGN_REQUESTS_TIMEOUT: Duration = Duration::from_secs(10);
+/// Single end-to-end deadline for `POST /api/v1/townsquare/report-signal` (`10 s`, `ADR-0006` §15.3).
+pub const TOWNSQUARE_REPORT_SIGNAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Single end-to-end deadline for public BTC fiat exchange rates (`6 s`, `H1`).
 pub const FIAT_RATES_TIMEOUT: Duration = Duration::from_secs(6);
 /// Single end-to-end deadline for Blossom upload/download (`30 s`, `SEC-M22-04`).
@@ -110,8 +118,10 @@ const PUBLIC_FIAT_RATES_ALLOWLIST: &[&str] = &[
 const MAX_SATS_PER_MAJOR_UNIT_X100: u64 = 100_000_000_000;
 
 /// Validated NIP-11 fetch result including optional top-level `pubkey`, canonical bare `blossom_url`,
-/// community `p2p_listing_expiry_days` (`1..=365`, default `30`), and community `market_categories`
-/// (`1..=20` unique plain-text categories, defaulting to the 12 canonical `MARKET_LISTING_CATEGORIES`).
+/// community `p2p_listing_expiry_days` (`1..=365`, default `30`), community `market_categories`
+/// (`1..=20` unique plain-text categories, defaulting to the 12 canonical `MARKET_LISTING_CATEGORIES`),
+/// and Sprint H §15.2 live profile overlay fields (`welcome_message`, `default_currency`,
+/// `default_language`, `tourist_can_post_general`, `avatar_image_url`, `banner_image_url`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Nip11FetchedDocument {
     pub canonical_wss_url: String,
@@ -120,6 +130,12 @@ pub struct Nip11FetchedDocument {
     pub pubkey: Option<String>,
     pub p2p_listing_expiry_days: u32,
     pub market_categories: Vec<String>,
+    pub welcome_message: Option<String>,
+    pub default_currency: Option<String>,
+    pub default_language: Option<String>,
+    pub tourist_can_post_general: Option<bool>,
+    pub avatar_image_url: Option<String>,
+    pub banner_image_url: Option<String>,
     pub doc: CircularEconomyNip11V1,
 }
 
@@ -433,6 +449,87 @@ impl std::fmt::Debug for CompleteAdminSignRequestWireResponse {
             .field("event_id", &self.event_id)
             .field("kind", &self.kind)
             .field("d_slug", &self.d_slug)
+            .finish()
+    }
+}
+
+/// Strictly typed `POST /api/v1/townsquare/report-signal` request body (`ADR-0006` §15.3 #1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TownsquareReportSignalWireRequest {
+    pub target_event_id: String,
+    pub category: String,
+}
+
+/// Strictly typed `POST /api/v1/townsquare/report-signal` response (`ADR-0006` §15.3 #1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TownsquareReportSignalWireResponse {
+    pub status: String,
+}
+
+/// Strictly typed pending Governance phone signing request wire DTO (`ADR-0006` §15.4 #6).
+///
+/// Manual `fmt::Debug` redacts `req_id` (`gsq_*`) and `content` (`R3.3`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingGovernanceSignRequestWire {
+    pub req_id: String,
+    pub kind: u16,
+    pub target_slug: String,
+    pub summary_label: String,
+    pub tags: Vec<Vec<String>>,
+    pub content: String,
+    #[serde(default)]
+    pub pin_after_publish: bool,
+    pub created_at_unix: i64,
+    pub expires_at_unix: i64,
+}
+
+impl std::fmt::Debug for PendingGovernanceSignRequestWire {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingGovernanceSignRequestWire")
+            .field("req_id", &"<REDACTED_GOV_SIGN_REQ_ID>")
+            .field("kind", &self.kind)
+            .field("target_slug", &self.target_slug)
+            .field("summary_label", &self.summary_label)
+            .field("tags_len", &self.tags.len())
+            .field("content", &"<REDACTED_CONTENT>")
+            .field("pin_after_publish", &self.pin_after_publish)
+            .field("created_at_unix", &self.created_at_unix)
+            .field("expires_at_unix", &self.expires_at_unix)
+            .finish()
+    }
+}
+
+/// Strictly typed `GET /api/v1/admin/governance/sign-requests/pending` response (`ADR-0006` §15.4 #6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingGovernanceSignRequestsWireResponse {
+    pub requests: Vec<PendingGovernanceSignRequestWire>,
+}
+
+/// Strictly typed `POST /api/v1/admin/governance/sign-requests/{req_id}/complete` response (`ADR-0006` §15.4 #6).
+///
+/// Manual `fmt::Debug` redacts `req_id` (`gsq_*`, `R3.3`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompleteGovernanceSignRequestWireResponse {
+    pub req_id: String,
+    pub status: String,
+    pub event_id: String,
+    pub kind: u16,
+    pub target_slug: String,
+}
+
+impl std::fmt::Debug for CompleteGovernanceSignRequestWireResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompleteGovernanceSignRequestWireResponse")
+            .field("req_id", &"<REDACTED_GOV_SIGN_REQ_ID>")
+            .field("status", &self.status)
+            .field("event_id", &self.event_id)
+            .field("kind", &self.kind)
+            .field("target_slug", &self.target_slug)
             .finish()
     }
 }
@@ -780,15 +877,20 @@ pub fn parse_and_validate_nip11_response(
         }
     };
 
-    // Extract & validate optional `circular_economy_profile.market_categories` (`1..=20` unique
-    // plain-text labels, `2..=32` chars each; absent/null/empty defaults to the 12 canonical
-    // `MARKET_LISTING_CATEGORIES`) before strict `CircularEconomyNip11V1` (`deny_unknown_fields`)
-    // deserialization.
-    let market_categories = match val
+    // Extract & validate optional `market_categories` (`1..=20` unique plain-text labels,
+    // `2..=32` chars each; absent/null/empty defaults to the 12 canonical `MARKET_LISTING_CATEGORIES`)
+    // from `circular_economy_profile.market_categories` (removed before strict `deny_unknown_fields`
+    // deserialization) or Sprint H §15.2 top-level `market_categories`.
+    let profile_market_cats = val
         .get_mut("circular_economy_profile")
         .and_then(Value::as_object_mut)
-        .and_then(|obj| obj.remove("market_categories"))
-    {
+        .and_then(|obj| obj.remove("market_categories"));
+    let top_level_market_cats = val.get("market_categories").cloned();
+    let effective_market_cats = match profile_market_cats {
+        Some(Value::Null) | None => top_level_market_cats,
+        other => other,
+    };
+    let market_categories = match effective_market_cats {
         None | Some(Value::Null) => default_market_listing_categories(),
         Some(Value::Array(arr)) if arr.is_empty() => default_market_listing_categories(),
         Some(Value::Array(arr)) => {
@@ -833,6 +935,59 @@ pub fn parse_and_validate_nip11_response(
         }
     };
 
+    // Extract & safely validate optional Sprint H §15.2 top-level live profile overlay fields
+    // (absent/null/non-conforming optional fields safely resolve to `None` so older relays never fail).
+    let welcome_message = val.get("welcome_message").and_then(Value::as_str).and_then(|s| {
+        let trimmed = s.trim();
+        if trimmed.is_empty()
+            || trimmed.chars().count() > 500
+            || has_forbidden_control_or_bidi(trimmed, true)
+            || reject_raw_html_or_script(trimmed, trace_id).is_err()
+            || validate_event_location_zero_gps(trimmed, trace_id).is_err()
+        {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    });
+    let default_currency = val
+        .get("default_currency")
+        .and_then(Value::as_str)
+        .and_then(|s| {
+            let trimmed = s.trim();
+            if (3..=4).contains(&trimmed.len())
+                && trimmed.bytes().all(|b| b.is_ascii_uppercase())
+            {
+                Some(trimmed.to_string())
+            } else {
+                None
+            }
+        });
+    let default_language = val
+        .get("default_language")
+        .and_then(Value::as_str)
+        .and_then(|s| {
+            let trimmed = s.trim();
+            let bytes = trimmed.as_bytes();
+            let valid_chars = (2..=16).contains(&bytes.len())
+                && bytes[0].is_ascii_alphabetic()
+                && !trimmed.ends_with('-')
+                && !trimmed.contains("--")
+                && bytes
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || *b == b'-');
+            valid_chars.then(|| trimmed.to_string())
+        });
+    let tourist_can_post_general = val.get("tourist_can_post_general").and_then(Value::as_bool);
+    let raw_avatar_image_url = val
+        .get("avatar_image_url")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let raw_banner_image_url = val
+        .get("banner_image_url")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+
     // Pre-validate `directory_card` raw JSON so injected GPS keys deterministically map to ZeroGpsViolation
     // and unknown PII keys map to DirectoryPiiSchemaViolation!
     if let Some(card_val) = val
@@ -865,6 +1020,37 @@ pub fn parse_and_validate_nip11_response(
         trace_id,
     )?;
 
+    let relay_origin_https = format!("https://{}", relay_host.to_ascii_lowercase());
+    let validate_pinned_profile_media = |raw_opt: Option<String>| -> Option<String> {
+        let raw = raw_opt?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 512
+            || has_forbidden_control_or_bidi(trimmed, false)
+            || trimmed.contains('?')
+            || trimmed.contains('#')
+            || trimmed.contains('\\')
+        {
+            return None;
+        }
+        let (origin_part, digest_part) = trimmed.split_once("/blossom/")?;
+        if !is_canonical_hex64(digest_part) {
+            return None;
+        }
+        let clean_origin = origin_part.trim_end_matches('/');
+        let host = parse_and_validate_bare_https_origin(clean_origin, trace_id).ok()?;
+        let normalized_origin = format!("https://{host}");
+        if normalized_origin.eq_ignore_ascii_case(&canonical_blossom_url)
+            || normalized_origin.eq_ignore_ascii_case(&relay_origin_https)
+        {
+            Some(format!("{normalized_origin}/blossom/{digest_part}"))
+        } else {
+            None
+        }
+    };
+    let avatar_image_url = validate_pinned_profile_media(raw_avatar_image_url);
+    let banner_image_url = validate_pinned_profile_media(raw_banner_image_url);
+
     Ok(Nip11FetchedDocument {
         canonical_wss_url: format!("wss://{}", relay_host.to_ascii_lowercase()),
         relay_host: relay_host.to_ascii_lowercase(),
@@ -872,6 +1058,12 @@ pub fn parse_and_validate_nip11_response(
         pubkey: optional_pubkey,
         p2p_listing_expiry_days,
         market_categories,
+        welcome_message,
+        default_currency,
+        default_language,
+        tourist_can_post_general,
+        avatar_image_url,
+        banner_image_url,
         doc,
     })
 }
@@ -2000,6 +2192,56 @@ pub fn is_valid_admin_sign_request_id(raw: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// Validates a canonical Governance Phone Signing Request ID (`gsq_<24lowerhex>`, `ADR-0006` §15.4 #6).
+#[must_use]
+pub fn is_valid_governance_sign_request_id(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.len() == 28
+        && trimmed.starts_with("gsq_")
+        && trimmed[4..]
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Validates a canonical Governance `target_slug` for `kind:1` announcements or `kind:30078` groups (`ADR-0006` §15.4 #6).
+#[must_use]
+pub fn is_valid_governance_target_slug(kind: u16, raw: &str) -> bool {
+    let trimmed = raw.trim();
+    match kind {
+        1 => is_valid_classroom_d_slug(trimmed),
+        30078 => !trimmed.starts_with('#') && is_valid_member_group_slug(trimmed),
+        _ => false,
+    }
+}
+
+/// Validates a canonical privacy-first Townsquare report signal category (`ADR-0006` §15.3 #1).
+#[must_use]
+pub fn is_valid_townsquare_report_signal_category(raw: &str) -> bool {
+    matches!(
+        raw.trim(),
+        "spam" | "scam" | "harassment" | "illegal" | "off_topic"
+    )
+}
+
+/// Builds the exact compact JSON body for `POST /api/v1/townsquare/report-signal` (`ADR-0006` §15.3 #1)
+/// so NIP-98 `payload` SHA-256 digests match outbound wire bytes identically.
+#[must_use]
+pub fn build_townsquare_report_signal_request_body(
+    target_event_id: &str,
+    category: &str,
+) -> String {
+    let req = TownsquareReportSignalWireRequest {
+        target_event_id: target_event_id.trim().to_ascii_lowercase(),
+        category: category.trim().to_ascii_lowercase(),
+    };
+    serde_json::to_string(&req).unwrap_or_else(|_| {
+        format!(
+            "{{\"target_event_id\":\"{}\",\"category\":\"{}\"}}",
+            req.target_event_id, req.category
+        )
+    })
+}
+
 /// Validates a canonical Classroom `d`-slug (`1..=128` chars, `^[a-z0-9][a-z0-9_-]{0,127}$`, `ADR-0006` §13.2 #2).
 #[must_use]
 pub fn is_valid_classroom_d_slug(raw: &str) -> bool {
@@ -2547,6 +2789,338 @@ pub fn parse_complete_admin_sign_request_http_response(
         _ => Err(
             DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
                 .with_detail("complete admin sign request endpoint returned unexpected HTTP status"),
+        ),
+    }
+}
+
+/// Maps HTTP status & strictly validates `POST /api/v1/townsquare/report-signal` response (`ADR-0006` §15.3 #1).
+pub fn parse_townsquare_report_signal_http_response(
+    status: u16,
+    body: &[u8],
+    trace_id: &str,
+) -> Result<TownsquareReportSignalWireResponse, DomainError> {
+    if (300..400).contains(&status) {
+        return Err(DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("HTTP redirects are strictly blocked (max_redirects=0)"));
+    }
+    match status {
+        200 | 201 => {
+            if body.is_empty() || body.len() > JSON_API_MAX_BODY_BYTES {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("townsquare report signal response empty or exceeded 16 KiB cap"));
+            }
+            let parsed: TownsquareReportSignalWireResponse =
+                serde_json::from_slice(body).map_err(|_| {
+                    DomainError::new(
+                        ErrorCode::RelayFailClosedMisconfigured,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail("townsquare report signal response failed strict schema validation")
+                })?;
+            if parsed.status != "recorded" {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("townsquare report signal response status must be 'recorded'"));
+            }
+            Ok(parsed)
+        }
+        400 => Err(DomainError::new(
+            extract_server_error_code(body).unwrap_or(ErrorCode::ProfileMetadataInvalid),
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("townsquare report signal rejected as invalid input")),
+        401 => Err(DomainError::new(
+            ErrorCode::RelayAuthChallengeFailed,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("townsquare report signal NIP-98 authentication failed")),
+        403 => Err(DomainError::new(
+            extract_server_error_code(body).unwrap_or(ErrorCode::RelayChannelAclDenied),
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("townsquare report signal denied by community RBAC policy")),
+        404 => Err(DomainError::new(
+            extract_server_error_code(body).unwrap_or(ErrorCode::AdmissionInviteInvalid),
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("target Townsquare post was not found on this community server")),
+        429 => Err(DomainError::new(
+            ErrorCode::RelayRateLimited,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("townsquare report signal rate-limited")),
+        _ => Err(
+            DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                .with_detail("townsquare report signal endpoint returned unexpected HTTP status"),
+        ),
+    }
+}
+
+/// Validates tags on a pending Governance sign request (`kind:1` announcement or `kind:30078` group)
+/// before surfacing it to the mobile approval UI (`ADR-0006` §15.3 #7, §15.4 #2, §15.4 #6).
+fn validate_pending_governance_sign_request_wire(
+    req: &PendingGovernanceSignRequestWire,
+) -> bool {
+    if !is_valid_governance_sign_request_id(&req.req_id)
+        || !matches!(req.kind, 1 | 30078)
+        || !is_valid_governance_target_slug(req.kind, &req.target_slug)
+        || req.summary_label.trim().is_empty()
+        || req.summary_label.chars().count() > 128
+        || has_forbidden_control_or_bidi(&req.summary_label, false)
+        || req.created_at_unix <= 0
+        || req.expires_at_unix <= req.created_at_unix
+    {
+        return false;
+    }
+    let has_protected = req.tags.iter().any(|t| t.len() == 1 && t[0] == "-");
+    if !has_protected {
+        return false;
+    }
+    match req.kind {
+        1 => {
+            let mut has_announcements_h = false;
+            let mut has_announcement_t = false;
+            for tag in &req.tags {
+                match tag.first().map(String::as_str) {
+                    Some("h") => {
+                        if tag.len() == 2 && tag[1] == "announcements" {
+                            has_announcements_h = true;
+                        } else {
+                            return false;
+                        }
+                    }
+                    Some("t") if tag.len() >= 2 && tag[1] == "announcement" => {
+                        has_announcement_t = true;
+                    }
+                    _ => {}
+                }
+            }
+            has_announcements_h && has_announcement_t
+        }
+        30078 => {
+            if req.pin_after_publish {
+                return false;
+            }
+            if req.tags.iter().any(|t| {
+                t.first().is_some_and(|k| {
+                    k == "h" || k.eq_ignore_ascii_case("expiration")
+                })
+            }) {
+                return false;
+            }
+            let d_tags: Vec<&str> = req
+                .tags
+                .iter()
+                .filter(|t| t.len() == 2 && t[0] == "d")
+                .map(|t| t[1].as_str())
+                .collect();
+            if d_tags.len() != 1 {
+                return false;
+            }
+            let expected_prefix = format!("kijiji/group/{}", req.target_slug);
+            d_tags[0] == expected_prefix
+                || d_tags[0]
+                    .strip_prefix(&format!("{expected_prefix}/"))
+                    .is_some_and(is_canonical_hex64)
+        }
+        _ => false,
+    }
+}
+
+/// Maps HTTP status & strictly validates `GET /api/v1/admin/governance/sign-requests/pending` (`ADR-0006` §15.4 #6).
+pub fn parse_pending_governance_sign_requests_http_response(
+    status: u16,
+    body: &[u8],
+    trace_id: &str,
+) -> Result<PendingGovernanceSignRequestsWireResponse, DomainError> {
+    if (300..400).contains(&status) {
+        return Err(DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("HTTP redirects are strictly blocked (max_redirects=0)"));
+    }
+    match status {
+        200 => {
+            if body.is_empty() || body.len() > ADMIN_SIGN_REQUESTS_PENDING_MAX_BODY_BYTES {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail(
+                    "pending governance sign requests response empty or exceeded 512 KiB cap",
+                ));
+            }
+            let parsed: PendingGovernanceSignRequestsWireResponse =
+                serde_json::from_slice(body).map_err(|_| {
+                    DomainError::new(
+                        ErrorCode::RelayFailClosedMisconfigured,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail(
+                        "pending governance sign requests response failed strict schema validation",
+                    )
+                })?;
+            if parsed.requests.len() > MAX_PENDING_ADMIN_SIGN_REQUESTS {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("pending governance sign requests exceeded 16-item ceiling"));
+            }
+            for req in &parsed.requests {
+                if !validate_pending_governance_sign_request_wire(req) {
+                    return Err(DomainError::new(
+                        ErrorCode::RelayFailClosedMisconfigured,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail(
+                        "pending governance sign request failed strict ADR-0006 §15.4 invariant validation",
+                    ));
+                }
+            }
+            Ok(parsed)
+        }
+        401 => Err(DomainError::new(
+            ErrorCode::RelayAuthChallengeFailed,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("pending governance sign requests NIP-98 authentication failed")),
+        403 => Err(DomainError::new(
+            extract_server_error_code(body).unwrap_or(ErrorCode::RelayChannelAclDenied),
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("pending governance sign requests denied by Owner/BoardAdmin RBAC policy")),
+        429 => Err(DomainError::new(
+            ErrorCode::RelayRateLimited,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("pending governance sign requests rate-limited")),
+        _ => Err(
+            DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id).with_detail(
+                "pending governance sign requests endpoint returned unexpected HTTP status",
+            ),
+        ),
+    }
+}
+
+/// Maps HTTP status & strictly validates `POST /api/v1/admin/governance/sign-requests/{req_id}/complete`
+/// (`ADR-0006` §15.4 #6).
+pub fn parse_complete_governance_sign_request_http_response(
+    status: u16,
+    body: &[u8],
+    expected_req_id: &str,
+    trace_id: &str,
+) -> Result<CompleteGovernanceSignRequestWireResponse, DomainError> {
+    if (300..400).contains(&status) {
+        return Err(DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("HTTP redirects are strictly blocked (max_redirects=0)"));
+    }
+    match status {
+        200 | 201 => {
+            if body.is_empty() || body.len() > JSON_API_MAX_BODY_BYTES {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail(
+                    "complete governance sign request response empty or exceeded 16 KiB cap",
+                ));
+            }
+            let parsed: CompleteGovernanceSignRequestWireResponse =
+                serde_json::from_slice(body).map_err(|_| {
+                    DomainError::new(
+                        ErrorCode::RelayFailClosedMisconfigured,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail(
+                        "complete governance sign request response failed strict schema validation",
+                    )
+                })?;
+            if parsed.req_id != expected_req_id
+                || parsed.status != "completed"
+                || !is_canonical_hex64(&parsed.event_id)
+                || !matches!(parsed.kind, 1 | 30078)
+                || !is_valid_governance_target_slug(parsed.kind, &parsed.target_slug)
+            {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail(
+                    "complete governance sign request returned mismatched req_id, status, event_id, kind, or target_slug",
+                ));
+            }
+            Ok(parsed)
+        }
+        400 => Err(DomainError::new(
+            extract_server_error_code(body).unwrap_or(ErrorCode::ClassroomRawHtmlRejected),
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("signed Governance event rejected by server validator")),
+        401 => Err(DomainError::new(
+            ErrorCode::RelayAuthChallengeFailed,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("complete governance sign request NIP-98 authentication failed")),
+        403 => Err(DomainError::new(
+            extract_server_error_code(body).unwrap_or(ErrorCode::RelayChannelAclDenied),
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail(
+            "complete governance sign request denied by Owner/BoardAdmin RBAC or author isolation",
+        )),
+        404 | 409 | 410 => Err(DomainError::new(
+            extract_server_error_code(body).unwrap_or(ErrorCode::AdmissionInviteInvalid),
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("governance sign request was not found, already completed, or expired")),
+        429 => Err(DomainError::new(
+            ErrorCode::RelayRateLimited,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("complete governance sign request rate-limited")),
+        _ => Err(
+            DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id).with_detail(
+                "complete governance sign request endpoint returned unexpected HTTP status",
+            ),
         ),
     }
 }
@@ -4009,6 +4583,308 @@ impl PinnedRelayHttpsClient {
         }
     }
 
+    /// Submits a privacy-first anonymous Townsquare report signal to
+    /// `POST https://<relay_host>/api/v1/townsquare/report-signal` (`ADR-0006` §15.3 #1).
+    pub async fn submit_townsquare_report_signal(
+        &self,
+        relay_wss_url: &str,
+        target_event_id: &str,
+        category: &str,
+        nip98_auth_json: &str,
+        trace_id: &str,
+    ) -> Result<TownsquareReportSignalWireResponse, DomainError> {
+        let validated = validate_townsquare_report_signal_args(
+            relay_wss_url,
+            target_event_id,
+            category,
+            nip98_auth_json,
+            trace_id,
+        )?;
+        #[cfg(not(feature = "live-relay-tls"))]
+        {
+            let _ = validated;
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-relay-tls feature not enabled"),
+            )
+        }
+        #[cfg(feature = "live-relay-tls")]
+        {
+            let ValidatedReportSignalArgs {
+                host,
+                request_body,
+                authorization_header,
+                raw_x_nostr_auth,
+            } = validated;
+            let fut = async {
+                let ips = resolve_host_ips(&host, REQUIRED_HTTPS_PORT, trace_id).await?;
+                let pinned_addr = select_pinned_https_dial_addr(
+                    &host,
+                    &ips,
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    trace_id,
+                )?;
+                self.submit_townsquare_report_signal_pinned_addr(
+                    pinned_addr,
+                    &host,
+                    request_body.as_bytes(),
+                    &authorization_header,
+                    raw_x_nostr_auth,
+                    trace_id,
+                )
+                .await
+            };
+            tokio::time::timeout(TOWNSQUARE_REPORT_SIGNAL_TIMEOUT, fut)
+                .await
+                .map_err(|_| {
+                    DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                        .with_detail("townsquare report signal HTTPS POST exceeded 10s deadline")
+                })?
+        }
+    }
+
+    /// Injectable post-DNS IP-pinning seam for deterministic offline SSRF / DNS-rebind tests
+    /// against `POST /api/v1/townsquare/report-signal`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn submit_townsquare_report_signal_with_resolved_ips(
+        &self,
+        relay_wss_url: &str,
+        resolved_ips: &[IpAddr],
+        target_event_id: &str,
+        category: &str,
+        nip98_auth_json: &str,
+        trace_id: &str,
+    ) -> Result<TownsquareReportSignalWireResponse, DomainError> {
+        let ValidatedReportSignalArgs {
+            host,
+            request_body,
+            authorization_header,
+            raw_x_nostr_auth,
+        } = validate_townsquare_report_signal_args(
+            relay_wss_url,
+            target_event_id,
+            category,
+            nip98_auth_json,
+            trace_id,
+        )?;
+        let pinned_addr = select_pinned_https_dial_addr(
+            &host,
+            resolved_ips,
+            ErrorCode::RelayFailClosedMisconfigured,
+            trace_id,
+        )?;
+        #[cfg(not(feature = "live-relay-tls"))]
+        {
+            let _ = (pinned_addr, &request_body, &authorization_header, raw_x_nostr_auth);
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-relay-tls feature not enabled"),
+            )
+        }
+        #[cfg(feature = "live-relay-tls")]
+        {
+            tokio::time::timeout(
+                TOWNSQUARE_REPORT_SIGNAL_TIMEOUT,
+                self.submit_townsquare_report_signal_pinned_addr(
+                    pinned_addr,
+                    &host,
+                    request_body.as_bytes(),
+                    &authorization_header,
+                    raw_x_nostr_auth,
+                    trace_id,
+                ),
+            )
+            .await
+            .map_err(|_| {
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("townsquare report signal HTTPS POST exceeded 10s deadline")
+            })?
+        }
+    }
+
+    /// Fetches pending unexpired Governance phone signing requests belonging strictly to the caller via
+    /// `GET https://<relay_host>/api/v1/admin/governance/sign-requests/pending` (`ADR-0006` §15.4 #6).
+    pub async fn fetch_pending_governance_sign_requests(
+        &self,
+        relay_wss_url: &str,
+        nip98_auth_json: &str,
+        trace_id: &str,
+    ) -> Result<PendingGovernanceSignRequestsWireResponse, DomainError> {
+        let (_canonical_wss, host) = validate_relay_origin_for_https(relay_wss_url, trace_id)?;
+        let (authorization_header, raw_x_nostr_auth) =
+            build_nip98_authorization_headers(nip98_auth_json, trace_id)?;
+        #[cfg(not(feature = "live-relay-tls"))]
+        {
+            let _ = (&host, &authorization_header, raw_x_nostr_auth);
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-relay-tls feature not enabled"),
+            )
+        }
+        #[cfg(feature = "live-relay-tls")]
+        {
+            let fut = async {
+                let ips = resolve_host_ips(&host, REQUIRED_HTTPS_PORT, trace_id).await?;
+                let pinned_addr = select_pinned_https_dial_addr(
+                    &host,
+                    &ips,
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    trace_id,
+                )?;
+                self.fetch_pending_governance_sign_requests_pinned_addr(
+                    pinned_addr,
+                    &host,
+                    &authorization_header,
+                    raw_x_nostr_auth,
+                    trace_id,
+                )
+                .await
+            };
+            tokio::time::timeout(ADMIN_SIGN_REQUESTS_TIMEOUT, fut)
+                .await
+                .map_err(|_| {
+                    DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                        .with_detail(
+                            "pending governance sign requests HTTPS fetch exceeded 10s deadline",
+                        )
+                })?
+        }
+    }
+
+    /// Completes a Governance phone signing request by submitting the locally BIP-340-signed event to
+    /// `POST https://<relay_host>/api/v1/admin/governance/sign-requests/{req_id}/complete`
+    /// (`ADR-0006` §15.4 #6).
+    pub async fn complete_governance_sign_request(
+        &self,
+        relay_wss_url: &str,
+        req_id: &str,
+        signed_event_json: &str,
+        nip98_auth_json: &str,
+        trace_id: &str,
+    ) -> Result<CompleteGovernanceSignRequestWireResponse, DomainError> {
+        let validated = validate_complete_governance_sign_request_args(
+            relay_wss_url,
+            req_id,
+            signed_event_json,
+            nip98_auth_json,
+            trace_id,
+        )?;
+        #[cfg(not(feature = "live-relay-tls"))]
+        {
+            let _ = validated;
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-relay-tls feature not enabled"),
+            )
+        }
+        #[cfg(feature = "live-relay-tls")]
+        {
+            let ValidatedCompleteSignArgs {
+                host,
+                clean_req_id,
+                request_body,
+                authorization_header,
+                raw_x_nostr_auth,
+            } = validated;
+            let fut = async {
+                let ips = resolve_host_ips(&host, REQUIRED_HTTPS_PORT, trace_id).await?;
+                let pinned_addr = select_pinned_https_dial_addr(
+                    &host,
+                    &ips,
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    trace_id,
+                )?;
+                self.complete_governance_sign_request_pinned_addr(
+                    pinned_addr,
+                    &host,
+                    clean_req_id,
+                    request_body.as_bytes(),
+                    &authorization_header,
+                    raw_x_nostr_auth,
+                    trace_id,
+                )
+                .await
+            };
+            tokio::time::timeout(ADMIN_SIGN_REQUESTS_TIMEOUT, fut)
+                .await
+                .map_err(|_| {
+                    DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                        .with_detail(
+                            "complete governance sign request HTTPS POST exceeded 10s deadline",
+                        )
+                })?
+        }
+    }
+
+    /// Injectable post-DNS IP-pinning seam for deterministic offline SSRF / DNS-rebind tests
+    /// against `POST /api/v1/admin/governance/sign-requests/{req_id}/complete`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn complete_governance_sign_request_with_resolved_ips(
+        &self,
+        relay_wss_url: &str,
+        resolved_ips: &[IpAddr],
+        req_id: &str,
+        signed_event_json: &str,
+        nip98_auth_json: &str,
+        trace_id: &str,
+    ) -> Result<CompleteGovernanceSignRequestWireResponse, DomainError> {
+        let ValidatedCompleteSignArgs {
+            host,
+            clean_req_id,
+            request_body,
+            authorization_header,
+            raw_x_nostr_auth,
+        } = validate_complete_governance_sign_request_args(
+            relay_wss_url,
+            req_id,
+            signed_event_json,
+            nip98_auth_json,
+            trace_id,
+        )?;
+        let pinned_addr = select_pinned_https_dial_addr(
+            &host,
+            resolved_ips,
+            ErrorCode::RelayFailClosedMisconfigured,
+            trace_id,
+        )?;
+        #[cfg(not(feature = "live-relay-tls"))]
+        {
+            let _ = (
+                pinned_addr,
+                clean_req_id,
+                &request_body,
+                &authorization_header,
+                raw_x_nostr_auth,
+            );
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-relay-tls feature not enabled"),
+            )
+        }
+        #[cfg(feature = "live-relay-tls")]
+        {
+            tokio::time::timeout(
+                ADMIN_SIGN_REQUESTS_TIMEOUT,
+                self.complete_governance_sign_request_pinned_addr(
+                    pinned_addr,
+                    &host,
+                    clean_req_id,
+                    request_body.as_bytes(),
+                    &authorization_header,
+                    raw_x_nostr_auth,
+                    trace_id,
+                ),
+            )
+            .await
+            .map_err(|_| {
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail(
+                        "complete governance sign request HTTPS POST exceeded 10s deadline",
+                    )
+            })?
+        }
+    }
+
     #[cfg(feature = "live-relay-tls")]
     async fn connect_tls_pinned(
         &self,
@@ -4780,6 +5656,172 @@ impl PinnedRelayHttpsClient {
         }
         parse_complete_admin_sign_request_http_response(resp.status, &resp.body, req_id, trace_id)
     }
+
+    #[cfg(feature = "live-relay-tls")]
+    #[allow(clippy::too_many_arguments)]
+    async fn submit_townsquare_report_signal_pinned_addr(
+        &self,
+        pinned_addr: SocketAddr,
+        host: &str,
+        body: &[u8],
+        authorization_header: &str,
+        raw_x_nostr_auth: Option<&str>,
+        trace_id: &str,
+    ) -> Result<TownsquareReportSignalWireResponse, DomainError> {
+        let mut tls = self.connect_tls_pinned(pinned_addr, host, trace_id).await?;
+        let origin_header = format!("https://{host}");
+        let mut headers: Vec<(&str, &str)> = Vec::with_capacity(6);
+        headers.push(("Content-Type", "application/json"));
+        headers.push(("Accept", "application/json"));
+        headers.push(("Origin", &origin_header));
+        headers.push(("Sec-Fetch-Site", "same-origin"));
+        headers.push(("Authorization", authorization_header));
+        if let Some(raw_json) = raw_x_nostr_auth {
+            headers.push(("X-Nostr-Auth", raw_json));
+        }
+        let resp = send_http11_request_over_stream(
+            &mut tls,
+            "POST",
+            host,
+            "/api/v1/townsquare/report-signal",
+            &headers,
+            body,
+            JSON_API_MAX_BODY_BYTES,
+            ErrorCode::RelayFailClosedMisconfigured,
+            ErrorCode::RelayFailClosedMisconfigured,
+            trace_id,
+        )
+        .await?;
+        if matches!(resp.status, 200 | 201) {
+            let ct_ok = resp.content_type.as_deref().is_some_and(|ct| {
+                let media = ct.split(';').next().unwrap_or("").trim();
+                media.eq_ignore_ascii_case("application/json")
+            });
+            if !ct_ok {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail(
+                    "townsquare report signal 2xx Content-Type must be application/json",
+                ));
+            }
+        }
+        parse_townsquare_report_signal_http_response(resp.status, &resp.body, trace_id)
+    }
+
+    #[cfg(feature = "live-relay-tls")]
+    async fn fetch_pending_governance_sign_requests_pinned_addr(
+        &self,
+        pinned_addr: SocketAddr,
+        host: &str,
+        authorization_header: &str,
+        raw_x_nostr_auth: Option<&str>,
+        trace_id: &str,
+    ) -> Result<PendingGovernanceSignRequestsWireResponse, DomainError> {
+        let mut tls = self.connect_tls_pinned(pinned_addr, host, trace_id).await?;
+        let origin_header = format!("https://{host}");
+        let mut headers: Vec<(&str, &str)> = Vec::with_capacity(5);
+        headers.push(("Accept", "application/json"));
+        headers.push(("Origin", &origin_header));
+        headers.push(("Sec-Fetch-Site", "same-origin"));
+        headers.push(("Authorization", authorization_header));
+        if let Some(raw_json) = raw_x_nostr_auth {
+            headers.push(("X-Nostr-Auth", raw_json));
+        }
+        let resp = send_http11_request_over_stream(
+            &mut tls,
+            "GET",
+            host,
+            "/api/v1/admin/governance/sign-requests/pending",
+            &headers,
+            &[],
+            ADMIN_SIGN_REQUESTS_PENDING_MAX_BODY_BYTES,
+            ErrorCode::RelayFailClosedMisconfigured,
+            ErrorCode::RelayFailClosedMisconfigured,
+            trace_id,
+        )
+        .await?;
+        if resp.status == 200 {
+            let ct_ok = resp.content_type.as_deref().is_some_and(|ct| {
+                let media = ct.split(';').next().unwrap_or("").trim();
+                media.eq_ignore_ascii_case("application/json")
+            });
+            if !ct_ok {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail(
+                    "pending governance sign requests 200 Content-Type must be application/json",
+                ));
+            }
+        }
+        parse_pending_governance_sign_requests_http_response(resp.status, &resp.body, trace_id)
+    }
+
+    #[cfg(feature = "live-relay-tls")]
+    #[allow(clippy::too_many_arguments)]
+    async fn complete_governance_sign_request_pinned_addr(
+        &self,
+        pinned_addr: SocketAddr,
+        host: &str,
+        req_id: &str,
+        body: &[u8],
+        authorization_header: &str,
+        raw_x_nostr_auth: Option<&str>,
+        trace_id: &str,
+    ) -> Result<CompleteGovernanceSignRequestWireResponse, DomainError> {
+        let mut tls = self.connect_tls_pinned(pinned_addr, host, trace_id).await?;
+        let origin_header = format!("https://{host}");
+        let path = format!("/api/v1/admin/governance/sign-requests/{req_id}/complete");
+        let mut headers: Vec<(&str, &str)> = Vec::with_capacity(6);
+        headers.push(("Content-Type", "application/json"));
+        headers.push(("Accept", "application/json"));
+        headers.push(("Origin", &origin_header));
+        headers.push(("Sec-Fetch-Site", "same-origin"));
+        headers.push(("Authorization", authorization_header));
+        if let Some(raw_json) = raw_x_nostr_auth {
+            headers.push(("X-Nostr-Auth", raw_json));
+        }
+        let resp = send_http11_request_over_stream(
+            &mut tls,
+            "POST",
+            host,
+            &path,
+            &headers,
+            body,
+            JSON_API_MAX_BODY_BYTES,
+            ErrorCode::RelayFailClosedMisconfigured,
+            ErrorCode::RelayFailClosedMisconfigured,
+            trace_id,
+        )
+        .await?;
+        if matches!(resp.status, 200 | 201) {
+            let ct_ok = resp.content_type.as_deref().is_some_and(|ct| {
+                let media = ct.split(';').next().unwrap_or("").trim();
+                media.eq_ignore_ascii_case("application/json")
+            });
+            if !ct_ok {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail(
+                    "complete governance sign request 2xx Content-Type must be application/json",
+                ));
+            }
+        }
+        parse_complete_governance_sign_request_http_response(
+            resp.status,
+            &resp.body,
+            req_id,
+            trace_id,
+        )
+    }
 }
 
 fn validate_merchant_claim_submit_args<'a>(
@@ -4863,6 +5905,107 @@ fn validate_complete_admin_sign_request_args<'a>(
             trace_id,
         )
         .with_detail("complete admin sign request payload must wrap signed_event object"));
+    }
+    let (authorization_header, raw_x_nostr_auth) =
+        build_nip98_authorization_headers(nip98_auth_json, trace_id)?;
+    Ok(ValidatedCompleteSignArgs {
+        host,
+        clean_req_id,
+        request_body,
+        authorization_header,
+        raw_x_nostr_auth,
+    })
+}
+
+struct ValidatedReportSignalArgs<'a> {
+    host: String,
+    request_body: String,
+    authorization_header: String,
+    raw_x_nostr_auth: Option<&'a str>,
+}
+
+fn validate_townsquare_report_signal_args<'a>(
+    relay_wss_url: &str,
+    target_event_id: &str,
+    category: &str,
+    nip98_auth_json: &'a str,
+    trace_id: &str,
+) -> Result<ValidatedReportSignalArgs<'a>, DomainError> {
+    let (_canonical_wss, host) = validate_relay_origin_for_https(relay_wss_url, trace_id)?;
+    let clean_target = target_event_id.trim().to_ascii_lowercase();
+    if !is_canonical_hex64(&clean_target) {
+        return Err(
+            DomainError::new(ErrorCode::ProfileMetadataInvalid, MODULE_BOUNDARY, trace_id)
+                .with_detail("townsquare report signal target_event_id must be 64-lower-hex"),
+        );
+    }
+    let clean_cat = category.trim().to_ascii_lowercase();
+    if !is_valid_townsquare_report_signal_category(&clean_cat) {
+        return Err(
+            DomainError::new(ErrorCode::ProfileMetadataInvalid, MODULE_BOUNDARY, trace_id)
+                .with_detail(
+                    "townsquare report signal category must be spam, scam, harassment, illegal, or off_topic",
+                ),
+        );
+    }
+    let request_body = build_townsquare_report_signal_request_body(&clean_target, &clean_cat);
+    if request_body.is_empty() || request_body.len() > TOWNSQUARE_REPORT_SIGNAL_MAX_REQUEST_BYTES {
+        return Err(
+            DomainError::new(ErrorCode::ProfileMetadataInvalid, MODULE_BOUNDARY, trace_id)
+                .with_detail("townsquare report signal request body exceeded 4 KiB cap"),
+        );
+    }
+    let (authorization_header, raw_x_nostr_auth) =
+        build_nip98_authorization_headers(nip98_auth_json, trace_id)?;
+    Ok(ValidatedReportSignalArgs {
+        host,
+        request_body,
+        authorization_header,
+        raw_x_nostr_auth,
+    })
+}
+
+fn validate_complete_governance_sign_request_args<'a>(
+    relay_wss_url: &str,
+    req_id: &'a str,
+    signed_event_json: &str,
+    nip98_auth_json: &'a str,
+    trace_id: &str,
+) -> Result<ValidatedCompleteSignArgs<'a>, DomainError> {
+    let (_canonical_wss, host) = validate_relay_origin_for_https(relay_wss_url, trace_id)?;
+    let clean_req_id = req_id.trim();
+    if !is_valid_governance_sign_request_id(clean_req_id) {
+        return Err(DomainError::new(
+            ErrorCode::AdmissionInviteMalformed,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("governance sign request req_id must match gsq_<24lowerhex>"));
+    }
+    let request_body = Zeroizing::new(build_complete_admin_sign_request_body(signed_event_json));
+    if request_body.is_empty() || request_body.len() > GOVERNANCE_ADMIN_MAX_BODY_BYTES {
+        return Err(DomainError::new(
+            ErrorCode::ClassroomRawHtmlRejected,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("signed Governance event payload exceeded 16 KiB cap"));
+    }
+    let val: Value = serde_json::from_str(&request_body).map_err(|_| {
+        DomainError::new(
+            ErrorCode::ClassroomRawHtmlRejected,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("signed Governance event payload must be valid JSON")
+    })?;
+    if !val.get("signed_event").is_some_and(Value::is_object) {
+        return Err(DomainError::new(
+            ErrorCode::ClassroomRawHtmlRejected,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("complete governance sign request payload must wrap signed_event object"));
     }
     let (authorization_header, raw_x_nostr_auth) =
         build_nip98_authorization_headers(nip98_auth_json, trace_id)?;
@@ -8067,6 +9210,145 @@ mod tests {
 
             srv_task.abort();
         }
+
+        #[tokio::test]
+        async fn tls13_sprint_h_report_signal_and_governance_sign_queue_headers_verified() {
+            let (roots, acceptor) = make_ephemeral_pki("relay.sprint-h.example", 0xB1, 0xB2);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let captured = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let captured_srv = Arc::clone(&captured);
+
+            let gsq_id = format!("gsq_{}", "77".repeat(12));
+            let ev_id = "e".repeat(64);
+            let gsq_id_srv = gsq_id.clone();
+            let ev_id_srv = ev_id.clone();
+
+            let srv_task = tokio::spawn(async move {
+                for idx in 0..3 {
+                    if let Ok((tcp, _)) = listener.accept().await {
+                        if let Ok(mut tls) = acceptor.accept(tcp).await {
+                            let mut buf = vec![0u8; 8192];
+                            let n = tls.read(&mut buf).await.unwrap_or(0);
+                            let req_str = String::from_utf8_lossy(&buf[..n]).to_string();
+                            captured_srv.lock().unwrap().push(req_str);
+                            let (status_line, body) = match idx {
+                                0 => (
+                                    "HTTP/1.1 201 Created",
+                                    serde_json::json!({ "status": "recorded" }).to_string(),
+                                ),
+                                1 => (
+                                    "HTTP/1.1 200 OK",
+                                    serde_json::json!({
+                                        "requests": [{
+                                            "req_id": gsq_id_srv,
+                                            "kind": 1,
+                                            "target_slug": "announcements",
+                                            "summary_label": "Town Hall",
+                                            "tags": [["-"], ["h", "announcements"], ["t", "announcement"]],
+                                            "content": "Town hall at 10am.",
+                                            "pin_after_publish": true,
+                                            "created_at_unix": 1798500000,
+                                            "expires_at_unix": 1798500600
+                                        }]
+                                    })
+                                    .to_string(),
+                                ),
+                                _ => (
+                                    "HTTP/1.1 200 OK",
+                                    serde_json::json!({
+                                        "req_id": gsq_id_srv,
+                                        "status": "completed",
+                                        "event_id": ev_id_srv,
+                                        "kind": 1,
+                                        "target_slug": "announcements"
+                                    })
+                                    .to_string(),
+                                ),
+                            };
+                            let resp = format!(
+                                "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = tls.write_all(resp.as_bytes()).await;
+                            let _ = tls.shutdown().await;
+                        }
+                    }
+                }
+            });
+
+            let client = PinnedRelayHttpsClient::with_root_store(roots).unwrap();
+            let raw_auth = r#"{"id":"2222","kind":27235,"tags":[["method","POST"]]}"#;
+            let (auth_hdr, raw_opt) = build_nip98_authorization_headers(raw_auth, "t-sh-h").unwrap();
+
+            let sig_body = build_townsquare_report_signal_request_body(&ev_id, "scam");
+            let sig_res = client
+                .submit_townsquare_report_signal_pinned_addr(
+                    addr,
+                    "relay.sprint-h.example",
+                    sig_body.as_bytes(),
+                    &auth_hdr,
+                    raw_opt,
+                    "t-sh-sig",
+                )
+                .await
+                .unwrap();
+            assert_eq!(sig_res.status, "recorded");
+
+            let pend_res = client
+                .fetch_pending_governance_sign_requests_pinned_addr(
+                    addr,
+                    "relay.sprint-h.example",
+                    &auth_hdr,
+                    raw_opt,
+                    "t-sh-pend",
+                )
+                .await
+                .unwrap();
+            assert_eq!(pend_res.requests.len(), 1);
+            assert_eq!(pend_res.requests[0].req_id, gsq_id);
+
+            let comp_body = build_complete_admin_sign_request_body(
+                r#"{"id":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","kind":1}"#,
+            );
+            let comp_res = client
+                .complete_governance_sign_request_pinned_addr(
+                    addr,
+                    "relay.sprint-h.example",
+                    &gsq_id,
+                    comp_body.as_bytes(),
+                    &auth_hdr,
+                    raw_opt,
+                    "t-sh-comp",
+                )
+                .await
+                .unwrap();
+            assert_eq!(comp_res.req_id, gsq_id);
+            assert_eq!(comp_res.status, "completed");
+            assert_eq!(comp_res.event_id, ev_id);
+
+            let reqs = captured.lock().unwrap().clone();
+            assert_eq!(reqs.len(), 3);
+            assert!(reqs[0].starts_with("POST /api/v1/townsquare/report-signal HTTP/1.1\r\n"));
+            assert!(reqs[0].contains("Origin: https://relay.sprint-h.example\r\n"));
+            assert!(reqs[0].contains("Sec-Fetch-Site: same-origin\r\n"));
+            assert!(reqs[0].contains("Authorization: Nostr "));
+            assert!(reqs[0].contains("X-Nostr-Auth: "));
+
+            assert!(reqs[1]
+                .starts_with("GET /api/v1/admin/governance/sign-requests/pending HTTP/1.1\r\n"));
+            assert!(reqs[1].contains("Origin: https://relay.sprint-h.example\r\n"));
+            assert!(reqs[1].contains("Sec-Fetch-Site: same-origin\r\n"));
+
+            assert!(reqs[2].starts_with(&format!(
+                "POST /api/v1/admin/governance/sign-requests/{gsq_id}/complete HTTP/1.1\r\n"
+            )));
+            assert!(reqs[2].contains("Origin: https://relay.sprint-h.example\r\n"));
+            assert!(reqs[2].contains("Sec-Fetch-Site: same-origin\r\n"));
+
+            srv_task.abort();
+        }
     }
 
     #[test]
@@ -8221,6 +9503,221 @@ mod tests {
                 complete_json.as_bytes(),
                 &format!("srq_{}", "99".repeat(12)),
                 "t-srq-mismatch",
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::RelayFailClosedMisconfigured
+        );
+    }
+
+    #[test]
+    fn sprint_h_nip11_top_level_profile_fields_and_market_categories_hydrate_cleanly() {
+        let host = "relay.kimbo.example";
+        let valid_blossom = "https://media.kimbo.example";
+        let avatar_url = format!("{valid_blossom}/blossom/{}", "a".repeat(64));
+        let banner_url = format!("{valid_blossom}/blossom/{}", "b".repeat(64));
+        let body = serde_json::json!({
+            "name": "Kimbo Bitcoin Circular Economy",
+            "description": "Local circular economy in Kimbo, Ruiru.",
+            "contact": "stewards@kimbo.example",
+            "welcome_message": "Karibu Kimbo! Spend and earn sats locally.",
+            "default_language": "en",
+            "default_currency": "KES",
+            "market_categories": ["Fresh Produce", "Solar & Power", "Tailoring"],
+            "tourist_can_post_general": true,
+            "avatar_image_url": avatar_url,
+            "banner_image_url": banner_url,
+            "supported_nips": [1,9,10,11,17,22,23,25,29,40,42,43,44,50,51,52,56,57,58,59,65,70,78,86,92,98,99],
+            "limitation": { "auth_required": true, "restricted_writes": true },
+            "circular_economy_profile": {
+                "version": "1.0",
+                "relay_auth_mode": "closed_nip42_req_event",
+                "nip42_max_skew_seconds": 300,
+                "admission_modes": ["invite_qr"],
+                "blossom_url": valid_blossom,
+                "blossom_private_class": "hybrid_b1_b2",
+                "steward_report_delivery": "multi_steward_fanout_nip59",
+                "directory_card": {
+                    "name": "Kimbo Bitcoin Circular Economy",
+                    "welcome_summary": "Karibu Kimbo!",
+                    "approx_member_count": 120,
+                    "verified_merchant_count": 18,
+                    "supported_languages": ["en", "sw"],
+                    "local_currency": "KES",
+                    "public_classroom_preview_refs": []
+                },
+                "board_policy_summary": {
+                    "merchant_max_active_discounts": 3,
+                    "merchant_broadcast_max_per_24h": 1,
+                    "merchant_discount_max_expiry_seconds": 2592000
+                }
+            }
+        })
+        .to_string();
+
+        let parsed = parse_and_validate_nip11_response(host, body.as_bytes(), "t-sh-nip11")
+            .expect("Sprint H §15.2 top-level NIP-11 fields must parse cleanly");
+        assert_eq!(
+            parsed.market_categories,
+            vec!["Fresh Produce", "Solar & Power", "Tailoring"]
+        );
+        assert_eq!(
+            parsed.welcome_message.as_deref(),
+            Some("Karibu Kimbo! Spend and earn sats locally.")
+        );
+        assert_eq!(parsed.default_currency.as_deref(), Some("KES"));
+        assert_eq!(parsed.default_language.as_deref(), Some("en"));
+        assert_eq!(parsed.tourist_can_post_general, Some(true));
+        assert_eq!(parsed.avatar_image_url.as_deref(), Some(avatar_url.as_str()));
+        assert_eq!(parsed.banner_image_url.as_deref(), Some(banner_url.as_str()));
+
+        // Verify 4-letter "SATS" currency passes AND unpinned external avatar URL is safely ignored as None!
+        let mut sats_val: Value = serde_json::from_str(&body).unwrap();
+        sats_val["default_currency"] = serde_json::json!("SATS");
+        sats_val["avatar_image_url"] =
+            serde_json::json!(format!("https://evil.tracker.net/blossom/{}", "c".repeat(64)));
+        let parsed_sats =
+            parse_and_validate_nip11_response(host, sats_val.to_string().as_bytes(), "t-sh-sats")
+                .expect("4-letter SATS currency and safe-ignored external avatar must parse");
+        assert_eq!(parsed_sats.default_currency.as_deref(), Some("SATS"));
+        assert_eq!(parsed_sats.avatar_image_url, None);
+        assert_eq!(
+            parsed_sats.banner_image_url.as_deref(),
+            Some(banner_url.as_str())
+        );
+
+        // Over 20 top-level market_categories MUST fail closed!
+        let too_many: Vec<String> = (1..=21).map(|i| format!("Cat {i:02}")).collect();
+        let mut bad_val: Value = serde_json::from_str(&body).unwrap();
+        bad_val["market_categories"] = serde_json::json!(too_many);
+        let err = parse_and_validate_nip11_response(
+            host,
+            bad_val.to_string().as_bytes(),
+            "t-sh-nip11-21",
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::RelayNip11NonCompliant);
+    }
+
+    #[test]
+    fn sprint_h_report_signal_and_governance_sign_queue_parsers_fail_closed_and_redact_debug() {
+        let valid_gsq = format!("gsq_{}", "ab".repeat(12));
+        let ev_id = "d".repeat(64);
+
+        // 1. Report signal parser accepts 201 {status: "recorded"} & rejects unknown fields / bad status / redirects
+        let ok_sig = parse_townsquare_report_signal_http_response(
+            201,
+            br#"{"status":"recorded"}"#,
+            "t-sh-rsg-ok",
+        )
+        .unwrap();
+        assert_eq!(ok_sig.status, "recorded");
+        assert_eq!(
+            parse_townsquare_report_signal_http_response(
+                201,
+                br#"{"status":"recorded","extra":true}"#,
+                "t-sh-rsg-unk",
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::RelayFailClosedMisconfigured
+        );
+        assert_eq!(
+            parse_townsquare_report_signal_http_response(302, b"", "t-sh-rsg-302")
+                .unwrap_err()
+                .code,
+            ErrorCode::RelayFailClosedMisconfigured
+        );
+        assert!(is_valid_townsquare_report_signal_category("spam"));
+        assert!(is_valid_townsquare_report_signal_category("off_topic"));
+        assert!(!is_valid_townsquare_report_signal_category("invalid_cat"));
+
+        // 2. Pending governance sign requests: accepts kind:1 announcement + kind:30078 group & redacts Debug
+        let pending_json = serde_json::json!({
+            "requests": [
+                {
+                    "req_id": valid_gsq,
+                    "kind": 1,
+                    "target_slug": "announcements",
+                    "summary_label": "Saturday Market Day",
+                    "tags": [["-"], ["h", "announcements"], ["t", "announcement"]],
+                    "content": "Market opens 08:00 at Kimbo square.",
+                    "pin_after_publish": true,
+                    "created_at_unix": 1798500000,
+                    "expires_at_unix": 1798500600
+                },
+                {
+                    "req_id": format!("gsq_{}", "cd".repeat(12)),
+                    "kind": 30078,
+                    "target_slug": "group-solar-coop",
+                    "summary_label": "Solar Co-op Chat",
+                    "tags": [["-"], ["d", "kijiji/group/group-solar-coop"]],
+                    "content": "{\"slug\":\"group-solar-coop\",\"name\":\"Solar Co-op\",\"access_mode\":\"open_community\"}",
+                    "pin_after_publish": false,
+                    "created_at_unix": 1798500001,
+                    "expires_at_unix": 1798500601
+                }
+            ]
+        })
+        .to_string();
+        let parsed = parse_pending_governance_sign_requests_http_response(
+            200,
+            pending_json.as_bytes(),
+            "t-sh-gsq-ok",
+        )
+        .unwrap();
+        assert_eq!(parsed.requests.len(), 2);
+        let dbg_str = format!("{:?}", parsed.requests[0]);
+        assert!(!dbg_str.contains(&valid_gsq));
+        assert!(!dbg_str.contains("Market opens 08:00"));
+
+        // 3. Forged extra 'h' tag on kind:1 announcement MUST fail closed!
+        let bad_h = serde_json::json!({
+            "requests": [{
+                "req_id": valid_gsq,
+                "kind": 1,
+                "target_slug": "announcements",
+                "summary_label": "Forged",
+                "tags": [["-"], ["h", "announcements"], ["h", "board-private"], ["t", "announcement"]],
+                "content": "Sneaky",
+                "pin_after_publish": false,
+                "created_at_unix": 1798500000,
+                "expires_at_unix": 1798500600
+            }]
+        })
+        .to_string();
+        assert_eq!(
+            parse_pending_governance_sign_requests_http_response(200, bad_h.as_bytes(), "t-sh-bad-h")
+                .unwrap_err()
+                .code,
+            ErrorCode::RelayFailClosedMisconfigured
+        );
+
+        // 4. Complete governance response checks exact req_id, status, event_id, kind, target_slug & redacts Debug
+        let complete_json = serde_json::json!({
+            "req_id": valid_gsq,
+            "status": "completed",
+            "event_id": ev_id,
+            "kind": 1,
+            "target_slug": "announcements"
+        })
+        .to_string();
+        let done = parse_complete_governance_sign_request_http_response(
+            200,
+            complete_json.as_bytes(),
+            &valid_gsq,
+            "t-sh-gsq-done",
+        )
+        .unwrap();
+        assert_eq!(done.event_id, ev_id);
+        let done_dbg = format!("{done:?}");
+        assert!(!done_dbg.contains(&valid_gsq));
+        assert_eq!(
+            parse_complete_governance_sign_request_http_response(
+                200,
+                complete_json.as_bytes(),
+                &format!("gsq_{}", "ee".repeat(12)),
+                "t-sh-gsq-mismatch",
             )
             .unwrap_err()
             .code,

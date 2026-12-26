@@ -2119,3 +2119,687 @@ test("SEC-ADM-01 / SEC-ADM-02 / SEC-ADM-03: adversarial .md import size cap, fix
     );
   }
 });
+
+// ==================== SPRINT H (ADR-0006 §15): SLICE 3 PROFILE, TOWNSQUARE, CHATS & GOVERNANCE ====================
+
+test("ADR-0006 §15.2–§15.4: Slice 3 API client endpoints, dual auth, gsq_ & group-* fail-closed validation", async () => {
+  const jpegBytes = Uint8Array.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01]);
+  const expectedMediaSha = crypto.createHash("sha256").update(jpegBytes).digest("hex");
+  const serverMediaSha = "de".repeat(32);
+  const serverMediaUrl = `https://media.example/blossom/${serverMediaSha}`;
+  const expectedDataUrl = "data:image/jpeg;base64," + Buffer.from(jpegBytes).toString("base64");
+
+  class MockFileReader {
+    readAsDataURL(blob) {
+      Promise.resolve()
+        .then(async () => {
+          const ab = typeof blob.arrayBuffer === "function" ? await blob.arrayBuffer() : new ArrayBuffer(0);
+          const b64 = Buffer.from(new Uint8Array(ab)).toString("base64");
+          const mime = blob.forceDataUrlMime ?? blob.type ?? "application/octet-stream";
+          this.result = `data:${mime};base64,${b64}`;
+          if (typeof this.onload === "function") this.onload();
+        })
+        .catch((err) => {
+          this.error = err;
+          if (typeof this.onerror === "function") this.onerror(err);
+        });
+    }
+  }
+
+  const captured = [];
+  let mediaGetFactory = () => ({
+    ok: true,
+    status: 200,
+    headers: { get: (k) => (k.toLowerCase() === "content-type" ? "image/jpeg" : null) },
+    async blob() {
+      return {
+        type: "image/jpeg",
+        size: jpegBytes.byteLength,
+        async arrayBuffer() {
+          return jpegBytes.buffer.slice(jpegBytes.byteOffset, jpegBytes.byteOffset + jpegBytes.byteLength);
+        },
+      };
+    },
+  });
+
+  const sandbox = loadScriptInSandbox("js/api.js", {
+    location: { origin: "https://relay.example.community" },
+    FileReader: MockFileReader,
+    addEventListener() {},
+    async fetch(url, opts) {
+      captured.push({ url, method: opts.method, headers: opts.headers, body: opts.body, opts });
+      if (url === "/api/v1/admin/auth/qr-poll") {
+        return {
+          ok: true,
+          status: 200,
+          async text() {
+            return JSON.stringify({
+              status: "approved",
+              session_token: "adm_0123456789abcdef0123456789abcdef",
+              csrf_token: "csrf_slice3_token",
+              auth_method: "qr_app",
+              expires_at_unix: 1999999999,
+            });
+          },
+        };
+      }
+      if (url === "/api/v1/admin/auth/challenge") {
+        return { ok: true, status: 200, async text() { return JSON.stringify({ challenge_id: "ch_s3" }); } };
+      }
+      if (url === "/api/v1/admin/auth/login") {
+        return {
+          ok: true,
+          status: 200,
+          async text() {
+            return JSON.stringify({
+              session_token: "adm_fedcba9876543210fedcba9876543210",
+              csrf_token: "csrf_s3_nip07",
+              auth_method: "nip07",
+              expires_at_unix: 1999999999,
+            });
+          },
+        };
+      }
+      if (url === "/api/v1/admin/profile/media-upload") {
+        return {
+          ok: true,
+          status: 201,
+          async text() {
+            return JSON.stringify({
+              sha256: serverMediaSha,
+              url: serverMediaUrl,
+              mime: "image/jpeg",
+              size_bytes: jpegBytes.byteLength,
+            });
+          },
+        };
+      }
+      if (url.startsWith("/api/v1/admin/profile/media/")) {
+        return mediaGetFactory();
+      }
+      return { ok: true, status: 200, async text() { return JSON.stringify({ ok: true }); } };
+    },
+  });
+
+  const api = sandbox.KijijiApi.createAdminApi();
+  await api.pollQrChallenge("ch_s3_qr", "poll_secret_s3");
+
+  // 1. Profile endpoints
+  await api.getCommunityProfile();
+  assert.equal(captured.at(-1).method, "GET");
+  assert.equal(captured.at(-1).url, "/api/v1/admin/profile");
+
+  await api.putCommunityProfile({
+    display_name: "Kimbo Circular Village",
+    description: "Local Bitcoin circular economy",
+    welcome_message: "Karibu Kimbo!",
+    contact: "stewards@kimbo.example",
+    default_language: "sw",
+    default_currency: "kes",
+    tourist_can_post_general: true,
+    market_categories: ["Fresh Produce", "Crafts"],
+    avatar_image_url: serverMediaUrl,
+    banner_image_url: null,
+    forbidden_extra_field: "must_be_stripped",
+  });
+  const profPut = captured.at(-1);
+  assert.equal(profPut.method, "PUT");
+  assert.equal(profPut.url, "/api/v1/admin/profile");
+  assert.equal(profPut.headers["X-Kijiji-Csrf"], "csrf_slice3_token");
+  assert.deepEqual(JSON.parse(profPut.body), {
+    display_name: "Kimbo Circular Village",
+    description: "Local Bitcoin circular economy",
+    welcome_message: "Karibu Kimbo!",
+    contact: "stewards@kimbo.example",
+    default_language: "sw",
+    default_currency: "KES",
+    tourist_can_post_general: true,
+    market_categories: ["Fresh Produce", "Crafts"],
+    avatar_image_url: serverMediaUrl,
+    banner_image_url: null,
+  });
+
+  // Rejects external non-Blossom avatar URL & empty market_categories fail-closed
+  await assert.rejects(
+    () =>
+      api.putCommunityProfile({
+        display_name: "Bad Avatar",
+        description: "",
+        welcome_message: "",
+        contact: "",
+        default_language: "en",
+        default_currency: "KES",
+        tourist_can_post_general: false,
+        market_categories: ["Goods"],
+        avatar_image_url: "https://evil.example/avatar.jpg",
+      }),
+    (err) => err.code === "BLOSSOM_ORIGIN_INSECURE",
+  );
+  await assert.rejects(
+    () =>
+      api.putCommunityProfile({
+        display_name: "Empty Cats",
+        description: "",
+        welcome_message: "",
+        contact: "",
+        default_language: "en",
+        default_currency: "KES",
+        tourist_can_post_general: false,
+        market_categories: [],
+      }),
+    (err) => err.code === "INVALID_MARKET_CATEGORIES",
+  );
+
+  // Profile media upload (QR Bearer+CSRF) + CSP-safe Data URL fetch
+  const validJpegFile = {
+    type: "image/jpeg",
+    size: jpegBytes.byteLength,
+    async arrayBuffer() {
+      return jpegBytes.buffer.slice(jpegBytes.byteOffset, jpegBytes.byteOffset + jpegBytes.byteLength);
+    },
+  };
+  const uploadedMedia = await api.uploadProfileMedia(validJpegFile);
+  assert.equal(uploadedMedia.sha256, serverMediaSha);
+  assert.equal(uploadedMedia.url, serverMediaUrl);
+  assert.equal(captured.at(-1).url, "/api/v1/admin/profile/media-upload");
+  assert.equal(captured.at(-1).headers["Content-Type"], "image/jpeg");
+
+  const fetchedDataUrl = await api.fetchProfileMediaDataUrl(serverMediaSha);
+  assert.equal(fetchedDataUrl, expectedDataUrl);
+  assert.equal(captured.at(-1).url, `/api/v1/admin/profile/media/${serverMediaSha}`);
+
+  // Rejects SVG profile media upload & traversal sha256 before fetch
+  const callsBeforeBadMedia = captured.length;
+  await assert.rejects(
+    () =>
+      api.uploadProfileMedia({
+        type: "image/svg+xml",
+        size: 16,
+        async arrayBuffer() { return new TextEncoder().encode("<svg/>").buffer; },
+      }),
+    (err) => err.code === "INVALID_COVER_MIME",
+  );
+  await assert.rejects(
+    () => api.fetchProfileMediaDataUrl("../secret"),
+    (err) => err.code === "INVALID_HEX64",
+  );
+  assert.equal(captured.length, callsBeforeBadMedia);
+
+  // 2. Townsquare endpoints
+  const evId1 = "11".repeat(32);
+  const evId2 = "22".repeat(32);
+  const evId3 = "33".repeat(32);
+  await api.getAdminTownsquare();
+  assert.equal(captured.at(-1).method, "GET");
+  assert.equal(captured.at(-1).url, "/api/v1/admin/townsquare");
+
+  await api.removeTownsquarePost(evId1, "Spam post");
+  assert.equal(captured.at(-1).method, "POST");
+  assert.equal(captured.at(-1).url, `/api/v1/admin/townsquare/posts/${evId1}/remove`);
+  assert.deepEqual(JSON.parse(captured.at(-1).body), { reason: "Spam post" });
+
+  await assert.rejects(
+    () => api.removeTownsquarePost(evId1, "   "),
+    (err) => err.code === "INVALID_REASON",
+  );
+
+  await api.dismissTownsquareReport(evId1, "No policy violation");
+  assert.equal(captured.at(-1).method, "POST");
+  assert.equal(captured.at(-1).url, `/api/v1/admin/townsquare/reports/${evId1}/dismiss`);
+  assert.deepEqual(JSON.parse(captured.at(-1).body), { reason: "No policy violation" });
+
+  await api.putTownsquarePolicy(true);
+  assert.equal(captured.at(-1).method, "PUT");
+  assert.equal(captured.at(-1).url, "/api/v1/admin/townsquare/policy");
+  assert.deepEqual(JSON.parse(captured.at(-1).body), { tourist_can_post_general: true });
+
+  await api.putAnnouncementPins([evId1, evId2]);
+  assert.equal(captured.at(-1).method, "PUT");
+  assert.equal(captured.at(-1).url, "/api/v1/admin/townsquare/announcements/pins");
+  assert.deepEqual(JSON.parse(captured.at(-1).body), { event_ids: [evId1, evId2] });
+
+  await assert.rejects(
+    () => api.putAnnouncementPins([evId1, evId2, evId3]),
+    (err) => err.code === "INVALID_ANNOUNCEMENT_PINS",
+  );
+  await assert.rejects(
+    () => api.putAnnouncementPins([evId1, evId1]),
+    (err) => err.code === "INVALID_ANNOUNCEMENT_PINS",
+  );
+
+  const signedAnn = {
+    id: evId1,
+    pubkey: "aa".repeat(32),
+    created_at: 1735200000,
+    kind: 1,
+    tags: [["-"], ["h", "announcements"], ["t", "announcement"]],
+    content: "Market opens at 8am!",
+    sig: "bb".repeat(64),
+    extra_key: "stripped",
+  };
+  await api.publishTownsquareAnnouncement(signedAnn, true);
+  assert.equal(captured.at(-1).method, "POST");
+  assert.equal(captured.at(-1).url, "/api/v1/admin/townsquare/announcements/publish");
+  const annBody = JSON.parse(captured.at(-1).body);
+  assert.equal(annBody.pin, true);
+  assert.equal("extra_key" in annBody.event, false);
+  assert.equal(annBody.event.kind, 1);
+
+  await assert.rejects(
+    () => api.publishTownsquareAnnouncement({ ...signedAnn, kind: 30078 }, false),
+    (err) => err.code === "INVALID_ANNOUNCEMENT_KIND",
+  );
+
+  // 3. Chats (NIP-29) endpoints
+  const validSlug = "group-bakers-0123456789abcdef0123";
+  await api.getAdminChats();
+  assert.equal(captured.at(-1).method, "GET");
+  assert.equal(captured.at(-1).url, "/api/v1/admin/chats");
+
+  const signedGroup = {
+    id: evId2,
+    pubkey: "aa".repeat(32),
+    created_at: 1735200010,
+    kind: 30078,
+    tags: [["-"], ["d", `kijiji/group/${validSlug}/${"aa".repeat(32)}`]],
+    content: JSON.stringify({ slug: validSlug, name: "Bakers", access_mode: "open_community" }),
+    sig: "cc".repeat(64),
+    extra_key: "stripped",
+  };
+  await api.publishOfficialGroup(signedGroup);
+  assert.equal(captured.at(-1).method, "POST");
+  assert.equal(captured.at(-1).url, "/api/v1/admin/chats/groups/publish");
+  const grpBody = JSON.parse(captured.at(-1).body);
+  assert.equal(grpBody.event.kind, 30078);
+  assert.equal("extra_key" in grpBody.event, false);
+
+  await api.archiveCommunityGroup(validSlug, "Spam flooding");
+  assert.equal(captured.at(-1).method, "POST");
+  assert.equal(captured.at(-1).url, `/api/v1/admin/chats/groups/${validSlug}/archive`);
+  assert.deepEqual(JSON.parse(captured.at(-1).body), { reason: "Spam flooding" });
+
+  await api.restoreCommunityGroup(validSlug, "Board reviewed and cleared");
+  assert.equal(captured.at(-1).method, "POST");
+  assert.equal(captured.at(-1).url, `/api/v1/admin/chats/groups/${validSlug}/restore`);
+  assert.deepEqual(JSON.parse(captured.at(-1).body), { reason: "Board reviewed and cleared" });
+
+  await api.getGroupMessages(validSlug);
+  assert.equal(captured.at(-1).method, "GET");
+  assert.equal(captured.at(-1).url, `/api/v1/admin/chats/groups/${validSlug}/messages`);
+
+  await api.removeGroupMessage(evId3, "Abusive message");
+  assert.equal(captured.at(-1).method, "POST");
+  assert.equal(captured.at(-1).url, `/api/v1/admin/chats/messages/${evId3}/remove`);
+  assert.deepEqual(JSON.parse(captured.at(-1).body), { reason: "Abusive message" });
+
+  // E2EE / private channel wall: rejects board-private, program-mothers, merchants, #group-foo, traversal
+  for (const forbiddenSlug of ["board-private", "program-mothers", "merchants", "#group-bakers", "../etc/passwd", "group-a"]) {
+    await assert.rejects(
+      () => api.getGroupMessages(forbiddenSlug),
+      (err) => err.code === "INVALID_GROUP_SLUG",
+    );
+    await assert.rejects(
+      () => api.archiveCommunityGroup(forbiddenSlug, "reason"),
+      (err) => err.code === "INVALID_GROUP_SLUG",
+    );
+  }
+
+  // 4. Governance Phone Signing Queue (gsq_<24lowerhex>)
+  const validGsq = "gsq_0123456789abcdef01234567";
+  assert.equal(sandbox.KijijiApi.assertGovernanceSignRequestId(validGsq), validGsq);
+  for (const badGsq of ["srq_0123456789abcdef01234567", "mcl_0123456789abcdef01234567", "gsq_short", "../gsq"]) {
+    assert.throws(
+      () => sandbox.KijijiApi.assertGovernanceSignRequestId(badGsq),
+      (err) => err.code === "INVALID_GOV_SIGN_REQUEST_ID",
+    );
+  }
+
+  await api.createGovernanceSignRequest({
+    kind: 1,
+    tags: [["-"], ["h", "announcements"], ["t", "announcement"]],
+    content: "Town hall Friday",
+    summary_label: "Announcement: Town hall Friday",
+    pin_after_publish: true,
+    unknown_field: "stripped",
+  });
+  assert.equal(captured.at(-1).method, "POST");
+  assert.equal(captured.at(-1).url, "/api/v1/admin/governance/sign-requests");
+  assert.deepEqual(JSON.parse(captured.at(-1).body), {
+    kind: 1,
+    tags: [["-"], ["h", "announcements"], ["t", "announcement"]],
+    content: "Town hall Friday",
+    summary_label: "Announcement: Town hall Friday",
+    pin_after_publish: true,
+  });
+
+  // kind:30078 MUST force pin_after_publish = false even if caller passes true (ADR-0006 §15.1 #3)
+  await api.createGovernanceSignRequest({
+    kind: 30078,
+    tags: [["-"], ["d", `kijiji/group/${validSlug}/${"aa".repeat(32)}`]],
+    content: "{}",
+    summary_label: "Group: Bakers",
+    pin_after_publish: true,
+  });
+  assert.equal(JSON.parse(captured.at(-1).body).pin_after_publish, false);
+
+  await assert.rejects(
+    () =>
+      api.createGovernanceSignRequest({
+        kind: 30004,
+        tags: [["-"]],
+        content: "wrong kind",
+        summary_label: "Course",
+      }),
+    (err) => err.code === "INVALID_GOVERNANCE_KIND",
+  );
+
+  await api.getPendingGovernanceSignRequests();
+  assert.equal(captured.at(-1).method, "GET");
+  assert.equal(captured.at(-1).url, "/api/v1/admin/governance/sign-requests/pending");
+
+  await api.cancelGovernanceSignRequest(validGsq);
+  assert.equal(captured.at(-1).method, "DELETE");
+  assert.equal(captured.at(-1).url, `/api/v1/admin/governance/sign-requests/${validGsq}`);
+
+  await assert.rejects(
+    () => api.cancelGovernanceSignRequest("srq_0123456789abcdef01234567"),
+    (err) => err.code === "INVALID_GOV_SIGN_REQUEST_ID",
+  );
+
+  // 5. Profile media upload under NIP-07 computes NIP-98 payload SHA-256 over exact binary bytes
+  sandbox.nostr = {
+    async signEvent(ev) {
+      return { ...ev, pubkey: "11".repeat(32), id: "22".repeat(32), sig: "33".repeat(64) };
+    },
+  };
+  await api.loginWithNip07();
+  await api.uploadProfileMedia(validJpegFile);
+  const nipMediaCall = captured.at(-1);
+  assert.ok(nipMediaCall.headers.Authorization.startsWith("Nostr "));
+  const nip98Ev = JSON.parse(Buffer.from(nipMediaCall.headers.Authorization.slice(6), "base64").toString("utf8"));
+  assert.deepEqual(nip98Ev.tags[0], ["u", "https://relay.example.community/api/v1/admin/profile/media-upload"]);
+  assert.deepEqual(nip98Ev.tags[1], ["method", "POST"]);
+  assert.deepEqual(nip98Ev.tags[2], ["payload", expectedMediaSha]);
+});
+
+test("ADR-0006 §15.2: Market categories (1..=20) validation, Zero-GPS/HTML/reserved-keyword guards & Slice 3 normalizers", () => {
+  const { KijijiAdminNormalizers: N } = loadScriptInSandbox("js/app.js");
+
+  // 1. Canonical 12 default market categories
+  assert.equal(N.DEFAULT_MARKET_CATEGORIES.length, 12);
+  assert.equal(N.DEFAULT_MARKET_CATEGORIES[0], "Food & Groceries");
+  assert.equal(N.DEFAULT_MARKET_CATEGORIES[11], "Other");
+  assert.equal(N.validateMarketCategories(Array.from(N.DEFAULT_MARKET_CATEGORIES)).ok, true);
+
+  // 2. Enforce 1..=20 count bounds
+  assert.equal(N.validateMarketCategories([]).ok, false);
+  const twenty = Array.from({ length: 20 }, (_, i) => `Category ${i + 1}`);
+  assert.equal(N.validateMarketCategories(twenty).ok, true);
+  assert.equal(N.validateMarketCategories(twenty.concat(["Category 21"])).ok, false);
+
+  // 3. Enforce 2..=32 char bounds, uniqueness (case-insensitive), plain text, Zero-GPS & reserved keywords
+  assert.equal(N.validateMarketCategories(["A"]).ok, false, "1-char category must be rejected");
+  assert.equal(N.validateMarketCategories(["x".repeat(33)]).ok, false, "33-char category must be rejected");
+  assert.equal(N.validateMarketCategories(["Bakery", "bakery"]).ok, false, "Case-insensitive duplicates rejected");
+  assert.equal(N.validateMarketCategories(["<b>Goods</b>"]).ok, false, "HTML rejected");
+  assert.equal(N.validateMarketCategories(["Official Goods"]).ok, false, "Reserved keyword 'official' rejected");
+  assert.equal(N.validateMarketCategories(["Verified Shops"]).ok, false, "Reserved keyword 'verified' rejected");
+  assert.equal(N.validateMarketCategories(["Steward Picks"]).ok, false, "Reserved keyword 'steward' rejected");
+  assert.equal(N.validateMarketCategories(["Admin Specials"]).ok, false, "Reserved keyword 'admin' rejected");
+  assert.equal(N.validateMarketCategories(["Moderator Choice"]).ok, false, "Reserved keyword 'moderator' rejected");
+  assert.equal(N.validateMarketCategories(["-1.1475, 36.9605"]).ok, false, "GPS coordinate pair rejected");
+  assert.equal(N.validateMarketCategories(["geo:1.23,4.56"]).ok, false, "geo: URI rejected");
+  assert.equal(N.validateMarketCategories(["Good\u202ECrafts"]).ok, false, "BiDi override rejected");
+
+  // 4. Profile normalizer strips untrusted external avatar/banner URLs fail-closed
+  const blossomSha = "ef".repeat(32);
+  const goodBlossom = `https://media.example/blossom/${blossomSha}`;
+  const prof = N.normalizeCommunityProfile({
+    display_name: "Kimbo Village",
+    avatar_image_url: goodBlossom,
+    banner_image_url: "https://tracker.evil/banner.png",
+    market_categories: ["Produce", "Tools"],
+    tourist_can_post_general: true,
+    pinned_announcement_ids: ["aa".repeat(32), "not-hex"],
+  });
+  assert.equal(prof.display_name, "Kimbo Village");
+  assert.equal(prof.avatar_image_url, goodBlossom);
+  assert.equal(prof.banner_image_url, null);
+  assert.deepEqual(Array.from(prof.pinned_announcement_ids), ["aa".repeat(32)]);
+
+  // 5. Townsquare & Chats normalizers
+  const ts = N.normalizeAdminTownsquare({
+    tourist_can_post_general: false,
+    pinned_announcement_ids: ["11".repeat(32)],
+    announcements: [{ event_id: "11".repeat(32), pubkey: "aa".repeat(32), created_at: 1735200000, content: "Hello", is_pinned: true }],
+    reported_posts: [{ event_id: "22".repeat(32), kind: 1, pubkey: "bb".repeat(32), created_at: 1735200001, channel_scope: "general", content_preview: "Spam", report_count: 3, categories: ["spam", "scam"], latest_report_at_unix: 1735200100 }],
+    recent_posts: [{ event_id: "22".repeat(32), kind: 30402, pubkey: "bb".repeat(32), created_at: 1735200001, channel_scope: "general", content_preview: "Mangoes", report_count: 3 }],
+    pending_sign_requests: [{ req_id: "gsq_0123456789abcdef01234567", kind: 1, target_slug: "announcements", summary_label: "Ann", tags: [["-"]], content: "Hi", pin_after_publish: true, created_at_unix: 1735200000, expires_at_unix: 1735200600 }],
+  });
+  assert.equal(ts.announcements[0].is_pinned, true);
+  assert.equal(ts.reported_posts[0].report_count, 3);
+  assert.equal(ts.pending_sign_requests[0].pin_after_publish, true);
+
+  const chats = N.normalizeAdminChats({
+    official_channels: [{ slug: "board-private", label: "Board Private", allowed_summary: "Owner & Board", message_count: 4 }],
+    community_groups: [{ slug: "group-solar-0123456789abcdef0123", name: "Solar Co-op", description: "Panels", access_mode: "invite_only", creator_pubkey: "cc".repeat(32), member_count: 7, message_count: 19, is_archived: false }],
+    pending_sign_requests: [{ req_id: "gsq_fedcba9876543210fedcba98", kind: 30078, target_slug: "group-solar-0123456789abcdef0123", summary_label: "Group: Solar Co-op", pin_after_publish: true }],
+  });
+  assert.equal(chats.official_channels[0].slug, "board-private");
+  assert.equal(chats.community_groups[0].access_mode, "invite_only");
+  assert.equal(chats.pending_sign_requests[0].pin_after_publish, false, "kind:30078 sign request must always normalize pin_after_publish to false");
+});
+
+test("ADR-0006 §15.3 & §15.4: Announcement kind:1 & Official Group kind:30078 builders match relay validators byte-for-byte", () => {
+  const { KijijiAdminNormalizers: N } = loadScriptInSandbox("js/app.js");
+
+  // 1. Pure-JS SHA-256 & creator_slug_tag parity with Rust `community_group_creator_slug_tag`
+  const stewardPk = "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d";
+  const expectedTag = crypto
+    .createHash("sha256")
+    .update(`kijiji:group-owner:v1:${stewardPk}`)
+    .digest("hex")
+    .slice(0, 20);
+  assert.equal(N.computeCreatorSlugTag(stewardPk), expectedTag);
+  assert.equal(N.computeCreatorSlugTag(stewardPk).length, 20);
+
+  // 2. Announcement kind:1 draft builder
+  const annDraft = N.buildAnnouncementEventDraft({
+    content: "Community market opens Saturday at 08:00!",
+    pin: true,
+    createdAt: 1735200500,
+  });
+  assert.equal(annDraft.event.kind, 1);
+  assert.equal(annDraft.event.created_at, 1735200500);
+  assert.equal(annDraft.pin_after_publish, true);
+  assert.deepEqual(
+    Array.from(annDraft.event.tags, (t) => Array.from(t)),
+    [
+      ["-"],
+      ["h", "announcements"],
+      ["t", "announcement"],
+    ],
+  );
+  assert.ok(annDraft.summary_label.startsWith("Announcement: "));
+
+  // Rejects empty, > 4096 bytes, HTML, GPS, BiDi
+  assert.throws(() => N.buildAnnouncementEventDraft({ content: "   " }), /cannot be empty/i);
+  assert.throws(() => N.buildAnnouncementEventDraft({ content: "a".repeat(4097) }), /4,096 bytes/i);
+  assert.throws(() => N.buildAnnouncementEventDraft({ content: "<script>alert(1)</script>" }), /Raw HTML/i);
+  assert.throws(() => N.buildAnnouncementEventDraft({ content: "Meet at -1.1475, 36.9605" }), /GPS/i);
+  assert.throws(() => N.buildAnnouncementEventDraft({ content: "Bad \u202E text" }), /BiDi/i);
+
+  // 3. Official Group kind:30078 draft builder matching `validate_incoming_community_group_event_30078`
+  const groupDraft = N.buildOfficialGroupEventDraft({
+    name: "Farmers Market Growers",
+    description: "Weekly fresh produce coordination",
+    accessMode: "open",
+    creatorPubkey: stewardPk,
+    createdAt: 1735200600,
+  });
+  assert.equal(groupDraft.event.kind, 30078);
+  assert.equal(groupDraft.pin_after_publish, false);
+  const expectedSlug = `group-farmers-mar-${expectedTag}`;
+  assert.equal(groupDraft.slug, expectedSlug);
+  assert.equal(N.isValidMemberGroupSlug(groupDraft.slug), true);
+  assert.ok(groupDraft.slug.length >= 8 && groupDraft.slug.length <= 38);
+
+  const gTags = Array.from(groupDraft.event.tags, (t) => Array.from(t));
+  assert.deepEqual(gTags, [
+    ["-"],
+    ["d", `kijiji/group/${expectedSlug}/${stewardPk}`],
+  ]);
+  assert.equal(gTags.some((t) => t[0] === "h"), false, "kind:30078 must have zero h-tags");
+  assert.equal(gTags.some((t) => t[0].toLowerCase() === "expiration"), false, "kind:30078 must have zero expiration tags");
+
+  const gPayload = JSON.parse(groupDraft.event.content);
+  assert.deepEqual(gPayload, {
+    slug: expectedSlug,
+    name: "Farmers Market Growers",
+    description: "Weekly fresh produce coordination",
+    access_mode: "open_community",
+    archived: false,
+    creator_pubkey: stewardPk,
+    member_pubkeys: [stewardPk],
+    updated_at_unix: 1735200600,
+  });
+
+  // Invite-only mode works cleanly and invalid modes/HTML/GPS fail closed
+  const inviteDraft = N.buildOfficialGroupEventDraft({
+    name: "Solar Techs",
+    slugPrefix: "solar",
+    description: "Off-grid maintenance",
+    accessMode: "invite_only",
+    creatorPubkey: stewardPk,
+    createdAt: 1735200601,
+  });
+  assert.equal(inviteDraft.slug, `group-solar-${expectedTag}`);
+  assert.equal(JSON.parse(inviteDraft.event.content).access_mode, "invite_only");
+
+  // CR-SH-M1: Multiline descriptions collapse CRLF / LF runs into single spaces (parity with single-line <= 280 invariant)
+  const multilineDraft = N.buildOfficialGroupEventDraft({
+    name: "Market Bakers",
+    slugPrefix: "bakers",
+    description: "Line one\r\nLine two\n\nLine three  ",
+    accessMode: "open_community",
+    creatorPubkey: stewardPk,
+    createdAt: 1735200602,
+  });
+  assert.equal(JSON.parse(multilineDraft.event.content).description, "Line one Line two Line three");
+  assert.throws(
+    () =>
+      N.buildOfficialGroupEventDraft({
+        name: "Too Long Desc",
+        description: "a".repeat(281),
+        accessMode: "open_community",
+        creatorPubkey: stewardPk,
+      }),
+    /280 characters/i,
+  );
+
+  // CR-SH-L2: Governance pending sign request tab isolation (Townsquare=kind:1 ONLY, Chats=kind:30078 ONLY)
+  const mixedPending = [
+    { req_id: "gsq_111111111111111111111111", kind: 1, summary_label: "Announcement: Hello" },
+    { req_id: "gsq_222222222222222222222222", kind: 30078, summary_label: "Group: Bakers" },
+    { req_id: "gsq_333333333333333333333333", kind: 1, summary_label: "Announcement: Market" },
+  ];
+  assert.deepEqual(
+    Array.from(N.filterGovernanceSignRequestsForTab(mixedPending, "townsquare"), (r) => r.req_id),
+    ["gsq_111111111111111111111111", "gsq_333333333333333333333333"],
+  );
+  assert.deepEqual(
+    Array.from(N.filterGovernanceSignRequestsForTab(mixedPending, "chats"), (r) => r.req_id),
+    ["gsq_222222222222222222222222"],
+  );
+  assert.deepEqual(Array.from(N.filterGovernanceSignRequestsForTab(mixedPending, "profile")), []);
+
+  assert.throws(
+    () => N.buildOfficialGroupEventDraft({ name: "Bad Mode", accessMode: "private_e2ee", creatorPubkey: stewardPk }),
+    /open_community/i,
+  );
+  assert.throws(
+    () => N.buildOfficialGroupEventDraft({ name: "<img src=x>", accessMode: "open", creatorPubkey: stewardPk }),
+    /HTML/i,
+  );
+  assert.throws(
+    () => N.buildOfficialGroupEventDraft({ name: "GPS Group", description: "At -1.1475, 36.9605", accessMode: "open", creatorPubkey: stewardPk }),
+    /GPS/i,
+  );
+
+  // Member group slug validator rejects reserved official channels & malformed slugs
+  for (const badSlug of ["board-private", "program-mothers", "merchants", "general", "classroom-btc", "group-a", "group-a--b", "group-abc-", "group-" + "a".repeat(33)]) {
+    assert.equal(N.isValidMemberGroupSlug(badSlug), false, `Expected isValidMemberGroupSlug to reject ${badSlug}`);
+  }
+});
+
+test("ADR-0006 §15.6: Slice 3 sidebar wiring, RBAC capabilities & volatile cache wipe parity", () => {
+  const appJs = fs.readFileSync(path.join(ADMIN_WEB_DIR, "js", "app.js"), "utf8");
+
+  // 1. Profile, Townsquare, and Chats flipped to planned: false; workshop/ai/mcp/settings remain planned: true
+  assert.match(appJs, /\{[^{}]*id:\s*"profile"[^{}]*planned:\s*false[^{}]*\}/);
+  assert.match(appJs, /\{[^{}]*id:\s*"townsquare"[^{}]*badge:\s*pendingReportedPostsCount[^{}]*planned:\s*false[^{}]*\}/);
+  assert.match(appJs, /\{[^{}]*id:\s*"chats"[^{}]*planned:\s*false[^{}]*\}/);
+  assert.match(appJs, /\{[^{}]*id:\s*"workshop"[^{}]*planned:\s*true[^{}]*\}/);
+  assert.match(appJs, /\{[^{}]*id:\s*"ai"[^{}]*planned:\s*true[^{}]*\}/);
+  assert.match(appJs, /\{[^{}]*id:\s*"mcp"[^{}]*planned:\s*true[^{}]*\}/);
+  assert.match(appJs, /\{[^{}]*id:\s*"settings"[^{}]*planned:\s*true[^{}]*\}/);
+
+  // 2. All 8 new AdminCapabilities wired in getPermissions()
+  for (const cap of [
+    "profile_read",
+    "profile_write",
+    "townsquare_read",
+    "townsquare_moderate",
+    "townsquare_announcements",
+    "chats_read",
+    "chats_moderate",
+    "chats_manage",
+  ]) {
+    assert.ok(appJs.includes(`caps.${cap}`), `Expected getPermissions() to read capability caps.${cap}`);
+  }
+
+  // 3. Volatile Slice 3 caches wiped inside clearDashboardVolatileData()
+  const wipeMatch = appJs.match(/function clearDashboardVolatileData\(\)\s*\{([\s\S]*?)\n    \}/);
+  assert.ok(wipeMatch, "Expected clearDashboardVolatileData() in js/app.js");
+  const wipeBody = wipeMatch[1];
+  for (const mustClear of [
+    "stopGovSignPollTimers()",
+    "state.communityProfile = null",
+    "state.profileDraft = null",
+    "state.profileMediaCache.clear()",
+    "state.profileMediaInFlight.clear()",
+    "state.profileMediaFailed.clear()",
+    "state.townsquareReportedPosts = []",
+    "state.chatsInspectMessages = []",
+    "state.pendingGovernanceSignRequests = []",
+  ]) {
+    assert.ok(wipeBody.includes(mustClear), `Expected clearDashboardVolatileData() to execute "${mustClear}"`);
+  }
+
+  // 4. SEC-H-01 / CR-SH-B1 regression: addActionTile( must appear ONLY inside renderHomeTab (never Classroom)
+  const homeStart = appJs.indexOf("function renderHomeTab(perms)");
+  const mapStart = appJs.indexOf("function renderMapTab(perms)");
+  assert.ok(homeStart > 0 && mapStart > homeStart, "Expected renderHomeTab before renderMapTab in js/app.js");
+  const allAddActionTileMatches = [...appJs.matchAll(/\baddActionTile\s*\(/g)];
+  assert.ok(allAddActionTileMatches.length >= 4, "Expected addActionTile(...) calls inside renderHomeTab");
+  for (const m of allAddActionTileMatches) {
+    assert.ok(
+      m.index > homeStart && m.index < mapStart,
+      `Forbidden addActionTile(...) call outside renderHomeTab at char offset ${m.index} (SEC-H-01 / CR-SH-B1)`,
+    );
+  }
+
+  // 5. CR-SH-L2 & CR-SH-L3 regression: tab-filtered governance sign strip & no duplicate '#' on official channels
+  assert.ok(
+    appJs.includes('renderGovernancePendingStrip("townsquare")'),
+    "Expected Townsquare tab to render only kind:1 governance pending requests",
+  );
+  assert.ok(
+    appJs.includes('renderGovernancePendingStrip("chats")'),
+    "Expected Chats tab to render only kind:30078 governance pending requests",
+  );
+  assert.ok(
+    appJs.includes("showSecondaryLabel"),
+    "Expected Official Role Channels renderer to deduplicate '#slug' vs ch.label (CR-SH-L3)",
+  );
+});

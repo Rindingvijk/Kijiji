@@ -21,10 +21,11 @@ use adapter_relay_sync::http_client::{
     build_admin_qr_approve_request_body, build_admin_qr_resolve_request_body,
     build_complete_admin_sign_request_body, build_merchant_claim_request_body,
     is_valid_admin_qr_challenge_id, is_valid_admin_qr_sas_code, is_valid_admin_sign_request_id,
-    is_valid_classroom_d_slug, sha256_hex, validate_relay_origin_for_https,
-    AdminQrResolveWireResponse,
+    is_valid_classroom_d_slug, is_valid_governance_sign_request_id, sha256_hex,
+    validate_relay_origin_for_https, AdminQrResolveWireResponse,
 };
 use core_protocol_engine::{
+    channel_acl::is_valid_member_group_slug,
     classroom::reject_raw_html_or_script,
     directory_and_gps::parse_and_validate_bare_https_origin,
     handles_and_profiles::{has_forbidden_control_or_bidi, is_canonical_hex64},
@@ -77,6 +78,13 @@ pub(crate) const fn is_classroom_author_eligible_role(role: CommunityRole) -> bo
         role,
         CommunityRole::Owner | CommunityRole::BoardAdmin | CommunityRole::Educator
     )
+}
+
+/// Strict RBAC check for Governance Phone Signing (`ADR-0006` §15.4 #6):
+/// ONLY `Owner` and `BoardAdmin` are permitted (`Moderator`, `Educator`, and lower roles DENIED).
+#[must_use]
+pub(crate) const fn is_governance_sign_eligible_role(role: CommunityRole) -> bool {
+    matches!(role, CommunityRole::Owner | CommunityRole::BoardAdmin)
 }
 
 /// Strict 9-role allowlist for `kind:30004` per-course `["role", "<role>"]` tags (`ADR-0006` §13.2 #2).
@@ -770,9 +778,21 @@ fn scrub_pubkeys_from_diagnostics(text: &str) -> String {
         for tok in line.split_whitespace() {
             let lower = tok.to_ascii_lowercase();
             let has_npub = lower.contains("npub1");
-            let has_token_prefix = ["pqr_", "pop_", "adm_", "pos_", "mcl_", "srq_", "qch_", "qps_"]
-                .iter()
-                .any(|p| lower.contains(p));
+            let has_token_prefix = [
+                "pqr_",
+                "pop_",
+                "adm_",
+                "pos_",
+                "mcl_",
+                "srq_",
+                "gsq_",
+                "rsg_",
+                "qch_",
+                "qps_",
+                "reporter_dedup_hash",
+            ]
+            .iter()
+            .any(|p| lower.contains(p));
             let has_hex64 = lower
                 .split(|c: char| !c.is_ascii_hexdigit())
                 .any(|seg| seg.len() >= 64);
@@ -2179,6 +2199,506 @@ impl AppRuntime {
         self.ensure_epoch_unchanged(epoch, trace_id)?;
 
         // Best-effort local ingestion so Classroom UI reflects the newly signed event immediately
+        let _ = self.ingest_synced_event_bounded_internal(
+            RelayScope::LocalCommunity,
+            signed_ev,
+            true,
+            trace_id,
+        );
+
+        serde_json::to_string(&completed).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+        })
+    }
+
+    /// Fetches pending unexpired Governance phone signing requests belonging strictly to the caller via
+    /// `GET https://<active_relay_host>/api/v1/admin/governance/sign-requests/pending` (`ADR-0006` §15.4 #6).
+    /// Strictly requires `Owner | BoardAdmin` (`Moderator`, `Educator`, & lower roles DENIED fail-closed!).
+    pub(crate) fn load_pending_governance_sign_requests_inner(
+        &self,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        let _caller_pk = self.security.loaded_vault_pubkey(trace_id)?;
+        let epoch = self.session_epoch.load(Ordering::SeqCst);
+        let (active_comm, caller_roles) = {
+            let g = self.communities.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            (g.active(), g.active_roles())
+        };
+        if active_comm.community_id.is_empty() || active_comm.relay_url.is_empty() {
+            return Err(DomainError::new(
+                ErrorCode::RelayMembershipDenied,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("join a community before loading pending Governance signatures"));
+        }
+        if !caller_roles
+            .iter()
+            .copied()
+            .any(is_governance_sign_eligible_role)
+        {
+            return Err(DomainError::new(
+                ErrorCode::RelayChannelAclDenied,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("Governance signing requires Owner or BoardAdmin role"));
+        }
+
+        let (canonical_wss, active_host) =
+            validate_relay_origin_for_https(&active_comm.relay_url, trace_id)?;
+        let url = format!("https://{active_host}/api/v1/admin/governance/sign-requests/pending");
+        let auth_json =
+            Zeroizing::new(self.sign_nip98_http_auth_json("GET", &url, None, false, trace_id)?);
+
+        let cancel_rx = self.cancel_tx.subscribe();
+        let net = Arc::clone(&self.network);
+        let wss_owned = canonical_wss;
+        let tid = trace_id.to_string();
+        let resp = self.run_async(trace_id, async move {
+            net.fetch_pending_governance_sign_requests(&wss_owned, &auth_json, cancel_rx, &tid)
+                .await
+        })?;
+        self.ensure_epoch_unchanged(epoch, trace_id)?;
+
+        serde_json::to_string(&resp).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+        })
+    }
+
+    /// Validates, locally BIP-340 signs (zero key leaves device!), and submits a Governance
+    /// announcement (`kind:1`) or official NIP-29 community group (`kind:30078`) to
+    /// `POST https://<active_relay_host>/api/v1/admin/governance/sign-requests/{req_id}/complete`
+    /// (`ADR-0006` §15.4 #6 & §15.5). Strictly requires `Owner | BoardAdmin`.
+    pub(crate) fn approve_and_sign_governance_request_inner(
+        &self,
+        req_id: &str,
+        kind: u16,
+        tags: Vec<Vec<String>>,
+        content: String,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        let tags_z: Vec<Vec<Zeroizing<String>>> = tags
+            .into_iter()
+            .map(|row| row.into_iter().map(Zeroizing::new).collect())
+            .collect();
+        let content_z = Zeroizing::new(content);
+
+        let _caller_pk = self.security.loaded_vault_pubkey(trace_id)?;
+        let epoch = self.session_epoch.load(Ordering::SeqCst);
+        let (active_comm, caller_roles, known_private_origins) = {
+            let g = self.communities.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            (g.active(), g.active_roles(), g.known_private_origins())
+        };
+        if active_comm.community_id.is_empty() || active_comm.relay_url.is_empty() {
+            return Err(DomainError::new(
+                ErrorCode::RelayMembershipDenied,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("join a community before signing Governance requests"));
+        }
+        if !caller_roles
+            .iter()
+            .copied()
+            .any(is_governance_sign_eligible_role)
+        {
+            return Err(DomainError::new(
+                ErrorCode::RelayChannelAclDenied,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("Governance signing requires Owner or BoardAdmin role"));
+        }
+
+        let clean_req_id = req_id.trim();
+        if !is_valid_governance_sign_request_id(clean_req_id) {
+            return Err(DomainError::new(
+                ErrorCode::AdmissionInviteMalformed,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("governance sign request req_id must match gsq_<24lowerhex>"));
+        }
+        if !matches!(kind, 1 | 30078) {
+            return Err(DomainError::new(
+                ErrorCode::RelayKindUnsupported,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("Governance phone signing only supports kind 1 or 30078"));
+        }
+
+        // Mandatory NIP-70 protected tag `["-"]`
+        let has_protected = tags_z
+            .iter()
+            .any(|t| t.len() == 1 && t[0].as_str() == "-");
+        if !has_protected {
+            return Err(DomainError::new(
+                ErrorCode::RelayScopeLeakBlocked,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("Governance event missing mandatory NIP-70 protected '-' tag"));
+        }
+
+        // Zero-GPS + control/BiDi + raw HTML/script across content and every tag value
+        if has_forbidden_control_or_bidi(&content_z, true) {
+            return Err(DomainError::new(
+                ErrorCode::ClassroomRawHtmlRejected,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("Governance content contains forbidden control or BiDi characters"));
+        }
+        reject_raw_html_or_script(&content_z, trace_id)?;
+        if contains_gps_pattern(&content_z.to_ascii_lowercase()) {
+            return Err(DomainError::new(
+                ErrorCode::ZeroGpsViolation,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("Governance content violates Zero-GPS policy"));
+        }
+        for tag in &tags_z {
+            for elem in tag {
+                if has_forbidden_control_or_bidi(elem, false) {
+                    return Err(DomainError::new(
+                        ErrorCode::ClassroomRawHtmlRejected,
+                        "app-runtime",
+                        trace_id,
+                    )
+                    .with_detail("Governance tag contains forbidden control or BiDi characters"));
+                }
+                reject_raw_html_or_script(elem, trace_id)?;
+                if contains_gps_pattern(&elem.to_ascii_lowercase()) {
+                    return Err(DomainError::new(
+                        ErrorCode::ZeroGpsViolation,
+                        "app-runtime",
+                        trace_id,
+                    )
+                    .with_detail("Governance tag violates Zero-GPS policy"));
+                }
+            }
+        }
+
+        match kind {
+            1 => {
+                // Official Announcement (`ADR-0006` §15.3 #7):
+                // non-empty <= 4096 bytes, mandatory `["h", "announcements"]` & `["t", "announcement"]`,
+                // zero other `"h"` tags!
+                if content_z.trim().is_empty() || content_z.len() > 4_096 {
+                    return Err(DomainError::new(
+                        ErrorCode::ProfileMetadataInvalid,
+                        "app-runtime",
+                        trace_id,
+                    )
+                    .with_detail("Official announcement content must be 1..=4096 bytes"));
+                }
+                let mut has_announcements_h = false;
+                let mut has_announcement_t = false;
+                for tag in &tags_z {
+                    let Some(name) = tag.first().map(|s| s.as_str()) else {
+                        continue;
+                    };
+                    if name == "h" {
+                        if tag.len() == 2 && tag[1].as_str() == "announcements" {
+                            has_announcements_h = true;
+                        } else {
+                            return Err(DomainError::new(
+                                ErrorCode::RelayChannelAclDenied,
+                                "app-runtime",
+                                trace_id,
+                            )
+                            .with_detail(
+                                "Official announcement may only carry ['h', 'announcements']",
+                            ));
+                        }
+                    } else if name == "t"
+                        && tag.len() >= 2
+                        && tag[1].as_str() == "announcement"
+                    {
+                        has_announcement_t = true;
+                    }
+                }
+                if !has_announcements_h || !has_announcement_t {
+                    return Err(DomainError::new(
+                        ErrorCode::RelayChannelAclDenied,
+                        "app-runtime",
+                        trace_id,
+                    )
+                    .with_detail(
+                        "Official announcement requires ['h', 'announcements'] and ['t', 'announcement']",
+                    ));
+                }
+            }
+            30078 => {
+                // Official Community Group (`ADR-0006` §15.4 #2):
+                // zero `"h"` tags, zero `"expiration"` tags, canonical `["d", "kijiji/group/group-..."]`,
+                // and valid group metadata JSON!
+                if content_z.trim().is_empty() || content_z.len() > 8 * 1024 {
+                    return Err(DomainError::new(
+                        ErrorCode::ProfileMetadataInvalid,
+                        "app-runtime",
+                        trace_id,
+                    )
+                    .with_detail("Official community group metadata JSON must be 1..=8192 bytes"));
+                }
+                let mut d_tags: Vec<&str> = Vec::new();
+                for tag in &tags_z {
+                    let Some(name) = tag.first().map(|s| s.as_str()) else {
+                        continue;
+                    };
+                    if name == "h" {
+                        return Err(DomainError::new(
+                            ErrorCode::RelayChannelAclDenied,
+                            "app-runtime",
+                            trace_id,
+                        )
+                        .with_detail(
+                            "Official community group metadata must not carry 'h' tags",
+                        ));
+                    }
+                    if name.eq_ignore_ascii_case("expiration") {
+                        return Err(DomainError::new(
+                            ErrorCode::RelayChannelAclDenied,
+                            "app-runtime",
+                            trace_id,
+                        )
+                        .with_detail(
+                            "Official community group metadata must not carry 'expiration' tags",
+                        ));
+                    }
+                    if name == "d" {
+                        if tag.len() != 2 {
+                            return Err(DomainError::new(
+                                ErrorCode::ProfileMetadataInvalid,
+                                "app-runtime",
+                                trace_id,
+                            )
+                            .with_detail("Official group 'd' tag must have exactly 2 elements"));
+                        }
+                        d_tags.push(tag[1].as_str());
+                    }
+                }
+                if d_tags.len() != 1 {
+                    return Err(DomainError::new(
+                        ErrorCode::ProfileMetadataInvalid,
+                        "app-runtime",
+                        trace_id,
+                    )
+                    .with_detail("Official community group must carry exactly one 'd' tag"));
+                }
+                let Some(remainder) = d_tags[0].strip_prefix("kijiji/group/") else {
+                    return Err(DomainError::new(
+                        ErrorCode::ProfileMetadataInvalid,
+                        "app-runtime",
+                        trace_id,
+                    )
+                    .with_detail(
+                        "Official community group 'd' tag must start with 'kijiji/group/group-'",
+                    ));
+                };
+                let slug = if let Some((slug_part, owner_part)) = remainder.split_once('/') {
+                    if owner_part.contains('/')
+                        || slug_part.starts_with('#')
+                        || !is_valid_member_group_slug(slug_part)
+                        || !is_canonical_hex64(owner_part)
+                    {
+                        return Err(DomainError::new(
+                            ErrorCode::ProfileMetadataInvalid,
+                            "app-runtime",
+                            trace_id,
+                        )
+                        .with_detail(
+                            "Official community group 'd' tag slug/owner binding is invalid",
+                        ));
+                    }
+                    slug_part
+                } else {
+                    if remainder.starts_with('#') || !is_valid_member_group_slug(remainder) {
+                        return Err(DomainError::new(
+                            ErrorCode::ProfileMetadataInvalid,
+                            "app-runtime",
+                            trace_id,
+                        )
+                        .with_detail(
+                            "Official community group 'd' tag slug must be canonical 'group-...'",
+                        ));
+                    }
+                    remainder
+                };
+
+                #[derive(Deserialize)]
+                struct GovGroupMetaJson {
+                    #[serde(default)]
+                    slug: Option<String>,
+                    name: String,
+                    #[serde(default)]
+                    description: Option<String>,
+                    #[serde(default)]
+                    access_mode: Option<String>,
+                    #[serde(default)]
+                    visibility: Option<String>,
+                    #[serde(default)]
+                    creator_pubkey: Option<String>,
+                    #[serde(default)]
+                    member_pubkeys: Vec<String>,
+                }
+
+                let meta: GovGroupMetaJson = serde_json::from_str(&content_z).map_err(|_| {
+                    DomainError::new(
+                        ErrorCode::ProfileMetadataInvalid,
+                        "app-runtime",
+                        trace_id,
+                    )
+                    .with_detail("Official community group content must be valid group metadata JSON")
+                })?;
+                if let Some(ref wire_slug) = meta.slug {
+                    let s = wire_slug.trim();
+                    if s.starts_with('#') || s != slug {
+                        return Err(DomainError::new(
+                            ErrorCode::ProfileMetadataInvalid,
+                            "app-runtime",
+                            trace_id,
+                        )
+                        .with_detail("Official community group JSON slug must match 'd' tag slug"));
+                    }
+                }
+                let name_trimmed = meta.name.trim();
+                let name_len = name_trimmed.chars().count();
+                if name_len == 0 || name_len > 64 || has_forbidden_control_or_bidi(name_trimmed, false)
+                {
+                    return Err(DomainError::new(
+                        ErrorCode::ProfileMetadataInvalid,
+                        "app-runtime",
+                        trace_id,
+                    )
+                    .with_detail("Official community group name must be 1..=64 clean chars"));
+                }
+                if let Some(ref desc) = meta.description {
+                    let d = desc.trim();
+                    if d.chars().count() > 280 || has_forbidden_control_or_bidi(d, false) {
+                        return Err(DomainError::new(
+                            ErrorCode::ProfileMetadataInvalid,
+                            "app-runtime",
+                            trace_id,
+                        )
+                        .with_detail(
+                            "Official community group description must be <= 280 clean chars",
+                        ));
+                    }
+                }
+                let mode = meta
+                    .access_mode
+                    .as_deref()
+                    .or(meta.visibility.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("open_community");
+                if !matches!(
+                    mode.to_ascii_lowercase().as_str(),
+                    "open_community" | "invite_only"
+                ) {
+                    return Err(DomainError::new(
+                        ErrorCode::ProfileMetadataInvalid,
+                        "app-runtime",
+                        trace_id,
+                    )
+                    .with_detail(
+                        "Official community group access_mode must be open_community or invite_only",
+                    ));
+                }
+                if let Some(ref pk) = meta.creator_pubkey {
+                    if !is_canonical_hex64(pk.trim()) {
+                        return Err(DomainError::new(
+                            ErrorCode::ProfileMetadataInvalid,
+                            "app-runtime",
+                            trace_id,
+                        )
+                        .with_detail(
+                            "Official community group creator_pubkey must be canonical 64-hex",
+                        ));
+                    }
+                }
+                if meta.member_pubkeys.len() > 256
+                    || meta
+                        .member_pubkeys
+                        .iter()
+                        .any(|pk| !is_canonical_hex64(pk.trim()))
+                {
+                    return Err(DomainError::new(
+                        ErrorCode::ProfileMetadataInvalid,
+                        "app-runtime",
+                        trace_id,
+                    )
+                    .with_detail("Official community group member_pubkeys failed validation"));
+                }
+            }
+            _ => unreachable!(),
+        }
+
+        // Local zero-custody BIP-340 signing on device vault (exact unmodified kind, tags, content!)
+        let known_private_refs: Vec<&str> =
+            known_private_origins.iter().map(String::as_str).collect();
+        let signing_tags: Vec<Vec<String>> = tags_z
+            .iter()
+            .map(|row| row.iter().map(|s| (**s).clone()).collect())
+            .collect();
+        let signed_ev = self.security.sign_and_validate_egress_event(
+            RelayScope::LocalCommunity,
+            RelayScope::LocalCommunity,
+            &known_private_refs,
+            kind,
+            signing_tags,
+            (*content_z).clone(),
+            self.entropy.as_ref(),
+            trace_id,
+        )?;
+        let signed_ev_json = Zeroizing::new(serde_json::to_string(&signed_ev).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed serializing signed Governance event")
+        })?);
+        let request_body = Zeroizing::new(build_complete_admin_sign_request_body(&signed_ev_json));
+        let body_sha = sha256_hex(request_body.as_bytes());
+
+        let (canonical_wss, active_host) =
+            validate_relay_origin_for_https(&active_comm.relay_url, trace_id)?;
+        let url = format!(
+            "https://{active_host}/api/v1/admin/governance/sign-requests/{clean_req_id}/complete"
+        );
+        let auth_json = Zeroizing::new(self.sign_nip98_http_auth_json(
+            "POST",
+            &url,
+            Some(&body_sha),
+            false,
+            trace_id,
+        )?);
+
+        let cancel_rx = self.cancel_tx.subscribe();
+        let net = Arc::clone(&self.network);
+        let wss_owned = canonical_wss;
+        let req_id_owned = clean_req_id.to_string();
+        let ev_json_owned = signed_ev_json;
+        let tid = trace_id.to_string();
+        let completed = self.run_async(trace_id, async move {
+            net.complete_governance_sign_request(
+                &wss_owned,
+                &req_id_owned,
+                &ev_json_owned,
+                &auth_json,
+                cancel_rx,
+                &tid,
+            )
+            .await
+        })?;
+        self.ensure_epoch_unchanged(epoch, trace_id)?;
+
+        // Best-effort local ingestion so Townsquare / Chats UI reflects newly published event immediately!
         let _ = self.ingest_synced_event_bounded_internal(
             RelayScope::LocalCommunity,
             signed_ev,
@@ -5439,6 +5959,11 @@ mod tests {
                 role: CommunityRole::Owner,
                 p2p_listing_expiry_days: core_types::DEFAULT_MARKET_P2P_EXPIRY_DAYS,
                 market_categories: core_protocol_engine::commerce::default_market_listing_categories(),
+                welcome_message: None,
+                default_language: None,
+                tourist_can_post_general: false,
+                avatar_image_url: None,
+                banner_image_url: None,
             };
             cg.active_community_id = comm.community_id.clone();
             cg.joined = vec![comm];
@@ -5542,5 +6067,395 @@ mod tests {
             .find(|c| c["id"] == "btc-basics")
             .expect("ingested kind:30004 course must appear in classroom overview");
         assert_eq!(btc_course["cover_image_url"], pinned_cover);
+    }
+
+    #[test]
+    fn sprint_h_governance_phone_signing_validates_rbac_tags_and_signs_announcement_and_group() {
+        use crate::network::{
+            CompleteGovernanceSignRequestWireResponse, LiveNetworkTransport, Nip42SignerFn,
+            PendingGovernanceSignRequestWire, PendingGovernanceSignRequestsWireResponse,
+            TransportFuture,
+        };
+        use std::sync::Mutex;
+
+        struct GovernanceSignMockTransport {
+            captured_auths: Mutex<Vec<String>>,
+            captured_events: Mutex<Vec<NostrEventEnvelope>>,
+            gsq_ann: String,
+            gsq_grp: String,
+        }
+        impl LiveNetworkTransport for GovernanceSignMockTransport {
+            fn is_live_enabled(&self) -> bool {
+                true
+            }
+            fn fetch_nip11<'a>(
+                &'a self,
+                _: &'a str,
+                _: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> TransportFuture<'a, adapter_relay_sync::http_client::Nip11FetchedDocument> {
+                Box::pin(async move {
+                    Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t))
+                })
+            }
+            fn redeem_admission_invite<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: &'a str,
+                _: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> TransportFuture<'a, adapter_relay_sync::http_client::AdmissionRedeemWireResult>
+            {
+                Box::pin(async move {
+                    Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t))
+                })
+            }
+            fn sync_community_relay<'a>(
+                &'a self,
+                _: &'a str,
+                _: Option<i64>,
+                _: Nip42SignerFn,
+                _: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> TransportFuture<'a, crate::network::RelaySyncBatchResult> {
+                Box::pin(async move {
+                    Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t))
+                })
+            }
+            fn publish_community_event<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a NostrEventEnvelope,
+                _: Nip42SignerFn,
+                _: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> TransportFuture<'a, crate::network::RelayPublishResult> {
+                Box::pin(async move {
+                    Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t))
+                })
+            }
+            fn sync_public_relay<'a>(
+                &'a self,
+                _: &'a str,
+                _: Option<i64>,
+                _: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> TransportFuture<'a, Vec<NostrEventEnvelope>> {
+                Box::pin(async move {
+                    Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t))
+                })
+            }
+            fn publish_public_event<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a NostrEventEnvelope,
+                _: &'a [String],
+                _: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> TransportFuture<'a, (bool, String)> {
+                Box::pin(async move {
+                    Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t))
+                })
+            }
+            fn upload_blossom<'a>(
+                &'a self,
+                _: &'a str,
+                _: core_types::MediaClass,
+                _: &'a str,
+                _: &'a [u8],
+                _: &'a str,
+                _: &'a str,
+                _: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> TransportFuture<'a, adapter_relay_sync::http_client::BlossomUploadWireResult> {
+                Box::pin(async move {
+                    Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t))
+                })
+            }
+            fn fetch_blossom<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: core_types::MediaClass,
+                _: Option<&'a str>,
+                _: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> TransportFuture<'a, adapter_relay_sync::http_client::BlossomFetchWireResult> {
+                Box::pin(async move {
+                    Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t))
+                })
+            }
+            fn fetch_pending_governance_sign_requests<'a>(
+                &'a self,
+                _: &'a str,
+                nip98_auth_json: &'a str,
+                _: tokio::sync::watch::Receiver<u64>,
+                _: &'a str,
+            ) -> TransportFuture<'a, PendingGovernanceSignRequestsWireResponse> {
+                self.captured_auths
+                    .lock()
+                    .unwrap()
+                    .push(nip98_auth_json.to_string());
+                let ann_id = self.gsq_ann.clone();
+                let grp_id = self.gsq_grp.clone();
+                Box::pin(async move {
+                    Ok(PendingGovernanceSignRequestsWireResponse {
+                        requests: vec![
+                            PendingGovernanceSignRequestWire {
+                                req_id: ann_id,
+                                kind: 1,
+                                target_slug: "announcements".to_string(),
+                                summary_label: "Saturday Market".to_string(),
+                                tags: vec![
+                                    vec!["-".to_string()],
+                                    vec!["h".to_string(), "announcements".to_string()],
+                                    vec!["t".to_string(), "announcement".to_string()],
+                                ],
+                                content: "Saturday Market starts at 8am.".to_string(),
+                                pin_after_publish: true,
+                                created_at_unix: 1_710_100_000,
+                                expires_at_unix: 1_710_100_600,
+                            },
+                            PendingGovernanceSignRequestWire {
+                                req_id: grp_id,
+                                kind: 30078,
+                                target_slug: "group-solar-builders".to_string(),
+                                summary_label: "Solar Builders".to_string(),
+                                tags: vec![
+                                    vec!["-".to_string()],
+                                    vec![
+                                        "d".to_string(),
+                                        "kijiji/group/group-solar-builders".to_string(),
+                                    ],
+                                ],
+                                content: r#"{"slug":"group-solar-builders","name":"Solar Builders","description":"Community solar installers","access_mode":"open_community"}"#.to_string(),
+                                pin_after_publish: false,
+                                created_at_unix: 1_710_100_001,
+                                expires_at_unix: 1_710_100_601,
+                            },
+                        ],
+                    })
+                })
+            }
+            fn complete_governance_sign_request<'a>(
+                &'a self,
+                _: &'a str,
+                req_id: &'a str,
+                signed_event_json: &'a str,
+                nip98_auth_json: &'a str,
+                _: tokio::sync::watch::Receiver<u64>,
+                _: &'a str,
+            ) -> TransportFuture<'a, CompleteGovernanceSignRequestWireResponse> {
+                self.captured_auths
+                    .lock()
+                    .unwrap()
+                    .push(nip98_auth_json.to_string());
+                let ev: NostrEventEnvelope = serde_json::from_str(signed_event_json).unwrap();
+                let req_owned = req_id.to_string();
+                let target_slug = if ev.kind == 1 {
+                    "announcements".to_string()
+                } else {
+                    ev.first_tag_value("d")
+                        .and_then(|d| d.strip_prefix("kijiji/group/"))
+                        .unwrap_or("group-solar-builders")
+                        .to_string()
+                };
+                let kind = ev.kind;
+                let event_id = ev.id.clone();
+                self.captured_events.lock().unwrap().push(ev);
+                Box::pin(async move {
+                    Ok(CompleteGovernanceSignRequestWireResponse {
+                        req_id: req_owned,
+                        status: "completed".to_string(),
+                        event_id,
+                        kind,
+                        target_slug,
+                    })
+                })
+            }
+        }
+
+        let gsq_ann = format!("gsq_{}", "11".repeat(12));
+        let gsq_grp = format!("gsq_{}", "22".repeat(12));
+        let transport = Arc::new(GovernanceSignMockTransport {
+            captured_auths: Mutex::new(Vec::new()),
+            captured_events: Mutex::new(Vec::new()),
+            gsq_ann: gsq_ann.clone(),
+            gsq_grp: gsq_grp.clone(),
+        });
+        let clock = Arc::new(VirtualClock::new(1_710_100_100));
+        let rng = Arc::new(SeededDeterministicRng::new(0x58_A1));
+        let rt = AppRuntime::new_with_entropy(false, clock, rng.clone())
+            .with_network_transport(transport.clone());
+        let own_pk = rt
+            .provision_native_account(rng.as_ref(), "1234", "t-sh-gov-prov")
+            .unwrap();
+
+        let set_role = |role: CommunityRole| {
+            let mut cg = rt.communities.lock().unwrap();
+            let comm = crate::queries::CommunityStateDto {
+                community_id: "kimbo-gov".to_string(),
+                name: "Kimbo".to_string(),
+                relay_url: "wss://relay.kimbo.example".to_string(),
+                blossom_url: "https://media.kimbo.example".to_string(),
+                lnurl_domain: "kimbo.example".to_string(),
+                address_rail_mode: core_types::CommunityLnurlMode::SelfHostedCommunityLnurl,
+                relay_pubkey: None,
+                authoritative_lnurl_nostr_pubkey: None,
+                fiat_currency: "KES".to_string(),
+                city_weather_code: crate::queries::CityWeatherCode::Sunny,
+                role,
+                p2p_listing_expiry_days: core_types::DEFAULT_MARKET_P2P_EXPIRY_DAYS,
+                market_categories:
+                    core_protocol_engine::commerce::default_market_listing_categories(),
+                welcome_message: None,
+                default_language: None,
+                tourist_can_post_general: false,
+                avatar_image_url: None,
+                banner_image_url: None,
+            };
+            cg.active_community_id = comm.community_id.clone();
+            cg.member_roles_by_community
+                .insert(comm.community_id.clone(), vec![role]);
+            cg.joined = vec![comm];
+        };
+
+        // 1. Educator and Moderator MUST fail closed with `RelayChannelAclDenied`!
+        for denied_role in [
+            CommunityRole::Educator,
+            CommunityRole::Moderator,
+            CommunityRole::Neighbor,
+            CommunityRole::Tourist,
+        ] {
+            set_role(denied_role);
+            expect_err_code(
+                dispatch_json(
+                    &rt,
+                    serde_json::json!({ "command": "load_pending_governance_sign_requests" }),
+                ),
+                ErrorCode::RelayChannelAclDenied,
+            );
+            expect_err_code(
+                dispatch_json(
+                    &rt,
+                    serde_json::json!({
+                        "command": "approve_and_sign_governance_request",
+                        "req_id": gsq_ann,
+                        "kind": 1,
+                        "tags": [["-"], ["h", "announcements"], ["t", "announcement"]],
+                        "content": "Blocked for non-Owner/BoardAdmin"
+                    }),
+                ),
+                ErrorCode::RelayChannelAclDenied,
+            );
+        }
+
+        // 2. Owner/BoardAdmin succeeds loading pending requests
+        set_role(CommunityRole::BoardAdmin);
+        let loaded = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({ "command": "load_pending_governance_sign_requests" }),
+        ));
+        assert_eq!(loaded["requests"].as_array().unwrap().len(), 2);
+
+        // 3. Forged extra 'h' tag on kind:1 announcement MUST fail closed BEFORE signing!
+        expect_err_code(
+            dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "approve_and_sign_governance_request",
+                    "req_id": gsq_ann,
+                    "kind": 1,
+                    "tags": [["-"], ["h", "announcements"], ["h", "board-private"], ["t", "announcement"]],
+                    "content": "Forged h-tag"
+                }),
+            ),
+            ErrorCode::RelayChannelAclDenied,
+        );
+
+        // 4. Missing NIP-70 '-' tag, raw HTML, GPS, and forged 'h' tag on kind:30078 ALL fail closed!
+        expect_err_code(
+            dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "approve_and_sign_governance_request",
+                    "req_id": gsq_ann,
+                    "kind": 1,
+                    "tags": [["h", "announcements"], ["t", "announcement"]],
+                    "content": "No NIP-70 tag"
+                }),
+            ),
+            ErrorCode::RelayScopeLeakBlocked,
+        );
+        expect_err_code(
+            dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "approve_and_sign_governance_request",
+                    "req_id": gsq_ann,
+                    "kind": 1,
+                    "tags": [["-"], ["h", "announcements"], ["t", "announcement"]],
+                    "content": "Meet at -1.14891, 36.96482"
+                }),
+            ),
+            ErrorCode::ZeroGpsViolation,
+        );
+        expect_err_code(
+            dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "approve_and_sign_governance_request",
+                    "req_id": gsq_grp,
+                    "kind": 30078,
+                    "tags": [["-"], ["h", "general"], ["d", "kijiji/group/group-solar-builders"]],
+                    "content": r#"{"slug":"group-solar-builders","name":"Solar Builders"}"#
+                }),
+            ),
+            ErrorCode::RelayChannelAclDenied,
+        );
+
+        // 5. Valid kind:1 announcement signs on-device with caller vault key and exact NIP-98 SHA-256!
+        let ann_done = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({
+                "command": "approve_and_sign_governance_request",
+                "req_id": gsq_ann,
+                "kind": 1,
+                "tags": [["-"], ["h", "announcements"], ["t", "announcement"]],
+                "content": "Saturday Market starts at 8am."
+            }),
+        ));
+        assert_eq!(ann_done["status"], "completed");
+        assert_eq!(ann_done["kind"], 1);
+        assert_eq!(ann_done["target_slug"], "announcements");
+
+        // 6. Valid kind:30078 official group signs on-device and ingests locally!
+        let grp_done = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({
+                "command": "approve_and_sign_governance_request",
+                "req_id": gsq_grp,
+                "kind": 30078,
+                "tags": [["-"], ["d", "kijiji/group/group-solar-builders"]],
+                "content": r#"{"slug":"group-solar-builders","name":"Solar Builders","description":"Community solar installers","access_mode":"open_community"}"#
+            }),
+        ));
+        assert_eq!(grp_done["status"], "completed");
+        assert_eq!(grp_done["kind"], 30078);
+        assert_eq!(grp_done["target_slug"], "group-solar-builders");
+
+        let signed_evs = transport.captured_events.lock().unwrap();
+        assert_eq!(signed_evs.len(), 2);
+        assert_eq!(signed_evs[0].pubkey, own_pk);
+        assert_eq!(signed_evs[1].pubkey, own_pk);
+
+        // 7. Defense-in-depth Rust diagnostics scrubber scrubs gsq_, rsg_, and reporter_dedup_hash!
+        let scrubbed = scrub_pubkeys_from_diagnostics(
+            "req=gsq_0123456789abcdef01234567 sig=rsg_fedcba9876543210fedcba98 reporter_dedup_hash=abc",
+        );
+        assert!(!scrubbed.contains("gsq_0123456789abcdef01234567"));
+        assert!(!scrubbed.contains("rsg_fedcba9876543210fedcba98"));
+        assert!(!scrubbed.contains("reporter_dedup_hash"));
     }
 }

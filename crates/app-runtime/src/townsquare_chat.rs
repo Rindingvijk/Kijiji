@@ -18,7 +18,9 @@ use super::{
 };
 use adapter_blossom_security::strip_image_metadata_strict;
 use adapter_relay_sync::http_client::{
-    validate_http_header_value_strict, PUBLIC_BLOSSOM_IMAGE_MAX_BYTES,
+    build_townsquare_report_signal_request_body, is_valid_townsquare_report_signal_category,
+    sha256_hex, validate_http_header_value_strict, validate_relay_origin_for_https,
+    PUBLIC_BLOSSOM_IMAGE_MAX_BYTES,
 };
 use core_custody::build_unsigned_nip59_rumor;
 use core_protocol_engine::{
@@ -49,7 +51,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 const MAX_REPLIES_PER_POST: usize = 256;
 const MAX_SYNC_ACTORS_PER_TARGET: usize = 256;
@@ -1522,6 +1524,15 @@ impl AppRuntime {
             for replies in state.townsquare_replies.values() {
                 if let Some((sc, ev)) = replies.iter().find(|(_, ev)| ev.id == post_id) {
                     return Ok(Some((*sc, ev.clone())));
+                }
+            }
+        }
+        // CR-SH-B4: Include `international_trending_cache` as an authoritative PublicInternational
+        // lookup source so heart-tapping/reposting/replying to Trending-only notes succeeds!
+        if let Ok(cache_guard) = self.international_trending_cache.lock() {
+            if let Some(ref cached) = *cache_guard {
+                if let Some(item) = cached.items.iter().find(|it| it.event.id == post_id) {
+                    return Ok(Some((RelayScope::PublicInternational, item.event.clone())));
                 }
             }
         }
@@ -3941,6 +3952,17 @@ impl AppRuntime {
                 }
                 next_count
             };
+            if scope == RelayScope::PublicInternational {
+                if let Ok(mut cache_guard) = self.international_trending_cache.lock() {
+                    if let Some(ref mut cached) = *cache_guard {
+                        for item in &mut cached.items {
+                            if item.event.id == post_id {
+                                item.like_count = next_count;
+                            }
+                        }
+                    }
+                }
+            }
             if scope == RelayScope::LocalCommunity {
                 if let (Some(ref del_ev), Some(ref ev_id)) = (&deletion_event_opt, &prior_ev_id) {
                     self.record_local_deletion_and_prune_cache(
@@ -4049,14 +4071,31 @@ impl AppRuntime {
                 }
             }
             let actors = st.like_actors.entry(post_id.clone()).or_default();
-            if actors.len() < MAX_SYNC_ACTORS_PER_TARGET {
-                actors.insert(caller_pk);
-            }
+            let inserted_actor = if actors.len() < MAX_SYNC_ACTORS_PER_TARGET {
+                actors.insert(caller_pk)
+            } else {
+                !actors.contains(&caller_pk)
+            };
             let actor_count = actors.len() as u64;
             let entry = st.like_counts.entry(post_id.clone()).or_insert(0);
-            *entry = (*entry).max(actor_count);
+            if inserted_actor {
+                *entry = entry.saturating_add(1).max(actor_count);
+            } else {
+                *entry = (*entry).max(actor_count);
+            }
             *entry
         };
+        if scope == RelayScope::PublicInternational {
+            if let Ok(mut cache_guard) = self.international_trending_cache.lock() {
+                if let Some(ref mut cached) = *cache_guard {
+                    for item in &mut cached.items {
+                        if item.event.id == post_id {
+                            item.like_count = likes_count;
+                        }
+                    }
+                }
+            }
+        }
         self.persist_townsquare_chat_state_if_configured(trace_id)?;
 
         serde_json::to_string(&serde_json::json!({
@@ -4958,6 +4997,101 @@ impl AppRuntime {
         };
 
         serde_json::to_string(&dto)
+            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))
+    }
+
+    /// Submits a privacy-first anonymous Townsquare report signal to
+    /// `POST https://<active_relay_host>/api/v1/townsquare/report-signal` alongside the primary
+    /// E2EE NIP-59 confidential report (`ADR-0006` §15.3 & §15.5).
+    /// Strictly denies `Tourist` fail-closed and validates canonical 64-hex `target_event_id`
+    /// plus `category ∈ {spam, scam, harassment, illegal, off_topic}`.
+    pub(crate) fn submit_townsquare_report_signal_inner(
+        &self,
+        target_event_id: &str,
+        category: &str,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        let _caller_pk = self.security.loaded_vault_pubkey(trace_id)?;
+        let epoch = self.session_epoch.load(Ordering::SeqCst);
+        let (active_comm, caller_roles) = {
+            let g = self.communities.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            (g.active(), g.active_roles())
+        };
+        if active_comm.community_id.is_empty() || active_comm.relay_url.is_empty() {
+            return Err(DomainError::new(
+                ErrorCode::RelayMembershipDenied,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("join a community before submitting a Townsquare report signal"));
+        }
+        if !caller_roles
+            .iter()
+            .any(|role| *role != CommunityRole::Tourist)
+        {
+            return Err(DomainError::new(
+                ErrorCode::RelayChannelAclDenied,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("Tourists cannot submit Townsquare moderation report signals"));
+        }
+
+        let clean_target = target_event_id.trim().to_ascii_lowercase();
+        if !is_canonical_hex64(&clean_target) {
+            return Err(DomainError::new(
+                ErrorCode::ProfileMetadataInvalid,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("target_event_id must be canonical 64-char lowercase hex"));
+        }
+        let clean_category = category.trim().to_ascii_lowercase();
+        if !is_valid_townsquare_report_signal_category(&clean_category) {
+            return Err(DomainError::new(
+                ErrorCode::ProfileMetadataInvalid,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("category must be spam, scam, harassment, illegal, or off_topic"));
+        }
+
+        let request_body =
+            build_townsquare_report_signal_request_body(&clean_target, &clean_category);
+        let body_sha = sha256_hex(request_body.as_bytes());
+        let (canonical_wss, active_host) =
+            validate_relay_origin_for_https(&active_comm.relay_url, trace_id)?;
+        let url = format!("https://{active_host}/api/v1/townsquare/report-signal");
+        let auth_json = Zeroizing::new(self.sign_nip98_http_auth_json(
+            "POST",
+            &url,
+            Some(&body_sha),
+            false,
+            trace_id,
+        )?);
+
+        let cancel_rx = self.cancel_tx.subscribe();
+        let net = Arc::clone(&self.network);
+        let wss_owned = canonical_wss;
+        let target_owned = clean_target;
+        let cat_owned = clean_category;
+        let tid = trace_id.to_string();
+        let resp = self.run_async(trace_id, async move {
+            net.submit_townsquare_report_signal(
+                &wss_owned,
+                &target_owned,
+                &cat_owned,
+                &auth_json,
+                cancel_rx,
+                &tid,
+            )
+            .await
+        })?;
+        self.ensure_epoch_unchanged(epoch, trace_id)?;
+
+        serde_json::to_string(&resp)
             .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))
     }
 
@@ -9181,6 +9315,11 @@ mod tests {
                 role: CommunityRole::Neighbor,
                 p2p_listing_expiry_days: core_types::DEFAULT_MARKET_P2P_EXPIRY_DAYS,
                 market_categories: core_protocol_engine::commerce::default_market_listing_categories(),
+                welcome_message: None,
+                default_language: None,
+                tourist_can_post_general: false,
+                avatar_image_url: None,
+                banner_image_url: None,
             };
             cg.active_community_id = comm.community_id.clone();
             cg.joined = vec![comm];
@@ -9354,6 +9493,247 @@ mod tests {
                 }),
             ),
             ErrorCode::BlossomClassB2PlaintextBlocked,
+        );
+    }
+
+    #[test]
+    fn sprint_h_submit_townsquare_report_signal_enforces_rbac_validation_and_nip98_payload_hash() {
+        use crate::network::{
+            LiveNetworkTransport, Nip42SignerFn, RelayPublishResult, RelaySyncBatchResult,
+            TownsquareReportSignalWireResponse, TransportFuture,
+        };
+        use std::sync::Mutex;
+
+        struct ReportSignalMockTransport {
+            calls: Mutex<Vec<(String, String, String)>>,
+        }
+        impl LiveNetworkTransport for ReportSignalMockTransport {
+            fn is_live_enabled(&self) -> bool {
+                true
+            }
+            fn fetch_nip11<'a>(
+                &'a self,
+                _: &'a str,
+                _: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> TransportFuture<'a, adapter_relay_sync::http_client::Nip11FetchedDocument> {
+                Box::pin(async move {
+                    Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t))
+                })
+            }
+            fn redeem_admission_invite<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: &'a str,
+                _: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> TransportFuture<'a, adapter_relay_sync::http_client::AdmissionRedeemWireResult>
+            {
+                Box::pin(async move {
+                    Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t))
+                })
+            }
+            fn sync_community_relay<'a>(
+                &'a self,
+                _: &'a str,
+                _: Option<i64>,
+                _: Nip42SignerFn,
+                _: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> TransportFuture<'a, RelaySyncBatchResult> {
+                Box::pin(async move {
+                    Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t))
+                })
+            }
+            fn publish_community_event<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a NostrEventEnvelope,
+                _: Nip42SignerFn,
+                _: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> TransportFuture<'a, RelayPublishResult> {
+                Box::pin(async move {
+                    Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t))
+                })
+            }
+            fn sync_public_relay<'a>(
+                &'a self,
+                _: &'a str,
+                _: Option<i64>,
+                _: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> TransportFuture<'a, Vec<NostrEventEnvelope>> {
+                Box::pin(async move {
+                    Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t))
+                })
+            }
+            fn publish_public_event<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a NostrEventEnvelope,
+                _: &'a [String],
+                _: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> TransportFuture<'a, (bool, String)> {
+                Box::pin(async move {
+                    Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t))
+                })
+            }
+            fn upload_blossom<'a>(
+                &'a self,
+                _: &'a str,
+                _: core_types::MediaClass,
+                _: &'a str,
+                _: &'a [u8],
+                _: &'a str,
+                _: &'a str,
+                _: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> TransportFuture<'a, adapter_relay_sync::http_client::BlossomUploadWireResult> {
+                Box::pin(async move {
+                    Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t))
+                })
+            }
+            fn fetch_blossom<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: core_types::MediaClass,
+                _: Option<&'a str>,
+                _: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> TransportFuture<'a, adapter_relay_sync::http_client::BlossomFetchWireResult> {
+                Box::pin(async move {
+                    Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", t))
+                })
+            }
+            fn submit_townsquare_report_signal<'a>(
+                &'a self,
+                _: &'a str,
+                target_event_id: &'a str,
+                category: &'a str,
+                nip98_auth_json: &'a str,
+                _: tokio::sync::watch::Receiver<u64>,
+                _: &'a str,
+            ) -> TransportFuture<'a, TownsquareReportSignalWireResponse> {
+                self.calls.lock().unwrap().push((
+                    target_event_id.to_string(),
+                    category.to_string(),
+                    nip98_auth_json.to_string(),
+                ));
+                Box::pin(async move {
+                    Ok(TownsquareReportSignalWireResponse {
+                        status: "recorded".to_string(),
+                    })
+                })
+            }
+        }
+
+        let transport = Arc::new(ReportSignalMockTransport {
+            calls: Mutex::new(Vec::new()),
+        });
+        let clock = Arc::new(VirtualClock::new(1_710_200_000));
+        let rng = Arc::new(SeededDeterministicRng::new(0x58_B2));
+        let rt = AppRuntime::new_with_entropy(false, clock, rng.clone())
+            .with_network_transport(transport.clone());
+        let _own_pk = rt
+            .provision_native_account(rng.as_ref(), "1234", "t-sh-rsg-prov")
+            .unwrap();
+
+        let set_role = |role: CommunityRole| {
+            let mut cg = rt.communities.lock().unwrap();
+            let comm = crate::queries::CommunityStateDto {
+                community_id: "kimbo-rsg".to_string(),
+                name: "Kimbo".to_string(),
+                relay_url: "wss://relay.kimbo.example".to_string(),
+                blossom_url: "https://media.kimbo.example".to_string(),
+                lnurl_domain: "kimbo.example".to_string(),
+                address_rail_mode: core_types::CommunityLnurlMode::SelfHostedCommunityLnurl,
+                relay_pubkey: None,
+                authoritative_lnurl_nostr_pubkey: None,
+                fiat_currency: "KES".to_string(),
+                city_weather_code: crate::queries::CityWeatherCode::Sunny,
+                role,
+                p2p_listing_expiry_days: core_types::DEFAULT_MARKET_P2P_EXPIRY_DAYS,
+                market_categories:
+                    core_protocol_engine::commerce::default_market_listing_categories(),
+                welcome_message: None,
+                default_language: None,
+                tourist_can_post_general: false,
+                avatar_image_url: None,
+                banner_image_url: None,
+            };
+            cg.active_community_id = comm.community_id.clone();
+            cg.member_roles_by_community
+                .insert(comm.community_id.clone(), vec![role]);
+            cg.joined = vec![comm];
+        };
+
+        let target_id = "ab".repeat(32);
+
+        // 1. Tourist MUST be denied fail-closed (`RelayChannelAclDenied`)
+        set_role(CommunityRole::Tourist);
+        expect_err_code(
+            dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "submit_townsquare_report_signal",
+                    "target_event_id": target_id,
+                    "category": "spam"
+                }),
+            ),
+            ErrorCode::RelayChannelAclDenied,
+        );
+
+        // 2. Neighbor with invalid category or malformed target_event_id fails closed (`ProfileMetadataInvalid`)
+        set_role(CommunityRole::Neighbor);
+        expect_err_code(
+            dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "submit_townsquare_report_signal",
+                    "target_event_id": target_id,
+                    "category": "bogus_category"
+                }),
+            ),
+            ErrorCode::ProfileMetadataInvalid,
+        );
+        expect_err_code(
+            dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "submit_townsquare_report_signal",
+                    "target_event_id": "not-64-hex",
+                    "category": "scam"
+                }),
+            ),
+            ErrorCode::ProfileMetadataInvalid,
+        );
+
+        // 3. Valid Neighbor request succeeds and signs exact NIP-98 SHA-256 payload digest!
+        let ok = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({
+                "command": "submit_townsquare_report_signal",
+                "target_event_id": target_id,
+                "category": "scam"
+            }),
+        ));
+        assert_eq!(ok["status"], "recorded");
+        let calls = transport.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, target_id);
+        assert_eq!(calls[0].1, "scam");
+        let auth_ev: NostrEventEnvelope = serde_json::from_str(&calls[0].2).unwrap();
+        assert_eq!(auth_ev.kind, 27235);
+        let expected_sha =
+            sha256_hex(build_townsquare_report_signal_request_body(&target_id, "scam").as_bytes());
+        assert_eq!(auth_ev.first_tag_value("payload"), Some(expected_sha.as_str()));
+        assert_eq!(
+            auth_ev.first_tag_value("u"),
+            Some("https://relay.kimbo.example/api/v1/townsquare/report-signal")
         );
     }
 }
