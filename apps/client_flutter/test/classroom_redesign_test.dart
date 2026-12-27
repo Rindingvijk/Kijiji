@@ -398,12 +398,12 @@ https://youtu.be/s4g1XFU8Gto
         expect(find.text('Course by Local Hub'), findsOneWidget);
         expect(find.byKey(const Key('course_progress_privacy_note')), findsOneWidget);
         expect(
-          find.text('Progress is shared privately with your community educator'),
+          find.text('Your lesson progress stays private on your device'),
           findsOneWidget,
         );
 
         await tester.ensureVisible(find.byKey(const Key('course_lesson_drip_lesson_5')));
-        expect(find.text('Unlocks in 5 days'), findsOneWidget);
+        expect(find.text('Locked · Available in 5 days'), findsOneWidget);
 
         await tester.tap(find.byKey(const Key('course_detail_close_btn')));
         await tester.pumpAndSettle();

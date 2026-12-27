@@ -21,12 +21,16 @@ use adapter_relay_sync::http_client::{
     build_admin_qr_approve_request_body, build_admin_qr_resolve_request_body,
     build_complete_admin_sign_request_body, build_merchant_claim_request_body,
     is_valid_admin_qr_challenge_id, is_valid_admin_qr_sas_code, is_valid_admin_sign_request_id,
-    is_valid_classroom_d_slug, is_valid_governance_sign_request_id, sha256_hex,
-    validate_relay_origin_for_https, AdminQrResolveWireResponse,
+    is_valid_governance_sign_request_id, sha256_hex, validate_relay_origin_for_https,
+    AdminQrResolveWireResponse,
 };
 use core_protocol_engine::{
     channel_acl::is_valid_member_group_slug,
-    classroom::reject_raw_html_or_script,
+    classroom::{
+        reject_raw_html_or_script, validate_classroom_delete_kind5_tags_and_content,
+        validate_classroom_event_tags_and_content, KIND_CLASSROOM_DELETE, KIND_CLASSROOM_LESSON,
+        KIND_CLASSROOM_SYLLABUS,
+    },
     directory_and_gps::parse_and_validate_bare_https_origin,
     handles_and_profiles::{has_forbidden_control_or_bidi, is_canonical_hex64},
     nip42::canonicalize_wss_relay_url,
@@ -40,7 +44,7 @@ use core_protocol_engine::{
 use core_redaction::{contains_gps_pattern, scrub_text_value};
 use core_types::{
     BitcoinNetwork, CommunityRole, DomainError, ErrorCode, NostrEventEnvelope, ProfileSlot,
-    QuizSchemaV1, RelayScope, CLASSROOM_QUIZ_MAX_QUESTIONS, SPEND_PIN_AUTOLOCK_SECONDS,
+    RelayScope, SPEND_PIN_AUTOLOCK_SECONDS,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -87,23 +91,6 @@ pub(crate) const fn is_governance_sign_eligible_role(role: CommunityRole) -> boo
     matches!(role, CommunityRole::Owner | CommunityRole::BoardAdmin)
 }
 
-/// Strict 9-role allowlist for `kind:30004` per-course `["role", "<role>"]` tags (`ADR-0006` §13.2 #2).
-#[must_use]
-fn is_allowed_classroom_course_role_tag(raw: &str) -> bool {
-    matches!(
-        raw,
-        "tourist"
-            | "probation_member"
-            | "neighbor"
-            | "program_member"
-            | "verified_merchant"
-            | "educator"
-            | "moderator"
-            | "board_admin"
-            | "owner"
-    )
-}
-
 /// Roles strictly barred from claiming or managing member shop verification claims
 /// (`ADR-0007` §10.3, `SEC-SF-02`): `Tourist` and delegated shop staff (`ShopManager`, `CashierPos`).
 #[must_use]
@@ -115,91 +102,6 @@ fn are_roles_denied_merchant_claim(roles: &[CommunityRole]) -> bool {
         || roles
             .iter()
             .any(|r| matches!(r, CommunityRole::ShopManager | CommunityRole::CashierPos))
-}
-
-fn validate_classroom_quiz_json_strict(quiz_json: &str, trace_id: &str) -> Result<(), DomainError> {
-    let parsed: QuizSchemaV1 = serde_json::from_str(quiz_json).map_err(|_| {
-        DomainError::new(
-            ErrorCode::ClassroomQuizSchemaInvalid,
-            "app-runtime",
-            trace_id,
-        )
-        .with_detail("quiz_json failed strict QuizSchemaV1 deserialization")
-    })?;
-    if parsed.schema_version != "1"
-        || parsed.quiz_id.trim().is_empty()
-        || parsed.questions.is_empty()
-        || parsed.questions.len() > CLASSROOM_QUIZ_MAX_QUESTIONS
-        || parsed.pass_threshold_pct > 100
-    {
-        return Err(DomainError::new(
-            ErrorCode::ClassroomQuizSchemaInvalid,
-            "app-runtime",
-            trace_id,
-        )
-        .with_detail(
-            "quiz_json must use schema_version='1', non-empty quiz_id, 1..=20 questions, threshold <= 100",
-        ));
-    }
-    reject_raw_html_or_script(&parsed.quiz_id, trace_id)?;
-    let mut seen_question_ids: BTreeSet<&str> = BTreeSet::new();
-    for q in &parsed.questions {
-        if q.id.trim().is_empty() || q.prompt_plain_text.trim().is_empty() || q.choices.len() < 2 {
-            return Err(DomainError::new(
-                ErrorCode::ClassroomQuizSchemaInvalid,
-                "app-runtime",
-                trace_id,
-            )
-            .with_detail("quiz question missing id, prompt, or at least 2 choices"));
-        }
-        if !seen_question_ids.insert(q.id.as_str()) {
-            return Err(DomainError::new(
-                ErrorCode::ClassroomQuizSchemaInvalid,
-                "app-runtime",
-                trace_id,
-            )
-            .with_detail("quiz_json contains duplicate question id"));
-        }
-        reject_raw_html_or_script(&q.id, trace_id)?;
-        reject_raw_html_or_script(&q.prompt_plain_text, trace_id)?;
-        if let Some(ref exp) = q.explanation_plain_text {
-            reject_raw_html_or_script(exp, trace_id)?;
-        }
-        let mut seen_choice_ids: BTreeSet<&str> = BTreeSet::new();
-        let mut found_correct = false;
-        for c in &q.choices {
-            if c.id.trim().is_empty() || c.text_plain_text.trim().is_empty() {
-                return Err(DomainError::new(
-                    ErrorCode::ClassroomQuizSchemaInvalid,
-                    "app-runtime",
-                    trace_id,
-                )
-                .with_detail("quiz choice missing id or text"));
-            }
-            if !seen_choice_ids.insert(c.id.as_str()) {
-                return Err(DomainError::new(
-                    ErrorCode::ClassroomQuizSchemaInvalid,
-                    "app-runtime",
-                    trace_id,
-                )
-                .with_detail("quiz question contains duplicate choice id"));
-            }
-            reject_raw_html_or_script(&c.id, trace_id)?;
-            reject_raw_html_or_script(&c.text_plain_text, trace_id)?;
-            if c.id == q.correct_choice_id {
-                found_correct = true;
-            }
-        }
-        if !found_correct {
-            return Err(DomainError::new(
-                ErrorCode::ClassroomQuizSchemaInvalid,
-                "app-runtime",
-                trace_id,
-            )
-            .with_detail("quiz question correct_choice_id does not match any choice"));
-        }
-    }
-    Ok(())
 }
 
 /// Strict RFC-3986 percent decoder rejecting malformed escapes, non-UTF-8 bytes, and control/BiDi chars.
@@ -1936,9 +1838,9 @@ impl AppRuntime {
     }
 
     /// Validates, locally BIP-340 signs (zero key leaves device!), and submits a Classroom course
-    /// (`kind:30004`) or lesson (`kind:30023`) to
+    /// (`kind:30004`), lesson (`kind:30023`), or permanent delete (`kind:5`) to
     /// `POST https://<active_relay_host>/api/v1/admin/classroom/sign-requests/{req_id}/complete`
-    /// (`ADR-0006` §13.3). Strictly requires `Owner | BoardAdmin | Educator`.
+    /// (`ADR-0006` §13.3 & §17.1–§17.2, `SEC-FB-04`). Strictly requires `Owner | BoardAdmin | Educator`.
     pub(crate) fn approve_and_sign_admin_request_inner(
         &self,
         req_id: &str,
@@ -1955,7 +1857,7 @@ impl AppRuntime {
             .collect();
         let content_z = Zeroizing::new(content);
 
-        let _caller_pk = self.security.loaded_vault_pubkey(trace_id)?;
+        let caller_pk = self.security.loaded_vault_pubkey(trace_id)?;
         let epoch = self.session_epoch.load(Ordering::SeqCst);
         let (active_comm, caller_roles, known_private_origins) = {
             let g = self.communities.lock().map_err(|_| {
@@ -1993,162 +1895,79 @@ impl AppRuntime {
             )
             .with_detail("admin sign request req_id must match srq_<24lowerhex>"));
         }
-        if !matches!(kind, 30004 | 30023) {
+        if !matches!(
+            kind,
+            KIND_CLASSROOM_SYLLABUS | KIND_CLASSROOM_LESSON | KIND_CLASSROOM_DELETE
+        ) {
             return Err(DomainError::new(
                 ErrorCode::RelayKindUnsupported,
                 "app-runtime",
                 trace_id,
             )
-            .with_detail("Classroom phone signing only supports kind 30004 or 30023"));
+            .with_detail("Classroom phone signing only supports kind 30004, 30023, or 5"));
         }
 
-        // Enforce ADR-0006 §13.2 #2 & SEC-SF-01 pre-sign invariants BEFORE touching the Schnorr signing key!
-        let has_protected = tags_z
+        let caller_is_steward = caller_roles
             .iter()
-            .any(|t| t.len() == 1 && t[0].as_str() == "-");
-        if !has_protected {
-            return Err(DomainError::new(
-                ErrorCode::RelayScopeLeakBlocked,
-                "app-runtime",
-                trace_id,
-            )
-            .with_detail("Classroom event missing mandatory NIP-70 protected '-' tag"));
-        }
-        let d_tags: Vec<&Vec<Zeroizing<String>>> = tags_z
+            .any(|r| matches!(r, CommunityRole::Owner | CommunityRole::BoardAdmin));
+        let active_blossom_host = parse_and_validate_bare_https_origin(
+            active_comm.blossom_url.trim().trim_end_matches('/'),
+            trace_id,
+        )
+        .unwrap_or_default();
+
+        let mut signing_tags: Vec<Vec<String>> = tags_z
             .iter()
-            .filter(|t| t.first().map(|s| s.as_str()) == Some("d"))
+            .map(|row| row.iter().map(|s| (**s).clone()).collect())
             .collect();
-        if d_tags.len() != 1 {
-            return Err(DomainError::new(
-                ErrorCode::ClassroomCurriculumMissingLesson,
-                "app-runtime",
-                trace_id,
-            )
-            .with_detail("Classroom event must carry exactly one 'd' slug tag"));
-        }
-        let d_slug = d_tags[0]
-            .get(1)
-            .map(|s| s.as_str())
-            .ok_or_else(|| {
-                DomainError::new(
-                    ErrorCode::ClassroomCurriculumMissingLesson,
-                    "app-runtime",
+
+        // SEC-FB-04: Delegate 100% identically to centralized `core_protocol_engine::classroom`
+        // validators BEFORE touching the Schnorr signing key!
+        let mut delete_target_coords: Vec<String> = Vec::new();
+        let validation_res: Result<(), DomainError> = match kind {
+            KIND_CLASSROOM_SYLLABUS | KIND_CLASSROOM_LESSON => {
+                validate_classroom_event_tags_and_content(
+                    kind,
+                    &signing_tags,
+                    &content_z,
+                    &active_blossom_host,
+                    &caller_pk,
+                    caller_is_steward,
+                    true, // forbid_community_news_tag = true for Classroom Admin API
                     trace_id,
                 )
-                .with_detail("Classroom event missing mandatory 'd' slug value")
-            })?;
-        if !is_valid_classroom_d_slug(d_slug) {
-            return Err(DomainError::new(
-                ErrorCode::ClassroomCurriculumMissingLesson,
-                "app-runtime",
+                .map(|_| ())
+                .map_err(|err| err.to_domain_error(trace_id))
+            }
+            KIND_CLASSROOM_DELETE => validate_classroom_delete_kind5_tags_and_content(
+                &signing_tags,
+                &content_z,
+                &caller_pk,
+                caller_is_steward,
                 trace_id,
             )
-            .with_detail("Classroom event 'd' slug failed strict format validation"));
-        }
-
-        if has_forbidden_control_or_bidi(&content_z, true) {
-            return Err(DomainError::new(
-                ErrorCode::ClassroomRawHtmlRejected,
+            .map(|plan| {
+                delete_target_coords = plan.targets.into_iter().map(|t| t.coord).collect();
+            })
+            .map_err(|err| err.to_domain_error(trace_id)),
+            _ => Err(DomainError::new(
+                ErrorCode::RelayKindUnsupported,
                 "app-runtime",
                 trace_id,
-            )
-            .with_detail("Classroom content contains forbidden control or BiDi characters"));
-        }
-        reject_raw_html_or_script(&content_z, trace_id)?;
-
-        let mut role_tag_count = 0usize;
-        let mut image_tag_count = 0usize;
-        for tag in &tags_z {
-            let Some(name) = tag.first().map(|s| s.as_str()) else {
-                continue;
-            };
-            // SEC-SF-01: Defense-in-depth — Classroom events MUST NEVER carry NIP-29 channel 'h' tags.
-            if name == "h" {
-                return Err(DomainError::new(
-                    ErrorCode::RelayChannelAclDenied,
-                    "app-runtime",
-                    trace_id,
-                )
-                .with_detail("Classroom events must not carry restricted NIP-29 'h' channel tags"));
-            }
-            // ADR-0006 §14.1: At most 1 optional `["image", "https://<active_blossom_host>/blossom/<64-lower-hex>"]`
-            // tag on `kind:30004` courses (rejecting external URLs, duplicates, or `kind:30023` fail-closed!).
-            if name == "image" {
-                if kind != 30004 {
-                    return Err(DomainError::new(
-                        ErrorCode::BlossomOriginInsecure,
-                        "app-runtime",
-                        trace_id,
-                    )
-                    .with_detail("Classroom image cover tag is only permitted on kind:30004 courses"));
-                }
-                image_tag_count += 1;
-                if image_tag_count > 1 || tag.len() != 2 {
-                    return Err(DomainError::new(
-                        ErrorCode::BlossomOriginInsecure,
-                        "app-runtime",
-                        trace_id,
-                    )
-                    .with_detail("Classroom course accepts at most one canonical ['image', '<url>'] tag"));
-                }
-                let raw_img = tag[1].as_str();
-                let validated_img = super::validate_pinned_community_blossom_url(
-                    raw_img,
-                    &active_comm.blossom_url,
-                    trace_id,
-                );
-                if validated_img.as_deref() != Some(raw_img) {
-                    return Err(DomainError::new(
-                        ErrorCode::BlossomOriginInsecure,
-                        "app-runtime",
-                        trace_id,
-                    )
-                    .with_detail("Classroom course image URL must be strictly pinned to active community Blossom"));
-                }
-                continue;
-            }
-            if let Some(val) = tag.get(1).map(|s| s.as_str()) {
-                if matches!(name, "title" | "summary" | "description") {
-                    if has_forbidden_control_or_bidi(val, name == "description" || name == "summary") {
-                        return Err(DomainError::new(
-                            ErrorCode::ClassroomRawHtmlRejected,
-                            "app-runtime",
-                            trace_id,
-                        )
-                        .with_detail("Classroom metadata tag contains forbidden control/BiDi characters"));
-                    }
-                    reject_raw_html_or_script(val, trace_id)?;
-                } else if name == "quiz_json" && !val.trim().is_empty() {
-                    validate_classroom_quiz_json_strict(val, trace_id)?;
-                } else if name == "role" {
-                    if !is_allowed_classroom_course_role_tag(val) {
-                        return Err(DomainError::new(
-                            ErrorCode::RelayChannelAclDenied,
-                            "app-runtime",
-                            trace_id,
-                        )
-                        .with_detail("Classroom course role tag is not in the 9-role allowlist"));
-                    }
-                    role_tag_count += 1;
+            )),
+        };
+        if let Err(err) = validation_res {
+            for row in &mut signing_tags {
+                for s in row {
+                    s.zeroize();
                 }
             }
-        }
-        if kind == 30004 && role_tag_count == 0 {
-            return Err(DomainError::new(
-                ErrorCode::RelayChannelAclDenied,
-                "app-runtime",
-                trace_id,
-            )
-            .with_detail("Classroom course (kind:30004) must carry at least one valid role tag"));
+            return Err(err);
         }
 
         // Local zero-custody signing on device vault (exact unmodified kind, tags, content!)
         let known_private_refs: Vec<&str> =
             known_private_origins.iter().map(String::as_str).collect();
-        let signing_tags: Vec<Vec<String>> = tags_z
-            .iter()
-            .map(|row| row.iter().map(|s| (**s).clone()).collect())
-            .collect();
         let signed_ev = self.security.sign_and_validate_egress_event(
             RelayScope::LocalCommunity,
             RelayScope::LocalCommunity,
@@ -2198,13 +2017,22 @@ impl AppRuntime {
         })?;
         self.ensure_epoch_unchanged(epoch, trace_id)?;
 
-        // Best-effort local ingestion so Classroom UI reflects the newly signed event immediately
-        let _ = self.ingest_synced_event_bounded_internal(
-            RelayScope::LocalCommunity,
-            signed_ev,
-            true,
-            trace_id,
-        );
+        // Best-effort local state sync so Classroom UI reflects publish or permanent delete immediately!
+        if kind == KIND_CLASSROOM_DELETE {
+            let coords_to_prune = if !completed.deleted_coords.is_empty() {
+                &completed.deleted_coords
+            } else {
+                &delete_target_coords
+            };
+            self.prune_classroom_deleted_coords_internal(coords_to_prune, trace_id);
+        } else {
+            let _ = self.ingest_synced_event_bounded_internal(
+                RelayScope::LocalCommunity,
+                signed_ev,
+                true,
+                trace_id,
+            );
+        }
 
         serde_json::to_string(&completed).map_err(|_| {
             DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
@@ -5289,6 +5117,9 @@ mod tests {
                         event_id,
                         kind,
                         d_slug,
+                        deleted_count: None,
+                        deleted_coords: Vec::new(),
+                        deleted_event_ids: Vec::new(),
                     })
                 })
             }
@@ -5940,6 +5771,9 @@ mod tests {
                         event_id,
                         kind,
                         d_slug,
+                        deleted_count: None,
+                        deleted_coords: Vec::new(),
+                        deleted_event_ids: Vec::new(),
                     })
                 })
             }
@@ -6466,5 +6300,476 @@ mod tests {
         assert!(!scrubbed.contains("gsq_0123456789abcdef01234567"));
         assert!(!scrubbed.contains("rsg_fedcba9876543210fedcba98"));
         assert!(!scrubbed.contains("reporter_dedup_hash"));
+    }
+
+    #[test]
+    fn fb3_phone_signing_validator_parity_and_kind5_permanent_delete() {
+        use crate::network::{
+            AdminQrApproveWireResponse, AdminQrResolveWireResponse,
+            CompleteAdminSignRequestWireResponse, LiveNetworkTransport, Nip42SignerFn,
+            PendingAdminSignRequestsWireResponse, RelayPublishResult, RelaySyncBatchResult,
+            TransportFuture,
+        };
+        use adapter_relay_sync::http_client::{
+            AdmissionRedeemWireResult, BlossomFetchWireResult, BlossomUploadWireResult,
+            Nip11FetchedDocument,
+        };
+        use core_types::MediaClass;
+        use test_doubles::{SeededDeterministicRng, VirtualClock};
+
+        struct ParitySignMockTransport {
+            signed_events: Arc<std::sync::Mutex<Vec<NostrEventEnvelope>>>,
+        }
+
+        impl LiveNetworkTransport for ParitySignMockTransport {
+            fn is_live_enabled(&self) -> bool {
+                true
+            }
+            fn fetch_nip11<'a>(
+                &'a self,
+                _: &'a str,
+                _: tokio::sync::watch::Receiver<u64>,
+                trace_id: &'a str,
+            ) -> TransportFuture<'a, Nip11FetchedDocument> {
+                let tid = trace_id.to_string();
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", tid)) })
+            }
+            fn redeem_admission_invite<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: &'a str,
+                _: tokio::sync::watch::Receiver<u64>,
+                trace_id: &'a str,
+            ) -> TransportFuture<'a, AdmissionRedeemWireResult> {
+                let tid = trace_id.to_string();
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", tid)) })
+            }
+            fn sync_community_relay<'a>(
+                &'a self,
+                _: &'a str,
+                _: Option<i64>,
+                _: Nip42SignerFn,
+                _: tokio::sync::watch::Receiver<u64>,
+                _: &'a str,
+            ) -> TransportFuture<'a, RelaySyncBatchResult> {
+                Box::pin(async move { Ok(RelaySyncBatchResult::default()) })
+            }
+            fn publish_community_event<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a NostrEventEnvelope,
+                _: Nip42SignerFn,
+                _: tokio::sync::watch::Receiver<u64>,
+                _: &'a str,
+            ) -> TransportFuture<'a, RelayPublishResult> {
+                Box::pin(async move {
+                    Ok(RelayPublishResult {
+                        accepted: true,
+                        message: String::new(),
+                        revoked_or_closed: false,
+                    })
+                })
+            }
+            fn sync_public_relay<'a>(
+                &'a self,
+                _: &'a str,
+                _: Option<i64>,
+                _: tokio::sync::watch::Receiver<u64>,
+                _: &'a str,
+            ) -> TransportFuture<'a, Vec<NostrEventEnvelope>> {
+                Box::pin(async move { Ok(Vec::new()) })
+            }
+            fn publish_public_event<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a NostrEventEnvelope,
+                _: &'a [String],
+                _: tokio::sync::watch::Receiver<u64>,
+                _: &'a str,
+            ) -> TransportFuture<'a, (bool, String)> {
+                Box::pin(async move { Ok((true, String::new())) })
+            }
+            fn upload_blossom<'a>(
+                &'a self,
+                _: &'a str,
+                _: MediaClass,
+                _: &'a str,
+                _: &'a [u8],
+                _: &'a str,
+                _: &'a str,
+                _: tokio::sync::watch::Receiver<u64>,
+                trace_id: &'a str,
+            ) -> TransportFuture<'a, BlossomUploadWireResult> {
+                let tid = trace_id.to_string();
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", tid)) })
+            }
+            fn fetch_blossom<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: MediaClass,
+                _: Option<&'a str>,
+                _: tokio::sync::watch::Receiver<u64>,
+                trace_id: &'a str,
+            ) -> TransportFuture<'a, BlossomFetchWireResult> {
+                let tid = trace_id.to_string();
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", tid)) })
+            }
+            fn resolve_admin_qr_login<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: &'a str,
+                _: tokio::sync::watch::Receiver<u64>,
+                trace_id: &'a str,
+            ) -> TransportFuture<'a, AdminQrResolveWireResponse> {
+                let tid = trace_id.to_string();
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", tid)) })
+            }
+            fn approve_admin_qr_login<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: &'a str,
+                _: &'a str,
+                _: tokio::sync::watch::Receiver<u64>,
+                trace_id: &'a str,
+            ) -> TransportFuture<'a, AdminQrApproveWireResponse> {
+                let tid = trace_id.to_string();
+                Box::pin(async move { Err(DomainError::new(ErrorCode::RelayUnreachable, "mock", tid)) })
+            }
+            fn fetch_pending_admin_sign_requests<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: tokio::sync::watch::Receiver<u64>,
+                _: &'a str,
+            ) -> TransportFuture<'a, PendingAdminSignRequestsWireResponse> {
+                Box::pin(async move {
+                    Ok(PendingAdminSignRequestsWireResponse { requests: vec![] })
+                })
+            }
+            fn complete_admin_sign_request<'a>(
+                &'a self,
+                _: &'a str,
+                req_id: &'a str,
+                signed_event_json: &'a str,
+                _: &'a str,
+                _: tokio::sync::watch::Receiver<u64>,
+                _: &'a str,
+            ) -> TransportFuture<'a, CompleteAdminSignRequestWireResponse> {
+                let ev: NostrEventEnvelope = serde_json::from_str(signed_event_json).unwrap();
+                self.signed_events.lock().unwrap().push(ev.clone());
+                let req_owned = req_id.to_string();
+                let kind = ev.kind;
+                let event_id = ev.id.clone();
+                let (d_slug, deleted_coords, deleted_event_ids, deleted_count) = if kind == 5 {
+                    let coords: Vec<String> = ev
+                        .tag_values("a")
+                        .into_iter()
+                        .map(ToString::to_string)
+                        .collect();
+                    let primary = coords
+                        .first()
+                        .and_then(|c| c.splitn(3, ':').nth(2))
+                        .unwrap_or("deleted-item")
+                        .to_string();
+                    let cnt = coords.len();
+                    (primary, coords, vec!["ee".repeat(32); cnt], Some(cnt))
+                } else {
+                    (
+                        ev.first_tag_value("d").unwrap_or("course-1").to_string(),
+                        Vec::new(),
+                        Vec::new(),
+                        None,
+                    )
+                };
+                Box::pin(async move {
+                    Ok(CompleteAdminSignRequestWireResponse {
+                        req_id: req_owned,
+                        status: "completed".to_string(),
+                        event_id,
+                        kind,
+                        d_slug,
+                        deleted_count,
+                        deleted_coords,
+                        deleted_event_ids,
+                    })
+                })
+            }
+        }
+
+        let transport = Arc::new(ParitySignMockTransport {
+            signed_events: Arc::new(std::sync::Mutex::new(Vec::new())),
+        });
+        let clock = Arc::new(VirtualClock::new(1_780_000_000));
+        let rng = Arc::new(SeededDeterministicRng::new(0xFB31));
+        let rt = AppRuntime::new_with_entropy(false, clock, rng.clone())
+            .with_network_transport(Arc::clone(&transport) as Arc<dyn LiveNetworkTransport>);
+        let own_pk = rt
+            .provision_native_account(rng.as_ref(), "1234", "t-fb3-prov")
+            .unwrap();
+        let other_pk = "99".repeat(32);
+        let blossom_host = "media.fb3-hub.org";
+        {
+            let mut cg = rt.communities.lock().unwrap();
+            let comm = crate::queries::CommunityStateDto {
+                community_id: "hub-fb3".to_string(),
+                name: "FB3 Hub".to_string(),
+                relay_url: "wss://relay.fb3-hub.org".to_string(),
+                blossom_url: format!("https://{blossom_host}"),
+                lnurl_domain: "fb3-hub.org".to_string(),
+                address_rail_mode: core_types::CommunityLnurlMode::SharedFallbackDomain,
+                relay_pubkey: None,
+                authoritative_lnurl_nostr_pubkey: None,
+                fiat_currency: "KES".to_string(),
+                city_weather_code: crate::queries::CityWeatherCode::Sunny,
+                role: CommunityRole::Educator,
+                p2p_listing_expiry_days: 30,
+                market_categories: vec![],
+                welcome_message: None,
+                default_language: None,
+                tourist_can_post_general: false,
+                avatar_image_url: None,
+                banner_image_url: None,
+            };
+            cg.joined = vec![comm];
+            cg.active_community_id = "hub-fb3".to_string();
+            cg.member_roles_by_community
+                .insert("hub-fb3".to_string(), vec![CommunityRole::Educator]);
+        }
+
+        let req_id = format!("srq_{}", "42".repeat(12));
+        let digest = "ab".repeat(32);
+        let pinned_img = format!("https://{blossom_host}/blossom/{digest}");
+        let pinned_audio = format!("https://{blossom_host}/blossom/{}", "cd".repeat(32));
+        let own_lesson_coord = format!("30023:{own_pk}:lesson-1");
+        let other_lesson_coord = format!("30023:{other_pk}:foreign-lesson");
+
+        // 1. Valid §17.1 course with modules, pacing_mode, cohort_start_unix, unlocked_lesson (own_pk) SUCCEEDS
+        let ok_course = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({
+                "command": "approve_and_sign_admin_request",
+                "req_id": req_id,
+                "kind": 30004,
+                "tags": [
+                    ["-"],
+                    ["d", "btc-101"],
+                    ["title", "Bitcoin 101"],
+                    ["role", "neighbor"],
+                    ["status", "published"],
+                    ["pacing_mode", "sequential"],
+                    ["require_sequential_order", "true"],
+                    ["require_quiz_pass", "true"],
+                    ["cohort_start_unix", "1780000000"],
+                    ["module", "mod-1", "Module 1: Foundations", "0"],
+                    ["a", own_lesson_coord],
+                    ["unlocked_lesson", own_lesson_coord],
+                    ["image", pinned_img]
+                ],
+                "content": "Course overview"
+            }),
+        ));
+        assert_eq!(ok_course["status"], "completed");
+
+        // 2. Valid §17.1 lesson with 6-choice quiz, pinned audio_url, YouTube video_url, pinned Markdown image SUCCEEDS
+        let quiz_6 = serde_json::json!({
+            "schema_version": "1",
+            "quiz_id": "q-6-choices",
+            "pass_threshold_pct": 80,
+            "questions": [{
+                "id": "q1",
+                "prompt_plain_text": "Pick the valid option",
+                "choices": [
+                    { "id": "c1", "text_plain_text": "One" },
+                    { "id": "c2", "text_plain_text": "Two" },
+                    { "id": "c3", "text_plain_text": "Three" },
+                    { "id": "c4", "text_plain_text": "Four" },
+                    { "id": "c5", "text_plain_text": "Five" },
+                    { "id": "c6", "text_plain_text": "Six" }
+                ],
+                "correct_choice_id": "c6"
+            }]
+        })
+        .to_string();
+        let ok_lesson = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({
+                "command": "approve_and_sign_admin_request",
+                "req_id": req_id,
+                "kind": 30023,
+                "tags": [
+                    ["-"],
+                    ["d", "lesson-1"],
+                    ["title", "Lesson One"],
+                    ["status", "published"],
+                    ["module", "mod-1"],
+                    ["unlock_after_days", "3"],
+                    ["drip_anchor", "enrollment"],
+                    ["has_assignment", "true"],
+                    ["audio_url", pinned_audio],
+                    ["audio_duration", "320"],
+                    ["video_url", "https://youtu.be/dQw4w9WgXcQ"],
+                    ["quiz_json", quiz_6]
+                ],
+                "content": format!("# Welcome\n\n![Diagram [step 1]](<{pinned_img}>)")
+            }),
+        ));
+        assert_eq!(ok_lesson["status"], "completed");
+
+        // 3. Reject > 6 quiz choices BEFORE signing
+        let quiz_7 = serde_json::json!({
+            "schema_version": "1",
+            "quiz_id": "q-7-choices",
+            "pass_threshold_pct": 80,
+            "questions": [{
+                "id": "q1",
+                "prompt_plain_text": "Too many choices",
+                "choices": [
+                    { "id": "c1", "text_plain_text": "1" },
+                    { "id": "c2", "text_plain_text": "2" },
+                    { "id": "c3", "text_plain_text": "3" },
+                    { "id": "c4", "text_plain_text": "4" },
+                    { "id": "c5", "text_plain_text": "5" },
+                    { "id": "c6", "text_plain_text": "6" },
+                    { "id": "c7", "text_plain_text": "7" }
+                ],
+                "correct_choice_id": "c1"
+            }]
+        })
+        .to_string();
+        expect_err_code(
+            dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "approve_and_sign_admin_request",
+                    "req_id": req_id,
+                    "kind": 30023,
+                    "tags": [["-"], ["d", "lesson-bad-quiz"], ["quiz_json", quiz_7]],
+                    "content": "Clean body"
+                }),
+            ),
+            ErrorCode::ClassroomQuizSchemaInvalid,
+        );
+
+        // 4. Reject unpinned external Markdown image & reference-style image BEFORE signing
+        expect_err_code(
+            dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "approve_and_sign_admin_request",
+                    "req_id": req_id,
+                    "kind": 30023,
+                    "tags": [["-"], ["d", "lesson-ext-img"]],
+                    "content": "![tracker](https://evil.example/pixel.png)"
+                }),
+            ),
+            ErrorCode::BlossomOriginInsecure,
+        );
+        expect_err_code(
+            dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "approve_and_sign_admin_request",
+                    "req_id": req_id,
+                    "kind": 30023,
+                    "tags": [["-"], ["d", "lesson-ref-img"]],
+                    "content": "![alt][ref]\n\n[ref]: https://evil.example/a.png"
+                }),
+            ),
+            ErrorCode::BlossomOriginInsecure,
+        );
+
+        // 5. Reject non-YouTube video_url BEFORE signing
+        expect_err_code(
+            dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "approve_and_sign_admin_request",
+                    "req_id": req_id,
+                    "kind": 30023,
+                    "tags": [["-"], ["d", "lesson-bad-vid"], ["video_url", "https://vimeo.com/123456"]],
+                    "content": "Clean body"
+                }),
+            ),
+            ErrorCode::RelayChannelAclDenied,
+        );
+
+        // 6. Reject non-Steward Educator cross-author `a`, `unlocked_lesson`, and `kind:5` BEFORE signing
+        expect_err_code(
+            dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "approve_and_sign_admin_request",
+                    "req_id": req_id,
+                    "kind": 30004,
+                    "tags": [["-"], ["d", "cross-a"], ["role", "neighbor"], ["a", other_lesson_coord]],
+                    "content": "Cross-author course"
+                }),
+            ),
+            ErrorCode::RelayChannelAclDenied,
+        );
+        expect_err_code(
+            dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "approve_and_sign_admin_request",
+                    "req_id": req_id,
+                    "kind": 5,
+                    "tags": [["-"], ["a", other_lesson_coord], ["k", "30023"]],
+                    "content": "Attempt foreign delete"
+                }),
+            ),
+            ErrorCode::RelayChannelAclDenied,
+        );
+
+        // 7. Educator CAN sign kind:5 for OWN lesson coordinate & immediately prunes local Classroom cache!
+        assert!(rt
+            .classroom
+            .lock()
+            .unwrap()
+            .lessons_by_community
+            .get("hub-fb3")
+            .unwrap()
+            .contains_key("lesson-1"));
+        let del_done = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({
+                "command": "approve_and_sign_admin_request",
+                "req_id": req_id,
+                "kind": 5,
+                "tags": [["-"], ["a", own_lesson_coord], ["k", "30023"]],
+                "content": "Permanent delete of own lesson"
+            }),
+        ));
+        assert_eq!(del_done["status"], "completed");
+        assert_eq!(del_done["kind"], 5);
+        assert_eq!(del_done["deleted_count"], 1);
+        assert!(
+            !rt.classroom
+                .lock()
+                .unwrap()
+                .lessons_by_community
+                .get("hub-fb3")
+                .is_some_and(|m| m.contains_key("lesson-1")),
+            "Signed kind:5 MUST immediately prune deleted lesson from local Classroom cache"
+        );
+
+        // 8. BoardAdmin Steward CAN sign kind:5 targeting another author's coordinate
+        set_active_role(&rt, CommunityRole::BoardAdmin);
+        let steward_del = expect_ok_json(dispatch_json(
+            &rt,
+            serde_json::json!({
+                "command": "approve_and_sign_admin_request",
+                "req_id": req_id,
+                "kind": 5,
+                "tags": [["-"], ["a", other_lesson_coord], ["k", "30023"]],
+                "content": "Steward cleanup"
+            }),
+        ));
+        assert_eq!(steward_del["status"], "completed");
+        assert_eq!(steward_del["kind"], 5);
     }
 }

@@ -13,7 +13,10 @@
 
 use core_protocol_engine::{
     channel_acl::{is_valid_member_group_slug, validate_event_location_zero_gps},
-    classroom::reject_raw_html_or_script,
+    classroom::{
+        reject_raw_html_or_script, validate_classroom_delete_kind5_tags_and_content,
+        KIND_CLASSROOM_DELETE, KIND_CLASSROOM_LESSON, KIND_CLASSROOM_SYLLABUS,
+    },
     commerce::{
         default_market_listing_categories, validate_community_market_categories,
         validate_market_p2p_expiry_days,
@@ -30,7 +33,8 @@ use core_protocol_engine::{
 };
 use core_types::{
     CircularEconomyNip11V1, CommunityRole, DomainError, ErrorCode, MediaClass,
-    DEFAULT_MARKET_P2P_EXPIRY_DAYS, MARKET_LISTING_MAX_CUSTOM_CATEGORIES, MEDIA_IMAGE_MAX_BYTES,
+    CLASSROOM_MAX_DELETE_TARGETS, DEFAULT_MARKET_P2P_EXPIRY_DAYS,
+    MARKET_LISTING_MAX_CUSTOM_CATEGORIES, MEDIA_IMAGE_MAX_BYTES,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -449,7 +453,8 @@ pub struct PendingAdminSignRequestsWireResponse {
     pub requests: Vec<PendingAdminSignRequestWire>,
 }
 
-/// Strictly typed `POST /api/v1/admin/classroom/sign-requests/{req_id}/complete` response (`ADR-0006` §13.3 #2).
+/// Strictly typed `POST /api/v1/admin/classroom/sign-requests/{req_id}/complete` response
+/// (`ADR-0006` §13.3 #2 & §17.2 #2).
 ///
 /// Manual `fmt::Debug` redacts `req_id` (`srq_*`).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -460,6 +465,12 @@ pub struct CompleteAdminSignRequestWireResponse {
     pub event_id: String,
     pub kind: u16,
     pub d_slug: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted_coords: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted_event_ids: Vec<String>,
 }
 
 impl std::fmt::Debug for CompleteAdminSignRequestWireResponse {
@@ -470,6 +481,9 @@ impl std::fmt::Debug for CompleteAdminSignRequestWireResponse {
             .field("event_id", &self.event_id)
             .field("kind", &self.kind)
             .field("d_slug", &self.d_slug)
+            .field("deleted_count", &self.deleted_count)
+            .field("deleted_coords_len", &self.deleted_coords.len())
+            .field("deleted_event_ids_len", &self.deleted_event_ids.len())
             .finish()
     }
 }
@@ -2780,28 +2794,47 @@ pub fn parse_pending_admin_sign_requests_http_response(
             }
             for req in &parsed.requests {
                 let has_protected = req.tags.iter().any(|t| t.len() == 1 && t[0] == "-");
-                let has_matching_d = req
-                    .tags
-                    .iter()
-                    .any(|t| t.len() >= 2 && t[0] == "d" && t[1] == req.d_slug);
-                if !is_valid_admin_sign_request_id(&req.req_id)
-                    || !matches!(req.kind, 30004 | 30023)
-                    || !is_valid_classroom_d_slug(&req.d_slug)
-                    || req.summary_label.trim().is_empty()
-                    || req.summary_label.chars().count() > 128
-                    || has_forbidden_control_or_bidi(&req.summary_label, false)
-                    || req.created_at_unix <= 0
-                    || req.expires_at_unix <= req.created_at_unix
-                    || !has_protected
-                    || !has_matching_d
-                {
+                let common_valid = is_valid_admin_sign_request_id(&req.req_id)
+                    && matches!(
+                        req.kind,
+                        KIND_CLASSROOM_SYLLABUS | KIND_CLASSROOM_LESSON | KIND_CLASSROOM_DELETE
+                    )
+                    && is_valid_classroom_d_slug(&req.d_slug)
+                    && !req.summary_label.trim().is_empty()
+                    && req.summary_label.chars().count() <= 128
+                    && !has_forbidden_control_or_bidi(&req.summary_label, false)
+                    && req.created_at_unix > 0
+                    && req.expires_at_unix > req.created_at_unix
+                    && has_protected;
+
+                let kind_specific_valid = if !common_valid {
+                    false
+                } else if req.kind == KIND_CLASSROOM_DELETE {
+                    // SEC-FB-04 / ADR-0006 §17.2: Syntactic & 3-key strict allowlist check (`-`/`a`/`k`, <= 67)
+                    // requiring `d_slug` to match primary target `d_slug` from first `a`-tag.
+                    // Full caller RBAC author-binding (`target_pk == caller_pubkey`) runs in `workshop_settings.rs`.
+                    validate_classroom_delete_kind5_tags_and_content(
+                        &req.tags,
+                        &req.content,
+                        "",
+                        true,
+                        trace_id,
+                    )
+                    .is_ok_and(|plan| plan.primary_d_slug == req.d_slug)
+                } else {
+                    req.tags
+                        .iter()
+                        .any(|t| t.len() == 2 && t[0] == "d" && t[1] == req.d_slug)
+                };
+
+                if !kind_specific_valid {
                     return Err(DomainError::new(
                         ErrorCode::RelayFailClosedMisconfigured,
                         MODULE_BOUNDARY,
                         trace_id,
                     )
                     .with_detail(
-                        "pending admin sign request failed strict ADR-0006 §13.3 invariant validation",
+                        "pending admin sign request failed strict ADR-0006 §13.3 / §17.2 invariant validation",
                     ));
                 }
             }
@@ -2867,11 +2900,28 @@ pub fn parse_complete_admin_sign_request_http_response(
                     )
                     .with_detail("complete admin sign request response failed strict schema validation")
                 })?;
+            let delete_fields_valid = if parsed.kind == KIND_CLASSROOM_DELETE {
+                parsed.deleted_coords.len() <= CLASSROOM_MAX_DELETE_TARGETS
+                    && parsed.deleted_event_ids.len() <= CLASSROOM_MAX_DELETE_TARGETS
+                    && parsed
+                        .deleted_event_ids
+                        .iter()
+                        .all(|id| is_canonical_hex64(id))
+                    && parsed
+                        .deleted_count
+                        .is_none_or(|n| n == parsed.deleted_event_ids.len())
+            } else {
+                true
+            };
             if parsed.req_id != expected_req_id
                 || parsed.status != "completed"
                 || !is_canonical_hex64(&parsed.event_id)
-                || !matches!(parsed.kind, 30004 | 30023)
+                || !matches!(
+                    parsed.kind,
+                    KIND_CLASSROOM_SYLLABUS | KIND_CLASSROOM_LESSON | KIND_CLASSROOM_DELETE
+                )
                 || !is_valid_classroom_d_slug(&parsed.d_slug)
+                || !delete_fields_valid
             {
                 return Err(DomainError::new(
                     ErrorCode::RelayFailClosedMisconfigured,
@@ -10642,5 +10692,151 @@ mod tests {
                 "expected BlossomSsrfBlocked for redirect {bad_loc:?}"
             );
         }
+    }
+
+    #[test]
+    fn fb3_kind5_admin_sign_request_pending_and_complete_wire_schema() {
+        let req_id = format!("srq_{}", "ab".repeat(12));
+        let author_pk = "11".repeat(32);
+        let ev_id = "22".repeat(32);
+        let deleted_ev_id = "33".repeat(32);
+        let coord = format!("30023:{author_pk}:lesson-obsolete");
+
+        // 1. Valid kind:5 pending request with exact primary d_slug & 3-key tags (-/a/k) passes
+        let valid_pending = serde_json::json!({
+            "requests": [{
+                "req_id": req_id,
+                "kind": 5,
+                "summary_label": "Delete Obsolete Lesson",
+                "d_slug": "lesson-obsolete",
+                "tags": [["-"], ["a", coord], ["k", "30023"]],
+                "content": "Permanent delete requested by educator",
+                "created_at_unix": 1798500000,
+                "expires_at_unix": 1798500600
+            }]
+        })
+        .to_string();
+        let parsed =
+            parse_pending_admin_sign_requests_http_response(200, valid_pending.as_bytes(), "t-k5")
+                .unwrap();
+        assert_eq!(parsed.requests.len(), 1);
+        assert_eq!(parsed.requests[0].kind, 5);
+        assert_eq!(parsed.requests[0].d_slug, "lesson-obsolete");
+
+        // 2. Primary d_slug mismatch fails closed
+        let mismatched_d = serde_json::json!({
+            "requests": [{
+                "req_id": req_id,
+                "kind": 5,
+                "summary_label": "Delete Obsolete Lesson",
+                "d_slug": "other-slug",
+                "tags": [["-"], ["a", coord], ["k", "30023"]],
+                "content": "Delete",
+                "created_at_unix": 1798500000,
+                "expires_at_unix": 1798500600
+            }]
+        })
+        .to_string();
+        assert_eq!(
+            parse_pending_admin_sign_requests_http_response(
+                200,
+                mismatched_d.as_bytes(),
+                "t-k5-mismatch"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::RelayFailClosedMisconfigured
+        );
+
+        // 3. Disallowed tag key (e.g. `e` or `h`) on kind:5 fails closed
+        let bad_tag_k5 = serde_json::json!({
+            "requests": [{
+                "req_id": req_id,
+                "kind": 5,
+                "summary_label": "Delete",
+                "d_slug": "lesson-obsolete",
+                "tags": [["-"], ["a", coord], ["k", "30023"], ["h", "board-private"]],
+                "content": "Delete",
+                "created_at_unix": 1798500000,
+                "expires_at_unix": 1798500600
+            }]
+        })
+        .to_string();
+        assert_eq!(
+            parse_pending_admin_sign_requests_http_response(200, bad_tag_k5.as_bytes(), "t-k5-h")
+                .unwrap_err()
+                .code,
+            ErrorCode::RelayFailClosedMisconfigured
+        );
+
+        // 4. Complete response for kind:5 parses additive deleted_count / deleted_coords / deleted_event_ids
+        let complete_k5 = serde_json::json!({
+            "req_id": req_id,
+            "status": "completed",
+            "event_id": ev_id,
+            "kind": 5,
+            "d_slug": "lesson-obsolete",
+            "deleted_count": 1,
+            "deleted_coords": [coord],
+            "deleted_event_ids": [deleted_ev_id]
+        })
+        .to_string();
+        let done = parse_complete_admin_sign_request_http_response(
+            200,
+            complete_k5.as_bytes(),
+            &req_id,
+            "t-k5-done",
+        )
+        .unwrap();
+        assert_eq!(done.kind, 5);
+        assert_eq!(done.deleted_count, Some(1));
+        assert_eq!(done.deleted_coords, vec![coord.clone()]);
+        assert_eq!(done.deleted_event_ids, vec![deleted_ev_id.clone()]);
+        let dbg = format!("{done:?}");
+        assert!(!dbg.contains(&req_id));
+
+        // 5. Complete response with mismatched deleted_count or unknown field fails closed
+        let bad_count = serde_json::json!({
+            "req_id": req_id,
+            "status": "completed",
+            "event_id": ev_id,
+            "kind": 5,
+            "d_slug": "lesson-obsolete",
+            "deleted_count": 2,
+            "deleted_coords": [coord],
+            "deleted_event_ids": [deleted_ev_id]
+        })
+        .to_string();
+        assert_eq!(
+            parse_complete_admin_sign_request_http_response(
+                200,
+                bad_count.as_bytes(),
+                &req_id,
+                "t-k5-bad-count",
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::RelayFailClosedMisconfigured
+        );
+
+        // 6. Legacy 30004/30023 complete response without deleted_* fields stays 100% compatible
+        let legacy_ok = serde_json::json!({
+            "req_id": req_id,
+            "status": "completed",
+            "event_id": ev_id,
+            "kind": 30023,
+            "d_slug": "lesson-1"
+        })
+        .to_string();
+        let parsed_legacy = parse_complete_admin_sign_request_http_response(
+            200,
+            legacy_ok.as_bytes(),
+            &req_id,
+            "t-k5-legacy",
+        )
+        .unwrap();
+        assert_eq!(parsed_legacy.deleted_count, None);
+        assert!(parsed_legacy.deleted_coords.is_empty());
+        assert!(parsed_legacy.deleted_event_ids.is_empty());
     }
 }

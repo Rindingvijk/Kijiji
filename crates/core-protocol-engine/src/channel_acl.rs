@@ -4,17 +4,21 @@
 //! (`kind:31922..=31925`) without short-circuiting, defeating multi-tag spoofing (`SEC-P4S0-01`).
 
 use crate::classroom::{
-    can_learner_access_course, parse_course_allowed_roles, reject_raw_html_or_script,
-    KIND_CLASSROOM_DRAFT, KIND_CLASSROOM_LESSON, KIND_CLASSROOM_SYLLABUS,
+    can_learner_access_course, is_classroom_status_visible_to_learners_at,
+    is_classroom_status_visible_to_learners_at_parts, parse_course_allowed_roles,
+    reject_raw_html_or_script, KIND_CLASSROOM_DRAFT, KIND_CLASSROOM_LESSON,
+    KIND_CLASSROOM_SYLLABUS,
 };
 use crate::handles_and_profiles::is_canonical_hex64;
 use crate::scope_firewall::{KIND_NIP29_CHAT_MESSAGE, KIND_REPOST};
 use core_types::{
-    CommunityRole, DomainError, ErrorCode, NostrEventEnvelope, MEMBER_GROUP_CREATE_MAX_PER_24H,
-    MEMBER_GROUP_CREATE_WINDOW_SECS, NIP17_MAX_GROUP_PARTICIPANTS, NIP17_MIN_GROUP_PARTICIPANTS,
+    ClassroomPublishStatus, CommunityRole, DomainError, ErrorCode, NostrEventEnvelope,
+    MEMBER_GROUP_CREATE_MAX_PER_24H, MEMBER_GROUP_CREATE_WINDOW_SECS, NIP17_MAX_GROUP_PARTICIPANTS,
+    NIP17_MIN_GROUP_PARTICIPANTS,
 };
 use std::collections::BTreeSet;
 
+pub const KIND_NIP09_DELETION: u16 = 5;
 pub const KIND_NIP23_LONGFORM: u16 = 30023;
 pub const KIND_NIP52_DATE_EVENT: u16 = 31922;
 pub const KIND_NIP52_TIME_EVENT: u16 = 31923;
@@ -24,6 +28,30 @@ pub const KIND_NIP59_GIFT_WRAP: u16 = 1059;
 pub const KIND_NIP43_MEMBERSHIP_LIST: u16 = 13534;
 pub const KIND_NIP58_BADGE_AWARD: u16 = 8;
 pub const KIND_NIP58_BADGE_DEFINITION: u16 = 30009;
+
+/// Per-course publish visibility and role ACL snapshot used to dynamically evaluate `kind:30023`
+/// lesson visibility at read time without pre-baking static flags (`ADR-0006` §17.2, `SEC-FB-03`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassroomCoursePublishAcl {
+    pub allowed_roles: Vec<CommunityRole>,
+    pub status: ClassroomPublishStatus,
+    pub publish_at_unix: Option<i64>,
+}
+
+/// Classroom-specific tag keys forbidden on `["t", "community-news"]` longform events (`SEC-FB-03`).
+const FORBIDDEN_CLASSROOM_TAGS_ON_COMMUNITY_NEWS: &[&str] = &[
+    "course",
+    "course_slug",
+    "module",
+    "prerequisite",
+    "audio_url",
+    "video_url",
+    "quiz_json",
+    "unlock_at",
+    "unlock_at_unix",
+    "unlock_after_days",
+    "drip_anchor",
+];
 
 /// Policy toggles configurable by the Community Board within safe bounds.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -285,23 +313,24 @@ pub fn can_read_event(
         .all(|scope| can_read_channel(scope, roles, policy))
 }
 
-/// Evaluates read permission for an authenticated `caller_pubkey`, enforcing:
-/// - Single-recipient isolation on `kind:1059` (`NIP-17`/`NIP-59` gift wraps for DMs, Confidential
-///   Reports & Homework — `SEC-P4S1-04`)
+/// Dynamic read-time ACL evaluator for an authenticated `caller_pubkey` at `now_unix`, enforcing:
+/// - Single-recipient isolation on `kind:1059` (`NIP-17`/`NIP-59` gift wraps — `SEC-P4S1-04`)
 /// - Strict `Owner | BoardAdmin | Educator` isolation on `kind:30024` Classroom drafts
-/// - Per-course `["role", ...]` ACLs on `kind:30004` Classroom syllabi
-/// - Per-course `["role", ...]` ACLs on `kind:30023` Classroom lessons using
-///   `lesson_course_allowed_roles` resolved from referencing `kind:30004` courses (or explicit
-///   `["role", ...]` tags on the lesson), failing closed for unattached/course-targeted lessons
-///   while preserving non-course `["t", "community-news"]` longform articles subject to channel ACLs
+/// - Dynamic server-side `draft`/`scheduled`/`archived` hiding (`is_classroom_status_visible_to_learners_at`)
+///   **unconditionally FIRST** on ALL `kind:30004` and ALL `kind:30023` (including `community-news`
+///   and standalone `role` events) for non-Educator learners (`ADR-0006` §17.2 #1, `SEC-FB-03`)
+/// - Per-course `ClassroomCoursePublishAcl` evaluation requiring at least ONE referencing course
+///   entry to satisfy BOTH `is_classroom_status_visible_to_learners_at_parts(entry, now_unix)` AND
+///   `can_learner_access_course(&entry.allowed_roles, roles)`
 /// - All `h`/`d`/`cohort` channel scopes (`can_read_event`).
 #[must_use]
-pub fn can_read_event_for_pubkey_with_classroom_acl(
+pub fn can_read_classroom_event_at(
     event: &NostrEventEnvelope,
     caller_pubkey: &str,
     roles: &[CommunityRole],
     policy: &ChannelAclPolicy,
-    lesson_course_allowed_roles: Option<&[CommunityRole]>,
+    lesson_course_acls: Option<&[ClassroomCoursePublishAcl]>,
+    now_unix: i64,
 ) -> bool {
     if roles.is_empty() || caller_pubkey.is_empty() {
         return false;
@@ -310,39 +339,43 @@ pub fn can_read_event_for_pubkey_with_classroom_acl(
         let p_tags = event.tag_values("p");
         return p_tags.len() == 1 && p_tags[0] == caller_pubkey;
     }
+    let is_educator_or_steward = roles.iter().any(|r| {
+        matches!(
+            r,
+            CommunityRole::Owner | CommunityRole::BoardAdmin | CommunityRole::Educator
+        )
+    });
     if event.kind == KIND_CLASSROOM_DRAFT {
-        return roles.iter().any(|r| {
-            matches!(
-                r,
-                CommunityRole::Owner | CommunityRole::BoardAdmin | CommunityRole::Educator
-            )
-        });
+        return is_educator_or_steward;
     }
     if event.kind == KIND_CLASSROOM_SYLLABUS {
-        if roles.iter().any(|r| {
-            matches!(
-                r,
-                CommunityRole::Owner | CommunityRole::BoardAdmin | CommunityRole::Educator
-            )
-        }) {
+        if is_educator_or_steward {
             return can_read_event(event, roles, policy);
+        }
+        if !is_classroom_status_visible_to_learners_at(event, now_unix) {
+            return false;
         }
         let allowed_roles = parse_course_allowed_roles(event);
         return can_learner_access_course(&allowed_roles, roles)
             && can_read_event(event, roles, policy);
     }
     if event.kind == KIND_CLASSROOM_LESSON {
-        if roles.iter().any(|r| {
-            matches!(
-                r,
-                CommunityRole::Owner | CommunityRole::BoardAdmin | CommunityRole::Educator
-            )
-        }) {
+        if is_educator_or_steward {
             return can_read_event(event, roles, policy);
         }
-        if let Some(allowed) = lesson_course_allowed_roles {
-            return can_learner_access_course(allowed, roles)
-                && can_read_event(event, roles, policy);
+        // SEC-FB-03: Unconditional first gate on ALL kind:30023 (incl. community-news & standalone role)
+        if !is_classroom_status_visible_to_learners_at(event, now_unix) {
+            return false;
+        }
+        if let Some(course_acls) = lesson_course_acls {
+            let authorized_by_visible_course = course_acls.iter().any(|entry| {
+                is_classroom_status_visible_to_learners_at_parts(
+                    entry.status,
+                    entry.publish_at_unix,
+                    now_unix,
+                ) && can_learner_access_course(&entry.allowed_roles, roles)
+            });
+            return authorized_by_visible_course && can_read_event(event, roles, policy);
         }
         let targets_course = !event.tag_values("course").is_empty()
             || !event.tag_values("course_slug").is_empty();
@@ -372,6 +405,29 @@ pub fn can_read_event_for_pubkey_with_classroom_acl(
         return false;
     }
     can_read_event(event, roles, policy)
+}
+
+/// Evaluates read permission for an authenticated `caller_pubkey`, delegating to
+/// [`can_read_classroom_event_at`] with published-course ACL projection (fail-closed for
+/// draft/archived/scheduled events without a live clock).
+#[must_use]
+pub fn can_read_event_for_pubkey_with_classroom_acl(
+    event: &NostrEventEnvelope,
+    caller_pubkey: &str,
+    roles: &[CommunityRole],
+    policy: &ChannelAclPolicy,
+    lesson_course_allowed_roles: Option<&[CommunityRole]>,
+) -> bool {
+    let projected_acl: Option<[ClassroomCoursePublishAcl; 1]> =
+        lesson_course_allowed_roles.map(|allowed| {
+            [ClassroomCoursePublishAcl {
+                allowed_roles: allowed.to_vec(),
+                status: ClassroomPublishStatus::Published,
+                publish_at_unix: None,
+            }]
+        });
+    let acls_slice = projected_acl.as_ref().map(|arr| &arr[..]);
+    can_read_classroom_event_at(event, caller_pubkey, roles, policy, acls_slice, i64::MIN)
 }
 
 /// Evaluates read permission for an authenticated `caller_pubkey`, enforcing strict single-recipient
@@ -601,6 +657,21 @@ pub fn check_news_and_calendar_write(
             )
             .with_detail("only owner, board_admin, or educator may publish community-news"));
         }
+        // SEC-FB-03: Mutual exclusion between community-news and Classroom-specific tags
+        if event.tags.iter().any(|tag| {
+            tag.first().is_some_and(|k| {
+                FORBIDDEN_CLASSROOM_TAGS_ON_COMMUNITY_NEWS
+                    .iter()
+                    .any(|f| k.eq_ignore_ascii_case(f))
+            })
+        }) {
+            return Err(DomainError::new(
+                ErrorCode::RelayChannelAclDenied,
+                "core-protocol-engine::channel_acl",
+                trace_id,
+            )
+            .with_detail("classroom-specific tags are forbidden on community-news events"));
+        }
         reject_raw_html_or_script(&event.content, trace_id)?;
     } else if event.kind == KIND_NIP23_LONGFORM {
         let allowed = author_roles.iter().any(|r| {
@@ -726,7 +797,8 @@ pub fn check_community_event_write(
         if !is_allowed_tourist_general_note
             && matches!(
                 event.kind,
-                1 | KIND_REPOST
+                1 | KIND_NIP09_DELETION
+                    | KIND_REPOST
                     | KIND_NIP29_CHAT_MESSAGE
                     | 30402
                     | 30403
@@ -1582,6 +1654,167 @@ mod tests {
                 check_community_event_write(&plain_30023, &[allowed], &policy, "t-k30023-ok")
                     .is_ok(),
                 "{allowed:?} must be allowed kind:30023 write"
+            );
+        }
+    }
+
+    #[test]
+    fn fb1_sec_fb_03_unconditional_status_gate_multi_course_isolation_and_write_denials() {
+        let policy = ChannelAclPolicy::default();
+        let learner_pk = "a".repeat(64);
+        let now = 1_800_000_000i64;
+
+        // 1. Unconditional status gate on ALL kind:30023 (even community-news & standalone role!)
+        let draft_news = mk_event(
+            KIND_CLASSROOM_LESSON,
+            vec![
+                vec!["-"],
+                vec!["d", "draft-news"],
+                vec!["t", "community-news"],
+                vec!["status", "draft"],
+            ],
+            "Unpublished community news draft",
+        );
+        assert!(!can_read_classroom_event_at(
+            &draft_news,
+            &learner_pk,
+            &[CommunityRole::Neighbor],
+            &policy,
+            None,
+            now
+        ));
+        assert!(can_read_classroom_event_at(
+            &draft_news,
+            &learner_pk,
+            &[CommunityRole::Educator],
+            &policy,
+            None,
+            now
+        ));
+
+        let archived_standalone = mk_event(
+            KIND_CLASSROOM_LESSON,
+            vec![
+                vec!["-"],
+                vec!["d", "arch-lesson"],
+                vec!["role", "tourist"],
+                vec!["status", "archived"],
+            ],
+            "Archived standalone lesson",
+        );
+        assert!(!can_read_classroom_event_at(
+            &archived_standalone,
+            &learner_pk,
+            &[CommunityRole::Tourist],
+            &policy,
+            None,
+            now
+        ));
+
+        // 2. Scheduled course activates dynamically at exact `now >= publish_at_unix`
+        let sched_course = mk_event(
+            KIND_CLASSROOM_SYLLABUS,
+            vec![
+                vec!["-"],
+                vec!["d", "sched-c"],
+                vec!["role", "neighbor"],
+                vec!["status", "scheduled"],
+                vec!["publish_at_unix", "1800001000"],
+            ],
+            "Scheduled course",
+        );
+        assert!(!can_read_classroom_event_at(
+            &sched_course,
+            &learner_pk,
+            &[CommunityRole::Neighbor],
+            &policy,
+            None,
+            1_800_000_999
+        ));
+        assert!(can_read_classroom_event_at(
+            &sched_course,
+            &learner_pk,
+            &[CommunityRole::Neighbor],
+            &policy,
+            None,
+            1_800_001_000
+        ));
+
+        // 3. Multi-course shared lesson: Draft Tourist course MUST NOT grant access to Tourist,
+        //    while Published ProgramMember course grants access ONLY to ProgramMember!
+        let shared_lesson = mk_event(
+            KIND_CLASSROOM_LESSON,
+            vec![vec!["-"], vec!["d", "shared-l1"]],
+            "Shared lesson",
+        );
+        let acls = vec![
+            ClassroomCoursePublishAcl {
+                allowed_roles: vec![CommunityRole::Tourist],
+                status: ClassroomPublishStatus::Draft,
+                publish_at_unix: None,
+            },
+            ClassroomCoursePublishAcl {
+                allowed_roles: vec![CommunityRole::ProgramMember],
+                status: ClassroomPublishStatus::Published,
+                publish_at_unix: None,
+            },
+        ];
+        assert!(!can_read_classroom_event_at(
+            &shared_lesson,
+            &learner_pk,
+            &[CommunityRole::Tourist],
+            &policy,
+            Some(&acls),
+            now
+        ));
+        assert!(can_read_classroom_event_at(
+            &shared_lesson,
+            &learner_pk,
+            &[CommunityRole::ProgramMember],
+            &policy,
+            Some(&acls),
+            now
+        ));
+
+        // 4. Tourist kind:5 deletion denied fail-closed
+        let del_ev = mk_event(KIND_NIP09_DELETION, vec![vec!["-"]], "delete");
+        assert_eq!(
+            check_community_event_write(&del_ev, &[CommunityRole::Tourist], &policy, "t-tr-k5")
+                .unwrap_err()
+                .code,
+            ErrorCode::RelayChannelAclDenied
+        );
+
+        // 5. Classroom-specific tags forbidden on community-news kind:30023 WS writes
+        for forbidden_tag in [
+            "course",
+            "course_slug",
+            "module",
+            "prerequisite",
+            "audio_url",
+            "video_url",
+            "quiz_json",
+            "unlock_at",
+            "unlock_at_unix",
+            "unlock_after_days",
+            "drip_anchor",
+        ] {
+            let spoof_news = mk_event(
+                KIND_NIP23_LONGFORM,
+                vec![
+                    vec!["-"],
+                    vec!["d", "news-1"],
+                    vec!["t", "community-news"],
+                    vec![forbidden_tag, "val"],
+                ],
+                "News body",
+            );
+            assert_eq!(
+                check_news_and_calendar_write(&spoof_news, &[CommunityRole::Owner], "t-news-tag")
+                    .unwrap_err()
+                    .code,
+                ErrorCode::RelayChannelAclDenied,
+                "community-news with tag `{forbidden_tag}` must be rejected"
             );
         }
     }

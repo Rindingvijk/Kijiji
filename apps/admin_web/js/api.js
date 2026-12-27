@@ -11,6 +11,10 @@
   const MEMBER_GROUP_SUFFIX_RE = /^[a-z0-9][a-z0-9-]*$/;
   const ALLOWED_COVER_MIMES = new Set(["image/jpeg", "image/png", "image/webp"]);
   const MAX_COVER_BYTES = 2 * 1024 * 1024;
+  const ALLOWED_CLASSROOM_IMAGE_MIMES = new Set(["image/jpeg", "image/png", "image/webp"]);
+  const ALLOWED_CLASSROOM_AUDIO_MIMES = new Set(["audio/mpeg", "audio/ogg", "audio/mp4"]);
+  const MAX_CLASSROOM_IMAGE_BYTES = 5 * 1024 * 1024;
+  const MAX_CLASSROOM_AUDIO_BYTES = 15 * 1024 * 1024;
   const BLOSSOM_COVER_URL_RE =
     /^https:\/\/([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*)\/blossom\/([0-9a-f]{64})$/;
   const SAFE_IMAGE_DATA_URL_RE = /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/;
@@ -45,6 +49,20 @@
   function normalizeCoverMime(rawMime) {
     if (typeof rawMime !== "string") return "";
     return rawMime.split(";")[0].trim().toLowerCase();
+  }
+
+  function normalizeClassroomMediaMime(rawMime, fileName) {
+    const base = normalizeCoverMime(rawMime);
+    if (base === "audio/x-m4a" || base === "audio/m4a") return "audio/mp4";
+    if (base === "application/ogg") return "audio/ogg";
+    if (base !== "") return base;
+    if (typeof fileName === "string") {
+      const lower = fileName.trim().toLowerCase();
+      if (lower.endsWith(".mp3")) return "audio/mpeg";
+      if (lower.endsWith(".ogg")) return "audio/ogg";
+      if (lower.endsWith(".m4a")) return "audio/mp4";
+    }
+    return "";
   }
 
   function isSafeImageDataUrl(value) {
@@ -320,6 +338,27 @@
       throw new AdminApiError("Classroom event kind must be 30004 (course) or 30023 (lesson)", 400, "INVALID_CLASSROOM_KIND");
     }
     return k;
+  }
+
+  function assertClassroomSignKind(rawKind) {
+    const k = Math.trunc(Number(rawKind));
+    if (k !== 30004 && k !== 30023 && k !== 5) {
+      throw new AdminApiError(
+        "Classroom sign request kind must be 30004 (course), 30023 (lesson), or 5 (permanent delete)",
+        400,
+        "INVALID_CLASSROOM_KIND",
+      );
+    }
+    return k;
+  }
+
+  function sanitizeSignedClassroomDeleteEvent(rawEvent) {
+    return sanitizeSignedEventOfKind(
+      rawEvent,
+      5,
+      "INVALID_CLASSROOM_DELETE_KIND",
+      "Classroom delete event kind must be 5",
+    );
   }
 
   function sanitizeSignedClassroomEvent(rawEvent) {
@@ -684,7 +723,137 @@
       };
     }
 
-    async function fetchAuthenticatedImageDataUrl(apiPath) {
+    async function uploadClassroomMedia(file, mimeType) {
+      if (!file || typeof file !== "object") {
+        throw new AdminApiError("Choose a JPEG, PNG, WebP image or MP3, OGG, M4A audio file", 400, "INVALID_MEDIA_FILE");
+      }
+      const rawMime = typeof mimeType === "string" && mimeType.trim() !== "" ? mimeType : file.type;
+      const mime = normalizeClassroomMediaMime(rawMime, file.name);
+      const isImage = ALLOWED_CLASSROOM_IMAGE_MIMES.has(mime);
+      const isAudio = ALLOWED_CLASSROOM_AUDIO_MIMES.has(mime);
+      if (!isImage && !isAudio) {
+        throw new AdminApiError(
+          "Classroom media must be JPEG, PNG, WebP (images) or MP3, OGG, M4A (audio)",
+          400,
+          "INVALID_MEDIA_MIME",
+        );
+      }
+      const maxBytes = isImage ? MAX_CLASSROOM_IMAGE_BYTES : MAX_CLASSROOM_AUDIO_BYTES;
+      const limitLabel = isImage ? "5 MB (5,242,880 bytes)" : "15 MB (15,728,640 bytes)";
+      const expectedMediaKind = isImage ? "image" : "audio";
+
+      const declaredSize = Number(file.size);
+      if (!Number.isFinite(declaredSize) || declaredSize <= 0) {
+        throw new AdminApiError("Media file must not be empty", 400, "INVALID_MEDIA_SIZE");
+      }
+      if (declaredSize > maxBytes) {
+        throw new AdminApiError("Classroom " + expectedMediaKind + " must be " + limitLabel + " or smaller", 413, "MEDIA_TOO_LARGE");
+      }
+
+      const bodyBytes = await readFileArrayBuffer(file);
+      if (bodyBytes.byteLength <= 0) {
+        throw new AdminApiError("Media file must not be empty", 400, "INVALID_MEDIA_SIZE");
+      }
+      if (bodyBytes.byteLength > maxBytes) {
+        throw new AdminApiError("Classroom " + expectedMediaKind + " must be " + limitLabel + " or smaller", 413, "MEDIA_TOO_LARGE");
+      }
+
+      const apiPath = "/api/v1/admin/classroom/media-upload";
+      const headers = {
+        Accept: "application/json",
+        "Content-Type": mime,
+      };
+
+      if (authMethod === "nip07" && hasNip07Extension()) {
+        headers.Authorization = await signNip98Header("POST", apiPath, bodyBytes);
+        if (csrfToken) {
+          headers["X-Kijiji-Csrf"] = csrfToken;
+        }
+      } else {
+        if (sessionToken) {
+          headers.Authorization = "Bearer " + sessionToken;
+        }
+        if (csrfToken) {
+          headers["X-Kijiji-Csrf"] = csrfToken;
+        }
+      }
+
+      let response;
+      try {
+        response = await root.fetch(apiPath, {
+          method: "POST",
+          headers,
+          body: bodyBytes,
+          cache: "no-store",
+          credentials: "same-origin",
+          referrerPolicy: "no-referrer",
+        });
+      } catch {
+        throw new AdminApiError(
+          "Could not reach community relay server to upload classroom " + expectedMediaKind + ".",
+          0,
+          "NETWORK_ERROR",
+        );
+      }
+
+      const data = await parseJsonSafe(response);
+      if (!response.ok) {
+        const errCode = (data && (data.error || data.code)) || "HTTP_" + String(response.status);
+        const errMsg =
+          (data && (data.message || data.detail || data.error)) ||
+          "Classroom media upload failed with status " + String(response.status);
+        if (response.status === 401) {
+          handleUnauthorizedExpiry(errMsg);
+        }
+        throw new AdminApiError(String(errMsg), response.status, String(errCode));
+      }
+
+      if (!data || typeof data !== "object") {
+        throw new AdminApiError("Relay returned an invalid media upload response", 502, "INVALID_MEDIA_RESPONSE");
+      }
+      const sha256 = assertStrictLowerHex64(data.sha256, "media.sha256");
+      const parsedUrl = parseBlossomCoverUrl(data.url);
+      if (!parsedUrl || parsedUrl.sha256 !== sha256) {
+        throw new AdminApiError("Relay returned an invalid or mismatched Blossom media URL", 502, "INVALID_MEDIA_URL");
+      }
+      const respMime = normalizeCoverMime(data.mime);
+      const validRespMime = isImage
+        ? ALLOWED_CLASSROOM_IMAGE_MIMES.has(respMime)
+        : ALLOWED_CLASSROOM_AUDIO_MIMES.has(respMime);
+      if (!validRespMime) {
+        throw new AdminApiError("Relay returned an unsupported media MIME type", 502, "INVALID_MEDIA_MIME");
+      }
+      const sizeBytes = Math.trunc(Number(data.size_bytes));
+      if (!Number.isFinite(sizeBytes) || sizeBytes <= 0 || sizeBytes > maxBytes) {
+        throw new AdminApiError("Relay returned an invalid media size_bytes value", 502, "INVALID_MEDIA_SIZE");
+      }
+      const mediaKind =
+        typeof data.media_kind === "string" && data.media_kind.trim() !== ""
+          ? data.media_kind.trim().toLowerCase()
+          : expectedMediaKind;
+      if (mediaKind !== expectedMediaKind) {
+        throw new AdminApiError("Relay returned mismatched media_kind value", 502, "INVALID_MEDIA_RESPONSE");
+      }
+
+      return {
+        sha256,
+        url: parsedUrl.url,
+        mime: respMime,
+        size_bytes: sizeBytes,
+        media_kind: mediaKind,
+      };
+    }
+
+    async function fetchAuthenticatedImageDataUrl(apiPath, maxBytesOpt) {
+      const maxBytes =
+        typeof maxBytesOpt === "number" && Number.isFinite(maxBytesOpt) && maxBytesOpt > 0
+          ? Math.trunc(maxBytesOpt)
+          : MAX_COVER_BYTES;
+      const isClassroomMediaCap = maxBytes > MAX_COVER_BYTES;
+      const tooLargeCode = isClassroomMediaCap ? "MEDIA_TOO_LARGE" : "COVER_TOO_LARGE";
+      const tooLargeMsg = isClassroomMediaCap
+        ? "Classroom image exceeds 5 MB limit"
+        : "Image exceeds 2 MB limit";
       const headers = {
         Accept: "image/*",
       };
@@ -739,6 +908,17 @@
         }
       }
 
+      const headerLenRaw =
+        response.headers && typeof response.headers.get === "function"
+          ? response.headers.get("content-length")
+          : null;
+      if (headerLenRaw !== null && headerLenRaw !== undefined && String(headerLenRaw).trim() !== "") {
+        const declaredLen = Number.parseInt(String(headerLenRaw).trim(), 10);
+        if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+          throw new AdminApiError(tooLargeMsg, 413, tooLargeCode);
+        }
+      }
+
       if (typeof response.blob !== "function") {
         throw new AdminApiError("Invalid image response body", 502, "INVALID_COVER_RESPONSE");
       }
@@ -750,12 +930,110 @@
         if (blob.size <= 0) {
           throw new AdminApiError("Relay returned empty image", 502, "INVALID_COVER_SIZE");
         }
-        if (blob.size > MAX_COVER_BYTES) {
-          throw new AdminApiError("Image exceeds 2 MB limit", 413, "COVER_TOO_LARGE");
+        if (blob.size > maxBytes) {
+          throw new AdminApiError(tooLargeMsg, 413, tooLargeCode);
         }
       }
 
       return readBlobAsSafeImageDataUrl(blob);
+    }
+
+    async function fetchClassroomMediaImageDataUrl(sha256) {
+      const cleanSha = assertStrictLowerHex64(sha256, "media.sha256");
+      return fetchAuthenticatedImageDataUrl(
+        "/api/v1/admin/classroom/media/" + cleanSha,
+        MAX_CLASSROOM_IMAGE_BYTES,
+      );
+    }
+
+    async function fetchClassroomMediaAudioBuffer(sha256) {
+      const cleanSha = assertStrictLowerHex64(sha256, "media.sha256");
+      const apiPath = "/api/v1/admin/classroom/media/" + cleanSha;
+      const headers = {
+        Accept: "audio/mpeg, audio/ogg, audio/mp4",
+      };
+
+      if (sessionToken) {
+        headers.Authorization = "Bearer " + sessionToken;
+      } else if (hasNip07Extension()) {
+        headers.Authorization = await signNip98Header("GET", apiPath, "");
+      }
+
+      let response;
+      try {
+        response = await root.fetch(apiPath, {
+          method: "GET",
+          headers,
+          cache: "no-store",
+          credentials: "same-origin",
+          referrerPolicy: "no-referrer",
+        });
+      } catch {
+        throw new AdminApiError(
+          "Could not reach community relay server to load lesson audio.",
+          0,
+          "NETWORK_ERROR",
+        );
+      }
+
+      if (!response.ok) {
+        const data = typeof response.text === "function" ? await parseJsonSafe(response) : null;
+        const errCode = (data && (data.error || data.code)) || "HTTP_" + String(response.status);
+        const errMsg =
+          (data && (data.message || data.detail || data.error)) ||
+          "Audio fetch failed with status " + String(response.status);
+        if (response.status === 401) {
+          handleUnauthorizedExpiry(errMsg);
+        }
+        throw new AdminApiError(String(errMsg), response.status, String(errCode));
+      }
+
+      const headerContentType =
+        response.headers && typeof response.headers.get === "function"
+          ? response.headers.get("content-type")
+          : null;
+      if (headerContentType) {
+        const ctMime = normalizeCoverMime(headerContentType);
+        if (!ALLOWED_CLASSROOM_AUDIO_MIMES.has(ctMime)) {
+          throw new AdminApiError(
+            "Unsupported audio MIME type: " + ctMime,
+            415,
+            "INVALID_MEDIA_MIME",
+          );
+        }
+      }
+
+      const headerLenRaw =
+        response.headers && typeof response.headers.get === "function"
+          ? response.headers.get("content-length")
+          : null;
+      if (headerLenRaw !== null && headerLenRaw !== undefined && String(headerLenRaw).trim() !== "") {
+        const declaredLen = Number.parseInt(String(headerLenRaw).trim(), 10);
+        if (Number.isFinite(declaredLen) && declaredLen > MAX_CLASSROOM_AUDIO_BYTES) {
+          throw new AdminApiError(
+            "Audio file exceeds 15 MB (15,728,640 bytes) limit",
+            413,
+            "MEDIA_TOO_LARGE",
+          );
+        }
+      }
+
+      if (typeof response.arrayBuffer !== "function") {
+        throw new AdminApiError("Invalid audio response body", 502, "INVALID_MEDIA_RESPONSE");
+      }
+      const arrayBuffer = await response.arrayBuffer();
+      if (!arrayBuffer || typeof arrayBuffer.byteLength !== "number" || arrayBuffer.byteLength <= 0) {
+        throw new AdminApiError("Relay returned empty audio payload", 502, "INVALID_MEDIA_SIZE");
+      }
+      if (arrayBuffer.byteLength > MAX_CLASSROOM_AUDIO_BYTES) {
+        throw new AdminApiError(
+          "Audio file exceeds 15 MB (15,728,640 bytes) limit",
+          413,
+          "MEDIA_TOO_LARGE",
+        );
+      }
+
+      return arrayBuffer;
     }
 
     async function fetchBlossomImageDataUrl(apiPrefix, sha256, fieldLabel) {
@@ -1021,9 +1299,16 @@
         });
       },
 
+      async deleteClassroomEventNip07(signedKind5Event) {
+        const cleanEvent = sanitizeSignedClassroomDeleteEvent(signedKind5Event);
+        return request("POST", "/api/v1/admin/classroom/delete", {
+          event: cleanEvent,
+        });
+      },
+
       async createClassroomSignRequest(draft) {
         const src = draft && typeof draft === "object" ? draft : {};
-        const kind = assertClassroomKind(src.kind);
+        const kind = assertClassroomSignKind(src.kind);
         const tags = normalizeEventTags(src.tags);
         const content = typeof src.content === "string" ? src.content : String(src.content ?? "");
         const summaryLabel = String(src.summary_label || "").trim();
@@ -1054,6 +1339,19 @@
 
       async fetchClassroomCoverDataUrl(sha256) {
         return fetchBlossomImageDataUrl("/api/v1/admin/classroom/covers/", sha256, "cover.sha256");
+      },
+
+      // Classroom Media Upload (<= 5 MiB Images, <= 15 MiB Audio) & Same-Origin CSP-Safe Preview (ADR-0006 §17.3)
+      async uploadClassroomMedia(file, mimeType) {
+        return uploadClassroomMedia(file, mimeType);
+      },
+
+      async fetchClassroomMediaImageDataUrl(sha256) {
+        return fetchClassroomMediaImageDataUrl(sha256);
+      },
+
+      async fetchClassroomMediaAudioBuffer(sha256) {
+        return fetchClassroomMediaAudioBuffer(sha256);
       },
 
       // Community Profile, Live NIP-11 Overlay & CSP-Safe Media (ADR-0006 §15.2)
@@ -1313,7 +1611,12 @@
     readImageFileAsDataUrl: readBlobAsSafeImageDataUrl,
     isSafeImageDataUrl,
     parseBlossomCoverUrl,
+    normalizeClassroomMediaMime,
     ALLOWED_COVER_MIMES,
     MAX_COVER_BYTES,
+    ALLOWED_CLASSROOM_IMAGE_MIMES,
+    ALLOWED_CLASSROOM_AUDIO_MIMES,
+    MAX_CLASSROOM_IMAGE_BYTES,
+    MAX_CLASSROOM_AUDIO_BYTES,
   });
 })(typeof globalThis !== "undefined" ? globalThis : window);

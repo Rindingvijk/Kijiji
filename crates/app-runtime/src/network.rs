@@ -112,6 +112,39 @@ pub async fn fetch_community_relay_two_stage(
     timeout: Duration,
     trace_id: &str,
 ) -> Result<Vec<NostrEventEnvelope>, DomainError> {
+    let (events, _) = fetch_community_relay_with_classroom_eose(
+        client,
+        since_unix,
+        authed_pubkey,
+        timeout,
+        trace_id,
+    )
+    .await?;
+    Ok(events)
+}
+
+/// Builds the dedicated full (`since: None`) Classroom backfill filter (`ADR-0006` §17.2, `SEC-FB-05`).
+#[must_use]
+pub fn build_classroom_full_sync_filter() -> serde_json::Value {
+    serde_json::json!({
+        "kinds": [30004, 30023],
+        "limit": adapter_relay_sync::MAX_REQ_LIMIT,
+    })
+}
+
+/// Executes authenticated `LocalCommunity` pull on a single open [`CommunityRelayClient`]:
+/// 1. `sub-m22-sync`: non-gift-wrap community kinds (`COMMUNITY_SYNC_NON_GIFTWRAP_KINDS`) with exact `since_unix`.
+/// 2. `sub-m22-giftwraps`: `kind:1059` addressed to `authed_pubkey` with `since - 173_400` past-jitter lookback.
+/// 3. `sub-m22-classroom-full`: dedicated `since: None` `REQ { kinds: [30004, 30023], limit: 200 }` returning
+///    `classroom_full_eose_complete = true` STRICTLY when clean `EOSE` arrives with `< MAX_EVENTS_PER_SYNC`
+///    events (`SEC-FB-05` — never prunes on incremental `since`-filtered or truncated `== 200` batches!).
+pub async fn fetch_community_relay_with_classroom_eose(
+    client: &mut CommunityRelayClient,
+    since_unix: Option<i64>,
+    authed_pubkey: Option<&str>,
+    timeout: Duration,
+    trace_id: &str,
+) -> Result<(Vec<NostrEventEnvelope>, bool), DomainError> {
     let (primary_filter, giftwrap_filter) = build_community_sync_filters(since_unix, authed_pubkey);
     let mut events = client
         .fetch_events_until_eose("sub-m22-sync", primary_filter, timeout, trace_id)
@@ -137,10 +170,41 @@ pub async fn fetch_community_relay_two_stage(
         }
         // If Stage 1 already saturated the `MAX_EVENTS_PER_SYNC` DoS pull ceiling and a minimal
         // or flooding relay closed the connection after the first REQ, keep Stage 1's bounded batch.
-        Err(_) if events.len() >= adapter_relay_sync::MAX_EVENTS_PER_SYNC => {}
+        Err(_) if events.len() >= adapter_relay_sync::MAX_EVENTS_PER_SYNC => {
+            return Ok((events, false));
+        }
         Err(err) => return Err(err),
     }
-    Ok(events)
+
+    // Stage 3 (`SEC-FB-05`): Dedicated full (`since: None`) Classroom backfill for safe EOSE pruning.
+    let classroom_filter = build_classroom_full_sync_filter();
+    let classroom_full_eose_complete = match client
+        .fetch_events_with_eose_flag("sub-m22-classroom-full", classroom_filter, timeout, trace_id)
+        .await
+    {
+        Ok((classroom_events, reached_clean_eose)) => {
+            for ev in classroom_events {
+                if matches!(ev.kind, 30004 | 30023)
+                    && !events.iter().any(|existing| existing.id == ev.id)
+                {
+                    events.push(ev);
+                }
+            }
+            reached_clean_eose
+        }
+        Err(err)
+            if matches!(
+                err.code,
+                ErrorCode::RelayChannelAclDenied | ErrorCode::RelayMembershipDenied
+            ) =>
+        {
+            return Err(err);
+        }
+        // Minimal relay or disconnect after Stage 2: preserve Stage 1+2 events and NEVER prune!
+        Err(_) => false,
+    };
+
+    Ok((events, classroom_full_eose_complete))
 }
 
 /// Staging subdirectory directly beneath canonicalized `storage_root_dir`.
@@ -179,10 +243,20 @@ const PUBLIC_SYNC_NOTES_LIMIT: usize = 80;
 const PUBLIC_SYNC_MAX_META_AUTHORS: usize = 60;
 /// Maximum followed authors requested in a single `PublicInternational` `Following` `REQ` (`ADR-0006` §14.3).
 pub const PUBLIC_FOLLOWING_MAX_AUTHORS: usize = 200;
-/// Maximum readable `kind:1` notes ranked by lazy 48h `Trending` (`ADR-0006` §14.3).
+/// Maximum readable `kind:1` notes ranked by lazy 48h `Trending` (`ADR-0006` §14.3 & §17.6).
 pub const PUBLIC_TRENDING_MAX_NOTES: usize = 60;
-/// Maximum `kind:7` reactions requested in the single bounded batch `REQ` for 48h `Trending` (`ADR-0006` §14.3).
-pub const PUBLIC_TRENDING_REACTIONS_LIMIT: usize = 500;
+/// Maximum unique BIP-340-verified `kind:7` reactions collected across chunked `#e` `REQ`s for 48h `Trending` (`ADR-0006` §17.6, `SEC-FB-07`).
+pub const PUBLIC_TRENDING_REACTIONS_LIMIT: usize = 1_000;
+/// Maximum public relays dialed per `Trending 48h` batch (`ADR-0006` §17.6, `SEC-FB-07`).
+pub const PUBLIC_TRENDING_MAX_RELAYS: usize = 5;
+/// Maximum note IDs per `#e` `kind:7` chunk (`<= 4` chunks for `60` notes, each `REQ` `limit: 200`, `SEC-FB-07`).
+pub const PUBLIC_TRENDING_REACTION_CHUNK_SIZE: usize = 15;
+/// Shared single end-to-end deadline across Pass 1 + Pass 2 + `kind:0` hydration (`8 s`, `SEC-FB-07`).
+pub const PUBLIC_TRENDING_OVERALL_TIMEOUT: Duration = Duration::from_secs(8);
+/// Maximum allowed future timestamp skew (`+600 s`) before dropping future-dated notes prior to sorting (`SEC-FB-07`).
+pub const PUBLIC_TRENDING_FUTURE_SKEW_SECS: i64 = 600;
+/// Canonical 48-hour lookback window in seconds (`172_800 s`).
+pub const PUBLIC_TRENDING_WINDOW_SECS: i64 = 48 * 3600;
 /// Maximum NIP-50 `kind:0` search results returned (`ADR-0006` §14.3).
 pub const NIP50_SEARCH_MAX_RESULTS: usize = 20;
 
@@ -439,6 +513,270 @@ pub async fn fetch_public_following_two_stage(
     Ok(combined)
 }
 
+/// Pure deterministic Pass-1 candidate selector for `Trending 48h` (`ADR-0006` §17.6 #1, `SEC-FB-07`):
+/// - Drops future-dated notes (`ev.created_at > now_unix + 600`) BEFORE sorting!
+/// - Deduplicates by lowercase 64-hex `ev.id`, sorts `created_at DESC, id ASC`, and caps at `60`
+///   unique target note IDs (prioritizing fresh sorted notes, then filling remaining slots from
+///   `cached_candidate_ids` so cached IDs never starve fresh relay notes!).
+#[must_use]
+pub fn select_trending_candidate_note_ids(
+    fresh_notes: &[NostrEventEnvelope],
+    cached_candidate_ids: &[String],
+    since_unix: i64,
+    now_unix: i64,
+) -> (Vec<NostrEventEnvelope>, Vec<String>) {
+    let max_created_at = now_unix.saturating_add(PUBLIC_TRENDING_FUTURE_SKEW_SECS);
+    let mut deduped: std::collections::BTreeMap<String, NostrEventEnvelope> =
+        std::collections::BTreeMap::new();
+    for ev in fresh_notes {
+        if ev.kind == 1
+            && ev.created_at >= since_unix
+            && ev.created_at <= max_created_at
+            && !ev.has_nip70_protected_tag()
+            && crate::outbox::is_readable_public_international_note(ev)
+            && is_canonical_hex64(&ev.id)
+            && is_canonical_hex64(&ev.pubkey)
+        {
+            deduped.entry(ev.id.clone()).or_insert_with(|| ev.clone());
+        }
+    }
+    let mut sorted_notes: Vec<NostrEventEnvelope> = deduped.into_values().collect();
+    sorted_notes.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.id.cmp(&b.id)));
+    sorted_notes.truncate(PUBLIC_TRENDING_MAX_NOTES);
+
+    let mut target_ids: Vec<String> = Vec::with_capacity(PUBLIC_TRENDING_MAX_NOTES);
+    for ev in &sorted_notes {
+        if !target_ids.contains(&ev.id) {
+            target_ids.push(ev.id.clone());
+        }
+    }
+    for raw_id in cached_candidate_ids {
+        if target_ids.len() >= PUBLIC_TRENDING_MAX_NOTES {
+            break;
+        }
+        let clean = raw_id.trim().to_ascii_lowercase();
+        if is_canonical_hex64(&clean) && !target_ids.contains(&clean) {
+            target_ids.push(clean);
+        }
+    }
+    (sorted_notes, target_ids)
+}
+
+/// Partitions up to `60` target note IDs into bounded `<= 15`-ID `#e` chunks (`<= 4` chunks, `SEC-FB-07`).
+#[must_use]
+pub fn chunk_trending_note_ids(note_ids: &[String]) -> Vec<Vec<String>> {
+    note_ids
+        .iter()
+        .take(PUBLIC_TRENDING_MAX_NOTES)
+        .cloned()
+        .collect::<Vec<String>>()
+        .chunks(PUBLIC_TRENDING_REACTION_CHUNK_SIZE)
+        .map(|slice| slice.to_vec())
+        .collect()
+}
+
+/// Internal testable async peer abstraction for bounded two-pass `Trending 48h` fetches (`SEC-FB-07`).
+#[cfg(any(feature = "live-network", test))]
+trait TrendingRelayPeer: Send {
+    fn fetch_events_until<'a>(
+        &'a mut self,
+        sub_id: &'a str,
+        filter: serde_json::Value,
+        deadline: tokio::time::Instant,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, Vec<NostrEventEnvelope>>;
+
+    fn close_peer<'a>(self: Box<Self>) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+}
+
+#[cfg(feature = "live-network")]
+impl TrendingRelayPeer for PublicInternationalRelayClient {
+    fn fetch_events_until<'a>(
+        &'a mut self,
+        sub_id: &'a str,
+        filter: serde_json::Value,
+        deadline: tokio::time::Instant,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, Vec<NostrEventEnvelope>> {
+        Box::pin(async move {
+            self.fetch_events_until_eose_until(sub_id, filter, deadline, trace_id)
+                .await
+        })
+    }
+
+    fn close_peer<'a>(self: Box<Self>) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            (*self).close().await;
+        })
+    }
+}
+
+/// Bounded two-pass `Trending 48h` execution engine (`ADR-0006` §17.6 #1, `SEC-FB-07`):
+/// - Enforces ONE shared `overall_deadline` (`8 s` in production) via `tokio::time::timeout_at` across
+///   connect + Pass 1 + Pass 2 + `kind:0` hydration.
+/// - Caps fanout to `<= 5` relays and reuses `1` open WebSocket per relay across Pass 1, Pass 2, and `kind:0`.
+/// - Drops future-dated notes (`> now_unix + 600`) BEFORE sorting and candidate selection.
+/// - Queries `kind:7` reactions in `<= 15`-ID `#e` chunks with `limit: 200` (`<= MAX_REQ_LIMIT`),
+///   deduplicating verified reactions across relays and early-stopping immediately at `1_000`.
+#[cfg(any(feature = "live-network", test))]
+#[allow(clippy::too_many_arguments)]
+async fn execute_trending_48h_two_pass<F, Fut>(
+    relay_urls: &[String],
+    since_unix: i64,
+    now_unix: i64,
+    candidate_note_ids: &[String],
+    overall_timeout: Duration,
+    trace_id: &str,
+    mut connect_fn: F,
+) -> PublicTrendingWireBatch
+where
+    F: FnMut(String, tokio::time::Instant, String) -> Fut,
+    Fut: Future<Output = Result<Box<dyn TrendingRelayPeer>, DomainError>> + Send,
+{
+    let overall_deadline = tokio::time::Instant::now() + overall_timeout;
+    let mut batch = PublicTrendingWireBatch::default();
+    let max_created_at = now_unix.saturating_add(PUBLIC_TRENDING_FUTURE_SKEW_SECS);
+    let mut open_clients: Vec<Box<dyn TrendingRelayPeer>> = Vec::new();
+    let mut raw_fresh_notes: Vec<NostrEventEnvelope> = Vec::new();
+
+    // Pass 1: Connect <= 5 relays (1 WS per relay) and pull fresh 48h readable kind:1 notes under shared deadline.
+    for relay_url in relay_urls.iter().take(PUBLIC_TRENDING_MAX_RELAYS) {
+        if tokio::time::Instant::now() >= overall_deadline {
+            break;
+        }
+        let connect_res = tokio::time::timeout_at(
+            overall_deadline,
+            connect_fn(relay_url.clone(), overall_deadline, trace_id.to_string()),
+        )
+        .await;
+        let Ok(Ok(mut client)) = connect_res else {
+            continue;
+        };
+
+        if tokio::time::Instant::now() < overall_deadline {
+            let notes_filter = serde_json::json!({
+                "kinds": [1],
+                "since": since_unix.max(1),
+                "limit": PUBLIC_TRENDING_MAX_NOTES,
+            });
+            if let Ok(Ok(notes)) = tokio::time::timeout_at(
+                overall_deadline,
+                client.fetch_events_until("sub-trend-notes", notes_filter, overall_deadline, trace_id),
+            )
+            .await
+            {
+                for ev in notes {
+                    if ev.kind == 1
+                        && ev.created_at >= since_unix
+                        && ev.created_at <= max_created_at
+                        && !ev.has_nip70_protected_tag()
+                        && crate::outbox::is_readable_public_international_note(&ev)
+                        && is_canonical_hex64(&ev.id)
+                        && is_canonical_hex64(&ev.pubkey)
+                    {
+                        raw_fresh_notes.push(ev);
+                    }
+                }
+            }
+        }
+        open_clients.push(client);
+    }
+
+    let (selected_notes, target_note_ids) =
+        select_trending_candidate_note_ids(&raw_fresh_notes, candidate_note_ids, since_unix, now_unix);
+    batch.notes = selected_notes;
+
+    // Pass 2: Partition target IDs into <= 15-ID `#e` chunks (`limit: 200` each) across the SAME open sockets,
+    // deduplicating verified kind:7 reactions and early-stopping at `PUBLIC_TRENDING_REACTIONS_LIMIT` (1_000)!
+    let chunks = chunk_trending_note_ids(&target_note_ids);
+    let mut seen_reaction_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    if !chunks.is_empty() {
+        'pass2: for client in &mut open_clients {
+            if batch.reactions.len() >= PUBLIC_TRENDING_REACTIONS_LIMIT
+                || tokio::time::Instant::now() >= overall_deadline
+            {
+                break;
+            }
+            for (chunk_idx, chunk) in chunks.iter().enumerate() {
+                if batch.reactions.len() >= PUBLIC_TRENDING_REACTIONS_LIMIT
+                    || tokio::time::Instant::now() >= overall_deadline
+                {
+                    break 'pass2;
+                }
+                let sub_id = format!("sub-trend-r-{chunk_idx}");
+                let react_filter = serde_json::json!({
+                    "kinds": [7],
+                    "#e": chunk,
+                    "since": since_unix.max(1),
+                    "limit": adapter_relay_sync::MAX_REQ_LIMIT,
+                });
+                let Ok(Ok(reacts)) = tokio::time::timeout_at(
+                    overall_deadline,
+                    client.fetch_events_until(&sub_id, react_filter, overall_deadline, trace_id),
+                )
+                .await
+                else {
+                    // On error or peer close, move to next relay without reconnecting.
+                    break;
+                };
+                for ev in reacts {
+                    if ev.kind == 7
+                        && !ev.has_nip70_protected_tag()
+                        && is_canonical_hex64(&ev.id)
+                        && seen_reaction_ids.insert(ev.id.clone())
+                    {
+                        batch.reactions.push(ev);
+                        if batch.reactions.len() >= PUBLIC_TRENDING_REACTIONS_LIMIT {
+                            break 'pass2;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 3: Best-effort author `kind:0` hydration for top-ranked notes under the SAME `overall_deadline`.
+    let mut missing_authors: Vec<String> = Vec::new();
+    for note in &batch.notes {
+        if !missing_authors.contains(&note.pubkey) && missing_authors.len() < PUBLIC_TRENDING_MAX_NOTES {
+            missing_authors.push(note.pubkey.clone());
+        }
+    }
+    let mut seen_profile_authors: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    for client in &mut open_clients {
+        if missing_authors.is_empty() || tokio::time::Instant::now() >= overall_deadline {
+            break;
+        }
+        let meta_filter = serde_json::json!({
+            "kinds": [0],
+            "authors": missing_authors,
+            "limit": missing_authors.len().min(adapter_relay_sync::MAX_REQ_LIMIT),
+        });
+        if let Ok(Ok(metas)) = tokio::time::timeout_at(
+            overall_deadline,
+            client.fetch_events_until("sub-trend-meta", meta_filter, overall_deadline, trace_id),
+        )
+        .await
+        {
+            for ev in metas {
+                if ev.kind == 0 && !ev.has_nip70_protected_tag() && is_canonical_hex64(&ev.pubkey) {
+                    seen_profile_authors.insert(ev.pubkey.clone());
+                    batch.profiles.push(ev);
+                }
+            }
+            missing_authors.retain(|pk| !seen_profile_authors.contains(pk));
+        }
+    }
+
+    for client in open_clients {
+        let _ = tokio::time::timeout(Duration::from_millis(250), client.close_peer()).await;
+    }
+
+    batch
+}
+
 /// Bounded wire batch returned by [`LiveNetworkTransport::fetch_public_trending_48h_batch`] (`ADR-0006` §14.3).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PublicTrendingWireBatch {
@@ -587,10 +925,24 @@ pub struct FetchBlossomImageResponseDto {
 pub type Nip42SignerFn =
     Box<dyn Fn(&str, &str, &str) -> Result<NostrEventEnvelope, DomainError> + Send + Sync>;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RelaySyncBatchResult {
     pub events: Vec<NostrEventEnvelope>,
     pub revoked_or_closed: bool,
+}
+
+/// Extended authenticated Community Relay sync outcome carrying clean-`EOSE` Classroom backfill
+/// status (`SEC-FB-05`) and optional verified relay server timestamp for `DripClockFloor`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommunityRelaySyncOutcome {
+    pub events: Vec<NostrEventEnvelope>,
+    pub revoked_or_closed: bool,
+    /// `true` STRICTLY when a dedicated `since: None` `REQ { kinds: [30004, 30023], limit: 200 }`
+    /// reached clean `EOSE` with `< MAX_EVENTS_PER_SYNC` events (`SEC-FB-05`).
+    pub classroom_full_eose_complete: bool,
+    /// Optional verified relay server timestamp observed on an authenticated Community Relay sync
+    /// for monotonic `DripClockFloor` advancement (`SEC-FB-05`).
+    pub verified_relay_time_unix: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -632,6 +984,34 @@ pub trait LiveNetworkTransport: Send + Sync {
         cancel_rx: tokio::sync::watch::Receiver<u64>,
         trace_id: &'a str,
     ) -> TransportFuture<'a, RelaySyncBatchResult>;
+
+    /// Extended Community Relay sync returning clean-`EOSE` Classroom backfill authority (`SEC-FB-05`).
+    /// Defaults to fail-closed (`classroom_full_eose_complete = false`) over [`Self::sync_community_relay`].
+    fn sync_community_relay_extended<'a>(
+        &'a self,
+        canonical_relay_url: &'a str,
+        since_unix: Option<i64>,
+        sign_nip42: Nip42SignerFn,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, CommunityRelaySyncOutcome> {
+        let fut = self.sync_community_relay(
+            canonical_relay_url,
+            since_unix,
+            sign_nip42,
+            cancel_rx,
+            trace_id,
+        );
+        Box::pin(async move {
+            let base = fut.await?;
+            Ok(CommunityRelaySyncOutcome {
+                events: base.events,
+                revoked_or_closed: base.revoked_or_closed,
+                classroom_full_eose_complete: false,
+                verified_relay_time_unix: None,
+            })
+        })
+    }
 
     fn publish_community_event<'a>(
         &'a self,
@@ -1389,6 +1769,30 @@ impl LiveNetworkTransport for RustlsLiveNetworkTransport {
         cancel_rx: tokio::sync::watch::Receiver<u64>,
         trace_id: &'a str,
     ) -> TransportFuture<'a, RelaySyncBatchResult> {
+        let fut = self.sync_community_relay_extended(
+            canonical_relay_url,
+            since_unix,
+            sign_nip42,
+            cancel_rx,
+            trace_id,
+        );
+        Box::pin(async move {
+            let ext = fut.await?;
+            Ok(RelaySyncBatchResult {
+                events: ext.events,
+                revoked_or_closed: ext.revoked_or_closed,
+            })
+        })
+    }
+
+    fn sync_community_relay_extended<'a>(
+        &'a self,
+        canonical_relay_url: &'a str,
+        since_unix: Option<i64>,
+        sign_nip42: Nip42SignerFn,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, CommunityRelaySyncOutcome> {
         Box::pin(async move {
             race_with_cancel(cancel_rx, trace_id, async {
                 let authed_pk_slot: std::sync::Arc<std::sync::Mutex<Option<String>>> =
@@ -1408,7 +1812,7 @@ impl LiveNetworkTransport for RustlsLiveNetworkTransport {
                 )
                 .await?;
                 let authed_pk = authed_pk_slot.lock().ok().and_then(|g| g.clone());
-                let res = fetch_community_relay_two_stage(
+                let res = fetch_community_relay_with_classroom_eose(
                     &mut client,
                     since_unix,
                     authed_pk.as_deref(),
@@ -1418,9 +1822,11 @@ impl LiveNetworkTransport for RustlsLiveNetworkTransport {
                 .await;
                 client.close().await;
                 match res {
-                    Ok(events) => Ok(RelaySyncBatchResult {
+                    Ok((events, classroom_full_eose_complete)) => Ok(CommunityRelaySyncOutcome {
                         events,
                         revoked_or_closed: false,
+                        classroom_full_eose_complete,
+                        verified_relay_time_unix: None,
                     }),
                     Err(err)
                         if matches!(
@@ -1428,9 +1834,11 @@ impl LiveNetworkTransport for RustlsLiveNetworkTransport {
                             ErrorCode::RelayChannelAclDenied | ErrorCode::RelayMembershipDenied
                         ) =>
                     {
-                        Ok(RelaySyncBatchResult {
+                        Ok(CommunityRelaySyncOutcome {
                             events: Vec::new(),
                             revoked_or_closed: true,
+                            classroom_full_eose_complete: false,
+                            verified_relay_time_unix: None,
                         })
                     }
                     Err(err) => Err(err),
@@ -2125,130 +2533,31 @@ impl LiveNetworkTransport for RustlsLiveNetworkTransport {
     ) -> TransportFuture<'a, PublicTrendingWireBatch> {
         Box::pin(async move {
             race_with_cancel(cancel_rx, trace_id, async move {
-                let mut batch = PublicTrendingWireBatch::default();
-                let mut seen_note_ids: Vec<String> = candidate_note_ids
-                    .iter()
-                    .map(|id| id.trim().to_ascii_lowercase())
-                    .filter(|id| is_canonical_hex64(id))
-                    .take(PUBLIC_TRENDING_MAX_NOTES)
-                    .collect();
-                let mut seen_reaction_ids: Vec<String> = Vec::new();
-                let mut missing_authors: Vec<String> = Vec::new();
-
-                for relay_url in relay_urls {
-                    let Ok(mut client) = PublicInternationalRelayClient::connect(
-                        relay_url,
-                        LIVE_WS_META_SYNC_TIMEOUT,
-                        trace_id,
-                    )
-                    .await
-                    else {
-                        continue;
-                    };
-
-                    if batch.notes.len() < PUBLIC_TRENDING_MAX_NOTES {
-                        let notes_filter = serde_json::json!({
-                            "kinds": [1],
-                            "since": since_unix.max(1),
-                            "limit": PUBLIC_TRENDING_MAX_NOTES,
-                        });
-                        if let Ok(notes) = client
-                            .fetch_events_until_eose(
-                                "sub-trend-notes",
-                                notes_filter,
-                                LIVE_WS_META_SYNC_TIMEOUT,
-                                trace_id,
-                            )
-                            .await
-                        {
-                            for ev in notes {
-                                if ev.kind == 1
-                                    && ev.created_at >= since_unix
-                                    && !ev.has_nip70_protected_tag()
-                                    && crate::outbox::is_readable_public_international_note(&ev)
-                                    && is_canonical_hex64(&ev.id)
-                                    && is_canonical_hex64(&ev.pubkey)
-                                    && !batch.notes.iter().any(|n| n.id == ev.id)
-                                {
-                                    if !seen_note_ids.contains(&ev.id)
-                                        && seen_note_ids.len() < PUBLIC_TRENDING_MAX_NOTES
-                                    {
-                                        seen_note_ids.push(ev.id.clone());
-                                    }
-                                    if !missing_authors.contains(&ev.pubkey)
-                                        && missing_authors.len() < PUBLIC_TRENDING_MAX_NOTES
-                                    {
-                                        missing_authors.push(ev.pubkey.clone());
-                                    }
-                                    batch.notes.push(ev);
-                                    if batch.notes.len() >= PUBLIC_TRENDING_MAX_NOTES {
-                                        break;
-                                    }
-                                }
-                            }
+                // `since_unix` is `now_unix - 48h` (`172_800 s`), so `since_unix + 48h` reconstructs
+                // authoritative `now_unix` for pre-sort future-note dropping (`SEC-FB-07`).
+                let inferred_now_unix = since_unix.saturating_add(PUBLIC_TRENDING_WINDOW_SECS);
+                let batch = execute_trending_48h_two_pass(
+                    relay_urls,
+                    since_unix,
+                    inferred_now_unix,
+                    candidate_note_ids,
+                    PUBLIC_TRENDING_OVERALL_TIMEOUT,
+                    trace_id,
+                    |url, deadline, tid| async move {
+                        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if rem.is_zero() {
+                            return Err(DomainError::new(
+                                ErrorCode::RelayUnreachable,
+                                MODULE_BOUNDARY,
+                                &tid,
+                            ));
                         }
-                    }
-
-                    // ONE bounded batch REQ for kind:7 reactions across target note IDs!
-                    if !seen_note_ids.is_empty()
-                        && batch.reactions.len() < PUBLIC_TRENDING_REACTIONS_LIMIT
-                    {
-                        let react_filter = serde_json::json!({
-                            "kinds": [7],
-                            "#e": seen_note_ids,
-                            "limit": PUBLIC_TRENDING_REACTIONS_LIMIT,
-                        });
-                        if let Ok(reacts) = client
-                            .fetch_events_until_eose(
-                                "sub-trend-react",
-                                react_filter,
-                                LIVE_WS_META_SYNC_TIMEOUT,
-                                trace_id,
-                            )
-                            .await
-                        {
-                            for ev in reacts {
-                                if ev.kind == 7
-                                    && !ev.has_nip70_protected_tag()
-                                    && !seen_reaction_ids.contains(&ev.id)
-                                {
-                                    seen_reaction_ids.push(ev.id.clone());
-                                    batch.reactions.push(ev);
-                                    if batch.reactions.len() >= PUBLIC_TRENDING_REACTIONS_LIMIT {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Best-effort author kind:0 hydration for ranked notes on the same open socket.
-                    if !missing_authors.is_empty() {
-                        let meta_filter = serde_json::json!({
-                            "kinds": [0],
-                            "authors": missing_authors,
-                            "limit": missing_authors.len(),
-                        });
-                        if let Ok(metas) = client
-                            .fetch_events_until_eose(
-                                "sub-trend-meta",
-                                meta_filter,
-                                LIVE_WS_META_SYNC_TIMEOUT,
-                                trace_id,
-                            )
-                            .await
-                        {
-                            for ev in metas {
-                                if ev.kind == 0 && !ev.has_nip70_protected_tag() {
-                                    batch.profiles.push(ev);
-                                }
-                            }
-                        }
-                    }
-
-                    client.close().await;
-                }
-
+                        let client =
+                            PublicInternationalRelayClient::connect(&url, rem, &tid).await?;
+                        Ok(Box::new(client) as Box<dyn TrendingRelayPeer>)
+                    },
+                )
+                .await;
                 Ok(batch)
             })
             .await
@@ -2848,6 +3157,7 @@ fn enforce_media_cache_lru_caps(cache_root: &Path, protected_newest: &Path) {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod network_unit_tests {
     use super::*;
 
@@ -2886,5 +3196,217 @@ mod network_unit_tests {
                 "wss://nos.lol".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn fb3_trending_48h_two_pass_chunking_future_drop_cap5_early_stop_and_deadline() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let now_unix: i64 = 1_780_000_000;
+        let since_unix: i64 = now_unix - PUBLIC_TRENDING_WINDOW_SECS;
+
+        let mk_hex = |prefix: u8, idx: usize| -> String {
+            format!("{prefix:02x}{idx:062x}")
+        };
+        let mk_note = |idx: usize, created_at: i64| -> NostrEventEnvelope {
+            NostrEventEnvelope {
+                id: mk_hex(0x10, idx),
+                pubkey: mk_hex(0x20, idx % 10),
+                created_at,
+                kind: 1,
+                tags: vec![],
+                content: format!("Hello Bitcoin circular economy note #{idx}"),
+                sig: "aa".repeat(64),
+            }
+        };
+        let mk_react = |rid: usize, target_id: &str| -> NostrEventEnvelope {
+            NostrEventEnvelope {
+                id: mk_hex(0x30, rid),
+                pubkey: mk_hex(0x40, rid),
+                created_at: now_unix - 10,
+                kind: 7,
+                tags: vec![vec!["e".to_string(), target_id.to_string()]],
+                content: "+".to_string(),
+                sig: "bb".repeat(64),
+            }
+        };
+
+        // 1. Future-dated notes (> now + 600) MUST be dropped BEFORE sorting/selection!
+        let mut raw_notes = vec![
+            mk_note(900, now_unix + 601),   // future -> MUST drop
+            mk_note(901, now_unix + 99_999), // far future -> MUST drop
+            mk_note(1, now_unix - 500),
+            mk_note(2, now_unix + 600), // exact boundary -> allowed
+        ];
+        for i in 3..=70 {
+            raw_notes.push(mk_note(i, now_unix - 1000 + (i as i64)));
+        }
+        let (selected, ids) =
+            select_trending_candidate_note_ids(&raw_notes, &[], since_unix, now_unix);
+        assert_eq!(selected.len(), PUBLIC_TRENDING_MAX_NOTES);
+        assert_eq!(ids.len(), PUBLIC_TRENDING_MAX_NOTES);
+        assert!(!ids.contains(&mk_hex(0x10, 900)));
+        assert!(!ids.contains(&mk_hex(0x10, 901)));
+        assert_eq!(ids[0], mk_hex(0x10, 2)); // newest valid note first!
+
+        // 2. Chunking into <= 15-ID `#e` slices yields <= 4 chunks for 60 IDs
+        let chunks = chunk_trending_note_ids(&ids);
+        assert_eq!(chunks.len(), 4);
+        assert!(chunks.iter().all(|c| c.len() <= PUBLIC_TRENDING_REACTION_CHUNK_SIZE));
+
+        // 3. Full two-pass execution: 7 relays configured -> caps to <= 5, 1 WS/relay, <= 15-ID chunks,
+        //    limit <= 200 per REQ, deduplicates across relays, early-stops at 1_000 reactions!
+        struct FakeTrendingPeer {
+            relay_idx: usize,
+            now_unix: i64,
+            notes: Vec<NostrEventEnvelope>,
+            delay: Duration,
+            req_log: std::sync::Arc<std::sync::Mutex<Vec<(usize, String, serde_json::Value)>>>,
+            next_react_seed: usize,
+        }
+        impl TrendingRelayPeer for FakeTrendingPeer {
+            fn fetch_events_until<'a>(
+                &'a mut self,
+                sub_id: &'a str,
+                filter: serde_json::Value,
+                _deadline: tokio::time::Instant,
+                _trace_id: &'a str,
+            ) -> TransportFuture<'a, Vec<NostrEventEnvelope>> {
+                let relay_idx = self.relay_idx;
+                let peer_now_unix = self.now_unix;
+                let delay = self.delay;
+                let sub = sub_id.to_string();
+                let filter_clone = filter.clone();
+                let notes = self.notes.clone();
+                let req_log = std::sync::Arc::clone(&self.req_log);
+                let seed_base = self.next_react_seed;
+                self.next_react_seed += 200;
+                Box::pin(async move {
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    req_log
+                        .lock()
+                        .unwrap()
+                        .push((relay_idx, sub.clone(), filter_clone.clone()));
+                    if sub == "sub-trend-notes" {
+                        return Ok(notes);
+                    }
+                    if sub.starts_with("sub-trend-r-") {
+                        let e_ids = filter_clone["#e"].as_array().unwrap();
+                        assert!(
+                            e_ids.len() <= PUBLIC_TRENDING_REACTION_CHUNK_SIZE,
+                            "chunk exceeded 15 IDs"
+                        );
+                        assert!(
+                            filter_clone["limit"].as_u64().unwrap()
+                                <= adapter_relay_sync::MAX_REQ_LIMIT as u64,
+                            "REQ limit exceeded 200"
+                        );
+                        let target = e_ids[0].as_str().unwrap();
+                        // Emit 180 unique reactions per chunk (within <= 200 per-REQ cap)
+                        let out: Vec<NostrEventEnvelope> = (0..180)
+                            .map(|k| NostrEventEnvelope {
+                                id: format!("{:02x}{:062x}", 0x50 + (relay_idx as u8), seed_base + k),
+                                pubkey: format!("{:02x}{:062x}", 0x60 + (relay_idx as u8), seed_base + k),
+                                created_at: peer_now_unix - 5,
+                                kind: 7,
+                                tags: vec![vec!["e".to_string(), target.to_string()]],
+                                content: "+".to_string(),
+                                sig: "cc".repeat(64),
+                            })
+                            .collect();
+                        return Ok(out);
+                    }
+                    Ok(vec![])
+                })
+            }
+
+            fn close_peer<'a>(self: Box<Self>) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+                Box::pin(async {})
+            }
+        }
+
+        rt.block_on(async {
+            let relays: Vec<String> = (0..7)
+                .map(|i| format!("wss://relay{i}.public.example"))
+                .collect();
+            let connect_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let req_log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let batch_notes: Vec<NostrEventEnvelope> =
+                (0..60).map(|i| mk_note(i + 10, now_unix - 100 - (i as i64))).collect();
+
+            let cc = std::sync::Arc::clone(&connect_count);
+            let rl = std::sync::Arc::clone(&req_log);
+            let bn = batch_notes.clone();
+            let batch = execute_trending_48h_two_pass(
+                &relays,
+                since_unix,
+                now_unix,
+                &[],
+                Duration::from_secs(4),
+                "t-trend-2pass",
+                move |_url, _dl, _tid| {
+                    let idx = cc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let relay_notes = if idx == 0 {
+                        let mut v = bn.clone();
+                        v.push(mk_note(999, now_unix + 5000)); // future note MUST be dropped
+                        v
+                    } else {
+                        vec![]
+                    };
+                    let peer: Box<dyn TrendingRelayPeer> = Box::new(FakeTrendingPeer {
+                        relay_idx: idx,
+                        now_unix,
+                        notes: relay_notes,
+                        delay: Duration::ZERO,
+                        req_log: std::sync::Arc::clone(&rl),
+                        next_react_seed: 1,
+                    });
+                    async move { Ok(peer) }
+                },
+            )
+            .await;
+
+            // Strictly capped at <= 5 relays, 1 WS per relay!
+            assert_eq!(connect_count.load(std::sync::atomic::Ordering::SeqCst), 5);
+            // Future note dropped; exactly 60 valid notes kept
+            assert_eq!(batch.notes.len(), 60);
+            assert!(!batch.notes.iter().any(|n| n.id == mk_hex(0x10, 999)));
+            // Early-stopped at EXACTLY 1_000 unique reactions!
+            assert_eq!(batch.reactions.len(), PUBLIC_TRENDING_REACTIONS_LIMIT);
+
+            // 4. Single shared overall_deadline bounds slow relays cleanly (never stalls)
+            let started = tokio::time::Instant::now();
+            let slow_log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let _ = execute_trending_48h_two_pass(
+                &relays[..3],
+                since_unix,
+                now_unix,
+                &[mk_hex(0x10, 10)],
+                Duration::from_millis(120),
+                "t-trend-deadline",
+                move |_url, _dl, _tid| {
+                    let sl = std::sync::Arc::clone(&slow_log);
+                    let peer: Box<dyn TrendingRelayPeer> = Box::new(FakeTrendingPeer {
+                        relay_idx: 0,
+                        now_unix,
+                        notes: vec![mk_react(1, &mk_hex(0x10, 10))],
+                        delay: Duration::from_secs(5),
+                        req_log: sl,
+                        next_react_seed: 1,
+                    });
+                    async move { Ok(peer) }
+                },
+            )
+            .await;
+            assert!(
+                started.elapsed() < Duration::from_millis(700),
+                "shared overall_deadline MUST bound slow relays cleanly"
+            );
+        });
     }
 }

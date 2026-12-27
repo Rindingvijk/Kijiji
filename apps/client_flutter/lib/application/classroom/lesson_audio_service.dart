@@ -60,13 +60,16 @@ class LessonAudioPlayer {
     String? audioUrl,
     String? allowedBlossomOriginUrl,
     String? durationLabel,
+    int? durationSecs,
   })  : _allowedBlossomOriginUrl = _normalizeOriginUrl(allowedBlossomOriginUrl),
         _pinnedAudioUrl = sanitizePinnedBlossomAttachmentUrl(
           audioUrl,
           allowedBlossomOriginUrl: allowedBlossomOriginUrl,
         ) {
     final Duration initialDuration =
-        parseLessonAudioDurationLabel(durationLabel);
+        (durationSecs != null && durationSecs > 0 && durationSecs <= 14400)
+            ? Duration(seconds: durationSecs)
+            : parseLessonAudioDurationLabel(durationLabel);
     duration = ValueNotifier<Duration>(initialDuration);
     position = ValueNotifier<Duration>(Duration.zero);
     isPlaying = ValueNotifier<bool>(false);

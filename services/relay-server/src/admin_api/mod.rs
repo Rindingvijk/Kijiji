@@ -28,7 +28,9 @@ pub(crate) use profile::{
 };
 pub use classroom::{
     ADMIN_SIGN_REQUEST_TTL_SECONDS, CLASSROOM_ADMIN_MAX_BODY_BYTES, CLASSROOM_COVER_MAX_BYTES,
-    MAX_PENDING_SIGN_REQUESTS_PER_PUBKEY,
+    CLASSROOM_MEDIA_AUDIO_MAX_BYTES, CLASSROOM_MEDIA_IMAGE_MAX_BYTES,
+    CLASSROOM_MEDIA_UPLOAD_MAX_INFLIGHT, CLASSROOM_MEDIA_UPLOAD_MAX_PER_MIN,
+    MAX_GLOBAL_CLASSROOM_DELETE_SIGN_REQUESTS, MAX_PENDING_SIGN_REQUESTS_PER_PUBKEY,
 };
 pub use governance_sign::{
     GOVERNANCE_ADMIN_MAX_BODY_BYTES, GOVERNANCE_SIGN_REQUEST_TTL_SECONDS,
@@ -321,6 +323,13 @@ pub struct AdminApiState {
     qr_challenge_ip_limiter: Mutex<AdminIpRateLimiter>,
     qr_poll_ip_limiter: Mutex<AdminIpRateLimiter>,
     townsquare_report_limiter: Mutex<townsquare::TownsquareReportRateLimiter>,
+    /// Bounded volatile RAM queue for `kind:5` permanent delete phone-sign requests (`ADR-0006` §17.2, `SEC-FB-03`).
+    classroom_delete_sign_requests:
+        Mutex<HashMap<String, classroom::PendingClassroomDeleteSignRequest>>,
+    /// Bounded in-flight streaming upload concurrency guard (`Semaphore(2)`, `SEC-FB-01`).
+    classroom_media_upload_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Volatile per-pubkey Classroom media upload rate limiter (`<= 20` uploads / `60 s`, `SEC-FB-01`).
+    classroom_media_upload_rate_limiter: Mutex<classroom::ClassroomMediaUploadRateLimiter>,
     extra_allowed_origins: Vec<String>,
 }
 
@@ -354,19 +363,38 @@ impl AdminApiState {
             qr_challenge_ip_limiter: Mutex::new(AdminIpRateLimiter::default()),
             qr_poll_ip_limiter: Mutex::new(AdminIpRateLimiter::default()),
             townsquare_report_limiter: Mutex::new(townsquare::TownsquareReportRateLimiter::default()),
+            classroom_delete_sign_requests: Mutex::new(HashMap::new()),
+            classroom_media_upload_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                classroom::CLASSROOM_MEDIA_UPLOAD_MAX_INFLIGHT,
+            )),
+            classroom_media_upload_rate_limiter: Mutex::new(
+                classroom::ClassroomMediaUploadRateLimiter::default(),
+            ),
             extra_allowed_origins,
         }
     }
 
-    /// Immediately evicts ALL active volatile RAM admin sessions for `pubkey` (called on logout,
-    /// ban, or role demotion below admin-eligible standing).
+    /// Immediately evicts ALL active volatile RAM admin sessions AND pending RAM Classroom
+    /// delete sign requests for `pubkey` (called on logout, ban, or role demotion — `SEC-FB-03`).
     pub fn evict_sessions_for_pubkey(&self, pubkey: &str) -> usize {
+        if let Ok(mut del_map) = self.classroom_delete_sign_requests.lock() {
+            del_map.retain(|_, rec| rec.author_pubkey != pubkey);
+        }
         let Ok(mut map) = self.sessions.lock() else {
             return 0;
         };
         let before = map.len();
         map.retain(|_, rec| rec.pubkey != pubkey);
         before.saturating_sub(map.len())
+    }
+
+    /// Returns count of currently pending volatile RAM `kind:5` delete sign requests (for deterministic tests).
+    #[must_use]
+    pub fn pending_classroom_delete_sign_request_count(&self) -> usize {
+        self.classroom_delete_sign_requests
+            .lock()
+            .map(|g| g.len())
+            .unwrap_or(0)
     }
 
     /// Returns count of currently stored active sessions (for deterministic tests).
@@ -3724,6 +3752,10 @@ pub fn mount_admin_routes(router: Router<Arc<RelayAppState>>) -> Router<Arc<Rela
             post(classroom::admin_classroom_publish_handler).layer(classroom_limit),
         )
         .route(
+            "/api/v1/admin/classroom/delete",
+            post(classroom::admin_classroom_delete_handler).layer(classroom_limit),
+        )
+        .route(
             "/api/v1/admin/classroom/sign-requests",
             post(classroom::admin_classroom_sign_request_create_handler).layer(classroom_limit),
         )
@@ -3746,6 +3778,15 @@ pub fn mount_admin_routes(router: Router<Arc<RelayAppState>>) -> Router<Arc<Rela
         .route(
             "/api/v1/admin/classroom/covers/{sha256}",
             get(classroom::admin_classroom_cover_get_handler),
+        )
+        .route(
+            "/api/v1/admin/classroom/media-upload",
+            post(classroom::admin_classroom_media_upload_handler)
+                .layer(DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/api/v1/admin/classroom/media/{sha256}",
+            get(classroom::admin_classroom_media_get_handler),
         )
         .route(
             "/api/v1/admin/profile",

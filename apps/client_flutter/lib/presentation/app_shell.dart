@@ -2427,7 +2427,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
                   context,
                   course: resolved.course,
                   lesson: resolved.lesson,
-                );
+                ).ignore();
                 return;
               }
               _selectTab(AppTab.classroom);
@@ -2442,7 +2442,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
                   context,
                   course: next.course,
                   lesson: next.lesson,
-                );
+                ).ignore();
                 return;
               }
               _selectTab(AppTab.classroom);
@@ -2563,7 +2563,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
               context,
               course: course,
               lesson: lesson,
-            ),
+            ).ignore(),
             onOpenCertificates: () =>
                 _openClassroomCertificatesSheet(context),
           ),
@@ -4310,90 +4310,97 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
       onOpenLesson: (
         ClassroomCourseModel latestCourse,
         ClassroomLessonModel lesson,
-      ) {
-        _openRichClassroomLessonSheet(
-          context,
-          course: latestCourse,
-          lesson: lesson,
-        );
-      },
-      onViewCertificate: () {
+      ) =>
+          _openRichClassroomLessonSheet(
+        context,
+        course: latestCourse,
+        lesson: lesson,
+      ),
+      onViewCertificate: () async {
         final ClassroomCertificateModel? cert =
             _findCertificateForCourse(course.id);
         if (cert != null) {
-          _openClassroomCelebrationSheet(context, cert);
+          await _openClassroomCelebrationSheet(context, cert);
         }
       },
     ).ignore();
   }
 
-  void _openRichClassroomLessonSheet(
+  Future<void> _openRichClassroomLessonSheet(
     BuildContext context, {
     required ClassroomCourseModel course,
     required ClassroomLessonModel lesson,
-  }) {
-    showClassroomLessonSheet(
-      context: context,
-      course: course,
-      richLesson: lesson,
-      facade: widget.facade,
-      allowedBlossomOriginUrl: widget.facade.activeBlossomOriginUrl,
-      onCompleteLesson: (
-        String courseId,
-        String lessonId,
-        Map<String, String> quizAnswers,
-      ) {
-        final ClassroomLessonCompletionResult result =
-            widget.facade.completeClassroomLesson(
-          courseId: courseId,
-          lessonId: lessonId,
-          quizAnswers: quizAnswers,
-        );
-        if (result.completed) {
-          setState(() {});
-          _triggerPostPublishSync();
-        }
-        return result;
-      },
-      onSubmitHomework: (
-        String courseId,
-        String lessonId,
-        String messagePlainText,
-        String? attachmentSha256,
-      ) {
-        final ClassroomHomeworkResult result =
-            widget.facade.submitClassroomHomework(
-          courseId: courseId,
-          lessonId: lessonId,
-          messagePlainText: messagePlainText,
-          attachmentSha256: attachmentSha256,
-        );
-        if (result.success) {
-          setState(() {});
-          _triggerPostPublishSync();
-        }
-        return result;
-      },
-      onOpenNextLesson: (ClassroomLessonModel nextLesson) {
-        final ClassroomCourseModel updatedCourse =
-            _findLatestCourseById(course.id) ?? course;
-        _openRichClassroomLessonSheet(
-          context,
-          course: updatedCourse,
-          lesson: nextLesson,
-        );
-      },
-      onOpenCertificate: (ClassroomCertificateModel cert) {
-        _openClassroomCelebrationSheet(context, cert);
-      },
-    ).ignore();
+  }) async {
+    ClassroomCourseModel currentCourse = course;
+    ClassroomLessonModel? nextLesson = lesson;
+    ClassroomCertificateModel? pendingCert;
+    while (context.mounted) {
+      final ClassroomLessonModel? activeLesson = nextLesson;
+      if (activeLesson == null) break;
+      nextLesson = null;
+      await showClassroomLessonSheet(
+        context: context,
+        course: currentCourse,
+        loadLatestCourse: _findLatestCourseById,
+        richLesson: activeLesson,
+        facade: widget.facade,
+        allowedBlossomOriginUrl: widget.facade.activeBlossomOriginUrl,
+        onCompleteLesson: (
+          String courseId,
+          String lessonId,
+          Map<String, String> quizAnswers,
+        ) {
+          final ClassroomLessonCompletionResult result =
+              widget.facade.completeClassroomLesson(
+            courseId: courseId,
+            lessonId: lessonId,
+            quizAnswers: quizAnswers,
+          );
+          if (result.completed) {
+            setState(() {});
+            _triggerPostPublishSync();
+          }
+          return result;
+        },
+        onSubmitHomework: (
+          String courseId,
+          String lessonId,
+          String messagePlainText,
+          String? attachmentSha256,
+        ) {
+          final ClassroomHomeworkResult result =
+              widget.facade.submitClassroomHomework(
+            courseId: courseId,
+            lessonId: lessonId,
+            messagePlainText: messagePlainText,
+            attachmentSha256: attachmentSha256,
+          );
+          if (result.success) {
+            setState(() {});
+            _triggerPostPublishSync();
+          }
+          return result;
+        },
+        onOpenNextLesson: (ClassroomLessonModel targetLesson) {
+          currentCourse =
+              _findLatestCourseById(currentCourse.id) ?? currentCourse;
+          nextLesson = targetLesson;
+        },
+        onOpenCertificate: (ClassroomCertificateModel cert) {
+          pendingCert = cert;
+        },
+      );
+    }
+    if (pendingCert != null && context.mounted) {
+      await _openClassroomCelebrationSheet(context, pendingCert!);
+    }
   }
 
-  void _openClassroomCelebrationSheet(
+  Future<void> _openClassroomCelebrationSheet(
     BuildContext context,
     ClassroomCertificateModel certificate,
   ) {
-    showClassroomCompletionCelebrationSheet(
+    return showClassroomCompletionCelebrationSheet(
       context: context,
       certificate: certificate,
       onToggleShowOnProfile: (String certificateId, bool showOnProfile) {
@@ -4409,7 +4416,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
       },
       onShareToTownsquare: (ClassroomCertificateModel cert) =>
           _shareCertificateToTownsquare(context, cert),
-    ).ignore();
+    );
   }
 
   void _openClassroomCertificatesSheet(BuildContext context) {

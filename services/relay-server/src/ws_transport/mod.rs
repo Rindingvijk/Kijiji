@@ -54,12 +54,16 @@ use core_custody::{is_canonical_lower_hex, verify_nostr_event_signature};
 use core_ports::{ClockPort, EntropyPort, TelemetryAndRedactionPort, TileUpstreamPort};
 use core_protocol_engine::{
     channel_acl::{
-        can_read_channel, can_read_event_for_pubkey_with_classroom_acl,
-        check_community_event_write, check_event_channel_writes, check_governance_kind_write,
-        check_news_and_calendar_write, extract_event_channel_scopes, is_valid_member_group_slug,
-        ChannelAclPolicy, KIND_NIP59_GIFT_WRAP,
+        can_read_channel, can_read_classroom_event_at, check_community_event_write,
+        check_event_channel_writes, check_governance_kind_write, check_news_and_calendar_write,
+        extract_event_channel_scopes, is_valid_member_group_slug, ChannelAclPolicy,
+        ClassroomCoursePublishAcl, KIND_NIP09_DELETION, KIND_NIP59_GIFT_WRAP,
     },
-    classroom::{reject_raw_html_or_script, KIND_CLASSROOM_LESSON, KIND_CLASSROOM_SYLLABUS},
+    classroom::{
+        is_classroom_status_visible_to_learners_at_parts, parse_classroom_publish_status_strict,
+        reject_raw_html_or_script, validate_classroom_event_tags_and_content,
+        KIND_CLASSROOM_LESSON, KIND_CLASSROOM_SYLLABUS,
+    },
     commerce::{validate_market_listing_30402, validate_nip99_marketplace_event},
     directory_and_gps::enforce_zero_gps_on_event,
     handles_and_profiles::{
@@ -340,20 +344,23 @@ fn measure_local_data_bytes_safe(
 
 /// Hydrated in-memory ACL index for `kind:30023` Classroom lessons derived strictly from the latest
 /// deduplicated active `kind:30004` courses authored by currently active, non-banned
-/// `Owner | BoardAdmin | Educator` members (`FA1`, `HIGH-1`, `CR-FA-02`).
+/// `Owner | BoardAdmin | Educator` members (`FA1`, `FB1`, `HIGH-1`, `CR-FA-02`, `SEC-FB-03`).
+/// Stores per-course `ClassroomCoursePublishAcl` (never flattened roles, never static `is_published`)
+/// so scheduled courses activate dynamically at `ClockPort >= publish_at_unix` and draft/archived
+/// courses can never grant learner access to shared lessons.
 #[derive(Debug, Default, Clone)]
 struct ClassroomLessonAclIndex {
     /// Fail-closed latch set on refresh error so no stale ACLs can ever be served.
     poisoned_fail_closed: bool,
-    /// Authoritative `"30023:<lowercase_pubkey>:<d_slug>"` -> union of allowed roles across courses.
+    /// Authoritative `"30023:<lowercase_pubkey>:<d_slug>"` -> per-course publish+role ACL entries.
     /// Steward (`Owner | BoardAdmin`) courses may reference any lesson pubkey; non-Steward
     /// `Educator` courses may ONLY reference their own lesson pubkey (`a_pk == course_author_pk`).
-    by_lesson_coord: HashMap<String, Vec<CommunityRole>>,
+    by_lesson_coord: HashMap<String, Vec<ClassroomCoursePublishAcl>>,
     /// Zero-`a`-tag fallback strictly for Steward (`Owner | BoardAdmin`) courses with 0 `a`-tags.
-    by_steward_course_slug: HashMap<String, Vec<CommunityRole>>,
+    by_steward_course_slug: HashMap<String, Vec<ClassroomCoursePublishAcl>>,
     /// Zero-`a`-tag fallback strictly for non-Steward `Educator` courses with 0 `a`-tags,
     /// author-bound to `(course_author_pubkey, course_slug)`.
-    by_educator_course_slug: HashMap<(String, String), Vec<CommunityRole>>,
+    by_educator_course_slug: HashMap<(String, String), Vec<ClassroomCoursePublishAcl>>,
 }
 /// Bounded per-socket outbound frame buffer preventing slow-consumer OOM on 1 GB BYOR nodes.
 const WS_OUTBOUND_CHANNEL_CAPACITY: usize = 64;
@@ -3261,6 +3268,13 @@ impl RelayAppState {
                     }
                 }
             }
+            let (course_status, course_publish_at_unix) =
+                parse_classroom_publish_status_strict(&course.tags);
+            let course_acl = ClassroomCoursePublishAcl {
+                allowed_roles: course_roles,
+                status: course_status,
+                publish_at_unix: course_publish_at_unix,
+            };
 
             // Detect whether this course lists >= 1 `a`-tag (`CR-FA-02`: authoritative `a`-tags!).
             let has_any_a_tag = course
@@ -3288,10 +3302,8 @@ impl RelayAppState {
                             let coord = format!("30023:{clean_pk}:{clean_d}");
                             let coord_entry =
                                 next_index.by_lesson_coord.entry(coord).or_default();
-                            for &r in &course_roles {
-                                if !coord_entry.contains(&r) {
-                                    coord_entry.push(r);
-                                }
+                            if !coord_entry.contains(&course_acl) {
+                                coord_entry.push(course_acl.clone());
                             }
                         }
                     }
@@ -3302,10 +3314,8 @@ impl RelayAppState {
                     .by_steward_course_slug
                     .entry(course_slug)
                     .or_default();
-                for &r in &course_roles {
-                    if !slug_entry.contains(&r) {
-                        slug_entry.push(r);
-                    }
+                if !slug_entry.contains(&course_acl) {
+                    slug_entry.push(course_acl);
                 }
             } else {
                 // Zero-`a`-tag non-Steward Educator course fallback strictly bound to `(author, slug)`
@@ -3313,10 +3323,8 @@ impl RelayAppState {
                     .by_educator_course_slug
                     .entry((author_pk_lower, course_slug))
                     .or_default();
-                for &r in &course_roles {
-                    if !slug_entry.contains(&r) {
-                        slug_entry.push(r);
-                    }
+                if !slug_entry.contains(&course_acl) {
+                    slug_entry.push(course_acl);
                 }
             }
         }
@@ -3329,15 +3337,15 @@ impl RelayAppState {
         Ok(())
     }
 
-    /// Resolves the union of `allowed_roles` from all latest active `kind:30004` courses
-    /// authorizing a `kind:30023` lesson via authoritative `a`-tag (`30023:<pk>:<d>`) or
-    /// zero-`a`-tag course fallback (author-bound for non-Steward Educators).
+    /// Resolves per-course `ClassroomCoursePublishAcl` entries from all latest active `kind:30004`
+    /// courses referencing a `kind:30023` lesson across ALL 3 maps (`by_lesson_coord`,
+    /// `by_steward_course_slug`, `by_educator_course_slug`, `ADR-0006` §17.2, `SEC-FB-03`).
     /// Returns `Some(vec![])` fail-closed if the index is poisoned or errored.
     #[must_use]
-    pub(crate) fn resolve_classroom_lesson_allowed_roles(
+    pub(crate) fn resolve_classroom_lesson_course_acls(
         &self,
         event: &NostrEventEnvelope,
-    ) -> Option<Vec<CommunityRole>> {
+    ) -> Option<Vec<ClassroomCoursePublishAcl>> {
         if event.kind != KIND_CLASSROOM_LESSON {
             return None;
         }
@@ -3349,7 +3357,7 @@ impl RelayAppState {
         }
         let ev_pk_lower = event.pubkey.to_ascii_lowercase();
         let mut matched_any = false;
-        let mut merged: Vec<CommunityRole> = Vec::new();
+        let mut merged: Vec<ClassroomCoursePublishAcl> = Vec::new();
 
         if let Some(d_slug) = event
             .first_tag_value("d")
@@ -3357,11 +3365,11 @@ impl RelayAppState {
             .filter(|s| !s.is_empty())
         {
             let coord = format!("30023:{ev_pk_lower}:{d_slug}");
-            if let Some(roles) = index.by_lesson_coord.get(&coord) {
+            if let Some(acls) = index.by_lesson_coord.get(&coord) {
                 matched_any = true;
-                for &r in roles {
-                    if !merged.contains(&r) {
-                        merged.push(r);
+                for acl in acls {
+                    if !merged.contains(acl) {
+                        merged.push(acl.clone());
                     }
                 }
             }
@@ -3374,22 +3382,22 @@ impl RelayAppState {
         {
             let clean = slug.trim();
             if !clean.is_empty() {
-                if let Some(roles) = index.by_steward_course_slug.get(clean) {
+                if let Some(acls) = index.by_steward_course_slug.get(clean) {
                     matched_any = true;
-                    for &r in roles {
-                        if !merged.contains(&r) {
-                            merged.push(r);
+                    for acl in acls {
+                        if !merged.contains(acl) {
+                            merged.push(acl.clone());
                         }
                     }
                 }
-                if let Some(roles) = index
+                if let Some(acls) = index
                     .by_educator_course_slug
                     .get(&(ev_pk_lower.clone(), clean.to_string()))
                 {
                     matched_any = true;
-                    for &r in roles {
-                        if !merged.contains(&r) {
-                            merged.push(r);
+                    for acl in acls {
+                        if !merged.contains(acl) {
+                            merged.push(acl.clone());
                         }
                     }
                 }
@@ -3399,20 +3407,46 @@ impl RelayAppState {
         matched_any.then_some(merged)
     }
 
+    /// Resolves currently visible `allowed_roles` for a `kind:30023` lesson at `self.clock.now_unix()`
+    /// across all matching `ClassroomCoursePublishAcl` entries (filtered by live publish status).
+    #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn resolve_classroom_lesson_allowed_roles(
+        &self,
+        event: &NostrEventEnvelope,
+    ) -> Option<Vec<CommunityRole>> {
+        let now = self.clock.now_unix();
+        let acls = self.resolve_classroom_lesson_course_acls(event)?;
+        let mut merged: Vec<CommunityRole> = Vec::new();
+        for acl in acls {
+            if is_classroom_status_visible_to_learners_at_parts(acl.status, acl.publish_at_unix, now)
+            {
+                for r in acl.allowed_roles {
+                    if !merged.contains(&r) {
+                        merged.push(r);
+                    }
+                }
+            }
+        }
+        Some(merged)
+    }
+
     /// Broadcasts a newly accepted event atomically inside `LiveSubscriptionRegistry::inner`
-    /// while enforcing `can_read_event_for_pubkey_with_classroom_acl` (`FA1`, `MED-1`).
+    /// while enforcing `can_read_classroom_event_at` with live `ClockPort` (`FA1`, `FB1`, `SEC-FB-03`).
     pub(crate) fn broadcast_authorized_event_with_classroom_acl(
         &self,
         event: &NostrEventEnvelope,
         effective_channel_scope: Option<&str>,
     ) -> usize {
-        let lesson_allowed = self.resolve_classroom_lesson_allowed_roles(event);
+        let lesson_acls = self.resolve_classroom_lesson_course_acls(event);
+        let now = self.clock.now_unix();
         self.subscriptions
             .broadcast_authorized_event_with_classroom_acl(
                 &self.config.community_slug,
                 event,
                 effective_channel_scope,
-                lesson_allowed.as_deref(),
+                lesson_acls.as_deref(),
+                now,
             )
     }
 
@@ -5109,13 +5143,14 @@ async fn handle_ws_connection(
                     {
                         continue;
                     }
-                    let lesson_allowed = state.resolve_classroom_lesson_allowed_roles(&ev);
-                    if !can_read_event_for_pubkey_with_classroom_acl(
+                    let lesson_acls = state.resolve_classroom_lesson_course_acls(&ev);
+                    if !can_read_classroom_event_at(
                         &ev,
                         pubkey,
                         &roles,
                         &policy,
-                        lesson_allowed.as_deref(),
+                        lesson_acls.as_deref(),
+                        now,
                     ) {
                         continue;
                     }
@@ -5158,18 +5193,20 @@ async fn handle_ws_connection(
                             continue;
                         }
                     }
-                    // FA1 / MED-1: Resolve live Classroom course ACL and enforce atomically inside
-                    // `LiveSubscriptionRegistry::send_backfill_frame_if_alive_with_classroom_acl`.
-                    let live_lesson_allowed = state.resolve_classroom_lesson_allowed_roles(ev);
-                    if ev.kind == KIND_CLASSROOM_LESSON {
+                    // FA1 / FB1 / SEC-FB-03: Resolve live Classroom course ACLs & dynamic `ClockPort`
+                    // status visibility and enforce atomically inside `send_backfill_frame_if_alive_with_classroom_acl`.
+                    let emit_now = state.clock.now_unix();
+                    let live_lesson_acls = state.resolve_classroom_lesson_course_acls(ev);
+                    if matches!(ev.kind, KIND_CLASSROOM_SYLLABUS | KIND_CLASSROOM_LESSON) {
                         let still_allowed = state.subscriptions.get_member_acl(pubkey).is_some_and(
                             |(live_roles, live_policy)| {
-                                can_read_event_for_pubkey_with_classroom_acl(
+                                can_read_classroom_event_at(
                                     ev,
                                     pubkey,
                                     &live_roles,
                                     &live_policy,
-                                    live_lesson_allowed.as_deref(),
+                                    live_lesson_acls.as_deref(),
+                                    emit_now,
                                 )
                             },
                         );
@@ -5188,7 +5225,8 @@ async fn handle_ws_connection(
                             sub_gen,
                             Some(ev),
                             eff_scope.as_deref(),
-                            live_lesson_allowed.as_deref(),
+                            live_lesson_acls.as_deref(),
+                            emit_now,
                             frame,
                         )
                     {
@@ -5324,6 +5362,40 @@ async fn handle_ws_connection(
                         .to_string(),
                     );
                     continue;
+                }
+
+                // SEC-FB-03 (`ADR-0006` §17.2 #2): Hard-reject raw WS `kind:5` targeting Classroom
+                // coordinates (`30004:`/`30023:` `a`-tags or `"30004"`/`"30023"` `k`-tags). Classroom
+                // deletions MUST flow exclusively through the audited Admin API / Phone Signing path.
+                if ev.kind == KIND_NIP09_DELETION {
+                    let targets_classroom = ev.tags.iter().any(|t| {
+                        (t.first().map(String::as_str) == Some("a")
+                            && t.get(1).is_some_and(|v| {
+                                let trimmed = v.trim();
+                                trimmed.starts_with("30004:") || trimmed.starts_with("30023:")
+                            }))
+                            || (t.first().map(String::as_str) == Some("k")
+                                && t.get(1).is_some_and(|v| {
+                                    let trimmed = v.trim();
+                                    trimmed == "30004" || trimmed == "30023"
+                                }))
+                    });
+                    if targets_classroom {
+                        state.metrics.record_error(
+                            "relay-server::ws_transport",
+                            ErrorCode::RelayChannelAclDenied,
+                        );
+                        let _ = tx.try_send(
+                            serde_json::json!([
+                                "OK",
+                                ev.id,
+                                false,
+                                format!("blocked: {}", ErrorCode::RelayChannelAclDenied.as_str())
+                            ])
+                            .to_string(),
+                        );
+                        continue;
+                    }
                 }
 
                 // SEC-P4S1-04 & CR-P4S1-07: `kind:1059` (NIP-59 gift wrap) MUST use ephemeral outer key
@@ -5856,17 +5928,18 @@ async fn handle_parameterized_replaceable_classroom_event(
 
     let _write_guard = state.audit_log_write_lock.lock().await;
 
-    let still_classroom_author = state
+    let live_roles_opt = state
         .subscriptions
         .get_member_acl(authed_pk)
-        .is_some_and(|(live_roles, _)| {
-            live_roles.iter().any(|r| {
-                matches!(
-                    r,
-                    CommunityRole::Owner | CommunityRole::BoardAdmin | CommunityRole::Educator
-                )
-            })
-        });
+        .map(|(live_roles, _)| live_roles);
+    let still_classroom_author = live_roles_opt.as_ref().is_some_and(|live_roles| {
+        live_roles.iter().any(|r| {
+            matches!(
+                r,
+                CommunityRole::Owner | CommunityRole::BoardAdmin | CommunityRole::Educator
+            )
+        })
+    });
     if !still_classroom_author {
         drop(_write_guard);
         state
@@ -5882,6 +5955,46 @@ async fn handle_parameterized_replaceable_classroom_event(
             .to_string(),
         );
         return;
+    }
+
+    // SEC-FB-04 (`ADR-0006` §17.1): Invoke centralized Classroom tag & content validator identically
+    // on direct WS `kind:30004` and non-`community-news` `kind:30023` ingestion.
+    let is_community_news = ev.kind == KIND_CLASSROOM_LESSON
+        && ev
+            .tag_values("t")
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("community-news"));
+    if ev.kind == KIND_CLASSROOM_SYLLABUS || !is_community_news {
+        let caller_is_steward = live_roles_opt.as_ref().is_some_and(|live_roles| {
+            live_roles
+                .iter()
+                .any(|r| matches!(r, CommunityRole::Owner | CommunityRole::BoardAdmin))
+        });
+        if let Err(err) = validate_classroom_event_tags_and_content(
+            ev.kind,
+            &ev.tags,
+            &ev.content,
+            &state.blossom_host,
+            authed_pk,
+            caller_is_steward,
+            false,
+            "ws-event-classroom-schema",
+        ) {
+            drop(_write_guard);
+            state
+                .metrics
+                .record_error("relay-server::ws_transport", err.code);
+            let _ = tx.try_send(
+                serde_json::json!([
+                    "OK",
+                    ev.id,
+                    false,
+                    format!("blocked: {}", err.code.as_str())
+                ])
+                .to_string(),
+            );
+            return;
+        }
     }
 
     let Ok(mut tx_db) = state.pool.begin_write_tx().await else {
@@ -13942,14 +14055,62 @@ mod tests {
                 "t-rem-poison-s",
             )
             .unwrap();
-        for ev in [&ed_poison_atag, &ed_poison_slug] {
-            ws_ed
-                .send(TungsteniteMsg::Text(
-                    serde_json::json!(["EVENT", ev]).to_string().into(),
-                ))
+        // (a) SEC-FB-04: Cross-author Educator `a`-tag is NOW hard-rejected directly at WS ingest!
+        ws_ed
+            .send(TungsteniteMsg::Text(
+                serde_json::json!(["EVENT", ed_poison_atag]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        let poison_a_res = next_json_frame(&mut ws_ed).await;
+        assert_eq!(
+            poison_a_res[2], false,
+            "SEC-FB-04: non-Steward Educator cross-author kind:30004 a-tag MUST be rejected at WS ingest"
+        );
+        assert!(
+            poison_a_res[3]
+                .as_str()
+                .unwrap_or("")
+                .contains(ErrorCode::RelayChannelAclDenied.as_str()),
+            "expected RELAY_CHANNEL_ACL_DENIED, got {poison_a_res:?}"
+        );
+
+        // (b) Zero-`a`-tag slug collision (`ed_poison_slug`) is accepted on WS, AND isolated by author-bound map!
+        ws_ed
+            .send(TungsteniteMsg::Text(
+                serde_json::json!(["EVENT", ed_poison_slug]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(next_json_frame(&mut ws_ed).await[2], true);
+
+        // Defense-in-depth proof (HIGH-1): even if a legacy cross-author row existed directly in DB,
+        // `refresh_classroom_lesson_acl_index_locked` STILL refuses to authorize Owner's lesson!
+        {
+            let _g = state.audit_log_write_lock.lock().await;
+            let poison_tags_json = serde_json::to_string(&ed_poison_atag.tags).unwrap();
+            state
+                .pool
+                .execute(
+                    "INSERT INTO nostr_events \
+                     (id, pubkey, created_at, kind, tags_json, content, sig, channel_scope, expiration_unix) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL)",
+                    &[
+                        BindParam::Text(&ed_poison_atag.id),
+                        BindParam::Text(&ed_poison_atag.pubkey),
+                        BindParam::I64(ed_poison_atag.created_at),
+                        BindParam::I32(30004),
+                        BindParam::Text(&poison_tags_json),
+                        BindParam::Text(&ed_poison_atag.content),
+                        BindParam::Text(&ed_poison_atag.sig),
+                    ],
+                )
                 .await
                 .unwrap();
-            assert_eq!(next_json_frame(&mut ws_ed).await[2], true);
+            state
+                .refresh_classroom_lesson_acl_index_locked("t-rem-defense-in-depth")
+                .await
+                .unwrap();
         }
         assert!(
             collect_req_30023(&mut ws_tr, "rem-tr-poison").await.is_empty(),

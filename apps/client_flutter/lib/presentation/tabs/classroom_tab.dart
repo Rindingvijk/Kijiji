@@ -49,7 +49,11 @@ class ClassroomTabBody extends StatelessWidget {
 
   ClassroomCourseModel? _findContinueCourse() {
     for (final ClassroomCourseModel course in courses) {
-      if (course.isInProgress && course.nextActiveLesson != null) {
+      final ClassroomLessonModel? next = course.nextActiveLesson;
+      if (course.isInProgress &&
+          next != null &&
+          next.lockState == 'unlocked' &&
+          !next.isDripLocked) {
         return course;
       }
     }

@@ -194,13 +194,19 @@ test("Canonical stift SVG icons are copied verbatim and every referenced icon ex
     const srcBytes = fs.readFileSync(path.join(STIFT_ICONS_DIR, iconFile));
     const dstBytes = fs.readFileSync(path.join(ADMIN_WEB_DIR, "icons", iconFile));
     assert.equal(
-      Buffer.compare(srcBytes, dstBytes),
+      dstBytes.includes(0x0d),
+      false,
+      `Icon apps/admin_web/icons/${iconFile} contains forbidden CR (0x0D) bytes (strict LF required)`,
+    );
+    const srcLf = Buffer.from(srcBytes.toString("utf8").replace(/\r\n/g, "\n").replace(/\r/g, "\n"), "utf8");
+    assert.equal(
+      Buffer.compare(srcLf, dstBytes),
       0,
-      `Icon apps/admin_web/icons/${iconFile} is not byte-for-byte verbatim with design/icons/svg-stift/${iconFile}`,
+      `Icon apps/admin_web/icons/${iconFile} is not LF-verbatim with design/icons/svg-stift/${iconFile}`,
     );
   }
 
-  // Verify every newly added Slice 2 canonical icon exists verbatim
+  // Verify every newly added Slice 2 & Fase B (C-1.1) canonical icon exists verbatim
   const slice2Icons = [
     "graduation-cap.svg",
     "book.svg",
@@ -216,16 +222,33 @@ test("Canonical stift SVG icons are copied verbatim and every referenced icon ex
     "eye.svg",
     "warning.svg",
   ];
-  for (const iconFile of slice2Icons) {
-    assert.ok(copiedIcons.includes(iconFile), `Expected Slice 2 canonical icon ${iconFile} in apps/admin_web/icons/`);
+  const faseBIcons = [
+    "play.svg",
+    "pause.svg",
+    "headphones.svg",
+    "video.svg",
+    "padlock.svg",
+    "calendar.svg",
+    "mail.svg",
+    "chevron-down.svg",
+    "chevron-right.svg",
+    "rewind-15.svg",
+    "forward-15.svg",
+  ];
+  for (const iconFile of slice2Icons.concat(faseBIcons)) {
+    assert.ok(copiedIcons.includes(iconFile), `Expected canonical stift icon ${iconFile} in apps/admin_web/icons/`);
   }
 
-  // Verify every icon listed in app.js ALLOWED_ICONS exists on disk
+  // Verify every icon listed in app.js ALLOWED_ICONS exists on disk and all 11 Fase B icons are registered
   const appJs = fs.readFileSync(path.join(ADMIN_WEB_DIR, "js", "app.js"), "utf8");
   const allowedMatch = appJs.match(/ALLOWED_ICONS\s*=\s*new Set\(\[([\s\S]*?)\]\)/);
   assert.ok(allowedMatch, "Expected ALLOWED_ICONS set in js/app.js");
   const names = [...allowedMatch[1].matchAll(/"([a-z0-9-]+)"/g)].map((m) => m[1]);
-  assert.ok(names.length >= 35);
+  assert.ok(names.length >= 69);
+  for (const iconFile of faseBIcons) {
+    const iconName = iconFile.replace(/\.svg$/, "");
+    assert.ok(names.includes(iconName), `Expected Fase B icon "${iconName}" registered in ALLOWED_ICONS`);
+  }
   for (const name of names) {
     assert.ok(
       fs.existsSync(path.join(ADMIN_WEB_DIR, "icons", `${name}.svg`)),
@@ -1492,12 +1515,14 @@ test("ADR-0006 §14.1: zero blob:, createObjectURL, inline style, or CRLF line e
     const rawBytes = fs.readFileSync(full);
     const content = rawBytes.toString("utf8");
 
-    if (/\.(?:html|css|js)$/i.test(full)) {
+    if (/\.(?:html|css|js|svg|txt)$/i.test(full)) {
       assert.equal(
-        rawBytes.includes(Buffer.from("\r\n")),
+        rawBytes.includes(0x0d),
         false,
-        `CRLF (\\r\\n) line ending detected in ${rel} (strict LF required for deterministic SHA-384 SRI)`,
+        `CR/CRLF (0x0D) byte detected in ${rel} (strict LF required across all admin_web text & SVG assets)`,
       );
+    }
+    if (/\.(?:html|css|js)$/i.test(full)) {
       for (const { name, re } of cspViolationPatterns) {
         assert.equal(re.test(content), false, `Forbidden CSP/style regression "${name}" found in ${rel}`);
       }
@@ -3581,5 +3606,1021 @@ test("Fase A / FA2: Classroom Quiz Builder enforces CLASSROOM_QUIZ_MAX_QUESTIONS
   assert.ok(
     appJs.includes('text: "Up to 20 questions per lesson quiz"'),
     "Quiz Builder must render helper text 'Up to 20 questions per lesson quiz'",
+  );
+});
+
+// ==================== FASE B / SPRINT I-2 (LANE FB2): COMPLETE COURSE CREATOR STUDIO (ADR-0006 §17.3, §17.5, §17.7) ====================
+
+test("ADR-0006 §17.2–§17.3 (FB2): api.js uploadClassroomMedia, scoped 5 MiB image preview (2 MiB avatars/covers untouched), 15 MiB audio buffer & kind:5 delete", async () => {
+  const jpegBytes = Uint8Array.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01]);
+  const mp3Bytes = Uint8Array.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xfb, 0x90, 0x64]);
+  const expectedMp3Sha = crypto.createHash("sha256").update(mp3Bytes).digest("hex");
+  const imgSha = "1a".repeat(32);
+  const audSha = "2b".repeat(32);
+  const imgUrl = `https://media.example/blossom/${imgSha}`;
+  const audUrl = `https://media.example/blossom/${audSha}`;
+  const expectedImgDataUrl = "data:image/jpeg;base64," + Buffer.from(jpegBytes).toString("base64");
+
+  class MockFileReader {
+    readAsDataURL(blob) {
+      Promise.resolve().then(async () => {
+        const ab = typeof blob.arrayBuffer === "function" ? await blob.arrayBuffer() : new ArrayBuffer(0);
+        const b64 = Buffer.from(new Uint8Array(ab)).toString("base64");
+        const mime = blob.forceDataUrlMime ?? blob.type ?? "application/octet-stream";
+        this.result = `data:${mime};base64,${b64}`;
+        if (typeof this.onload === "function") this.onload();
+      });
+    }
+  }
+
+  let mediaGetMode = "img_3mb";
+  let sessionExpiredCalls = 0;
+  const captured = [];
+
+  const sandbox = loadScriptInSandbox("js/api.js", {
+    location: { origin: "https://relay.example.community" },
+    FileReader: MockFileReader,
+    addEventListener() {},
+    async fetch(url, opts) {
+      captured.push({ url, method: opts.method, headers: opts.headers, body: opts.body });
+      if (url === "/api/v1/admin/auth/qr-poll") {
+        return {
+          ok: true,
+          status: 200,
+          async text() {
+            return JSON.stringify({
+              status: "approved",
+              session_token: "adm_fb2_qr_tok",
+              csrf_token: "csrf_fb2_qr",
+              auth_method: "qr_app",
+              expires_at_unix: 1999999999,
+            });
+          },
+        };
+      }
+      if (url === "/api/v1/admin/auth/challenge") {
+        return { ok: true, status: 200, async text() { return JSON.stringify({ challenge_id: "ch_fb2" }); } };
+      }
+      if (url === "/api/v1/admin/auth/login") {
+        return {
+          ok: true,
+          status: 200,
+          async text() {
+            return JSON.stringify({
+              session_token: "adm_fb2_nip07_tok",
+              csrf_token: "csrf_fb2_nip07",
+              auth_method: "nip07",
+              expires_at_unix: 1999999999,
+            });
+          },
+        };
+      }
+      if (url === "/api/v1/admin/classroom/media-upload") {
+        const ct = opts.headers["Content-Type"];
+        const isAudio = ct.startsWith("audio/");
+        return {
+          ok: true,
+          status: 201,
+          async text() {
+            return JSON.stringify({
+              sha256: isAudio ? audSha : imgSha,
+              url: isAudio ? audUrl : imgUrl,
+              mime: ct,
+              size_bytes: opts.body.byteLength,
+              media_kind: isAudio ? "audio" : "image",
+            });
+          },
+        };
+      }
+      if (url === `/api/v1/admin/classroom/media/${imgSha}`) {
+        if (mediaGetMode === "img_3mb") {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: (k) => (k.toLowerCase() === "content-type" ? "image/jpeg" : null) },
+            async blob() {
+              return {
+                type: "image/jpeg",
+                size: 3 * 1024 * 1024,
+                async arrayBuffer() {
+                  return jpegBytes.buffer.slice(jpegBytes.byteOffset, jpegBytes.byteOffset + jpegBytes.byteLength);
+                },
+              };
+            },
+          };
+        }
+        if (mediaGetMode === "img_over_5mb") {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: (k) => (k.toLowerCase() === "content-type" ? "image/jpeg" : null) },
+            async blob() {
+              return {
+                type: "image/jpeg",
+                size: 5 * 1024 * 1024 + 1,
+                async arrayBuffer() { return jpegBytes.buffer; },
+              };
+            },
+          };
+        }
+      }
+      if (url === `/api/v1/admin/classroom/covers/${imgSha}`) {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: (k) => (k.toLowerCase() === "content-type" ? "image/jpeg" : null) },
+          async blob() {
+            return {
+              type: "image/jpeg",
+              size: 3 * 1024 * 1024,
+              async arrayBuffer() { return jpegBytes.buffer; },
+            };
+          },
+        };
+      }
+      if (url === `/api/v1/admin/classroom/media/${audSha}`) {
+        if (mediaGetMode === "aud_ok") {
+          return {
+            ok: true,
+            status: 200,
+            headers: {
+              get: (k) =>
+                k.toLowerCase() === "content-type"
+                  ? "audio/mpeg"
+                  : k.toLowerCase() === "content-length"
+                    ? String(mp3Bytes.byteLength)
+                    : null,
+            },
+            async arrayBuffer() {
+              return mp3Bytes.buffer.slice(mp3Bytes.byteOffset, mp3Bytes.byteOffset + mp3Bytes.byteLength);
+            },
+          };
+        }
+        if (mediaGetMode === "aud_over_15mb_len") {
+          return {
+            ok: true,
+            status: 200,
+            headers: {
+              get: (k) =>
+                k.toLowerCase() === "content-type"
+                  ? "audio/mpeg"
+                  : k.toLowerCase() === "content-length"
+                    ? String(15 * 1024 * 1024 + 1)
+                    : null,
+            },
+            async arrayBuffer() {
+              throw new Error("Must reject Content-Length > 15 MiB before reading arrayBuffer");
+            },
+          };
+        }
+        if (mediaGetMode === "aud_over_15mb_buf") {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: (k) => (k.toLowerCase() === "content-type" ? "audio/mpeg" : null) },
+            async arrayBuffer() {
+              return { byteLength: 15 * 1024 * 1024 + 1 };
+            },
+          };
+        }
+        if (mediaGetMode === "aud_401") {
+          return {
+            ok: false,
+            status: 401,
+            async text() { return JSON.stringify({ code: "SESSION_EXPIRED", error: "Session expired" }); },
+          };
+        }
+      }
+      return { ok: true, status: 200, async text() { return JSON.stringify({ ok: true }); } };
+    },
+  });
+
+  assert.equal(sandbox.KijijiApi.MAX_COVER_BYTES, 2 * 1024 * 1024);
+  assert.equal(sandbox.KijijiApi.MAX_CLASSROOM_IMAGE_BYTES, 5 * 1024 * 1024);
+  assert.equal(sandbox.KijijiApi.MAX_CLASSROOM_AUDIO_BYTES, 15 * 1024 * 1024);
+
+  const api = sandbox.KijijiApi.createAdminApi({
+    onSessionExpired() {
+      sessionExpiredCalls += 1;
+    },
+  });
+  await api.pollQrChallenge("c_fb2", "s_fb2");
+
+  // 1. Upload <= 5 MiB image & <= 15 MiB audio
+  const imgFile = {
+    type: "image/jpeg",
+    size: jpegBytes.byteLength,
+    async arrayBuffer() { return jpegBytes.buffer.slice(jpegBytes.byteOffset, jpegBytes.byteOffset + jpegBytes.byteLength); },
+  };
+  const upImg = await api.uploadClassroomMedia(imgFile);
+  assert.deepEqual(
+    { ...upImg },
+    { sha256: imgSha, url: imgUrl, mime: "image/jpeg", size_bytes: jpegBytes.byteLength, media_kind: "image" },
+  );
+  assert.equal(captured.at(-1).url, "/api/v1/admin/classroom/media-upload");
+  assert.equal(captured.at(-1).headers["X-Kijiji-Csrf"], "csrf_fb2_qr");
+
+  const audFile = {
+    type: "audio/mpeg",
+    size: mp3Bytes.byteLength,
+    async arrayBuffer() { return mp3Bytes.buffer.slice(mp3Bytes.byteOffset, mp3Bytes.byteOffset + mp3Bytes.byteLength); },
+  };
+  const upAud = await api.uploadClassroomMedia(audFile);
+  assert.equal(upAud.media_kind, "audio");
+  assert.equal(upAud.sha256, audSha);
+
+  // Rejects > 5 MiB image, > 15 MiB audio, SVG, and video/mp4 before calling fetch
+  const countBeforeBad = captured.length;
+  await assert.rejects(
+    () => api.uploadClassroomMedia({ type: "image/png", size: 5 * 1024 * 1024 + 1, async arrayBuffer() { return new ArrayBuffer(0); } }),
+    (err) => err.code === "MEDIA_TOO_LARGE",
+  );
+  await assert.rejects(
+    () => api.uploadClassroomMedia({ type: "audio/ogg", size: 15 * 1024 * 1024 + 1, async arrayBuffer() { return new ArrayBuffer(0); } }),
+    (err) => err.code === "MEDIA_TOO_LARGE",
+  );
+  await assert.rejects(
+    () => api.uploadClassroomMedia({ type: "image/svg+xml", size: 10, async arrayBuffer() { return new ArrayBuffer(10); } }),
+    (err) => err.code === "INVALID_MEDIA_MIME",
+  );
+  await assert.rejects(
+    () => api.uploadClassroomMedia({ type: "video/mp4", size: 10, async arrayBuffer() { return new ArrayBuffer(10); } }),
+    (err) => err.code === "INVALID_MEDIA_MIME",
+  );
+  assert.equal(captured.length, countBeforeBad);
+
+  // 2. Scoped 5 MiB image preview accepts 3 MiB on classroom media while 2 MiB cap stays intact on course covers
+  mediaGetMode = "img_3mb";
+  const imgDataUrl = await api.fetchClassroomMediaImageDataUrl(imgSha);
+  assert.equal(imgDataUrl, expectedImgDataUrl);
+  assert.equal(captured.at(-1).url, `/api/v1/admin/classroom/media/${imgSha}`);
+
+  await assert.rejects(
+    () => api.fetchClassroomCoverDataUrl(imgSha),
+    (err) => err.code === "COVER_TOO_LARGE",
+    "Course covers must keep existing 2 MiB cap untouched",
+  );
+
+  mediaGetMode = "img_over_5mb";
+  await assert.rejects(
+    () => api.fetchClassroomMediaImageDataUrl(imgSha),
+    (err) => err.code === "MEDIA_TOO_LARGE",
+  );
+
+  // 3. Audio buffer fetch enforces <= 15 MiB on Content-Length & ArrayBuffer byteLength
+  mediaGetMode = "aud_ok";
+  const ab = await api.fetchClassroomMediaAudioBuffer(audSha);
+  assert.equal(ab.byteLength, mp3Bytes.byteLength);
+
+  mediaGetMode = "aud_over_15mb_len";
+  await assert.rejects(
+    () => api.fetchClassroomMediaAudioBuffer(audSha),
+    (err) => err.code === "MEDIA_TOO_LARGE",
+  );
+
+  mediaGetMode = "aud_over_15mb_buf";
+  await assert.rejects(
+    () => api.fetchClassroomMediaAudioBuffer(audSha),
+    (err) => err.code === "MEDIA_TOO_LARGE",
+  );
+
+  // 4. deleteClassroomEventNip07 (kind:5) & createClassroomSignRequest (kind:5 support)
+  const signedKind5 = {
+    id: "aa".repeat(32),
+    pubkey: "bb".repeat(32),
+    created_at: 1735300000,
+    kind: 5,
+    tags: [["-"], ["a", `30023:${"bb".repeat(32)}:old-lesson`], ["k", "30023"]],
+    content: "Removed by author",
+    sig: "cc".repeat(64),
+    extra_key: "stripped",
+  };
+  await api.deleteClassroomEventNip07(signedKind5);
+  assert.equal(captured.at(-1).method, "POST");
+  assert.equal(captured.at(-1).url, "/api/v1/admin/classroom/delete");
+  const delBody = JSON.parse(captured.at(-1).body);
+  assert.equal(delBody.event.kind, 5);
+  assert.equal("extra_key" in delBody.event, false);
+
+  await assert.rejects(
+    () => api.deleteClassroomEventNip07({ ...signedKind5, kind: 30023 }),
+    (err) => err.code === "INVALID_CLASSROOM_DELETE_KIND",
+  );
+
+  await api.createClassroomSignRequest({
+    kind: 5,
+    tags: signedKind5.tags,
+    content: "Removed by author",
+    summary_label: "Permanent Delete: Old Lesson",
+  });
+  assert.equal(captured.at(-1).url, "/api/v1/admin/classroom/sign-requests");
+  assert.equal(JSON.parse(captured.at(-1).body).kind, 5);
+
+  await assert.rejects(
+    () => api.createClassroomSignRequest({ kind: 1, tags: [["-"]], content: "x", summary_label: "bad" }),
+    (err) => err.code === "INVALID_CLASSROOM_KIND",
+  );
+
+  // 5. NIP-07 audio upload computes NIP-98 payload SHA-256 over raw audio bytes
+  sandbox.nostr = {
+    async signEvent(ev) {
+      return { ...ev, pubkey: "11".repeat(32), id: "22".repeat(32), sig: "33".repeat(64) };
+    },
+  };
+  await api.loginWithNip07();
+  await api.uploadClassroomMedia(audFile);
+  const nipCall = captured.at(-1);
+  assert.ok(nipCall.headers.Authorization.startsWith("Nostr "));
+  const nip98 = JSON.parse(Buffer.from(nipCall.headers.Authorization.slice(6), "base64").toString("utf8"));
+  assert.deepEqual(nip98.tags[2], ["payload", expectedMp3Sha]);
+
+  // 6. 401 on audio buffer triggers single-fire onSessionExpired
+  mediaGetMode = "aud_401";
+  await assert.rejects(() => api.fetchClassroomMediaAudioBuffer(audSha), (err) => err.status === 401);
+  assert.equal(sessionExpiredCalls, 1);
+  assert.equal(api.isAuthenticated(), false);
+});
+
+test("ADR-0006 §17.1 & §17.7 (FB2): additive tags, Modules <= 32, linear Markdown pinned images, YouTube validator, Quiz 2..=6 & kind:5 builder", () => {
+  const { KijijiAdminNormalizers: N } = loadScriptInSandbox("js/app.js");
+  const pk = "aa".repeat(32);
+  const imgSha = "cd".repeat(32);
+  const audSha = "ef".repeat(32);
+  const pinnedImgUrl = `https://media.example/blossom/${imgSha}`;
+  const pinnedAudUrl = `https://media.example/blossom/${audSha}`;
+  const lessonRef1 = `30023:${pk}:lesson-one`;
+  const lessonRef2 = `30023:${pk}:lesson-two`;
+
+  // 1. Course additive tags (status, publish_at_unix, pacing_mode, require_sequential_order, require_quiz_pass, cohort_start_unix, unlocked_lesson, 4-element module)
+  const courseDraft = N.buildCourseEventDraft({
+    slug: "savings-cohort",
+    title: "Savings Cohort",
+    description: "Weekly circular savings course.",
+    allowedRoles: ["tourist", "neighbor"],
+    educatorPubkey: pk,
+    lessonRefs: [lessonRef1, lessonRef2],
+    status: "scheduled",
+    publishAtUnix: 1767225600,
+    pacingMode: "relative_days",
+    requireSequentialOrder: true,
+    requireQuizPass: true,
+    cohortStartUnix: 1767312000,
+    unlockedLessons: [lessonRef2],
+    modules: [
+      { id: "week-1", title: "Week 1: Foundations", order: 0 },
+      { id: "week-2", title: "Week 2: Practice", order: 1 },
+    ],
+    createdAt: 1735300000,
+  });
+  const cTags = Array.from(courseDraft.event.tags, (t) => Array.from(t));
+  assert.deepEqual(cTags.find((t) => t[0] === "status"), ["status", "scheduled"]);
+  assert.deepEqual(cTags.find((t) => t[0] === "publish_at_unix"), ["publish_at_unix", "1767225600"]);
+  assert.deepEqual(cTags.find((t) => t[0] === "pacing_mode"), ["pacing_mode", "relative_days"]);
+  assert.deepEqual(cTags.find((t) => t[0] === "require_sequential_order"), ["require_sequential_order", "true"]);
+  assert.deepEqual(cTags.find((t) => t[0] === "require_quiz_pass"), ["require_quiz_pass", "true"]);
+  assert.deepEqual(cTags.find((t) => t[0] === "cohort_start_unix"), ["cohort_start_unix", "1767312000"]);
+  assert.deepEqual(cTags.find((t) => t[0] === "unlocked_lesson"), ["unlocked_lesson", lessonRef2]);
+  assert.deepEqual(
+    cTags.filter((t) => t[0] === "module"),
+    [
+      ["module", "week-1", "Week 1: Foundations", "0"],
+      ["module", "week-2", "Week 2: Practice", "1"],
+    ],
+  );
+
+  // Scheduled without publishAtUnix fails closed; draft WITH publishAtUnix fails closed; > 32 modules fails closed
+  assert.throws(
+    () => N.buildCourseEventDraft({ slug: "s1", title: "S1", allowedRoles: ["neighbor"], status: "scheduled" }),
+    /publish date/i,
+  );
+  assert.throws(
+    () => N.buildCourseEventDraft({ slug: "s2", title: "S2", allowedRoles: ["neighbor"], status: "draft", publishAtUnix: 1767225600 }),
+    /only be set when visibility is Scheduled/i,
+  );
+  const thirtyThreeMods = Array.from({ length: 33 }, (_, i) => ({ id: `m-${i + 1}`, title: `Mod ${i + 1}`, order: i }));
+  assert.throws(
+    () => N.buildCourseEventDraft({ slug: "s3", title: "S3", allowedRoles: ["neighbor"], modules: thirtyThreeMods }),
+    /at most 32 modules/i,
+  );
+
+  // 2. YouTube validator exact parity with crates/core-protocol-engine/src/classroom.rs
+  assert.equal(N.extractYoutubeVideoId("https://youtu.be/dQw4w9WgXcQ"), "dQw4w9WgXcQ");
+  assert.equal(N.extractYoutubeVideoId("https://youtu.be:443/dQw4w9WgXcQ?t=42"), "dQw4w9WgXcQ");
+  assert.equal(N.extractYoutubeVideoId("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=12"), "dQw4w9WgXcQ");
+  assert.equal(N.extractYoutubeVideoId("https://m.youtube.com/watch?v=dQw4w9WgXcQ"), "dQw4w9WgXcQ");
+  assert.equal(N.extractYoutubeVideoId("https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ"), "dQw4w9WgXcQ");
+  for (const badYt of [
+    "http://youtu.be/dQw4w9WgXcQ",
+    "https://youtube.com/watch?v=dQw4w9WgXcQ",
+    "https://www.youtube.com:8443/watch?v=dQw4w9WgXcQ",
+    "https://www.youtube.com/watch?v=dQw4w9WgXcQ&v=12345678901",
+    "https://youtu.be/shortid",
+    "https://youtu.be/dQw4w9WgXcQ/extra",
+    "https://vimeo.com/123456789",
+    "https://user@youtu.be/dQw4w9WgXcQ",
+    "https://youtu.be/dQw4w9WgXcQ%20",
+    "https://www.youtube.com/embed/dQw4w9WgXcQ",
+    "javascript:alert(1)",
+  ]) {
+    assert.equal(N.extractYoutubeVideoId(badYt), null, `Expected YouTube validator to reject: ${badYt}`);
+  }
+
+  // 3. Linear zero-backtracking Markdown pinned-image validator
+  assert.equal(
+    N.validateMarkdownPinnedImagesLinear(`Intro\n\n![Step [1] diagram](${pinnedImgUrl})\n\n![Alt](<${pinnedImgUrl}> "Title")`).ok,
+    true,
+  );
+  for (const badMd of [
+    "![Tracker](https://evil.example/pixel.png)",
+    "![RefStyle][img1]\n\n[img1]: https://evil.example/x.png",
+    "![ShortcutRef]",
+    `[ext]: https://evil.example/leak.jpg`,
+    `![EmptyRef][]`,
+  ]) {
+    assert.equal(
+      N.validateMarkdownPinnedImagesLinear(badMd).ok,
+      false,
+      `Expected validateMarkdownPinnedImagesLinear to reject: ${badMd}`,
+    );
+  }
+
+  // Inline image block round-trip in markdownToNotionBlocks <-> notionBlocksToMarkdown
+  const imgBlocks = N.markdownToNotionBlocks(`# Visual Lesson\n\n![Wallet diagram](${pinnedImgUrl})\n\nNext paragraph.`);
+  assert.deepEqual(Array.from(imgBlocks, (b) => b.type), ["heading1", "image", "paragraph"]);
+  assert.equal(imgBlocks[1].url, pinnedImgUrl);
+  assert.equal(imgBlocks[1].sha256, imgSha);
+  const backMd = N.notionBlocksToMarkdown(imgBlocks);
+  assert.ok(backMd.includes(`![Wallet diagram](${pinnedImgUrl})`));
+
+  // 4. Lesson additive tags, self-prerequisite guard, media tags & Quiz 2..=6 choices
+  const sixChoices = ["a", "b", "c", "d", "e", "f"].map((id) => ({ id, text_plain_text: `Option ${id.toUpperCase()}` }));
+  const lessonDraft = N.buildLessonEventDraft({
+    slug: "lesson-two",
+    title: "Lesson Two",
+    courseSlug: "savings-cohort",
+    content: `# Step 2\n\n![Diagram](${pinnedImgUrl})`,
+    status: "published",
+    unlockAtUnix: 1767400000,
+    unlockAfterDays: 7,
+    dripAnchor: "previous_lesson",
+    prerequisite: lessonRef1,
+    requireQuizPass: true,
+    moduleId: "week-2",
+    hasAssignment: true,
+    audioUrl: pinnedAudUrl,
+    audioDurationSecs: 245,
+    videoUrl: "https://youtu.be/dQw4w9WgXcQ",
+    authorPubkey: pk,
+    attachQuiz: true,
+    passThresholdPct: 80,
+    questions: [
+      {
+        id: "q1",
+        prompt_plain_text: "Pick the right choice out of 6",
+        choices: sixChoices,
+        correct_choice_id: "f",
+      },
+    ],
+    createdAt: 1735300100,
+  });
+  const lTags = Array.from(lessonDraft.event.tags, (t) => Array.from(t));
+  assert.deepEqual(lTags.find((t) => t[0] === "status"), ["status", "published"]);
+  assert.deepEqual(lTags.find((t) => t[0] === "unlock_at_unix"), ["unlock_at_unix", "1767400000"]);
+  assert.deepEqual(lTags.find((t) => t[0] === "unlock_after_days"), ["unlock_after_days", "7"]);
+  assert.deepEqual(lTags.find((t) => t[0] === "drip_anchor"), ["drip_anchor", "previous_lesson"]);
+  assert.deepEqual(lTags.find((t) => t[0] === "prerequisite"), ["prerequisite", lessonRef1]);
+  assert.deepEqual(lTags.find((t) => t[0] === "require_quiz_pass"), ["require_quiz_pass", "true"]);
+  assert.deepEqual(lTags.find((t) => t[0] === "module"), ["module", "week-2"]);
+  assert.deepEqual(lTags.find((t) => t[0] === "has_assignment"), ["has_assignment", "true"]);
+  assert.deepEqual(lTags.find((t) => t[0] === "audio_url"), ["audio_url", pinnedAudUrl]);
+  assert.deepEqual(lTags.find((t) => t[0] === "audio_duration"), ["audio_duration", "245"]);
+  assert.deepEqual(lTags.find((t) => t[0] === "video_url"), ["video_url", "https://youtu.be/dQw4w9WgXcQ"]);
+  assert.equal(lessonDraft.quiz.questions[0].choices.length, 6);
+  assert.equal(lessonDraft.quiz.questions[0].correct_choice_id, "f");
+
+  // Rejects self-prerequisite, 1 choice, 7 choices, external image, bad video URL
+  assert.throws(
+    () =>
+      N.buildLessonEventDraft({
+        slug: "lesson-two",
+        title: "Self Prereq",
+        content: "Body",
+        authorPubkey: pk,
+        prerequisite: lessonRef2,
+      }),
+    /cannot require itself/i,
+  );
+  assert.throws(
+    () =>
+      N.buildQuizSchemaV1({
+        quizId: "q-bad-7",
+        passThresholdPct: 80,
+        questions: [
+          {
+            id: "q1",
+            prompt_plain_text: "Too many choices",
+            choices: ["a", "b", "c", "d", "e", "f", "g"].map((id) => ({ id, text_plain_text: id })),
+            correct_choice_id: "a",
+          },
+        ],
+      }),
+    /between 2 and 6/i,
+  );
+  assert.throws(
+    () => N.buildLessonEventDraft({ slug: "bad-vid", title: "Bad Vid", content: "Hi", videoUrl: "https://vimeo.com/123" }),
+    /YouTube/i,
+  );
+
+  // 5. kind:5 Permanent Delete builder strict 3-key allowlist (["-"], ["a", ...], ["k", ...])
+  const delDraft = N.buildClassroomDeleteEventDraft({
+    targets: [lessonRef2, `30004:${pk}:savings-cohort`],
+    summaryTitle: "Savings Cohort",
+    reason: "Retired cohort",
+    createdAt: 1735300200,
+  });
+  assert.equal(delDraft.event.kind, 5);
+  assert.equal(delDraft.d_slug, "lesson-two");
+  assert.equal(delDraft.summary_label, "Permanent Delete: Savings Cohort");
+  assert.deepEqual(Array.from(delDraft.event.tags, (t) => Array.from(t)), [
+    ["-"],
+    ["a", lessonRef2],
+    ["a", `30004:${pk}:savings-cohort`],
+    ["k", "30004"],
+    ["k", "30023"],
+  ]);
+  assert.throws(() => N.buildClassroomDeleteEventDraft({ targets: [] }), /between 1 and 64/i);
+  assert.throws(() => N.buildClassroomDeleteEventDraft({ targets: [`1:${pk}:not-classroom`] }), /Invalid Classroom coordinate/i);
+
+  // 6. Normalizers preserve new §17.1 DTO fields & strip untrusted URLs fail-closed
+  const normCourse = N.normalizeClassroomCourse({
+    d_slug: "savings-cohort",
+    title: "Savings Cohort",
+    allowed_roles: ["tourist"],
+    status: "scheduled",
+    publish_at_unix: 1767225600,
+    pacing_mode: "manual",
+    require_sequential_order: true,
+    require_quiz_pass: true,
+    cohort_start_unix: 1767312000,
+    unlocked_lessons: [lessonRef1, "bad-ref"],
+    modules: [
+      { id: "m2", title: "Second", order: 2 },
+      { id: "m1", title: "First", order: 1 },
+    ],
+  });
+  assert.equal(normCourse.status, "scheduled");
+  assert.equal(normCourse.pacing_mode, "manual");
+  assert.deepEqual(Array.from(normCourse.unlocked_lessons), [lessonRef1]);
+  assert.deepEqual(Array.from(normCourse.modules, (m) => m.id), ["m1", "m2"]);
+
+  const normLesson = N.normalizeClassroomLesson({
+    d_slug: "lesson-two",
+    title: "Lesson Two",
+    status: "draft",
+    unlock_after_days: 5,
+    drip_anchor: "cohort_start",
+    prerequisite: lessonRef1,
+    require_quiz_pass: false,
+    module_id: "m1",
+    has_assignment: true,
+    audio_url: "https://evil.example/not-blossom.mp3",
+    audio_duration_secs: 90,
+    video_url: "https://evil.example/watch?v=dQw4w9WgXcQ",
+  });
+  assert.equal(normLesson.status, "draft");
+  assert.equal(normLesson.unlock_after_days, 5);
+  assert.equal(normLesson.drip_anchor, "cohort_start");
+  assert.equal(normLesson.require_quiz_pass, false);
+  assert.equal(normLesson.has_assignment, true);
+  assert.equal(normLesson.audio_url, null, "Untrusted external audio_url must normalize to null");
+  assert.equal(normLesson.video_url, null, "Non-YouTube video_url must normalize to null");
+});
+
+test("ADR-0006 §17.3 & §17.7 (FB2 / C-3.1): Lazy single-buffer Web Audio player (on-Play decode, <= 1 buffer, <= 15 MiB, seek ±5s/±15s/Home/End, Retry, dispose)", async () => {
+  const { KijijiAdminNormalizers: N } = loadScriptInSandbox("js/app.js");
+  const sha1 = "a1".repeat(32);
+  const sha2 = "b2".repeat(32);
+
+  let fetchCalls = 0;
+  let shouldFailFetch = false;
+  let returnOversized = false;
+  const createdContexts = [];
+
+  class FakeAudioContext {
+    constructor() {
+      this.currentTime = 0;
+      this.state = "running";
+      this.closed = false;
+      this.sources = [];
+      this.destination = {};
+      createdContexts.push(this);
+    }
+    async decodeAudioData() {
+      return { duration: 120 };
+    }
+    createBufferSource() {
+      const src = {
+        buffer: null,
+        startedAt: null,
+        stopped: false,
+        disconnected: false,
+        onended: null,
+        connect() {},
+        start(_when, offset) {
+          this.startedAt = offset;
+        },
+        stop() {
+          this.stopped = true;
+        },
+        disconnect() {
+          this.disconnected = true;
+        },
+      };
+      this.sources.push(src);
+      return src;
+    }
+    close() {
+      this.closed = true;
+      return Promise.resolve();
+    }
+  }
+
+  let knownDuration = null;
+  const player = N.createLazyAudioPlayerController({
+    async fetchAudioBuffer() {
+      fetchCalls += 1;
+      if (shouldFailFetch) throw new Error("Network failure");
+      if (returnOversized) return { byteLength: 15 * 1024 * 1024 + 1, slice() { return this; } };
+      return new Uint8Array([1, 2, 3, 4]).buffer;
+    },
+    createAudioContext() {
+      return new FakeAudioContext();
+    },
+    onDurationKnown(_sha, secs) {
+      knownDuration = secs;
+    },
+  });
+
+  // 1. Strictly lazy: ZERO fetch or AudioContext creation before Play click!
+  assert.equal(fetchCalls, 0);
+  assert.equal(createdContexts.length, 0);
+  assert.equal(player.getSnapshot().decodedBufferCount, 0);
+
+  // 2. First play fetches & decodes lazily, holds 1 buffer
+  await player.play(sha1);
+  assert.equal(fetchCalls, 1);
+  assert.equal(createdContexts.length, 1);
+  assert.equal(player.getSnapshot().status, "playing");
+  assert.equal(player.getSnapshot().decodedBufferCount, 1);
+  assert.equal(knownDuration, 120);
+
+  // 3. Seek +15s, -5s, End, Home, Pause
+  player.seekBy(15);
+  assert.equal(createdContexts[0].sources.at(-1).startedAt, 15);
+  player.seekBy(-5);
+  assert.equal(createdContexts[0].sources.at(-1).startedAt, 10);
+  player.seekTo(120);
+  assert.equal(createdContexts[0].sources.at(-1).startedAt, 0);
+  player.seekTo(45);
+  player.pause();
+  assert.equal(player.getSnapshot().status, "paused");
+  assert.equal(player.getSnapshot().currentTimeSecs, 45);
+
+  // 4. Playing second track disposes first AudioContext & keeps strictly <= 1 buffer in RAM
+  await player.play(sha2);
+  assert.equal(createdContexts[0].closed, true, "Previous AudioContext must be closed when switching tracks");
+  assert.equal(createdContexts.length, 2);
+  assert.equal(player.getSnapshot().sha256, sha2);
+  assert.equal(player.getSnapshot().decodedBufferCount, 1);
+
+  // 5. Error state + Retry recovery
+  shouldFailFetch = true;
+  await player.play(sha1);
+  assert.equal(player.getSnapshot().status, "error");
+  assert.equal(player.getSnapshot().decodedBufferCount, 0);
+  shouldFailFetch = false;
+  await player.retry();
+  assert.equal(player.getSnapshot().status, "playing");
+  assert.equal(player.getSnapshot().sha256, sha1);
+
+  // 6. Rejects > 15 MiB buffer before decoding
+  returnOversized = true;
+  await player.play(sha2);
+  assert.equal(player.getSnapshot().status, "error");
+  assert.match(player.getSnapshot().errorMessage, /15 MB/i);
+  assert.equal(player.getSnapshot().decodedBufferCount, 0);
+  returnOversized = false;
+
+  // 7. dispose() tears down completely on lesson switch / Studio exit / logout / pagehide
+  await player.play(sha1);
+  const lastCtx = createdContexts.at(-1);
+  player.dispose();
+  assert.equal(lastCtx.closed, true);
+  assert.equal(player.getSnapshot().status, "idle");
+  assert.equal(player.getSnapshot().hasDecodedBuffer, false);
+  assert.equal(player.getSnapshot().decodedBufferCount, 0);
+});
+
+test("ADR-0006 §17.5 & §17.7 (FB2 / C-1.2..C-3.3): Gallery 4 filters, Read-Only Educator, Modules, 2-Step Signing, Unsaved/Delete alertdialogs, WCAG contrast & zero jargon", () => {
+  const { KijijiAdminNormalizers: N } = loadScriptInSandbox("js/app.js");
+  const appJs = fs.readFileSync(path.join(ADMIN_WEB_DIR, "js", "app.js"), "utf8");
+  const adminCss = fs.readFileSync(path.join(ADMIN_WEB_DIR, "styles", "admin.css"), "utf8");
+
+  // 1. 4 Gallery filter pills (All Active hides Archived!)
+  const sampleCourses = [
+    { d_slug: "c-pub", status: "published" },
+    { d_slug: "c-draft", status: "draft" },
+    { d_slug: "c-sched", status: "scheduled" },
+    { d_slug: "c-arch", status: "archived" },
+  ];
+  assert.deepEqual(
+    Array.from(N.filterCoursesByGalleryTab(sampleCourses, "all_active"), (c) => c.d_slug),
+    ["c-pub", "c-draft", "c-sched"],
+  );
+  assert.deepEqual(
+    Array.from(N.filterCoursesByGalleryTab(sampleCourses, "published"), (c) => c.d_slug),
+    ["c-pub"],
+  );
+  assert.deepEqual(
+    Array.from(N.filterCoursesByGalleryTab(sampleCourses, "drafts_scheduled"), (c) => c.d_slug),
+    ["c-draft", "c-sched"],
+  );
+  assert.deepEqual(
+    Array.from(N.filterCoursesByGalleryTab(sampleCourses, "archived"), (c) => c.d_slug),
+    ["c-arch"],
+  );
+
+  // 2. Non-author Educator Read-Only guard vs Owner/BoardAdmin
+  const authorPk = "11".repeat(32);
+  const otherPk = "22".repeat(32);
+  const courseObj = { d_slug: "c1", author_pubkey: authorPk, lesson_refs: [`30023:${authorPk}:l1`] };
+  assert.equal(N.canEditCourseForUser(courseObj, authorPk, { canWriteClassroom: true, isOwner: false, isBoardAdmin: false }), true);
+  assert.equal(N.canEditCourseForUser(courseObj, otherPk, { canWriteClassroom: true, isOwner: false, isBoardAdmin: false }), false);
+  assert.equal(N.canEditCourseForUser(courseObj, otherPk, { canWriteClassroom: true, isOwner: true, isBoardAdmin: false }), true);
+  assert.equal(N.canEditCourseForUser(courseObj, otherPk, { canWriteClassroom: true, isOwner: false, isBoardAdmin: true }), true);
+
+  // 3. Unlinked / orphan lesson detection & 409 ADMIN_CLASSROOM_LESSON_IN_USE plain-language mapping
+  const unlinked = N.getCourseUnlinkedLessons(courseObj, [
+    { d_slug: "l1", course_slug: "c1", author_pubkey: authorPk },
+    { d_slug: "l2", course_slug: "c1", author_pubkey: authorPk },
+  ]);
+  assert.deepEqual(Array.from(unlinked, (u) => u.lesson.d_slug), ["l2"]);
+  assert.match(
+    N.formatClassroomApiError({ code: "ADMIN_CLASSROOM_LESSON_IN_USE", message: "raw" }),
+    /still linked in another active course/i,
+  );
+
+  // 4. Zero window.confirm/alert/prompt, zero <audio>/<iframe, dead-end 3-step wizard removed
+  assert.equal(/\bwindow\.(?:confirm|alert|prompt)\b/.test(appJs), false);
+  assert.equal(/createElement\s*\(\s*["']audio["']\s*\)/.test(appJs), false);
+  assert.equal(/createElement\s*\(\s*["']iframe["']\s*\)/.test(appJs), false);
+  assert.equal(appJs.includes("function renderCourseWizard("), false);
+
+  // 5. Required Course Studio UI primitives, modals, drawers, 2-step recovery, focus preservation & WCAG semantics
+  for (const requiredMarker of [
+    "function renderCreateCourseModal(perms)",
+    "Waiting for Phone Signature",
+    "function renderCourseSettingsDrawer(perms)",
+    "function renderUnsavedChangesModal()",
+    "function renderPermanentDeleteModal(perms)",
+    'role: "alertdialog"',
+    'text: "Keep Editing"',
+    'text: "Discard Changes"',
+    'window.addEventListener("beforeunload"',
+    'id: "studio-live-region"',
+    'data-focus-id',
+    '"Save Order"',
+    '"Unlock Now"',
+    '"Re-Lock"',
+    '"Not yet in syllabus"',
+    '"Finish Step 2: Update Course Syllabus"',
+    '"Retry Permanent Delete"',
+    '"Permanent Delete"',
+    '"Archive Instead"',
+    '"Insert block after block "',
+    '"Homework / Ask Educator"',
+    '"Mark Correct"',
+    'role: "radiogroup"',
+    '"Locked Banner Preview"',
+    'text: "Reset Quiz"',
+    "studioAudioPlayer.dispose();",
+    "state.classroomMediaImageCache.clear();",
+  ]) {
+    assert.ok(appJs.includes(requiredMarker), `Expected Course Studio marker "${requiredMarker}" in apps/admin_web/js/app.js`);
+  }
+
+  // 6. renderPendingSignBanner must scrub raw req.d_slug from primary badge line & use renderSignKindBadge (Permanent Delete for kind:5)
+  const pendingBannerMatch = appJs.match(/function renderPendingSignBanner\(\)\s*\{([\s\S]*?)\n    \}/);
+  assert.ok(pendingBannerMatch, "Expected renderPendingSignBanner() in js/app.js");
+  assert.equal(
+    pendingBannerMatch[1].includes('el("span", { className: "pill pill-neutral mono", text: req.d_slug })'),
+    false,
+    "renderPendingSignBanner must scrub raw req.d_slug from primary badge row",
+  );
+  assert.ok(pendingBannerMatch[1].includes("renderSignKindBadge(req)"));
+  assert.ok(pendingBannerMatch[1].includes('el("details", { className: "tech-details" }'));
+
+  // 7. Operations Desk CSS craft, WCAG contrast/hit-target fixes & reduced-motion coverage
+  assert.match(adminCss, /\.studio-layout\s*\{[^}]*grid-template-columns:\s*280px\s+minmax\(0,\s*1fr\)/);
+  assert.match(adminCss, /\.notion-block-toolbar\s*\{[^}]*opacity:\s*1;/);
+  assert.match(adminCss, /\.notion-icon-btn\s*\{[^}]*min-width:\s*32px;[^}]*min-height:\s*32px;/);
+  assert.match(adminCss, /\.notion-icon-btn:focus-visible\s*\{/);
+  assert.match(adminCss, /\.quiz-correct-btn\.is-correct\s*\{[^}]*background-color:\s*#E9F6EF;[^}]*color:\s*#134E31;/);
+  assert.match(adminCss, /\.studio-audio-time\s*\{[^}]*font-variant-numeric:\s*tabular-nums;/);
+  assert.match(adminCss, /\.mobile-preview-frame\s*\{[^}]*max-width:\s*390px;/);
+  assert.match(
+    adminCss,
+    /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*\.studio-insert-trigger[\s\S]*\.quiz-correct-btn[\s\S]*transition:\s*none\s*!important/,
+  );
+});
+
+test("ADR-0006 §17.7 (FB2 Remediation): DSG-FB2-01..04 WCAG/ARIA, M-03 audio MIME normalization, M-04 stale upload race guard & L-05 duration DOM sync", async () => {
+  const adminCss = fs.readFileSync(path.join(ADMIN_WEB_DIR, "styles", "admin.css"), "utf8");
+  const tokensCss = fs.readFileSync(path.join(ADMIN_WEB_DIR, "styles", "tokens.css"), "utf8");
+  const appJs = fs.readFileSync(path.join(ADMIN_WEB_DIR, "js", "app.js"), "utf8");
+  const { KijijiAdminNormalizers: N } = loadScriptInSandbox("js/app.js");
+
+  // 1. DSG-FB2-01: .mobile-preview-header .field-hint uses --kijiji-color-ink-on-espresso-muted with WCAG >= 9.0:1 contrast on espresso
+  assert.match(
+    adminCss,
+    /\.mobile-preview-header\s+\.field-hint\s*\{[^}]*color:\s*var\(--kijiji-color-ink-on-espresso-muted\);/,
+  );
+  const espressoHex = tokensCss.match(/--kijiji-color-surface-espresso:\s*(#[0-9a-fA-F]{6})/)?.[1];
+  const mutedOnEspressoHex = tokensCss.match(/--kijiji-color-ink-on-espresso-muted:\s*(#[0-9a-fA-F]{6})/)?.[1];
+  assert.ok(espressoHex && mutedOnEspressoHex, "Expected espresso & ink-on-espresso-muted tokens in tokens.css");
+  const relLuminance = (hex) => {
+    const ch = [1, 3, 5].map((i) => {
+      const s = Number.parseInt(hex.slice(i, i + 2), 16) / 255;
+      return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2];
+  };
+  const l1 = relLuminance(mutedOnEspressoHex);
+  const l2 = relLuminance(espressoHex);
+  const contrastRatio = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  assert.ok(contrastRatio >= 9.0, `Expected WCAG AAA contrast >= 9.0:1, got ${contrastRatio.toFixed(2)}:1`);
+
+  // 2. DSG-FB2-02: Quiz Builder uses role="group", choice-letter aria-label on correctBtn, and labeled inputs in Studio Header & Quiz Builder
+  assert.match(
+    appJs,
+    /const\s+choicesGroup\s*=\s*el\(\s*"div",\s*\{[\s\S]*?role:\s*"group",/,
+  );
+  assert.ok(appJs.includes('"Mark choice " + choiceLetter + " as correct answer"'));
+  assert.ok(appJs.includes('"Choice " + choiceLetter + " marked as correct answer"'));
+  assert.match(appJs, /const\s+titleInput\s*=\s*el\(\s*"input",\s*\{[\s\S]*?"aria-label":\s*"Lesson title",/);
+  assert.match(appJs, /const\s+summaryInput\s*=\s*el\(\s*"input",\s*\{[\s\S]*?"aria-label":\s*"Lesson summary",/);
+  assert.match(appJs, /const\s+promptIn\s*=\s*el\(\s*"input",\s*\{[\s\S]*?"aria-label":\s*"Question " \+ String\(qIdx \+ 1\) \+ " prompt",/);
+  assert.match(appJs, /const\s+chInput\s*=\s*el\(\s*"input",\s*\{[\s\S]*?"aria-label":\s*"Choice " \+ choiceLetter \+ " text",/);
+  assert.match(appJs, /const\s+expIn\s*=\s*el\(\s*"input",\s*\{[\s\S]*?"aria-label":\s*"Optional explanation for question " \+ String\(qIdx \+ 1\),/);
+
+  // 3. DSG-FB2-03 & DSG-FB2-04: data-focus-id moved onto focusable <input type="file">; .studio-audio-player has role="region" + aria-label
+  assert.match(
+    appJs,
+    /const\s+audioFileIn\s*=\s*el\(\s*"input",\s*\{[\s\S]*?"data-focus-id":\s*"lesson-audio-upload-trigger",/,
+  );
+  const audioLblBlock = appJs.match(/const\s+audioUploadLbl\s*=\s*el\(\s*"label",\s*\{([\s\S]*?)\},/);
+  assert.ok(audioLblBlock, "Expected audioUploadLbl definition");
+  assert.equal(audioLblBlock[1].includes("data-focus-id"), false, "data-focus-id must not remain on <label>");
+  assert.match(
+    appJs,
+    /const\s+host\s*=\s*el\(\s*"div",\s*\{\s*className:\s*"studio-audio-player",\s*role:\s*"region",\s*"aria-label":\s*"Lesson audio player",/,
+  );
+
+  // 4. M-03: normalizeClassroomMediaMime normalizes audio/x-m4a, audio/m4a, application/ogg & empty-type extension fallback safely
+  const audSha = "44".repeat(32);
+  const audUrl = `https://media.example/blossom/${audSha}`;
+  const capturedHeaders = [];
+  const apiSandbox = loadScriptInSandbox("js/api.js", {
+    location: { origin: "https://admin.example" },
+    async fetch(url, opts = {}) {
+      if (url === "/api/v1/admin/auth/qr/poll") {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map(),
+          async text() {
+            return JSON.stringify({
+              status: "approved",
+              session_token: "tok_m03",
+              csrf_token: "csrf_m03",
+              expires_at: Math.floor(Date.now() / 1000) + 1800,
+            });
+          },
+        };
+      }
+      capturedHeaders.push(opts.headers);
+      return {
+        ok: true,
+        status: 200,
+        headers: new Map(),
+        async text() {
+          return JSON.stringify({
+            sha256: audSha,
+            url: audUrl,
+            mime: opts.headers["Content-Type"],
+            size_bytes: 4,
+            media_kind: "audio",
+          });
+        },
+      };
+    },
+  });
+
+  const normFn = apiSandbox.KijijiApi.normalizeClassroomMediaMime;
+  assert.equal(normFn("audio/x-m4a", "talk.m4a"), "audio/mp4");
+  assert.equal(normFn("audio/m4a; codecs=mp4a.40.2", "talk.m4a"), "audio/mp4");
+  assert.equal(normFn("application/ogg", "clip.ogg"), "audio/ogg");
+  assert.equal(normFn("", "voice.mp3"), "audio/mpeg");
+  assert.equal(normFn("", "voice.OGG"), "audio/ogg");
+  assert.equal(normFn("", "voice.M4A"), "audio/mp4");
+  assert.equal(normFn("image/svg+xml", "spoof.m4a"), "image/svg+xml");
+  assert.equal(normFn("video/mp4", "spoof.m4a"), "video/mp4");
+  assert.equal(normFn("", "payload.exe"), "");
+  assert.equal(N.normalizeClassroomMediaMime("audio/x-m4a", "talk.m4a"), "audio/mp4");
+
+  const api = apiSandbox.KijijiApi.createAdminApi();
+  await api.pollQrChallenge("c_m03", "s_m03");
+  const sampleBuf = new Uint8Array([1, 2, 3, 4]);
+  const makeFakeAudioFile = (type, name) => ({
+    type,
+    name,
+    size: sampleBuf.byteLength,
+    async arrayBuffer() {
+      return sampleBuf.buffer.slice(0);
+    },
+  });
+
+  await api.uploadClassroomMedia(makeFakeAudioFile("audio/x-m4a", "lesson.m4a"));
+  assert.equal(capturedHeaders.at(-1)["Content-Type"], "audio/mp4");
+  await api.uploadClassroomMedia(makeFakeAudioFile("application/ogg", "lesson.ogg"));
+  assert.equal(capturedHeaders.at(-1)["Content-Type"], "audio/ogg");
+  await api.uploadClassroomMedia(makeFakeAudioFile("", "lesson.m4a"));
+  assert.equal(capturedHeaders.at(-1)["Content-Type"], "audio/mp4");
+  await api.uploadClassroomMedia(makeFakeAudioFile("", "lesson.mp3"));
+  assert.equal(capturedHeaders.at(-1)["Content-Type"], "audio/mpeg");
+
+  // Non-empty unsupported MIME MUST stay rejected even with .m4a extension
+  const sentBeforeReject = capturedHeaders.length;
+  await assert.rejects(
+    () => api.uploadClassroomMedia(makeFakeAudioFile("image/svg+xml", "evil.m4a")),
+    (err) => err.code === "INVALID_MEDIA_MIME",
+  );
+  await assert.rejects(
+    () => api.uploadClassroomMedia(makeFakeAudioFile("video/mp4", "clip.m4a")),
+    (err) => err.code === "INVALID_MEDIA_MIME",
+  );
+  await assert.rejects(
+    () => api.uploadClassroomMedia(makeFakeAudioFile("", "bad.exe")),
+    (err) => err.code === "INVALID_MEDIA_MIME",
+  );
+  assert.equal(capturedHeaders.length, sentBeforeReject);
+  assert.ok(appJs.includes("const mime = normalizeClassroomMediaMime(selectedFile.type, selectedFile.name);"));
+
+  // 5. M-04: Stale async upload race guard aborts mutations across lesson switch, draft swap, block deletion, and epoch wipe
+  const draftA = { slug: "lesson-a", audioUrl: null };
+  const draftB = { slug: "lesson-b", audioUrl: null };
+  const blkA = { id: "blk_1", type: "image", url: "" };
+  const live = {
+    classroomMediaSessionEpoch: 1,
+    lessonSessionSeq: 5,
+    lessonDraft: draftA,
+    lessonBlocks: [blkA],
+  };
+  const imgSnap = { epoch: 1, lessonSeq: 5, targetDraft: draftA, targetBlock: blkA };
+  const audSnap = { epoch: 1, lessonSeq: 5, targetDraft: draftA, targetBlock: null };
+  assert.equal(N.isLessonUploadStillCurrent(imgSnap, live), true);
+  assert.equal(N.isLessonUploadStillCurrent(audSnap, live), true);
+
+  // Switch lesson (increments lessonSessionSeq and swaps lessonDraft) -> both uploads MUST abort
+  const switchedState = { ...live, lessonSessionSeq: 6, lessonDraft: draftB, lessonBlocks: [] };
+  assert.equal(N.isLessonUploadStillCurrent(imgSnap, switchedState), false);
+  assert.equal(N.isLessonUploadStillCurrent(audSnap, switchedState), false);
+
+  // Same lesson but inline image block deleted before upload resolves -> image upload aborts, audio unaffected
+  const blockRemovedState = { ...live, lessonBlocks: [] };
+  assert.equal(N.isLessonUploadStillCurrent(imgSnap, blockRemovedState), false);
+  assert.equal(N.isLessonUploadStillCurrent(audSnap, blockRemovedState), true);
+
+  // Session epoch incremented (logout/expiry) -> both abort
+  const expiredState = { ...live, classroomMediaSessionEpoch: 2 };
+  assert.equal(N.isLessonUploadStillCurrent(imgSnap, expiredState), false);
+  assert.equal(N.isLessonUploadStillCurrent(audSnap, expiredState), false);
+
+  // Verify wiring inside uploadInlineImageBlockToBlossom, uploadLessonAudioToBlossom & loadLessonIntoStudio
+  assert.ok(appJs.includes("lessonSessionSeq: 0,"));
+  assert.match(appJs, /function\s+loadLessonIntoStudio\([\s\S]*?state\.lessonSessionSeq\s*\+=\s*1;/);
+  assert.match(
+    appJs,
+    /async\s+function\s+uploadInlineImageBlockToBlossom\([\s\S]*?const\s+lessonSeq\s*=\s*state\.lessonSessionSeq;[\s\S]*?const\s+targetDraft\s*=\s*state\.lessonDraft;[\s\S]*?targetBlock:\s*blk[\s\S]*?if\s*\(!isLessonUploadStillCurrent\(uploadSnap,\s*state\)\)\s*return;/,
+  );
+  assert.match(
+    appJs,
+    /async\s+function\s+uploadLessonAudioToBlossom\([\s\S]*?const\s+lessonSeq\s*=\s*state\.lessonSessionSeq;[\s\S]*?const\s+targetDraft\s*=\s*state\.lessonDraft;[\s\S]*?if\s*\(!isLessonUploadStillCurrent\(uploadSnap,\s*state\)\)\s*return;/,
+  );
+
+  // 6. L-05: onDurationKnown syncs #lesson-audio-duration-secs DOM input immediately
+  assert.match(
+    appJs,
+    /onDurationKnown\(sha256,\s*secs\)\s*\{[\s\S]*?state\.lessonDraft\.audioDurationSecs\s*=\s*secs;[\s\S]*?document\.getElementById\("lesson-audio-duration-secs"\)[\s\S]*?durEl\.value\s*=\s*String\(secs\);/,
   );
 });

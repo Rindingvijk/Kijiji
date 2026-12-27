@@ -59,16 +59,53 @@
 
   const CLASSROOM_ROLE_ID_SET = new Set(CLASSROOM_ROLES.map((r) => r.id));
   const CLASSROOM_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,127}$/;
+  const CLASSROOM_MODULE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+  const CLASSROOM_QUIZ_MIN_CHOICES = 2;
+  const CLASSROOM_QUIZ_MAX_CHOICES = 6;
   const CLASSROOM_QUIZ_MAX_QUESTIONS = 20;
+  const MAX_CLASSROOM_MODULES_PER_COURSE = 32;
+  const MAX_CLASSROOM_UNLOCKED_LESSONS = 128;
+  const MAX_CLASSROOM_EVENT_TAGS = 256;
+  const CLASSROOM_TIMESTAMP_MIN = 1577836800;
+  const CLASSROOM_TIMESTAMP_MAX = 4102444800;
+  const CLASSROOM_AUDIO_MAX_DURATION_SECS = 14400;
+  const CLASSROOM_MEDIA_IMAGE_MAX_BYTES = 5 * 1024 * 1024;
+  const CLASSROOM_MEDIA_AUDIO_MAX_BYTES = 15 * 1024 * 1024;
+  const CLASSROOM_MEDIA_IMAGE_CACHE_MAX_ENTRIES = 128;
   const LESSON_REF_RE = /^30023:[0-9a-f]{64}:[a-z0-9][a-z0-9_-]{0,127}$/;
+  const CLASSROOM_COORD_RE = /^(30004|30023):[0-9a-f]{64}:[a-z0-9][a-z0-9_-]{0,127}$/;
   const HEX64_RE = /^[0-9a-f]{64}$/;
   const ALLOWED_COVER_MIMES = new Set(["image/jpeg", "image/png", "image/webp"]);
+  const ALLOWED_CLASSROOM_IMAGE_MIMES = new Set(["image/jpeg", "image/png", "image/webp"]);
+  const ALLOWED_CLASSROOM_AUDIO_MIMES = new Set(["audio/mpeg", "audio/ogg", "audio/mp4"]);
   const MAX_COVER_BYTES = 2 * 1024 * 1024;
   const MAX_MARKDOWN_IMPORT_BYTES = 64 * 1024;
   const BLOSSOM_COVER_URL_RE =
     /^https:\/\/([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*)\/blossom\/([0-9a-f]{64})$/;
   const SAFE_IMAGE_DATA_URL_RE = /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/;
   const LESSON_FORMATS = Object.freeze(["Reading", "Quiz", "Audio + Reading", "Video + Reading"]);
+  const CLASSROOM_STATUS_VALUES = Object.freeze(["draft", "scheduled", "published", "archived"]);
+  const CLASSROOM_STATUS_SET = new Set(CLASSROOM_STATUS_VALUES);
+  const CLASSROOM_PACING_MODES = Object.freeze([
+    { id: "free", label: "Self-Paced", desc: "Learners can open any published lesson in any order." },
+    { id: "sequential", label: "In Order", desc: "Learners finish each lesson before unlocking the next." },
+    { id: "scheduled", label: "Scheduled Dates", desc: "Lessons unlock on specific calendar dates you choose." },
+    { id: "relative_days", label: "Timed Drip", desc: "Lessons unlock automatically after a set number of days." },
+    { id: "manual", label: "Educator Controlled", desc: "Lessons stay locked until you unlock them from the outline." },
+  ]);
+  const CLASSROOM_PACING_SET = new Set(CLASSROOM_PACING_MODES.map((m) => m.id));
+  const CLASSROOM_DRIP_ANCHORS = Object.freeze([
+    { id: "enrollment", label: "After learner opens course" },
+    { id: "previous_lesson", label: "After completing previous lesson" },
+    { id: "cohort_start", label: "After course cohort start date" },
+  ]);
+  const CLASSROOM_DRIP_ANCHOR_SET = new Set(CLASSROOM_DRIP_ANCHORS.map((a) => a.id));
+  const CLASSROOM_GALLERY_FILTERS = Object.freeze([
+    { id: "all_active", label: "All Active" },
+    { id: "published", label: "Published" },
+    { id: "drafts_scheduled", label: "Drafts & Scheduled" },
+    { id: "archived", label: "Archived" },
+  ]);
 
   const ALLOWED_ICONS = new Set([
     "kijiji-k",
@@ -129,6 +166,17 @@
     "image",
     "info",
     "arrow-left",
+    "play",
+    "pause",
+    "headphones",
+    "video",
+    "padlock",
+    "calendar",
+    "mail",
+    "chevron-down",
+    "chevron-right",
+    "rewind-15",
+    "forward-15",
   ]);
 
   const COURSE_COVER_PRESETS = Object.freeze([
@@ -571,6 +619,7 @@
     "inputmode",
     "rows",
     "accept",
+    "open",
   ]);
 
   function el(tag, attrs, children) {
@@ -1039,6 +1088,655 @@
     };
   }
 
+  function parseOptionalClassroomTimestamp(raw) {
+    if (raw === null || raw === undefined || raw === "") return null;
+    const n = Math.trunc(Number(raw));
+    if (!Number.isFinite(n) || n < CLASSROOM_TIMESTAMP_MIN || n > CLASSROOM_TIMESTAMP_MAX) {
+      return null;
+    }
+    return n;
+  }
+
+  function isValidYoutubeVideoId(videoId) {
+    return typeof videoId === "string" && /^[A-Za-z0-9_-]{11}$/.test(videoId);
+  }
+
+  function extractYoutubeVideoId(rawUrl) {
+    if (typeof rawUrl !== "string") return null;
+    if (rawUrl.length === 0 || rawUrl.length > 512) return null;
+    for (let i = 0; i < rawUrl.length; i += 1) {
+      const code = rawUrl.charCodeAt(i);
+      const ch = rawUrl[i];
+      if (
+        code <= 0x20 ||
+        (code >= 0x7f && code <= 0x9f) ||
+        ch === "<" ||
+        ch === ">" ||
+        ch === '"' ||
+        ch === "'" ||
+        ch === "`" ||
+        ch === "\\" ||
+        ch === "@" ||
+        ch === "#" ||
+        ch === "%"
+      ) {
+        return null;
+      }
+    }
+    const httpsPrefix = "https:" + "//";
+    if (!rawUrl.startsWith(httpsPrefix)) return null;
+    const afterScheme = rawUrl.slice(httpsPrefix.length);
+    const slashIdx = afterScheme.indexOf("/");
+    if (slashIdx <= 0) return null;
+    const hostPort = afterScheme.slice(0, slashIdx);
+    const rest = afterScheme.slice(slashIdx);
+    const qIdx = rest.indexOf("?");
+    const pathPart = qIdx >= 0 ? rest.slice(0, qIdx) : rest;
+    const queryOpt = qIdx >= 0 ? rest.slice(qIdx + 1) : null;
+
+    if (pathPart.includes("..")) return null;
+    if (queryOpt !== null) {
+      if (queryOpt.includes("?") || !/^[A-Za-z0-9=&_.\-+]*$/.test(queryOpt)) {
+        return null;
+      }
+    }
+
+    const hostPortLower = hostPort.toLowerCase();
+    const hostLower = hostPortLower.endsWith(":443") ? hostPortLower.slice(0, -4) : hostPortLower;
+    let candidate = null;
+
+    if (hostLower === "youtu.be") {
+      if (!pathPart.startsWith("/")) return null;
+      const trimmed = pathPart.slice(1);
+      const id = trimmed.endsWith("/") ? trimmed.slice(0, -1) : trimmed;
+      if (id.includes("/")) return null;
+      candidate = id;
+    } else if (hostLower === "www.youtube.com" || hostLower === "m.youtube.com") {
+      if (pathPart !== "/watch" || queryOpt === null) return null;
+      const pairs = queryOpt.split("&");
+      let foundV = null;
+      for (let i = 0; i < pairs.length; i += 1) {
+        const eqIdx = pairs[i].indexOf("=");
+        if (eqIdx < 0) continue;
+        const k = pairs[i].slice(0, eqIdx);
+        const v = pairs[i].slice(eqIdx + 1);
+        if (k === "v") {
+          if (foundV !== null) return null;
+          foundV = v;
+        }
+      }
+      candidate = foundV;
+    } else if (hostLower === "www.youtube-nocookie.com") {
+      if (!pathPart.startsWith("/embed/")) return null;
+      const trimmed = pathPart.slice(7);
+      const id = trimmed.endsWith("/") ? trimmed.slice(0, -1) : trimmed;
+      if (id.includes("/")) return null;
+      candidate = id;
+    } else {
+      return null;
+    }
+
+    return isValidYoutubeVideoId(candidate) ? candidate : null;
+  }
+
+  function validateMarkdownPinnedImagesLinear(markdownText) {
+    const text = String(markdownText || "");
+    const len = text.length;
+
+    // Pass 1: Reject link reference definitions `[label]: dest` unless dest is a pinned Blossom URL
+    const lines = text.replace(/\r\n?/g, "\n").split("\n");
+    for (let li = 0; li < lines.length; li += 1) {
+      const line = lines[li];
+      let p = 0;
+      while (p < line.length && p < 3 && line[p] === " ") p += 1;
+      if (p < line.length && line[p] === "[") {
+        const closeBracket = line.indexOf("]", p + 1);
+        if (closeBracket > p + 1 && line[closeBracket + 1] === ":") {
+          let destStart = closeBracket + 2;
+          while (destStart < line.length && (line[destStart] === " " || line[destStart] === "\t")) {
+            destStart += 1;
+          }
+          let dest = "";
+          if (destStart < line.length && line[destStart] === "<") {
+            const closeAngle = line.indexOf(">", destStart + 1);
+            if (closeAngle < 0) {
+              return { ok: false, reason: "Malformed Markdown link reference definition." };
+            }
+            dest = line.slice(destStart + 1, closeAngle).trim();
+          } else {
+            let destEnd = destStart;
+            while (destEnd < line.length && line[destEnd] !== " " && line[destEnd] !== "\t") {
+              destEnd += 1;
+            }
+            dest = line.slice(destStart, destEnd).trim();
+          }
+          if (!parseBlossomCoverUrl(dest)) {
+            return {
+              ok: false,
+              reason: "External or unpinned Markdown reference links are not allowed. Upload images directly to this community.",
+            };
+          }
+        }
+      }
+    }
+
+    // Pass 2: Single-pass linear scan for inline images `![alt](dest "title")` and reference-style images
+    let i = 0;
+    while (i < len) {
+      if (text[i] === "\\" && i + 1 < len) {
+        i += 2;
+        continue;
+      }
+      if (text[i] === "!" && i + 1 < len && text[i + 1] === "[") {
+        let j = i + 2;
+        let depth = 1;
+        while (j < len && depth > 0) {
+          if (text[j] === "\\" && j + 1 < len) {
+            j += 2;
+            continue;
+          }
+          if (text[j] === "[") depth += 1;
+          else if (text[j] === "]") depth -= 1;
+          j += 1;
+        }
+        if (depth !== 0) {
+          i += 2;
+          continue;
+        }
+        // `j` is now immediately after the matching `]`
+        if (j < len && text[j] === "[") {
+          return {
+            ok: false,
+            reason: "Reference-style Markdown images are not allowed. Insert uploaded images inline instead.",
+          };
+        }
+        if (j < len && text[j] === "(") {
+          let k = j + 1;
+          while (k < len && (text[k] === " " || text[k] === "\t" || text[k] === "\n" || text[k] === "\r")) {
+            k += 1;
+          }
+          let dest = "";
+          if (k < len && text[k] === "<") {
+            const closeAngle = text.indexOf(">", k + 1);
+            if (closeAngle < 0) {
+              return { ok: false, reason: "Malformed image URL in lesson content." };
+            }
+            dest = text.slice(k + 1, closeAngle).trim();
+            k = closeAngle + 1;
+          } else {
+            const dStart = k;
+            while (
+              k < len &&
+              text[k] !== ")" &&
+              text[k] !== " " &&
+              text[k] !== "\t" &&
+              text[k] !== "\n" &&
+              text[k] !== "\r"
+            ) {
+              k += 1;
+            }
+            dest = text.slice(dStart, k).trim();
+          }
+          while (k < len && (text[k] === " " || text[k] === "\t" || text[k] === "\n" || text[k] === "\r")) {
+            k += 1;
+          }
+          if (k < len && (text[k] === '"' || text[k] === "'")) {
+            const quote = text[k];
+            k += 1;
+            while (k < len && text[k] !== quote) {
+              if (text[k] === "\\" && k + 1 < len) k += 2;
+              else k += 1;
+            }
+            if (k < len && text[k] === quote) k += 1;
+            while (k < len && (text[k] === " " || text[k] === "\t" || text[k] === "\n" || text[k] === "\r")) {
+              k += 1;
+            }
+          }
+          if (k >= len || text[k] !== ")") {
+            return { ok: false, reason: "Malformed inline image syntax in lesson content." };
+          }
+          if (!parseBlossomCoverUrl(dest)) {
+            return {
+              ok: false,
+              reason: "Inline images must be uploaded to this community media server (external image URLs are blocked).",
+            };
+          }
+          i = k + 1;
+          continue;
+        }
+        // Shortcut reference image `![ref]`
+        return {
+          ok: false,
+          reason: "Reference-style Markdown images are not allowed. Insert uploaded images inline instead.",
+        };
+      }
+      i += 1;
+    }
+
+    return { ok: true, reason: null };
+  }
+
+  function formatMediaSeconds(totalSecs) {
+    const n = Number(totalSecs);
+    if (!Number.isFinite(n) || n <= 0) return "0:00";
+    const whole = Math.floor(n);
+    const hrs = Math.floor(whole / 3600);
+    const mins = Math.floor((whole % 3600) / 60);
+    const secs = whole % 60;
+    if (hrs > 0) {
+      return String(hrs) + ":" + String(mins).padStart(2, "0") + ":" + String(secs).padStart(2, "0");
+    }
+    return String(mins) + ":" + String(secs).padStart(2, "0");
+  }
+
+  function unixToLocalDatetimeInputValue(unixSec) {
+    const ts = parseOptionalClassroomTimestamp(unixSec);
+    if (!ts) return "";
+    const d = new Date(ts * 1000);
+    if (Number.isNaN(d.getTime())) return "";
+    const yyyy = String(d.getFullYear()).padStart(4, "0");
+    const mm = String(d.getMonth() + 1).padStart(2, "0");
+    const dd = String(d.getDate()).padStart(2, "0");
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mi = String(d.getMinutes()).padStart(2, "0");
+    return yyyy + "-" + mm + "-" + dd + "T" + hh + ":" + mi;
+  }
+
+  function localDatetimeInputValueToUnix(rawVal) {
+    const s = String(rawVal || "").trim();
+    if (!s) return null;
+    const ms = Date.parse(s);
+    if (!Number.isFinite(ms)) return null;
+    return parseOptionalClassroomTimestamp(Math.floor(ms / 1000));
+  }
+
+  function formatClassroomStatusMeta(status) {
+    const s = String(status || "published").toLowerCase();
+    if (s === "draft") {
+      return { id: "draft", label: "Draft", icon: "edit", pillCls: "pill pill-neutral" };
+    }
+    if (s === "scheduled") {
+      return { id: "scheduled", label: "Scheduled", icon: "calendar", pillCls: "pill pill-gold" };
+    }
+    if (s === "archived") {
+      return { id: "archived", label: "Archived", icon: "padlock", pillCls: "pill pill-neutral" };
+    }
+    return { id: "published", label: "Published", icon: "check-circle", pillCls: "pill pill-positive" };
+  }
+
+  function formatPacingModeLabel(modeId) {
+    for (let i = 0; i < CLASSROOM_PACING_MODES.length; i += 1) {
+      if (CLASSROOM_PACING_MODES[i].id === modeId) return CLASSROOM_PACING_MODES[i].label;
+    }
+    return "Self-Paced";
+  }
+
+  function filterCoursesByGalleryTab(courses, filterId) {
+    const list = Array.isArray(courses) ? courses : [];
+    const f = String(filterId || "all_active");
+    return list.filter(function (c) {
+      const st = String((c && c.status) || "published").toLowerCase();
+      if (f === "published") return st === "published";
+      if (f === "drafts_scheduled") return st === "draft" || st === "scheduled";
+      if (f === "archived") return st === "archived";
+      return st !== "archived";
+    });
+  }
+
+  function canEditCourseForUser(course, mePubkey, perms) {
+    if (!perms || !perms.canWriteClassroom) return false;
+    if (perms.isOwner || perms.isBoardAdmin) return true;
+    const myPk = String(mePubkey || "").trim().toLowerCase();
+    const authorPk = String((course && course.author_pubkey) || "").trim().toLowerCase();
+    return Boolean(myPk && authorPk && myPk === authorPk);
+  }
+
+  function getCourseUnlinkedLessons(course, allLessons) {
+    if (!course) return [];
+    const linkedCoords = new Set(Array.isArray(course.lesson_refs) ? course.lesson_refs : []);
+    const linkedSlugs = new Set();
+    for (const ref of linkedCoords) {
+      const slugPart = String(ref || "").split(":").slice(2).join(":");
+      if (slugPart) linkedSlugs.add(slugPart);
+    }
+    const list = Array.isArray(allLessons) ? allLessons : [];
+    const out = [];
+    for (let i = 0; i < list.length; i += 1) {
+      const l = list[i];
+      if (!l || l.course_slug !== course.d_slug) continue;
+      const coord = "30023:" + l.author_pubkey + ":" + l.d_slug;
+      if (!linkedCoords.has(coord) && !linkedSlugs.has(l.d_slug)) {
+        out.push({ lesson: l, ref: coord });
+      }
+    }
+    return out;
+  }
+
+  function normalizeClassroomMediaMime(rawMime, fileName) {
+    if (root.KijijiApi && typeof root.KijijiApi.normalizeClassroomMediaMime === "function") {
+      return root.KijijiApi.normalizeClassroomMediaMime(rawMime, fileName);
+    }
+    const base = typeof rawMime === "string" ? rawMime.split(";")[0].trim().toLowerCase() : "";
+    if (base === "audio/x-m4a" || base === "audio/m4a") return "audio/mp4";
+    if (base === "application/ogg") return "audio/ogg";
+    if (base !== "") return base;
+    if (typeof fileName === "string") {
+      const lower = fileName.trim().toLowerCase();
+      if (lower.endsWith(".mp3")) return "audio/mpeg";
+      if (lower.endsWith(".ogg")) return "audio/ogg";
+      if (lower.endsWith(".m4a")) return "audio/mp4";
+    }
+    return "";
+  }
+
+  function isLessonUploadStillCurrent(snap, current) {
+    if (!snap || !current) return false;
+    if (snap.epoch !== current.classroomMediaSessionEpoch) return false;
+    if (snap.lessonSeq !== current.lessonSessionSeq) return false;
+    if (snap.targetDraft !== current.lessonDraft) return false;
+    if (
+      snap.targetBlock != null &&
+      (!Array.isArray(current.lessonBlocks) || !current.lessonBlocks.includes(snap.targetBlock))
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  function formatClassroomApiError(err, fallbackMsg) {
+    const code = err && err.code ? String(err.code) : "";
+    if (code === "ADMIN_CLASSROOM_LESSON_IN_USE") {
+      return "This lesson is still linked in another active course. Remove it from that course first, or archive it instead.";
+    }
+    if (code === "ADMIN_CLASSROOM_DELETE_FORBIDDEN") {
+      return "You can only delete courses and lessons authored by your own account.";
+    }
+    if (code === "ADMIN_CLASSROOM_INVALID_VIDEO_URL") {
+      return "Enter a valid HTTPS YouTube link (youtu.be, youtube.com/watch?v=, or youtube-nocookie.com/embed/).";
+    }
+    if (code === "MEDIA_TOO_LARGE") {
+      return err && err.message ? err.message : "This media file exceeds the allowed size limit.";
+    }
+    if (err && err.message) return String(err.message);
+    return fallbackMsg || "Could not complete Classroom action.";
+  }
+
+  function createLazyAudioPlayerController(options) {
+    const opts = options || {};
+    const fetchAudioBuffer = opts.fetchAudioBuffer;
+    const createAudioContext =
+      typeof opts.createAudioContext === "function"
+        ? opts.createAudioContext
+        : function () {
+            const Ctor = root.AudioContext || root.webkitAudioContext;
+            if (typeof Ctor !== "function") {
+              throw new Error("Web Audio playback is unavailable in this browser.");
+            }
+            return new Ctor();
+          };
+    const maxBytes =
+      typeof opts.maxBytes === "number" && Number.isFinite(opts.maxBytes) && opts.maxBytes > 0
+        ? Math.trunc(opts.maxBytes)
+        : CLASSROOM_MEDIA_AUDIO_MAX_BYTES;
+    const onStateChange = typeof opts.onStateChange === "function" ? opts.onStateChange : function () {};
+    const onDurationKnown = typeof opts.onDurationKnown === "function" ? opts.onDurationKnown : null;
+
+    let audioCtx = null;
+    let decodedBuffer = null; // Strictly <= 1 decoded AudioBuffer in RAM at any time
+    let sourceNode = null;
+    let activeSha = null;
+    let status = "idle"; // "idle" | "loading" | "playing" | "paused" | "error"
+    let errorMessage = null;
+    let offsetSecs = 0;
+    let startedAtCtxTime = 0;
+    let durationSecs = 0;
+    let loadSeq = 0;
+    let tickTimer = null;
+
+    function stopTick() {
+      if (tickTimer && typeof root.clearInterval === "function") {
+        root.clearInterval(tickTimer);
+      }
+      tickTimer = null;
+    }
+
+    function stopSourceNode() {
+      if (sourceNode) {
+        try {
+          sourceNode.onended = null;
+          sourceNode.stop();
+        } catch {
+          // Already stopped
+        }
+        try {
+          sourceNode.disconnect();
+        } catch {
+          // Already disconnected
+        }
+        sourceNode = null;
+      }
+    }
+
+    function getCurrentTimeSecs() {
+      if (status === "playing" && audioCtx && decodedBuffer) {
+        const elapsed = Math.max(0, Number(audioCtx.currentTime || 0) - startedAtCtxTime);
+        return Math.min(durationSecs, offsetSecs + elapsed);
+      }
+      return Math.min(durationSecs || 0, Math.max(0, offsetSecs));
+    }
+
+    function emitState() {
+      onStateChange(getSnapshot());
+    }
+
+    function getSnapshot() {
+      return {
+        sha256: activeSha,
+        status,
+        errorMessage,
+        currentTimeSecs: getCurrentTimeSecs(),
+        durationSecs,
+        hasDecodedBuffer: decodedBuffer !== null,
+        decodedBufferCount: decodedBuffer !== null ? 1 : 0,
+      };
+    }
+
+    function startPlaybackFrom(startSecs) {
+      if (!audioCtx || !decodedBuffer) return;
+      stopSourceNode();
+      stopTick();
+      const clamped = Math.max(0, Math.min(durationSecs, startSecs));
+      offsetSecs = clamped;
+      if (clamped >= durationSecs && durationSecs > 0) {
+        offsetSecs = 0;
+      }
+      const node = audioCtx.createBufferSource();
+      node.buffer = decodedBuffer;
+      node.connect(audioCtx.destination);
+      const mySeq = loadSeq;
+      node.onended = function () {
+        if (mySeq !== loadSeq) return;
+        if (status === "playing") {
+          stopTick();
+          sourceNode = null;
+          offsetSecs = 0;
+          status = "paused";
+          emitState();
+        }
+      };
+      startedAtCtxTime = Number(audioCtx.currentTime || 0);
+      sourceNode = node;
+      status = "playing";
+      errorMessage = null;
+      if (typeof audioCtx.resume === "function" && audioCtx.state === "suspended") {
+        audioCtx.resume().catch(function () {});
+      }
+      node.start(0, offsetSecs);
+      if (typeof root.setInterval === "function") {
+        tickTimer = root.setInterval(function () {
+          if (mySeq !== loadSeq || status !== "playing") {
+            stopTick();
+            return;
+          }
+          emitState();
+        }, 250);
+      }
+      emitState();
+    }
+
+    function dispose() {
+      loadSeq += 1;
+      stopTick();
+      stopSourceNode();
+      decodedBuffer = null;
+      if (audioCtx) {
+        const ctxToClose = audioCtx;
+        audioCtx = null;
+        if (typeof ctxToClose.close === "function") {
+          try {
+            const p = ctxToClose.close();
+            if (p && typeof p.catch === "function") p.catch(function () {});
+          } catch {
+            // Ignore close error
+          }
+        }
+      }
+      activeSha = null;
+      status = "idle";
+      errorMessage = null;
+      offsetSecs = 0;
+      startedAtCtxTime = 0;
+      durationSecs = 0;
+      emitState();
+    }
+
+    async function play(sha256) {
+      const cleanSha = String(sha256 || "").trim().toLowerCase();
+      if (!HEX64_RE.test(cleanSha)) {
+        status = "error";
+        errorMessage = "Audio file reference is invalid.";
+        emitState();
+        return;
+      }
+      if (activeSha === cleanSha && decodedBuffer && audioCtx) {
+        if (status === "playing") return;
+        startPlaybackFrom(offsetSecs >= durationSecs ? 0 : offsetSecs);
+        return;
+      }
+
+      // Enforce <= 1 active decoded AudioBuffer in RAM: tear down previous buffer/context immediately
+      dispose();
+      const mySeq = loadSeq;
+      activeSha = cleanSha;
+      status = "loading";
+      errorMessage = null;
+      emitState();
+
+      try {
+        if (typeof fetchAudioBuffer !== "function") {
+          throw new Error("Audio loader is unavailable.");
+        }
+        const rawBuf = await fetchAudioBuffer(cleanSha);
+        if (mySeq !== loadSeq) return;
+        if (!rawBuf || typeof rawBuf.byteLength !== "number" || rawBuf.byteLength <= 0) {
+          throw new Error("Empty audio file received.");
+        }
+        if (rawBuf.byteLength > maxBytes) {
+          throw new Error("Audio file exceeds the 15 MB limit.");
+        }
+        const ctx = createAudioContext();
+        if (mySeq !== loadSeq) {
+          if (typeof ctx.close === "function") ctx.close().catch(function () {});
+          return;
+        }
+        audioCtx = ctx;
+        const decoded = await ctx.decodeAudioData(rawBuf.slice(0));
+        if (mySeq !== loadSeq) {
+          if (audioCtx === ctx && typeof ctx.close === "function") {
+            ctx.close().catch(function () {});
+            audioCtx = null;
+          }
+          return;
+        }
+        decodedBuffer = decoded;
+        durationSecs = Number(decoded && decoded.duration) > 0 ? Number(decoded.duration) : 0;
+        if (onDurationKnown && durationSecs > 0) {
+          onDurationKnown(cleanSha, Math.min(CLASSROOM_AUDIO_MAX_DURATION_SECS, Math.max(1, Math.round(durationSecs))));
+        }
+        offsetSecs = 0;
+        startPlaybackFrom(0);
+      } catch (err) {
+        if (mySeq !== loadSeq) return;
+        stopTick();
+        stopSourceNode();
+        decodedBuffer = null;
+        if (audioCtx && typeof audioCtx.close === "function") {
+          try {
+            const p = audioCtx.close();
+            if (p && typeof p.catch === "function") p.catch(function () {});
+          } catch {
+            // Ignore close error
+          }
+        }
+        audioCtx = null;
+        status = "error";
+        errorMessage = err && err.message ? String(err.message) : "Could not play audio file.";
+        emitState();
+      }
+    }
+
+    function pause() {
+      if (status !== "playing") return;
+      offsetSecs = getCurrentTimeSecs();
+      stopTick();
+      stopSourceNode();
+      status = "paused";
+      emitState();
+    }
+
+    function togglePlay(sha256) {
+      const cleanSha = String(sha256 || "").trim().toLowerCase();
+      if (activeSha === cleanSha && status === "playing") {
+        pause();
+        return Promise.resolve();
+      }
+      return play(cleanSha);
+    }
+
+    function seekTo(targetSecs) {
+      if (!decodedBuffer || durationSecs <= 0) return;
+      const clamped = Math.max(0, Math.min(durationSecs, Number(targetSecs) || 0));
+      if (status === "playing") {
+        startPlaybackFrom(clamped);
+      } else {
+        offsetSecs = clamped;
+        emitState();
+      }
+    }
+
+    function seekBy(deltaSecs) {
+      if (!decodedBuffer || durationSecs <= 0) return;
+      seekTo(getCurrentTimeSecs() + Number(deltaSecs || 0));
+    }
+
+    function retry(sha256) {
+      const targetSha = sha256 || activeSha;
+      if (!targetSha) return Promise.resolve();
+      return play(targetSha);
+    }
+
+    return {
+      play,
+      pause,
+      togglePlay,
+      seekTo,
+      seekBy,
+      retry,
+      dispose,
+      getSnapshot,
+    };
+  }
+
   function normalizeClassroomCourse(item) {
     const src = item && typeof item === "object" ? item : {};
     const rolesRaw = Array.isArray(src.allowed_roles) ? src.allowed_roles : [];
@@ -1053,6 +1751,36 @@
       ? src.lesson_refs.map((x) => String(x || "").trim()).filter(Boolean)
       : [];
     const parsedCover = parseBlossomCoverUrl(src.cover_image_url);
+    const rawStatus = typeof src.status === "string" ? src.status.trim().toLowerCase() : "published";
+    const status = CLASSROOM_STATUS_SET.has(rawStatus) ? rawStatus : "published";
+    const rawPacing = typeof src.pacing_mode === "string" ? src.pacing_mode.trim().toLowerCase() : "free";
+    const pacingMode = CLASSROOM_PACING_SET.has(rawPacing) ? rawPacing : "free";
+    const unlockedRaw = Array.isArray(src.unlocked_lessons) ? src.unlocked_lessons : [];
+    const unlockedLessons = [];
+    for (let i = 0; i < unlockedRaw.length && unlockedLessons.length < MAX_CLASSROOM_UNLOCKED_LESSONS; i += 1) {
+      const ref = String(unlockedRaw[i] || "").trim().toLowerCase();
+      if (LESSON_REF_RE.test(ref) && !unlockedLessons.includes(ref)) {
+        unlockedLessons.push(ref);
+      }
+    }
+    const modulesRaw = Array.isArray(src.modules) ? src.modules : [];
+    const modules = [];
+    const seenModIds = new Set();
+    for (let i = 0; i < modulesRaw.length && modules.length < MAX_CLASSROOM_MODULES_PER_COURSE; i += 1) {
+      const m = modulesRaw[i];
+      if (!m || typeof m !== "object") continue;
+      const id = String(m.id || "").trim().toLowerCase();
+      const title = String(m.title || "").trim();
+      const order = Math.trunc(Number(m.order ?? i));
+      if (!CLASSROOM_MODULE_ID_RE.test(id) || seenModIds.has(id) || !title || title.length > 80) continue;
+      if (!Number.isFinite(order) || order < 0 || order > 9999) continue;
+      seenModIds.add(id);
+      modules.push({ id, title, order });
+    }
+    modules.sort(function (a, b) {
+      return a.order - b.order;
+    });
+
     return {
       d_slug: String(src.d_slug || ""),
       title: String(src.title || src.d_slug || "Untitled Course"),
@@ -1060,6 +1788,14 @@
       cover_image_url: parsedCover ? parsedCover.url : null,
       allowed_roles: allowedRoles,
       lesson_refs: lessonRefs,
+      status,
+      publish_at_unix: status === "scheduled" ? parseOptionalClassroomTimestamp(src.publish_at_unix) : null,
+      pacing_mode: pacingMode,
+      require_sequential_order: Boolean(src.require_sequential_order),
+      require_quiz_pass: Boolean(src.require_quiz_pass),
+      cohort_start_unix: parseOptionalClassroomTimestamp(src.cohort_start_unix),
+      unlocked_lessons: unlockedLessons,
+      modules,
       author_pubkey: String(src.author_pubkey || "").toLowerCase(),
       created_at: Number(src.created_at || 0),
       event_id: String(src.event_id || "").toLowerCase(),
@@ -1069,6 +1805,33 @@
   function normalizeClassroomLesson(item) {
     const src = item && typeof item === "object" ? item : {};
     const quizJson = typeof src.quiz_json === "string" && src.quiz_json.trim() !== "" ? src.quiz_json : null;
+    const rawStatus = typeof src.status === "string" ? src.status.trim().toLowerCase() : "published";
+    const status = CLASSROOM_STATUS_SET.has(rawStatus) ? rawStatus : "published";
+    const rawAnchor = typeof src.drip_anchor === "string" ? src.drip_anchor.trim().toLowerCase() : "enrollment";
+    const dripAnchor = CLASSROOM_DRIP_ANCHOR_SET.has(rawAnchor) ? rawAnchor : "enrollment";
+    const rawDays = src.unlock_after_days;
+    const unlockAfterDays =
+      rawDays !== null && rawDays !== undefined && rawDays !== "" && Number.isFinite(Number(rawDays))
+        ? Math.max(0, Math.min(3650, Math.trunc(Number(rawDays))))
+        : null;
+    const rawPrereq = typeof src.prerequisite === "string" ? src.prerequisite.trim().toLowerCase() : "";
+    const prerequisite = LESSON_REF_RE.test(rawPrereq) ? rawPrereq : null;
+    const rawModId = typeof src.module_id === "string" ? src.module_id.trim().toLowerCase() : "";
+    const moduleId = CLASSROOM_MODULE_ID_RE.test(rawModId) ? rawModId : null;
+    const parsedAudio = parseBlossomCoverUrl(src.audio_url);
+    const rawAudioSecs = src.audio_duration_secs;
+    const audioDurationSecs =
+      rawAudioSecs !== null &&
+      rawAudioSecs !== undefined &&
+      rawAudioSecs !== "" &&
+      Number.isFinite(Number(rawAudioSecs)) &&
+      Math.trunc(Number(rawAudioSecs)) >= 1 &&
+      Math.trunc(Number(rawAudioSecs)) <= CLASSROOM_AUDIO_MAX_DURATION_SECS
+        ? Math.trunc(Number(rawAudioSecs))
+        : null;
+    const rawVideo = typeof src.video_url === "string" ? src.video_url.trim() : "";
+    const videoUrl = extractYoutubeVideoId(rawVideo) ? rawVideo : null;
+
     return {
       d_slug: String(src.d_slug || ""),
       title: String(src.title || src.d_slug || "Untitled Lesson"),
@@ -1079,6 +1842,18 @@
       content: String(src.content || ""),
       has_quiz: Boolean(src.has_quiz || quizJson),
       quiz_json: quizJson,
+      status,
+      publish_at_unix: status === "scheduled" ? parseOptionalClassroomTimestamp(src.publish_at_unix) : null,
+      unlock_at_unix: parseOptionalClassroomTimestamp(src.unlock_at_unix),
+      unlock_after_days: unlockAfterDays,
+      drip_anchor: dripAnchor,
+      prerequisite,
+      require_quiz_pass: typeof src.require_quiz_pass === "boolean" ? src.require_quiz_pass : null,
+      module_id: moduleId,
+      has_assignment: Boolean(src.has_assignment),
+      audio_url: parsedAudio ? parsedAudio.url : null,
+      audio_duration_secs: audioDurationSecs,
+      video_url: videoUrl,
       author_pubkey: String(src.author_pubkey || "").toLowerCase(),
       created_at: Number(src.created_at || 0),
       event_id: String(src.event_id || "").toLowerCase(),
@@ -1280,6 +2055,7 @@
     { type: "bullet_list", label: "Bullet List", icon: "list" },
     { type: "numbered_list", label: "Numbered List", icon: "list" },
     { type: "checklist", label: "Checklist", icon: "checklist" },
+    { type: "image", label: "Inline Image", icon: "image" },
     { type: "code", label: "Code Block", icon: "file" },
     { type: "divider", label: "Divider", icon: "menu" },
   ]);
@@ -1303,6 +2079,18 @@
           : [{ checked: false, text: "" }];
       return { id, type: "checklist", items };
     }
+    if (t === "image") {
+      const parsed = parseBlossomCoverUrl(src.url);
+      return {
+        id,
+        type: "image",
+        url: parsed ? parsed.url : "",
+        sha256: parsed ? parsed.sha256 : "",
+        alt: String(src.alt || ""),
+        uploading: false,
+        error: null,
+      };
+    }
     if (t === "code") {
       return { id, type: "code", lang: String(src.lang || ""), text: String(src.text || "") };
     }
@@ -1310,6 +2098,17 @@
       return { id, type: "divider", text: "" };
     }
     return { id, type: t, text: String(src.text || "") };
+  }
+
+  function parseStandaloneMarkdownImageLine(trimmedLine) {
+    if (!trimmedLine.startsWith("![")) return null;
+    const closeIdx = trimmedLine.lastIndexOf("](");
+    if (closeIdx < 2 || !trimmedLine.endsWith(")")) return null;
+    const alt = trimmedLine.slice(2, closeIdx);
+    const dest = trimmedLine.slice(closeIdx + 2, -1).trim();
+    const parsed = parseBlossomCoverUrl(dest);
+    if (!parsed) return null;
+    return { alt, url: parsed.url, sha256: parsed.sha256 };
   }
 
   function sanitizeImportedMarkdown(rawMarkdown) {
@@ -1322,6 +2121,7 @@
     const bareScriptSchemeRe = new RegExp("(?:" + "java" + "script|vb" + "script)\\s*:", "gi");
     const dangerousDataUriRe = /data:\s*(?:text\/|image\/|application\/|audio\/|video\/|,|;|base64)[^\s)\]"']*/gi;
     const inlineHandlerRe = /(^|[^a-z0-9])on[a-z]+\s*=/gi;
+    const inlineImgRe = /!\[([^\]]*)\]\(([^)]+)\)/g;
 
     for (let pass = 0; pass < 10; pass += 1) {
       const prev = clean;
@@ -1332,6 +2132,9 @@
       clean = clean.replace(bareScriptSchemeRe, "");
       clean = clean.replace(dangerousDataUriRe, "");
       clean = clean.replace(inlineHandlerRe, "$1");
+      clean = clean.replace(inlineImgRe, function (whole, alt, dest) {
+        return parseBlossomCoverUrl(String(dest || "").trim()) ? whole : String(alt || "").trim();
+      });
       if (clean === prev) break;
     }
     return clean.trim();
@@ -1364,6 +2167,13 @@
 
       if (/^(?:---|\*\*\*|___)\s*$/.test(trimmed)) {
         blocks.push(createNotionBlock("divider"));
+        i += 1;
+        continue;
+      }
+
+      const imgLine = parseStandaloneMarkdownImageLine(trimmed);
+      if (imgLine) {
+        blocks.push(createNotionBlock("image", { url: imgLine.url, alt: imgLine.alt }));
         i += 1;
         continue;
       }
@@ -1441,6 +2251,7 @@
           !cur ||
           cur.startsWith("```") ||
           cur.startsWith(">") ||
+          parseStandaloneMarkdownImageLine(cur) !== null ||
           /^(#{1,3})\s+/.test(cur) ||
           /^(?:---|\*\*\*|___)\s*$/.test(cur) ||
           /^[-*]\s+/.test(cur) ||
@@ -1498,6 +2309,15 @@
           .filter(function (it) { return String((it && it.text) || "").trim().length > 0; })
           .map(function (it) { return "- [" + (it.checked ? "x" : " ") + "] " + String(it.text).trim(); });
         if (lines.length > 0) chunks.push(lines.join("\n"));
+      } else if (blk.type === "image") {
+        const parsed = parseBlossomCoverUrl(blk.url);
+        if (parsed) {
+          const cleanAlt = String(blk.alt || "Lesson image")
+            .replace(/[\r\n\[\]]/g, " ")
+            .replace(/\s+/g, " ")
+            .trim();
+          chunks.push("![" + (cleanAlt || "Lesson image") + "](" + parsed.url + ")");
+        }
       } else if (blk.type === "code") {
         const lang = String(blk.lang || "").replace(/[^a-zA-Z0-9_-]/g, "");
         chunks.push("```" + lang + "\n" + String(blk.text || "") + "\n```");
@@ -1588,8 +2408,9 @@
     return nodes;
   }
 
-  function renderNotionBlocksPreview(container, blocks) {
+  function renderNotionBlocksPreview(container, blocks, options) {
     if (!container) return;
+    const opts = options && typeof options === "object" ? options : {};
     const list = Array.isArray(blocks) ? blocks : [];
     const rendered = [];
     for (let i = 0; i < list.length; i += 1) {
@@ -1646,6 +2467,37 @@
             ),
           );
         }
+      } else if (b.type === "image") {
+        const parsed = parseBlossomCoverUrl(b.url);
+        if (parsed) {
+          const cachedDataUrl =
+            typeof opts.getMediaImageDataUrl === "function" ? opts.getMediaImageDataUrl(parsed.sha256) : null;
+          const imgHolder = el("div", { className: "studio-image-preview-wrap" });
+          if (isSafeImageDataUrl(cachedDataUrl)) {
+            imgHolder.appendChild(
+              createSafeImageEl(cachedDataUrl, b.alt || "Lesson image", opts.imageClassName || "mobile-preview-image"),
+            );
+          } else {
+            imgHolder.appendChild(
+              el("span", { className: "studio-image-placeholder", text: b.alt || "Loading lesson image\u2026" }),
+            );
+            if (typeof opts.ensureMediaImageDataUrl === "function") {
+              opts.ensureMediaImageDataUrl(parsed.sha256).then(function (dataUrl) {
+                if (!imgHolder.isConnected) return;
+                if (isSafeImageDataUrl(dataUrl)) {
+                  imgHolder.replaceChildren(
+                    createSafeImageEl(dataUrl, b.alt || "Lesson image", opts.imageClassName || "mobile-preview-image"),
+                  );
+                } else {
+                  imgHolder.replaceChildren(
+                    el("span", { className: "studio-image-placeholder", text: "Image preview unavailable" }),
+                  );
+                }
+              });
+            }
+          }
+          rendered.push(imgHolder);
+        }
       } else if (b.type === "code" && String(b.text || "").trim()) {
         rendered.push(el("pre", null, el("code", { text: b.text })));
       } else if (b.type === "divider") {
@@ -1658,6 +2510,20 @@
       rendered.push(el("p", { className: "md-preview-empty", text: "Start adding blocks to see how learners will read this lesson." }));
     }
     container.replaceChildren(...rendered);
+  }
+
+  function assertSafeClassroomPlainText(value, label, allowNewlines) {
+    const str = String(value || "");
+    const htmlCheck = detectRawHtmlOrScript(str);
+    if (!htmlCheck.ok) {
+      throw new Error(label + ": " + htmlCheck.reason);
+    }
+    if (hasForbiddenControlOrBidi(str, Boolean(allowNewlines))) {
+      throw new Error(label + ": control or invisible Unicode characters are not allowed.");
+    }
+    if (containsGpsPattern(str)) {
+      throw new Error(label + ": GPS coordinates and map links are not allowed.");
+    }
   }
 
   function buildQuizSchemaV1(input) {
@@ -1688,13 +2554,18 @@
       if (!prompt) {
         throw new Error("Question #" + String(i + 1) + " prompt is required.");
       }
-      const promptHtmlCheck = detectRawHtmlOrScript(prompt);
-      if (!promptHtmlCheck.ok) {
-        throw new Error("Question #" + String(i + 1) + ": " + promptHtmlCheck.reason);
-      }
+      assertSafeClassroomPlainText(prompt, "Question #" + String(i + 1), false);
       const rawChoices = Array.isArray(q.choices) ? q.choices : [];
-      if (rawChoices.length < 2 || rawChoices.length > 4) {
-        throw new Error("Question #" + String(i + 1) + " must have between 2 and 4 answer choices.");
+      if (rawChoices.length < CLASSROOM_QUIZ_MIN_CHOICES || rawChoices.length > CLASSROOM_QUIZ_MAX_CHOICES) {
+        throw new Error(
+          "Question #" +
+            String(i + 1) +
+            " must have between " +
+            String(CLASSROOM_QUIZ_MIN_CHOICES) +
+            " and " +
+            String(CLASSROOM_QUIZ_MAX_CHOICES) +
+            " answer choices.",
+        );
       }
       const choices = [];
       const choiceIds = new Set();
@@ -1705,10 +2576,7 @@
         if (!cText) {
           throw new Error("Question #" + String(i + 1) + ", choice " + cId.toUpperCase() + " cannot be empty.");
         }
-        const cHtml = detectRawHtmlOrScript(cText);
-        if (!cHtml.ok) {
-          throw new Error("Question #" + String(i + 1) + " choice: " + cHtml.reason);
-        }
+        assertSafeClassroomPlainText(cText, "Question #" + String(i + 1) + " choice", false);
         if (choiceIds.has(cId)) {
           throw new Error("Question #" + String(i + 1) + " has duplicate choice ID " + cId);
         }
@@ -1727,10 +2595,7 @@
       };
       const explanation = String(q.explanation_plain_text ?? q.explanation ?? "").trim();
       if (explanation) {
-        const expHtml = detectRawHtmlOrScript(explanation);
-        if (!expHtml.ok) {
-          throw new Error("Question #" + String(i + 1) + " explanation: " + expHtml.reason);
-        }
+        assertSafeClassroomPlainText(explanation, "Question #" + String(i + 1) + " explanation", false);
         builtQ.explanation_plain_text = explanation;
       }
       questions.push(builtQ);
@@ -1757,22 +2622,15 @@
     const src = input && typeof input === "object" ? input : {};
     const slug = String(src.slug || "").trim().toLowerCase();
     if (!isValidClassroomSlug(slug)) {
-      throw new Error("Course slug must start with a-z or 0-9 and use only lowercase letters, numbers, '-' or '_' (1-128 chars).");
+      throw new Error("Course identifier must start with a-z or 0-9 and use only lowercase letters, numbers, '-' or '_' (1-128 chars).");
     }
     const title = String(src.title || "").trim();
     if (!title || title.length > 128) {
       throw new Error("Course title is required (1 to 128 characters).");
     }
     const description = String(src.description || "").trim();
-    for (const [label, val] of [
-      ["Course title", title],
-      ["Course description", description],
-    ]) {
-      const check = detectRawHtmlOrScript(val);
-      if (!check.ok) {
-        throw new Error(label + ": " + check.reason);
-      }
-    }
+    assertSafeClassroomPlainText(title, "Course title", false);
+    assertSafeClassroomPlainText(description, "Course description", true);
 
     const rawRoles = Array.isArray(src.allowedRoles)
       ? src.allowedRoles
@@ -1840,6 +2698,103 @@
       }
     }
 
+    // Additive ADR-0006 §17.1 course metadata tags (emitted when supplied)
+    if (src.status !== undefined && src.status !== null && String(src.status).trim() !== "") {
+      const status = String(src.status).trim().toLowerCase();
+      if (!CLASSROOM_STATUS_SET.has(status)) {
+        throw new Error("Course visibility must be draft, scheduled, published, or archived.");
+      }
+      tags.push(["status", status]);
+      const rawPubAt = src.publishAtUnix ?? src.publish_at_unix;
+      if (status === "scheduled") {
+        const pubTs = parseOptionalClassroomTimestamp(rawPubAt);
+        if (pubTs === null) {
+          throw new Error("Scheduled courses require a valid publish date and time.");
+        }
+        tags.push(["publish_at_unix", String(pubTs)]);
+      } else if (rawPubAt !== undefined && rawPubAt !== null && rawPubAt !== "") {
+        throw new Error("Publish date can only be set when visibility is Scheduled.");
+      }
+    }
+
+    const rawPacing = src.pacingMode ?? src.pacing_mode;
+    if (rawPacing !== undefined && rawPacing !== null && String(rawPacing).trim() !== "") {
+      const pacing = String(rawPacing).trim().toLowerCase();
+      if (!CLASSROOM_PACING_SET.has(pacing)) {
+        throw new Error("Invalid course pacing mode.");
+      }
+      tags.push(["pacing_mode", pacing]);
+    }
+
+    const reqSeq = src.requireSequentialOrder ?? src.require_sequential_order;
+    if (typeof reqSeq === "boolean") {
+      tags.push(["require_sequential_order", reqSeq ? "true" : "false"]);
+    }
+
+    const reqQuiz = src.requireQuizPass ?? src.require_quiz_pass;
+    if (typeof reqQuiz === "boolean") {
+      tags.push(["require_quiz_pass", reqQuiz ? "true" : "false"]);
+    }
+
+    const rawCohort = src.cohortStartUnix ?? src.cohort_start_unix;
+    if (rawCohort !== undefined && rawCohort !== null && rawCohort !== "") {
+      const cohortTs = parseOptionalClassroomTimestamp(rawCohort);
+      if (cohortTs === null) {
+        throw new Error("Cohort start date must be between 2020 and 2100.");
+      }
+      tags.push(["cohort_start_unix", String(cohortTs)]);
+    }
+
+    const rawUnlocked = src.unlockedLessons ?? src.unlocked_lessons;
+    if (Array.isArray(rawUnlocked) && rawUnlocked.length > 0) {
+      const seenUnlocked = new Set();
+      for (let i = 0; i < rawUnlocked.length; i += 1) {
+        const ref = String(rawUnlocked[i] || "").trim().toLowerCase();
+        if (!LESSON_REF_RE.test(ref)) {
+          throw new Error("Invalid unlocked lesson reference: " + ref);
+        }
+        if (!seenUnlocked.has(ref)) {
+          if (seenUnlocked.size >= MAX_CLASSROOM_UNLOCKED_LESSONS) {
+            throw new Error("A course can have at most " + String(MAX_CLASSROOM_UNLOCKED_LESSONS) + " manually unlocked lessons.");
+          }
+          seenUnlocked.add(ref);
+          tags.push(["unlocked_lesson", ref]);
+        }
+      }
+    }
+
+    if (Array.isArray(src.modules) && src.modules.length > 0) {
+      if (src.modules.length > MAX_CLASSROOM_MODULES_PER_COURSE) {
+        throw new Error("A course can have at most " + String(MAX_CLASSROOM_MODULES_PER_COURSE) + " modules.");
+      }
+      const seenModIds = new Set();
+      for (let i = 0; i < src.modules.length; i += 1) {
+        const mod = src.modules[i] || {};
+        const modId = String(mod.id || "").trim().toLowerCase();
+        const modTitle = String(mod.title || "").trim();
+        const modOrder = Math.trunc(Number(mod.order ?? i));
+        if (!CLASSROOM_MODULE_ID_RE.test(modId)) {
+          throw new Error("Module identifier must be 1-64 lowercase alphanumeric, '-' or '_' characters.");
+        }
+        if (seenModIds.has(modId)) {
+          throw new Error("Duplicate module identifier: " + modId);
+        }
+        if (!modTitle || modTitle.length > 80) {
+          throw new Error("Module title is required (1 to 80 characters).");
+        }
+        assertSafeClassroomPlainText(modTitle, "Module title", false);
+        if (!Number.isFinite(modOrder) || modOrder < 0 || modOrder > 9999) {
+          throw new Error("Module order must be between 0 and 9999.");
+        }
+        seenModIds.add(modId);
+        tags.push(["module", modId, modTitle, String(modOrder)]);
+      }
+    }
+
+    if (tags.length > MAX_CLASSROOM_EVENT_TAGS) {
+      throw new Error("Course metadata exceeds maximum limit (" + String(MAX_CLASSROOM_EVENT_TAGS) + " entries).");
+    }
+
     const createdAt =
       typeof src.createdAt === "number" && Number.isFinite(src.createdAt) && src.createdAt > 0
         ? Math.trunc(src.createdAt)
@@ -1862,7 +2817,7 @@
     const src = input && typeof input === "object" ? input : {};
     const slug = String(src.slug || "").trim().toLowerCase();
     if (!isValidClassroomSlug(slug)) {
-      throw new Error("Lesson slug must start with a-z or 0-9 and use only lowercase letters, numbers, '-' or '_' (1-128 chars).");
+      throw new Error("Lesson identifier must start with a-z or 0-9 and use only lowercase letters, numbers, '-' or '_' (1-128 chars).");
     }
     const title = String(src.title || "").trim();
     if (!title || title.length > 128) {
@@ -1871,26 +2826,24 @@
     const summary = String(src.summary || "").trim();
     const courseSlug = String(src.courseSlug || "").trim().toLowerCase();
     if (courseSlug && !isValidClassroomSlug(courseSlug)) {
-      throw new Error("Course slug tag must be a valid lowercase slug.");
+      throw new Error("Course identifier must be a valid lowercase slug.");
     }
     const duration = String(src.duration || "").trim();
     const format = String(src.format || "Reading").trim() || "Reading";
     const content = String(src.content || "").trim();
     if (!content) {
-      throw new Error("Lesson Markdown content cannot be empty.");
+      throw new Error("Lesson content cannot be empty.");
     }
 
-    for (const [label, val] of [
-      ["Lesson title", title],
-      ["Lesson summary", summary],
-      ["Duration", duration],
-      ["Format", format],
-      ["Lesson content", content],
-    ]) {
-      const check = detectRawHtmlOrScript(val);
-      if (!check.ok) {
-        throw new Error(label + ": " + check.reason);
-      }
+    assertSafeClassroomPlainText(title, "Lesson title", false);
+    assertSafeClassroomPlainText(summary, "Lesson summary", false);
+    assertSafeClassroomPlainText(duration, "Duration", false);
+    assertSafeClassroomPlainText(format, "Format", false);
+    assertSafeClassroomPlainText(content, "Lesson content", true);
+
+    const imgPinCheck = validateMarkdownPinnedImagesLinear(content);
+    if (!imgPinCheck.ok) {
+      throw new Error(imgPinCheck.reason || "External image URLs are not allowed in lessons.");
     }
 
     const tags = [
@@ -1913,6 +2866,114 @@
       tags.push(["quiz_json", JSON.stringify(quizObj)]);
     }
 
+    // Additive ADR-0006 §17.1 lesson gating, module, homework & media tags (emitted when supplied)
+    if (src.status !== undefined && src.status !== null && String(src.status).trim() !== "") {
+      const status = String(src.status).trim().toLowerCase();
+      if (!CLASSROOM_STATUS_SET.has(status)) {
+        throw new Error("Lesson status must be draft, scheduled, published, or archived.");
+      }
+      tags.push(["status", status]);
+      const rawPubAt = src.publishAtUnix ?? src.publish_at_unix;
+      if (status === "scheduled") {
+        const pubTs = parseOptionalClassroomTimestamp(rawPubAt);
+        if (pubTs === null) {
+          throw new Error("Scheduled lessons require a valid publish date and time.");
+        }
+        tags.push(["publish_at_unix", String(pubTs)]);
+      } else if (rawPubAt !== undefined && rawPubAt !== null && rawPubAt !== "") {
+        throw new Error("Publish date can only be set when lesson status is Scheduled.");
+      }
+    }
+
+    const rawUnlockAt = src.unlockAtUnix ?? src.unlock_at_unix;
+    if (rawUnlockAt !== undefined && rawUnlockAt !== null && rawUnlockAt !== "") {
+      const unlockTs = parseOptionalClassroomTimestamp(rawUnlockAt);
+      if (unlockTs === null) {
+        throw new Error("Lesson unlock date must be between 2020 and 2100.");
+      }
+      tags.push(["unlock_at_unix", String(unlockTs)]);
+    }
+
+    const rawAfterDays = src.unlockAfterDays ?? src.unlock_after_days;
+    if (rawAfterDays !== undefined && rawAfterDays !== null && rawAfterDays !== "") {
+      const days = Math.trunc(Number(rawAfterDays));
+      if (!Number.isFinite(days) || days < 0 || days > 3650) {
+        throw new Error("Unlock after days must be an integer between 0 and 3650.");
+      }
+      if (days > 0) {
+        tags.push(["unlock_after_days", String(days)]);
+        const rawAnchor = src.dripAnchor ?? src.drip_anchor ?? "enrollment";
+        const anchor = String(rawAnchor).trim().toLowerCase();
+        if (!CLASSROOM_DRIP_ANCHOR_SET.has(anchor)) {
+          throw new Error("Invalid drip anchor option.");
+        }
+        tags.push(["drip_anchor", anchor]);
+      }
+    }
+
+    const rawPrereq = src.prerequisite;
+    if (rawPrereq !== undefined && rawPrereq !== null && String(rawPrereq).trim() !== "") {
+      const prereq = String(rawPrereq).trim().toLowerCase();
+      if (!LESSON_REF_RE.test(prereq)) {
+        throw new Error("Prerequisite must reference a valid lesson.");
+      }
+      const authorPk = String(src.authorPubkey || "").trim().toLowerCase();
+      const prereqSlug = prereq.split(":").slice(2).join(":");
+      if ((HEX64_RE.test(authorPk) && prereq === "30023:" + authorPk + ":" + slug) || (!authorPk && prereqSlug === slug)) {
+        throw new Error("A lesson cannot require itself as a prerequisite.");
+      }
+      tags.push(["prerequisite", prereq]);
+    }
+
+    const reqQuizPass = src.requireQuizPass ?? src.require_quiz_pass;
+    if (typeof reqQuizPass === "boolean") {
+      tags.push(["require_quiz_pass", reqQuizPass ? "true" : "false"]);
+    }
+
+    const rawModId = src.moduleId ?? src.module_id;
+    if (rawModId !== undefined && rawModId !== null && String(rawModId).trim() !== "") {
+      const modId = String(rawModId).trim().toLowerCase();
+      if (!CLASSROOM_MODULE_ID_RE.test(modId)) {
+        throw new Error("Module identifier is invalid.");
+      }
+      tags.push(["module", modId]);
+    }
+
+    const hasAssignment = src.hasAssignment ?? src.has_assignment;
+    if (hasAssignment === true) {
+      tags.push(["has_assignment", "true"]);
+    }
+
+    const rawAudioUrl = src.audioUrl ?? src.audio_url;
+    if (rawAudioUrl !== undefined && rawAudioUrl !== null && String(rawAudioUrl).trim() !== "") {
+      const parsedAudio = parseBlossomCoverUrl(rawAudioUrl);
+      if (!parsedAudio) {
+        throw new Error("Audio URL must be uploaded to this community media server.");
+      }
+      tags.push(["audio_url", parsedAudio.url]);
+      const rawDurSecs = src.audioDurationSecs ?? src.audio_duration_secs;
+      if (rawDurSecs !== undefined && rawDurSecs !== null && rawDurSecs !== "") {
+        const secs = Math.trunc(Number(rawDurSecs));
+        if (!Number.isFinite(secs) || secs < 1 || secs > CLASSROOM_AUDIO_MAX_DURATION_SECS) {
+          throw new Error("Audio duration must be between 1 second and 4 hours (14400 seconds).");
+        }
+        tags.push(["audio_duration", String(secs)]);
+      }
+    }
+
+    const rawVideoUrl = src.videoUrl ?? src.video_url;
+    if (rawVideoUrl !== undefined && rawVideoUrl !== null && String(rawVideoUrl).trim() !== "") {
+      const cleanVideo = String(rawVideoUrl).trim();
+      if (!extractYoutubeVideoId(cleanVideo)) {
+        throw new Error("Video link must be a valid HTTPS YouTube URL (youtu.be, youtube.com/watch?v=, or youtube-nocookie.com/embed/).");
+      }
+      tags.push(["video_url", cleanVideo]);
+    }
+
+    if (tags.length > MAX_CLASSROOM_EVENT_TAGS) {
+      throw new Error("Lesson metadata exceeds maximum limit (" + String(MAX_CLASSROOM_EVENT_TAGS) + " entries).");
+    }
+
     const createdAt =
       typeof src.createdAt === "number" && Number.isFinite(src.createdAt) && src.createdAt > 0
         ? Math.trunc(src.createdAt)
@@ -1929,6 +2990,65 @@
       summary_label: summaryLabel,
       d_slug: slug,
       quiz: quizObj,
+    };
+  }
+
+  function buildClassroomDeleteEventDraft(input) {
+    const src = input && typeof input === "object" ? input : {};
+    const rawTargets = Array.isArray(src.targets) ? src.targets : [];
+    const targets = [];
+    const kindSet = new Set();
+    for (let i = 0; i < rawTargets.length; i += 1) {
+      const coord = String(rawTargets[i] || "").trim().toLowerCase();
+      const m = CLASSROOM_COORD_RE.exec(coord);
+      if (!m) {
+        throw new Error("Invalid Classroom coordinate for permanent delete.");
+      }
+      if (!targets.includes(coord)) {
+        targets.push(coord);
+        kindSet.add(m[1]);
+      }
+    }
+    if (targets.length === 0 || targets.length > 64) {
+      throw new Error("Permanent delete requires between 1 and 64 valid Classroom targets.");
+    }
+    const reason = String(src.reason || "").trim();
+    if (reason.length > 256) {
+      throw new Error("Delete reason must be 256 characters or fewer.");
+    }
+    if (reason) {
+      assertSafeClassroomPlainText(reason, "Delete reason", false);
+    }
+
+    const tags = [["-"]];
+    for (let i = 0; i < targets.length; i += 1) {
+      tags.push(["a", targets[i]]);
+    }
+    for (const k of Array.from(kindSet).sort()) {
+      tags.push(["k", k]);
+    }
+
+    const firstSlug = targets[0].split(":").slice(2).join(":");
+    const createdAt =
+      typeof src.createdAt === "number" && Number.isFinite(src.createdAt) && src.createdAt > 0
+        ? Math.trunc(src.createdAt)
+        : Math.floor(Date.now() / 1000);
+    const summaryLabel = sanitizeSummaryLabel(
+      "Permanent Delete: ",
+      src.summaryTitle || src.summary_label || firstSlug,
+      firstSlug,
+    );
+
+    return {
+      event: {
+        kind: 5,
+        created_at: createdAt,
+        tags,
+        content: reason,
+      },
+      summary_label: summaryLabel,
+      d_slug: firstSlug,
+      targets,
     };
   }
 
@@ -1961,6 +3081,14 @@
       coverUploadSeq: 0,
       allowedRoles: new Set(["neighbor", "verified_merchant"]),
       lessonRefs: [],
+      status: "draft",
+      publishAtInput: "",
+      pacingMode: "free",
+      requireSequentialOrder: false,
+      requireQuizPass: false,
+      cohortStartInput: "",
+      unlockedLessons: [],
+      modules: [],
     };
   }
 
@@ -1975,6 +3103,18 @@
       duration: "5 min",
       format: "Reading",
       content: "",
+      status: "draft",
+      publishAtInput: "",
+      unlockAtInput: "",
+      unlockAfterDays: "",
+      dripAnchor: "enrollment",
+      prerequisite: "",
+      requireQuizPassMode: "inherit", // "inherit" | "true" | "false"
+      moduleId: "",
+      hasAssignment: false,
+      audioUrl: null,
+      audioDurationSecs: null,
+      videoUrl: "",
       attachQuiz: false,
       passThresholdPct: 80,
       questions: [makeBlankQuizQuestion(1)],
@@ -2622,15 +3762,39 @@
       claimActionBusy: false,
       shopInviteModal: null,
 
-      // Classroom Authoring & Zero-Custody Phone Signing Queue (ADR-0006 §13)
+      // Classroom Authoring & Zero-Custody Phone Signing Queue (ADR-0006 §13, §17.5)
       classroomSubTab: "courses", // legacy alias kept for pending polling
-      classroomView: "gallery", // "gallery" | "wizard" | "studio" | "pending"
-      wizardStep: 1, // 1 | 2 | 3
+      classroomView: "gallery", // "gallery" | "studio" | "pending"
+      classroomGalleryFilter: "all_active", // "all_active" | "published" | "drafts_scheduled" | "archived"
       activeCourseSlug: null,
+      lessonSessionSeq: 0,
       lessonEditorMode: "blocks", // "blocks" | "preview" | "quiz"
       lessonBlocks: [createNotionBlock("paragraph", { text: "" })],
       blockPaletteOpen: false,
+      insertMenuAfterIndex: null,
+      studioDirty: false,
       studioOrderDirty: false,
+      studioWorkingModules: [],
+      studioWorkingLessonRefs: [],
+      studioCollapsedModules: new Set(),
+      studioRenamingModuleId: null,
+      studioRenameModuleDraft: "",
+      studioNewModuleTitle: "",
+      studioCollapsedQuestions: new Set(),
+      studioLiveMessage: "",
+      pendingFocusId: null,
+      createCourseModal: null,
+      courseSettingsDrawer: null,
+      unsavedChangesModal: null,
+      deleteConfirmModal: null,
+      studioTwoStepFlow: null,
+      previewLockedMode: false,
+      previewQuizAnswers: {},
+      previewQuizResult: null,
+      lessonAudioUploading: false,
+      lessonAudioError: null,
+      lessonAudioPanelOpen: false,
+      lessonVideoPanelOpen: false,
       courseCoverOverrides: {},
       classroomCourses: [],
       classroomLessons: [],
@@ -2644,6 +3808,10 @@
       coverPreviewInFlight: new Map(),
       coverPreviewFailed: new Set(),
       coverSessionEpoch: 0,
+      classroomMediaImageCache: new Map(),
+      classroomMediaImageInFlight: new Map(),
+      classroomMediaImageFailed: new Set(),
+      classroomMediaSessionEpoch: 0,
       signPollTimer: null,
       signTickTimer: null,
 
@@ -2745,6 +3913,114 @@
       return api.fetchAdminAvatarDataUrl(pubkey);
     }, AVATAR_CACHE_MAX_ENTRIES);
     state.avatarDataUrlCache = avatarCache.dataMap;
+
+    // Lazy single-buffer Web Audio player for Classroom Audio Lessons (ADR-0006 §17.3, C-3.1)
+    function updateStudioAudioDom(snap) {
+      const players = document.querySelectorAll("[data-studio-audio-sha]");
+      for (let i = 0; i < players.length; i += 1) {
+        const host = players[i];
+        const sha = host.getAttribute("data-studio-audio-sha") || "";
+        const isCurrent = Boolean(sha && snap.sha256 === sha);
+        const playBtn = host.querySelector("[data-audio-play-btn]");
+        const playIcon = host.querySelector("[data-audio-play-icon]");
+        const playLabel = host.querySelector("[data-audio-play-label]");
+        const rewindBtn = host.querySelector("[data-audio-rewind-btn]");
+        const fwdBtn = host.querySelector("[data-audio-forward-btn]");
+        const scrubber = host.querySelector("[data-audio-scrubber]");
+        const timeEl = host.querySelector("[data-audio-time]");
+        const statusEl = host.querySelector("[data-audio-status]");
+        const retryBtn = host.querySelector("[data-audio-retry-btn]");
+        const isPlaying = isCurrent && snap.status === "playing";
+        const isLoading = isCurrent && snap.status === "loading";
+        const isError = isCurrent && snap.status === "error";
+        const fallbackDur = Number(host.getAttribute("data-audio-fallback-dur") || 0);
+        const effDur = isCurrent && snap.durationSecs > 0 ? snap.durationSecs : fallbackDur;
+        const effCur = isCurrent ? snap.currentTimeSecs : 0;
+
+        if (playBtn) {
+          playBtn.setAttribute("aria-pressed", isPlaying ? "true" : "false");
+          playBtn.setAttribute("aria-label", isPlaying ? "Pause lesson audio" : "Play lesson audio");
+          playBtn.disabled = isLoading;
+        }
+        if (playIcon) {
+          playIcon.src = "icons/" + (isPlaying ? "pause" : "play") + ".svg";
+        }
+        if (playLabel) {
+          playLabel.textContent = isLoading ? "Loading\u2026" : isPlaying ? "Pause" : "Play";
+        }
+        if (rewindBtn) {
+          rewindBtn.disabled = !isCurrent || !snap.hasDecodedBuffer;
+        }
+        if (fwdBtn) {
+          fwdBtn.disabled = !isCurrent || !snap.hasDecodedBuffer;
+        }
+        if (scrubber) {
+          const maxVal = effDur > 0 ? Math.ceil(effDur) : 100;
+          scrubber.max = String(maxVal);
+          scrubber.value = String(Math.min(maxVal, Math.floor(effCur)));
+          scrubber.disabled = !isCurrent || !snap.hasDecodedBuffer;
+          scrubber.setAttribute(
+            "aria-valuetext",
+            formatMediaSeconds(effCur) + " of " + formatMediaSeconds(effDur),
+          );
+        }
+        if (timeEl) {
+          timeEl.textContent = formatMediaSeconds(effCur) + " / " + formatMediaSeconds(effDur);
+        }
+        if (statusEl) {
+          if (isLoading) {
+            statusEl.textContent = "Loading and decoding audio\u2026";
+            statusEl.className = "field-hint";
+          } else if (isError) {
+            statusEl.textContent = snap.errorMessage || "Audio playback failed.";
+            statusEl.className = "banner banner-danger";
+          } else {
+            statusEl.textContent = "";
+            statusEl.className = "is-hidden";
+          }
+        }
+        if (retryBtn) {
+          retryBtn.className = isError ? "btn btn-secondary btn-sm" : "btn btn-secondary btn-sm is-hidden";
+        }
+      }
+    }
+
+    const studioAudioPlayer = createLazyAudioPlayerController({
+      fetchAudioBuffer(sha256) {
+        return api.fetchClassroomMediaAudioBuffer(sha256);
+      },
+      onStateChange(snap) {
+        updateStudioAudioDom(snap);
+      },
+      onDurationKnown(sha256, secs) {
+        const parsed = parseBlossomCoverUrl(state.lessonDraft && state.lessonDraft.audioUrl);
+        if (parsed && parsed.sha256 === sha256 && !state.lessonDraft.audioDurationSecs) {
+          state.lessonDraft.audioDurationSecs = secs;
+          const durEl = typeof document !== "undefined" ? document.getElementById("lesson-audio-duration-secs") : null;
+          if (durEl) {
+            durEl.value = String(secs);
+          }
+        }
+      },
+    });
+
+    function announceStudioLive(message) {
+      state.studioLiveMessage = String(message || "");
+      const node = document.getElementById("studio-live-region");
+      if (node) {
+        node.textContent = "";
+        window.setTimeout(function () {
+          if (node.isConnected) node.textContent = state.studioLiveMessage;
+        }, 16);
+      }
+    }
+
+    function renderAndRestoreFocus(focusId) {
+      if (focusId) {
+        state.pendingFocusId = String(focusId);
+      }
+      render();
+    }
 
     function showToast(text, kind) {
       if (!toastStack) return;
@@ -2875,19 +4151,48 @@
       state.classroomLoaded = false;
       state.classroomSubTab = "courses";
       state.classroomView = "gallery";
-      state.wizardStep = 1;
+      state.classroomGalleryFilter = "all_active";
       state.activeCourseSlug = null;
       state.lessonEditorMode = "blocks";
       state.lessonBlocks = [createNotionBlock("paragraph", { text: "" })];
       state.blockPaletteOpen = false;
+      state.insertMenuAfterIndex = null;
+      state.studioDirty = false;
       state.studioOrderDirty = false;
+      state.studioWorkingModules = [];
+      state.studioWorkingLessonRefs = [];
+      state.studioCollapsedModules = new Set();
+      state.studioRenamingModuleId = null;
+      state.studioRenameModuleDraft = "";
+      state.studioNewModuleTitle = "";
+      state.studioCollapsedQuestions = new Set();
+      state.studioLiveMessage = "";
+      state.pendingFocusId = null;
+      state.createCourseModal = null;
+      state.courseSettingsDrawer = null;
+      state.unsavedChangesModal = null;
+      state.deleteConfirmModal = null;
+      state.studioTwoStepFlow = null;
+      state.previewLockedMode = false;
+      state.previewQuizAnswers = {};
+      state.previewQuizResult = null;
+      state.lessonAudioUploading = false;
+      state.lessonAudioError = null;
+      state.lessonAudioPanelOpen = false;
+      state.lessonVideoPanelOpen = false;
       state.courseCoverOverrides = {};
       state.courseDraft = makeBlankCourseDraft();
       state.lessonDraft = makeBlankLessonDraft();
+      state.lessonSessionSeq += 1;
       state.coverSessionEpoch += 1;
       state.coverPreviewCache.clear();
       state.coverPreviewInFlight.clear();
       state.coverPreviewFailed.clear();
+      state.classroomMediaSessionEpoch += 1;
+      state.classroomMediaImageCache.clear();
+      state.classroomMediaImageInFlight.clear();
+      state.classroomMediaImageFailed.clear();
+      studioAudioPlayer.dispose();
       state.members = [];
       state.membersLoaded = false;
       state.memberSearch = "";
@@ -2962,6 +4267,32 @@
       appRoot.replaceChildren();
     });
 
+    window.addEventListener("beforeunload", function (evt) {
+      if (
+        state.view === "dashboard" &&
+        state.activeTab === "classroom" &&
+        state.classroomView === "studio" &&
+        (state.studioDirty || state.studioOrderDirty)
+      ) {
+        evt.preventDefault();
+        evt.returnValue = "";
+      }
+    });
+
+    function guardStudioUnsavedChanges(onProceed, triggerEl) {
+      if (
+        state.activeTab === "classroom" &&
+        state.classroomView === "studio" &&
+        (state.studioDirty || state.studioOrderDirty)
+      ) {
+        captureDialogTrigger(triggerEl);
+        state.unsavedChangesModal = { onProceed };
+        render();
+        return;
+      }
+      if (typeof onProceed === "function") onProceed();
+    }
+
     function captureDialogTrigger(triggerEl) {
       if (triggerEl && typeof triggerEl.focus === "function") {
         state.lastDialogTriggerEl = triggerEl;
@@ -2997,13 +4328,40 @@
     }
 
     function getActiveDialogSurface() {
-      const dialogs = document.querySelectorAll('[role="dialog"][aria-modal="true"]');
+      const dialogs = document.querySelectorAll(
+        '[role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"]',
+      );
       return dialogs.length > 0 ? dialogs[dialogs.length - 1] : null;
     }
 
     window.addEventListener("keydown", function (evt) {
       if (evt.key === "Escape") {
-        if (state.shopInviteModal && !state.shopInviteModal.saving) {
+        if (state.unsavedChangesModal) {
+          evt.preventDefault();
+          state.unsavedChangesModal = null;
+          render();
+          restoreDialogFocus();
+        } else if (state.deleteConfirmModal && !state.deleteConfirmModal.busy) {
+          evt.preventDefault();
+          state.deleteConfirmModal = null;
+          render();
+          restoreDialogFocus();
+        } else if (state.createCourseModal && !state.createCourseModal.saving) {
+          evt.preventDefault();
+          state.createCourseModal = null;
+          render();
+          restoreDialogFocus();
+        } else if (state.courseSettingsDrawer && !state.courseSettingsDrawer.saving) {
+          evt.preventDefault();
+          state.courseSettingsDrawer = null;
+          render();
+          restoreDialogFocus();
+        } else if (state.insertMenuAfterIndex !== null) {
+          evt.preventDefault();
+          const closedIdx = state.insertMenuAfterIndex;
+          state.insertMenuAfterIndex = null;
+          renderAndRestoreFocus("insert-after-" + String(closedIdx));
+        } else if (state.shopInviteModal && !state.shopInviteModal.saving) {
           evt.preventDefault();
           closeShopInviteModal();
         } else if (state.chatsCreateModalOpen && !state.chatsPublishing) {
@@ -3303,10 +4661,16 @@
 
     function syncClassroomPendingPolling() {
       stopSignPollTimers();
+      const hasWaitingModal = Boolean(state.createCourseModal && state.createCourseModal.waitingSlug);
+      const hasActiveTwoStep = Boolean(
+        state.studioTwoStepFlow &&
+          (state.studioTwoStepFlow.status === "waiting_step1" ||
+            state.studioTwoStepFlow.status === "waiting_step2"),
+      );
       if (
         state.view !== "dashboard" ||
         state.activeTab !== "classroom" ||
-        state.pendingSignRequests.length === 0
+        (state.pendingSignRequests.length === 0 && !hasWaitingModal && !hasActiveTwoStep)
       ) {
         return;
       }
@@ -3340,6 +4704,14 @@
               break;
             }
           }
+          if (
+            !resolvedAny &&
+            state.createCourseModal &&
+            state.createCourseModal.waitingSlug &&
+            (!state.createCourseModal.waitingReqId || !nextIds.has(state.createCourseModal.waitingReqId))
+          ) {
+            resolvedAny = true;
+          }
           state.pendingSignRequests = nextReqs;
           if (resolvedAny) {
             const full = await api.getClassroom();
@@ -3347,17 +4719,38 @@
             state.classroomCourses = norm.courses;
             state.classroomLessons = norm.lessons;
             state.pendingSignRequests = norm.pending_sign_requests;
+
+            // Auto-enter Course Studio when newly created course finishes Phone Signing (C-1.6)
+            if (state.createCourseModal && state.createCourseModal.waitingSlug) {
+              const targetSlug = state.createCourseModal.waitingSlug;
+              const created = findCourseBySlug(targetSlug);
+              if (created) {
+                state.createCourseModal = null;
+                showToast("Course signed \u2014 opening Course Studio!", "positive");
+                openCourseStudio(targetSlug);
+                syncClassroomPendingPolling();
+                return;
+              }
+            }
+
+            // Sequential 2-step Phone Signing continuation (C-2.1, C-2.2)
+            if (state.studioTwoStepFlow) {
+              await handleStudioTwoStepAfterRefresh();
+              syncClassroomPendingPolling();
+              render();
+              return;
+            }
+
             showToast("Phone signature received \u2014 Classroom updated!", "positive");
             syncClassroomPendingPolling();
             render();
             return;
           }
-          if (state.pendingSignRequests.length === 0) {
+          if (state.pendingSignRequests.length === 0 && !hasWaitingModal && !hasActiveTwoStep) {
             stopSignPollTimers();
             render();
             return;
           }
-          // Update banner in place without disrupting active form typing
           const slot = document.getElementById("classroom-pending-banner-slot");
           if (slot) {
             const banner = renderPendingSignBanner();
@@ -3761,12 +5154,16 @@
 
     function switchTab(tab) {
       if (state.activeTab === tab) return;
-      destroyMapPickers();
-      stopSignPollTimers();
-      stopGovSignPollTimers();
-      state.activeTab = tab;
-      render();
-      loadTabData(tab);
+      guardStudioUnsavedChanges(function () {
+        state.lessonSessionSeq += 1;
+        studioAudioPlayer.dispose();
+        destroyMapPickers();
+        stopSignPollTimers();
+        stopGovSignPollTimers();
+        state.activeTab = tab;
+        render();
+        loadTabData(tab);
+      });
     }
 
     function getVerifiedMerchantMembers() {
@@ -8210,7 +9607,7 @@
       return card;
     }
 
-    // ==================== TAB 5: CLASSROOM (ADR-0006 §13) ====================
+    // ==================== TAB 5: CLASSROOM COURSE CREATOR STUDIO (ADR-0006 §13, §17.5) ====================
 
     function canDirectNip07ClassroomSign() {
       const authMeta = api.getAuthMeta();
@@ -8218,45 +9615,404 @@
       return method === "nip07" && api.hasNip07Extension();
     }
 
-    async function publishOrQueueClassroomDraft(builtDraft, kindLabel) {
-      if (state.classroomPublishing) return false;
+    function isCourseDraftActive(d) {
+      return Boolean(
+        d &&
+          (state.courseDraft === d ||
+            (state.createCourseModal && state.createCourseModal.draft === d) ||
+            (state.courseSettingsDrawer && state.courseSettingsDrawer.draft === d)),
+      );
+    }
+
+    function buildCourseDraftObjectFromCourse(course) {
+      const parsedCover = parseBlossomCoverUrl(course.cover_image_url);
+      const cachedPreview =
+        parsedCover && state.coverPreviewCache.has(parsedCover.sha256)
+          ? state.coverPreviewCache.get(parsedCover.sha256)
+          : null;
+      const overrideSrc =
+        course.d_slug &&
+        state.courseCoverOverrides &&
+        typeof state.courseCoverOverrides[course.d_slug] === "string" &&
+        SAFE_COVER_SRC_RE.test(state.courseCoverOverrides[course.d_slug])
+          ? state.courseCoverOverrides[course.d_slug]
+          : null;
+      return {
+        editingSlug: course.d_slug,
+        title: course.title,
+        slug: course.d_slug,
+        slugTouched: true,
+        description: course.description,
+        coverImageUrl: parsedCover ? parsedCover.url : null,
+        coverPreviewDataUrl: cachedPreview,
+        selectedPresetSrc: !parsedCover ? overrideSrc : null,
+        coverUploading: false,
+        coverUploadedSuccess: false,
+        coverError: null,
+        coverUploadSeq: 0,
+        allowedRoles: new Set(course.allowed_roles.length > 0 ? course.allowed_roles : ["neighbor"]),
+        lessonRefs: Array.isArray(course.lesson_refs) ? course.lesson_refs.slice() : [],
+        status: course.status || "published",
+        publishAtInput: unixToLocalDatetimeInputValue(course.publish_at_unix),
+        pacingMode: course.pacing_mode || "free",
+        requireSequentialOrder: Boolean(course.require_sequential_order),
+        requireQuizPass: Boolean(course.require_quiz_pass),
+        cohortStartInput: unixToLocalDatetimeInputValue(course.cohort_start_unix),
+        unlockedLessons: Array.isArray(course.unlocked_lessons) ? course.unlocked_lessons.slice() : [],
+        modules: Array.isArray(course.modules)
+          ? course.modules.map(function (m, idx) {
+              return { id: m.id, title: m.title, order: typeof m.order === "number" ? m.order : idx };
+            })
+          : [],
+      };
+    }
+
+    function buildLessonEventDraftFromExistingLesson(lessonObj, overrides) {
+      const ov = overrides && typeof overrides === "object" ? overrides : {};
+      let attachQuiz = false;
+      let passThresholdPct = 80;
+      let questions = [];
+      if (lessonObj.quiz_json) {
+        try {
+          const parsed = JSON.parse(lessonObj.quiz_json);
+          if (parsed && Array.isArray(parsed.questions) && parsed.questions.length > 0) {
+            attachQuiz = true;
+            passThresholdPct = Number(parsed.pass_threshold_pct) || 80;
+            questions = parsed.questions;
+          }
+        } catch {
+          attachQuiz = false;
+        }
+      }
+      const nextStatus = ov.status !== undefined ? ov.status : lessonObj.status || "published";
+      const nextPubAt =
+        nextStatus === "scheduled"
+          ? ov.publishAtUnix !== undefined
+            ? ov.publishAtUnix
+            : lessonObj.publish_at_unix
+          : null;
+      return buildLessonEventDraft({
+        slug: lessonObj.d_slug,
+        title: ov.title !== undefined ? ov.title : lessonObj.title,
+        summary: ov.summary !== undefined ? ov.summary : lessonObj.summary,
+        courseSlug: ov.courseSlug !== undefined ? ov.courseSlug : lessonObj.course_slug,
+        duration: ov.duration !== undefined ? ov.duration : lessonObj.duration,
+        format: ov.format !== undefined ? ov.format : lessonObj.format,
+        content: ov.content !== undefined ? ov.content : lessonObj.content || lessonObj.title,
+        status: nextStatus,
+        publishAtUnix: nextPubAt,
+        unlockAtUnix: ov.unlockAtUnix !== undefined ? ov.unlockAtUnix : lessonObj.unlock_at_unix,
+        unlockAfterDays:
+          ov.unlockAfterDays !== undefined ? ov.unlockAfterDays : lessonObj.unlock_after_days,
+        dripAnchor: ov.dripAnchor !== undefined ? ov.dripAnchor : lessonObj.drip_anchor,
+        prerequisite: ov.prerequisite !== undefined ? ov.prerequisite : lessonObj.prerequisite,
+        requireQuizPass:
+          ov.requireQuizPass !== undefined
+            ? ov.requireQuizPass
+            : typeof lessonObj.require_quiz_pass === "boolean"
+              ? lessonObj.require_quiz_pass
+              : undefined,
+        moduleId: ov.moduleId !== undefined ? ov.moduleId : lessonObj.module_id,
+        hasAssignment: ov.hasAssignment !== undefined ? ov.hasAssignment : lessonObj.has_assignment,
+        audioUrl: ov.audioUrl !== undefined ? ov.audioUrl : lessonObj.audio_url,
+        audioDurationSecs:
+          ov.audioDurationSecs !== undefined ? ov.audioDurationSecs : lessonObj.audio_duration_secs,
+        videoUrl: ov.videoUrl !== undefined ? ov.videoUrl : lessonObj.video_url,
+        authorPubkey: lessonObj.author_pubkey || (state.me ? state.me.pubkey : ""),
+        attachQuiz,
+        passThresholdPct,
+        questions,
+      });
+    }
+
+    function buildUpdatedCourseEventFromCourse(course, overrides) {
+      const ov = overrides && typeof overrides === "object" ? overrides : {};
+      const status = ov.status !== undefined ? ov.status : course.status || "published";
+      const publishAtUnix =
+        status === "scheduled"
+          ? ov.publishAtUnix !== undefined
+            ? ov.publishAtUnix
+            : course.publish_at_unix
+          : null;
+      const modulesRaw = ov.modules !== undefined ? ov.modules : course.modules || [];
+      const modules = modulesRaw.map(function (m, idx) {
+        return { id: m.id, title: m.title, order: idx };
+      });
+      return buildCourseEventDraft({
+        slug: course.d_slug,
+        title: ov.title !== undefined ? ov.title : course.title,
+        description: ov.description !== undefined ? ov.description : course.description,
+        cover_image_url: ov.coverImageUrl !== undefined ? ov.coverImageUrl : course.cover_image_url,
+        allowedRoles: ov.allowedRoles !== undefined ? ov.allowedRoles : course.allowed_roles,
+        educatorPubkey: course.author_pubkey || (state.me ? state.me.pubkey : ""),
+        lessonRefs: ov.lessonRefs !== undefined ? ov.lessonRefs : course.lesson_refs,
+        status,
+        publishAtUnix,
+        pacingMode: ov.pacingMode !== undefined ? ov.pacingMode : course.pacing_mode || "free",
+        requireSequentialOrder:
+          ov.requireSequentialOrder !== undefined
+            ? ov.requireSequentialOrder
+            : Boolean(course.require_sequential_order),
+        requireQuizPass:
+          ov.requireQuizPass !== undefined ? ov.requireQuizPass : Boolean(course.require_quiz_pass),
+        cohortStartUnix:
+          ov.cohortStartUnix !== undefined ? ov.cohortStartUnix : course.cohort_start_unix,
+        unlockedLessons:
+          ov.unlockedLessons !== undefined ? ov.unlockedLessons : course.unlocked_lessons || [],
+        modules,
+      });
+    }
+
+    async function publishOrQueueClassroomDraft(builtDraft, kindLabel, options) {
+      const opts = options || {};
+      if (state.classroomPublishing && !opts.allowReentry) return { ok: false, mode: null, req: null };
       state.classroomPublishing = true;
       render();
       try {
         if (canDirectNip07ClassroomSign()) {
           const signed = await api.signNostrEventNip07(builtDraft.event);
           await api.publishClassroomEvent(signed);
-          showToast(kindLabel + " signed and published!", "positive");
+          if (!opts.silentToast) {
+            showToast(kindLabel + " signed and published!", "positive");
+          }
           await loadClassroom(false);
-          return true;
+          return { ok: true, mode: "nip07", req: null, signed };
         }
-        await api.createClassroomSignRequest({
+        const req = await api.createClassroomSignRequest({
           kind: builtDraft.event.kind,
           tags: builtDraft.event.tags,
           content: builtDraft.event.content,
           summary_label: builtDraft.summary_label,
         });
-        showToast("Sent to your Kijiji phone for signature (Workshop \u2192 Admin Dashboard Login)", "positive");
+        if (!opts.silentToast) {
+          showToast("Sent to your Kijiji phone for signature (Workshop \u2192 Admin Dashboard Login)", "positive");
+        }
         await loadClassroom(false);
-        return true;
+        return { ok: true, mode: "phone", req: req || null };
       } catch (err) {
-        showToast(err ? err.message : "Could not publish " + kindLabel.toLowerCase(), "danger");
-        return false;
+        showToast(formatClassroomApiError(err, "Could not publish " + kindLabel.toLowerCase()), "danger");
+        return { ok: false, mode: null, req: null, err };
       } finally {
         state.classroomPublishing = false;
         render();
       }
     }
 
+    async function deleteOrQueueClassroomEvent(builtDeleteDraft, label, options) {
+      const opts = options || {};
+      if (state.classroomPublishing && !opts.allowReentry) return { ok: false, mode: null, req: null };
+      state.classroomPublishing = true;
+      render();
+      try {
+        if (canDirectNip07ClassroomSign()) {
+          const signed = await api.signNostrEventNip07(builtDeleteDraft.event);
+          await api.deleteClassroomEventNip07(signed);
+          if (!opts.silentToast) {
+            showToast((label || "Item") + " permanently deleted", "positive");
+          }
+          await loadClassroom(false);
+          return { ok: true, mode: "nip07", req: null };
+        }
+        const req = await api.createClassroomSignRequest({
+          kind: 5,
+          tags: builtDeleteDraft.event.tags,
+          content: builtDeleteDraft.event.content,
+          summary_label: builtDeleteDraft.summary_label,
+        });
+        if (!opts.silentToast) {
+          showToast("Permanent delete sent to your Kijiji phone for signature", "positive");
+        }
+        await loadClassroom(false);
+        return { ok: true, mode: "phone", req: req || null };
+      } catch (err) {
+        showToast(formatClassroomApiError(err, "Could not delete " + String(label || "item").toLowerCase()), "danger");
+        return { ok: false, mode: null, req: null, err };
+      } finally {
+        state.classroomPublishing = false;
+        render();
+      }
+    }
+
+    async function handleStudioTwoStepAfterRefresh() {
+      const flow = state.studioTwoStepFlow;
+      if (!flow) return;
+      const course = findCourseBySlug(flow.courseSlug);
+
+      if (flow.type === "new_lesson") {
+        if (flow.status === "waiting_step1") {
+          const stillPending1 = state.pendingSignRequests.some(function (r) {
+            return r.req_id === flow.step1ReqId;
+          });
+          if (stillPending1) return;
+          const savedLesson = state.classroomLessons.find(function (l) {
+            return l.d_slug === flow.lessonSlug;
+          });
+          if (!savedLesson || !course) {
+            flow.status = "step2_failed";
+            flow.errorMsg = "Step 1 did not finish. Try saving the lesson again.";
+            announceStudioLive("Lesson signature was cancelled or expired.");
+            return;
+          }
+          const lessonCoord = "30023:" + savedLesson.author_pubkey + ":" + savedLesson.d_slug;
+          flow.lessonCoord = lessonCoord;
+          if (course.lesson_refs.includes(lessonCoord)) {
+            state.studioTwoStepFlow = null;
+            showToast("Lesson published and linked to course!", "positive");
+            announceStudioLive("Lesson published and linked to course.");
+            return;
+          }
+          // Automatically queue Step 2: append new lesson to Course Syllabus
+          const nextRefs = course.lesson_refs.concat([lessonCoord]);
+          let builtCourse;
+          try {
+            builtCourse = buildUpdatedCourseEventFromCourse(course, { lessonRefs: nextRefs });
+          } catch (err) {
+            flow.status = "step2_failed";
+            flow.errorMsg = err ? err.message : "Could not prepare course syllabus update.";
+            return;
+          }
+          const step2Res = await publishOrQueueClassroomDraft(builtCourse, "Course Syllabus", {
+            allowReentry: true,
+            silentToast: true,
+          });
+          if (step2Res.ok) {
+            flow.step = 2;
+            flow.status = "waiting_step2";
+            flow.step2ReqId = step2Res.req ? step2Res.req.req_id : null;
+            showToast("Step 1 signed! Approve Step 2 on your phone to add the lesson to this course.", "positive");
+            announceStudioLive("Step 1 of 2 complete. Step 2 sent to phone to update course syllabus.");
+          } else {
+            flow.step = 2;
+            flow.status = "step2_failed";
+            flow.errorMsg = "Lesson published, but Step 2 could not be queued. Click Finish Step 2 below.";
+          }
+        } else if (flow.status === "waiting_step2") {
+          const stillPending2 = state.pendingSignRequests.some(function (r) {
+            return r.req_id === flow.step2ReqId;
+          });
+          if (stillPending2) return;
+          if (course && flow.lessonCoord && course.lesson_refs.includes(flow.lessonCoord)) {
+            state.studioTwoStepFlow = null;
+            syncWorkingOutlineFromCourse(course);
+            showToast("Course syllabus updated \u2014 lesson is now linked!", "positive");
+            announceStudioLive("Step 2 of 2 complete. Lesson added to course syllabus.");
+          } else {
+            flow.status = "step2_failed";
+            flow.errorMsg = "Course syllabus update was not completed. Use Finish Step 2 below to link the lesson.";
+            announceStudioLive("Step 2 was not completed. Recovery banner available.");
+          }
+        }
+      } else if (flow.type === "delete_lesson") {
+        if (flow.status === "waiting_step1") {
+          const stillPending1 = state.pendingSignRequests.some(function (r) {
+            return r.req_id === flow.step1ReqId;
+          });
+          if (stillPending1) return;
+          const stillLinked = course && course.lesson_refs.includes(flow.lessonCoord);
+          if (stillLinked) {
+            flow.status = "step2_failed";
+            flow.errorMsg = "Step 1 (detach from course) was not completed. No lesson was deleted.";
+            announceStudioLive("Detach step was cancelled or expired.");
+            return;
+          }
+          // Step 1 succeeded! Strictly sequentially queue Step 2: Permanent Delete
+          let delDraft;
+          try {
+            delDraft = buildClassroomDeleteEventDraft({
+              targets: [flow.lessonCoord],
+              summaryTitle: flow.lessonTitle,
+              reason: "Removed by course author",
+            });
+          } catch (err) {
+            flow.step = 2;
+            flow.status = "step2_failed";
+            flow.errorMsg = err ? err.message : "Could not prepare permanent delete request.";
+            return;
+          }
+          const step2Res = await deleteOrQueueClassroomEvent(delDraft, flow.lessonTitle, {
+            allowReentry: true,
+            silentToast: true,
+          });
+          if (step2Res.ok) {
+            flow.step = 2;
+            flow.status = "waiting_step2";
+            flow.step2ReqId = step2Res.req ? step2Res.req.req_id : null;
+            showToast("Step 1 signed! Approve Step 2 (Permanent Delete) on your phone.", "positive");
+            announceStudioLive("Lesson detached from course. Step 2 permanent delete sent to phone.");
+          } else {
+            flow.step = 2;
+            flow.status = "step2_failed";
+            flow.errorMsg = "Lesson detached from course, but Step 2 failed. Click Retry Permanent Delete below.";
+          }
+        } else if (flow.status === "waiting_step2") {
+          const stillPending2 = state.pendingSignRequests.some(function (r) {
+            return r.req_id === flow.step2ReqId;
+          });
+          if (stillPending2) return;
+          const stillExists = state.classroomLessons.some(function (l) {
+            return "30023:" + l.author_pubkey + ":" + l.d_slug === flow.lessonCoord;
+          });
+          if (!stillExists) {
+            const deletedSlug = flow.lessonSlug;
+            state.studioTwoStepFlow = null;
+            if (course) syncWorkingOutlineFromCourse(course);
+            if (state.lessonDraft && state.lessonDraft.editingSlug === deletedSlug) {
+              const remaining = course ? getLessonsForCourse(course) : [];
+              loadLessonIntoStudio(remaining.length > 0 ? remaining[0].lesson : null, flow.courseSlug);
+            }
+            showToast("Lesson permanently deleted!", "positive");
+            announceStudioLive("Permanent delete complete.");
+          } else {
+            flow.status = "step2_failed";
+            flow.errorMsg = "Lesson was detached from course, but permanent delete was cancelled or expired.";
+            announceStudioLive("Permanent delete did not finish. Retry button available.");
+          }
+        }
+      }
+    }
+
     async function cancelPendingSignReq(reqId) {
       try {
         await api.cancelClassroomSignRequest(reqId);
+        if (state.createCourseModal && state.createCourseModal.waitingReqId === reqId) {
+          state.createCourseModal.waitingReqId = null;
+          state.createCourseModal.waitingSlug = null;
+          state.createCourseModal.waitingExpiresAtUnix = 0;
+        }
+        if (state.studioTwoStepFlow) {
+          if (state.studioTwoStepFlow.step1ReqId === reqId) {
+            state.studioTwoStepFlow = null;
+          } else if (state.studioTwoStepFlow.step2ReqId === reqId) {
+            state.studioTwoStepFlow.status = "step2_failed";
+            state.studioTwoStepFlow.step2ReqId = null;
+          }
+        }
         showToast("Cancelled pending signature request", "positive");
         await loadClassroom(false);
         render();
       } catch (err) {
-        showToast(err ? err.message : "Could not cancel signature request", "danger");
+        showToast(formatClassroomApiError(err, "Could not cancel signature request"), "danger");
       }
+    }
+
+    function renderSignKindBadge(req) {
+      const k = Number(req && req.kind);
+      if (k === 5) {
+        return el("span", { className: "pill pill-danger" }, [
+          iconEl("trash", "icon-sm icon-danger"),
+          "Permanent Delete",
+        ]);
+      }
+      if (k === 30004) {
+        return el("span", { className: "pill pill-gold" }, [
+          iconEl("graduation-cap", "icon-sm"),
+          "Course",
+        ]);
+      }
+      return el("span", { className: "pill pill-neutral" }, [
+        iconEl("book", "icon-sm"),
+        "Lesson",
+      ]);
     }
 
     function renderPendingSignBanner() {
@@ -8267,8 +10023,12 @@
         iconEl("refresh", "icon-sm"),
         "Check Now",
       ]);
-      refreshBtn.addEventListener("click", function () {
-        loadClassroom(false).then(render);
+      refreshBtn.addEventListener("click", async function () {
+        await loadClassroom(false);
+        if (state.studioTwoStepFlow) {
+          await handleStudioTwoStepAfterRefresh();
+        }
+        render();
       });
 
       box.appendChild(
@@ -8289,7 +10049,6 @@
 
       for (let i = 0; i < state.pendingSignRequests.length; i += 1) {
         const req = state.pendingSignRequests[i];
-        const kindLabel = req.kind === 30004 ? "Course" : "Lesson";
         const cancelBtn = el("button", { type: "button", className: "btn btn-danger btn-sm" }, [
           iconEl("close", "icon-sm icon-danger"),
           "Cancel",
@@ -8300,17 +10059,23 @@
 
         box.appendChild(
           el("div", { className: "pending-sign-item" }, [
-            el("div", null, [
+            el("div", { className: "stack-md" }, [
               el("div", { className: "merchant-meta" }, [
-                el("span", { className: "pill pill-gold", text: kindLabel }),
-                el("strong", { text: req.summary_label || req.d_slug }),
-                el("span", { className: "pill pill-neutral mono", text: req.d_slug }),
+                renderSignKindBadge(req),
+                el("strong", { text: req.summary_label || "Pending Classroom update" }),
               ]),
               el("div", {
                 className: "field-hint mono",
                 "data-sign-expires": String(req.expires_at_unix),
                 text: "Expires in " + formatCountdownSeconds(req.expires_at_unix),
               }),
+              el("details", { className: "tech-details" }, [
+                el("summary", { text: "Technical reference" }),
+                el("div", { className: "tech-details-body mono" }, [
+                  el("span", { text: "Request: " + req.req_id }),
+                  req.d_slug ? el("span", { text: "Target ID: " + req.d_slug }) : null,
+                ]),
+              ]),
             ]),
             cancelBtn,
           ]),
@@ -8327,7 +10092,23 @@
       return null;
     }
 
-    function getLessonsForCourse(course) {
+    function syncWorkingOutlineFromCourse(course) {
+      if (!course) {
+        state.studioWorkingModules = [];
+        state.studioWorkingLessonRefs = [];
+        state.studioOrderDirty = false;
+        return;
+      }
+      state.studioWorkingModules = Array.isArray(course.modules)
+        ? course.modules.map(function (m, idx) {
+            return { id: m.id, title: m.title, order: typeof m.order === "number" ? m.order : idx };
+          })
+        : [];
+      state.studioWorkingLessonRefs = Array.isArray(course.lesson_refs) ? course.lesson_refs.slice() : [];
+      state.studioOrderDirty = false;
+    }
+
+    function getLessonsForCourse(course, refsOverride) {
       if (!course) return [];
       const byRef = new Map();
       const bySlug = new Map();
@@ -8340,21 +10121,25 @@
 
       const ordered = [];
       const seen = new Set();
-      const refs = Array.isArray(course.lesson_refs) ? course.lesson_refs : [];
+      const refs = Array.isArray(refsOverride)
+        ? refsOverride
+        : Array.isArray(course.lesson_refs)
+          ? course.lesson_refs
+          : [];
       for (let i = 0; i < refs.length; i += 1) {
         const ref = refs[i];
         const slugPart = String(ref || "").split(":").slice(2).join(":");
         const match = byRef.get(ref) || bySlug.get(slugPart) || null;
         if (match && !seen.has(match.d_slug)) {
           seen.add(match.d_slug);
-          ordered.push({ lesson: match, ref });
+          ordered.push({ lesson: match, ref, linked: true });
         }
       }
       for (let i = 0; i < state.classroomLessons.length; i += 1) {
         const l = state.classroomLessons[i];
         if (l.course_slug === course.d_slug && !seen.has(l.d_slug)) {
           seen.add(l.d_slug);
-          ordered.push({ lesson: l, ref: "30023:" + l.author_pubkey + ":" + l.d_slug });
+          ordered.push({ lesson: l, ref: "30023:" + l.author_pubkey + ":" + l.d_slug, linked: false });
         }
       }
       return ordered;
@@ -8408,6 +10193,58 @@
       }
       state.coverPreviewCache.set(sha256, dataUrl);
       state.coverPreviewFailed.delete(sha256);
+    }
+
+    function ensureClassroomMediaImageDataUrl(sha256) {
+      const clean = String(sha256 || "").trim().toLowerCase();
+      if (!HEX64_RE.test(clean)) return Promise.resolve(null);
+      if (state.classroomMediaImageCache.has(clean)) {
+        return Promise.resolve(state.classroomMediaImageCache.get(clean));
+      }
+      if (state.classroomMediaImageFailed.has(clean)) {
+        return Promise.resolve(null);
+      }
+      if (state.classroomMediaImageInFlight.has(clean)) {
+        return state.classroomMediaImageInFlight.get(clean);
+      }
+      const epoch = state.classroomMediaSessionEpoch;
+      const job = api
+        .fetchClassroomMediaImageDataUrl(clean)
+        .then(function (dataUrl) {
+          state.classroomMediaImageInFlight.delete(clean);
+          if (epoch !== state.classroomMediaSessionEpoch) return null;
+          if (isSafeImageDataUrl(dataUrl)) {
+            if (state.classroomMediaImageCache.size >= CLASSROOM_MEDIA_IMAGE_CACHE_MAX_ENTRIES) {
+              const oldestKey = state.classroomMediaImageCache.keys().next().value;
+              if (oldestKey) state.classroomMediaImageCache.delete(oldestKey);
+            }
+            state.classroomMediaImageCache.set(clean, dataUrl);
+            state.classroomMediaImageFailed.delete(clean);
+            return dataUrl;
+          }
+          state.classroomMediaImageFailed.add(clean);
+          return null;
+        })
+        .catch(function () {
+          state.classroomMediaImageInFlight.delete(clean);
+          if (epoch === state.classroomMediaSessionEpoch) {
+            state.classroomMediaImageFailed.add(clean);
+          }
+          return null;
+        });
+      state.classroomMediaImageInFlight.set(clean, job);
+      return job;
+    }
+
+    function cacheClassroomMediaImageDataUrl(sha256, dataUrl) {
+      const clean = String(sha256 || "").trim().toLowerCase();
+      if (!HEX64_RE.test(clean) || !isSafeImageDataUrl(dataUrl)) return;
+      if (state.classroomMediaImageCache.size >= CLASSROOM_MEDIA_IMAGE_CACHE_MAX_ENTRIES) {
+        const oldestKey = state.classroomMediaImageCache.keys().next().value;
+        if (oldestKey) state.classroomMediaImageCache.delete(oldestKey);
+      }
+      state.classroomMediaImageCache.set(clean, dataUrl);
+      state.classroomMediaImageFailed.delete(clean);
     }
 
     function hydrateCourseCoverImg(imgNode, course) {
@@ -8465,7 +10302,7 @@
       try {
         localDataUrl = await readCoverFileAsSafeDataUrl(selectedFile);
       } catch (readErr) {
-        if (state.courseDraft !== d || d.coverUploadSeq !== seq || epoch !== state.coverSessionEpoch) return;
+        if (!isCourseDraftActive(d) || d.coverUploadSeq !== seq || epoch !== state.coverSessionEpoch) return;
         d.coverImageUrl = prevCoverUrl;
         d.coverPreviewDataUrl = prevPreview;
         d.selectedPresetSrc = prevPreset;
@@ -8477,13 +10314,13 @@
         return;
       }
 
-      if (state.courseDraft !== d || d.coverUploadSeq !== seq || epoch !== state.coverSessionEpoch) return;
+      if (!isCourseDraftActive(d) || d.coverUploadSeq !== seq || epoch !== state.coverSessionEpoch) return;
       d.coverPreviewDataUrl = localDataUrl;
       render();
 
       try {
         const uploaded = await api.uploadClassroomCover(selectedFile);
-        if (state.courseDraft !== d || d.coverUploadSeq !== seq || epoch !== state.coverSessionEpoch) return;
+        if (!isCourseDraftActive(d) || d.coverUploadSeq !== seq || epoch !== state.coverSessionEpoch) return;
         d.coverImageUrl = uploaded.url;
         d.coverUploading = false;
         d.coverUploadedSuccess = true;
@@ -8491,7 +10328,7 @@
         cacheCoverPreviewDataUrl(uploaded.sha256, localDataUrl);
         showToast("Cover image uploaded", "positive");
       } catch (uploadErr) {
-        if (state.courseDraft !== d || d.coverUploadSeq !== seq || epoch !== state.coverSessionEpoch) return;
+        if (!isCourseDraftActive(d) || d.coverUploadSeq !== seq || epoch !== state.coverSessionEpoch) return;
         d.coverImageUrl = prevCoverUrl;
         d.coverPreviewDataUrl = prevPreview;
         d.selectedPresetSrc = prevPreset;
@@ -8500,7 +10337,7 @@
         d.coverError = uploadErr ? uploadErr.message : "Could not upload cover image.";
         showToast(d.coverError, "danger");
       } finally {
-        if (state.courseDraft === d && d.coverUploadSeq === seq && epoch === state.coverSessionEpoch) {
+        if (isCourseDraftActive(d) && d.coverUploadSeq === seq && epoch === state.coverSessionEpoch) {
           render();
         }
       }
@@ -8564,12 +10401,12 @@
           : new Blob([rawBlob], { type: effectiveMime });
 
         const localDataUrl = await readCoverFileAsSafeDataUrl(uploadBlob);
-        if (state.courseDraft !== d || d.coverUploadSeq !== seq || epoch !== state.coverSessionEpoch) return;
+        if (!isCourseDraftActive(d) || d.coverUploadSeq !== seq || epoch !== state.coverSessionEpoch) return;
         d.coverPreviewDataUrl = localDataUrl;
         render();
 
         const uploaded = await api.uploadClassroomCover(uploadBlob);
-        if (state.courseDraft !== d || d.coverUploadSeq !== seq || epoch !== state.coverSessionEpoch) return;
+        if (!isCourseDraftActive(d) || d.coverUploadSeq !== seq || epoch !== state.coverSessionEpoch) return;
         d.coverImageUrl = uploaded.url;
         d.coverUploading = false;
         d.coverUploadedSuccess = true;
@@ -8577,7 +10414,7 @@
         cacheCoverPreviewDataUrl(uploaded.sha256, localDataUrl);
         showToast("Cover image uploaded", "positive");
       } catch (err) {
-        if (state.courseDraft !== d || d.coverUploadSeq !== seq || epoch !== state.coverSessionEpoch) return;
+        if (!isCourseDraftActive(d) || d.coverUploadSeq !== seq || epoch !== state.coverSessionEpoch) return;
         d.coverImageUrl = prevCoverUrl;
         d.coverPreviewDataUrl = prevPreview;
         d.selectedPresetSrc = prevPreset;
@@ -8586,51 +10423,185 @@
         d.coverError = err ? err.message : "Could not upload preset cover image.";
         showToast(d.coverError, "danger");
       } finally {
-        if (state.courseDraft === d && d.coverUploadSeq === seq && epoch === state.coverSessionEpoch) {
+        if (isCourseDraftActive(d) && d.coverUploadSeq === seq && epoch === state.coverSessionEpoch) {
           render();
         }
       }
     }
 
-    function startCourseWizard(course) {
-      if (course) {
-        const parsedCover = parseBlossomCoverUrl(course.cover_image_url);
-        const cachedPreview =
-          parsedCover && state.coverPreviewCache.has(parsedCover.sha256)
-            ? state.coverPreviewCache.get(parsedCover.sha256)
-            : null;
-        const overrideSrc =
-          course.d_slug &&
-          state.courseCoverOverrides &&
-          typeof state.courseCoverOverrides[course.d_slug] === "string" &&
-          SAFE_COVER_SRC_RE.test(state.courseCoverOverrides[course.d_slug])
-            ? state.courseCoverOverrides[course.d_slug]
-            : null;
-        state.courseDraft = {
-          editingSlug: course.d_slug,
-          title: course.title,
-          slug: course.d_slug,
-          slugTouched: true,
-          description: course.description,
-          coverImageUrl: parsedCover ? parsedCover.url : null,
-          coverPreviewDataUrl: cachedPreview,
-          selectedPresetSrc: !parsedCover ? overrideSrc : null,
-          coverUploading: false,
-          coverUploadedSuccess: false,
-          coverError: null,
-          coverUploadSeq: 0,
-          allowedRoles: new Set(course.allowed_roles.length > 0 ? course.allowed_roles : ["neighbor"]),
-          lessonRefs: course.lesson_refs.slice(),
-        };
-      } else {
-        state.courseDraft = makeBlankCourseDraft();
+    async function uploadInlineImageBlockToBlossom(blk, selectedFile) {
+      if (!blk || !selectedFile) return;
+      const mime =
+        typeof selectedFile.type === "string"
+          ? selectedFile.type.split(";")[0].trim().toLowerCase()
+          : "";
+      if (!ALLOWED_CLASSROOM_IMAGE_MIMES.has(mime)) {
+        blk.error = "Lesson images must be JPEG, PNG, or WebP.";
+        showToast(blk.error, "danger");
+        render();
+        return;
       }
-      state.wizardStep = 1;
-      state.classroomView = "wizard";
-      state.classroomSubTab = "courses";
+      const sizeNum = Number(selectedFile.size);
+      if (!Number.isFinite(sizeNum) || sizeNum <= 0 || sizeNum > CLASSROOM_MEDIA_IMAGE_MAX_BYTES) {
+        blk.error = "Lesson image must be 5 MB or smaller.";
+        showToast(blk.error, "danger");
+        render();
+        return;
+      }
+
+      const epoch = state.classroomMediaSessionEpoch;
+      const lessonSeq = state.lessonSessionSeq;
+      const targetDraft = state.lessonDraft;
+      const uploadSnap = { epoch, lessonSeq, targetDraft, targetBlock: blk };
+      blk.uploading = true;
+      blk.error = null;
+      render();
+
+      let localDataUrl = null;
+      try {
+        localDataUrl = await readCoverFileAsSafeDataUrl(selectedFile);
+      } catch (err) {
+        if (!isLessonUploadStillCurrent(uploadSnap, state)) return;
+        blk.uploading = false;
+        blk.error = err ? err.message : "Could not preview selected image.";
+        showToast(blk.error, "danger");
+        render();
+        return;
+      }
+
+      if (!isLessonUploadStillCurrent(uploadSnap, state)) return;
+
+      try {
+        const uploaded = await api.uploadClassroomMedia(selectedFile, mime);
+        if (!isLessonUploadStillCurrent(uploadSnap, state)) return;
+        blk.url = uploaded.url;
+        blk.sha256 = uploaded.sha256;
+        blk.uploading = false;
+        blk.error = null;
+        if (!blk.alt) {
+          const cleanName = String(selectedFile.name || "Lesson image")
+            .replace(/\.[^.]+$/, "")
+            .replace(/[_-]+/g, " ")
+            .trim()
+            .slice(0, 80);
+          blk.alt = cleanName || "Lesson image";
+        }
+        cacheClassroomMediaImageDataUrl(uploaded.sha256, localDataUrl);
+        state.studioDirty = true;
+        syncLessonBlocksToDraft();
+        showToast("Lesson image uploaded (EXIF metadata stripped)", "positive");
+      } catch (err) {
+        if (!isLessonUploadStillCurrent(uploadSnap, state)) return;
+        blk.uploading = false;
+        blk.error = formatClassroomApiError(err, "Could not upload lesson image.");
+        showToast(blk.error, "danger");
+      } finally {
+        if (isLessonUploadStillCurrent(uploadSnap, state)) render();
+      }
+    }
+
+    async function uploadLessonAudioToBlossom(selectedFile) {
+      if (!selectedFile) return;
+      const mime = normalizeClassroomMediaMime(selectedFile.type, selectedFile.name);
+      if (!ALLOWED_CLASSROOM_AUDIO_MIMES.has(mime)) {
+        state.lessonAudioError = "Lesson audio must be MP3, OGG, or M4A.";
+        showToast(state.lessonAudioError, "danger");
+        render();
+        return;
+      }
+      const sizeNum = Number(selectedFile.size);
+      if (!Number.isFinite(sizeNum) || sizeNum <= 0 || sizeNum > CLASSROOM_MEDIA_AUDIO_MAX_BYTES) {
+        state.lessonAudioError = "Lesson audio must be 15 MB or smaller.";
+        showToast(state.lessonAudioError, "danger");
+        render();
+        return;
+      }
+
+      const epoch = state.classroomMediaSessionEpoch;
+      const lessonSeq = state.lessonSessionSeq;
+      const targetDraft = state.lessonDraft;
+      const uploadSnap = { epoch, lessonSeq, targetDraft, targetBlock: null };
+      state.lessonAudioUploading = true;
+      state.lessonAudioError = null;
+      render();
+
+      try {
+        const uploaded = await api.uploadClassroomMedia(selectedFile, mime);
+        if (!isLessonUploadStillCurrent(uploadSnap, state)) return;
+        studioAudioPlayer.dispose();
+        state.lessonDraft.audioUrl = uploaded.url;
+        state.lessonDraft.audioDurationSecs = state.lessonDraft.audioDurationSecs || null;
+        if (state.lessonDraft.format === "Reading") {
+          state.lessonDraft.format = "Audio + Reading";
+        }
+        state.lessonAudioPanelOpen = true;
+        state.lessonAudioUploading = false;
+        state.lessonAudioError = null;
+        state.studioDirty = true;
+        showToast("Lesson audio uploaded! Press Play to preview and measure duration.", "positive");
+      } catch (err) {
+        if (!isLessonUploadStillCurrent(uploadSnap, state)) return;
+        state.lessonAudioUploading = false;
+        state.lessonAudioError = formatClassroomApiError(err, "Could not upload lesson audio.");
+        showToast(state.lessonAudioError, "danger");
+      } finally {
+        if (isLessonUploadStillCurrent(uploadSnap, state)) render();
+      }
+    }
+
+    function openCreateCourseModal(triggerEl) {
+      captureDialogTrigger(triggerEl);
+      const draft = makeBlankCourseDraft();
+      draft.status = "draft";
+      state.createCourseModal = {
+        draft,
+        saving: false,
+        waitingReqId: null,
+        waitingSlug: null,
+        waitingTitle: "",
+        waitingExpiresAtUnix: 0,
+      };
+      render();
+    }
+
+    function openCourseSettingsDrawer(course, triggerEl) {
+      if (!course) return;
+      captureDialogTrigger(triggerEl);
+      state.courseSettingsDrawer = {
+        courseSlug: course.d_slug,
+        draft: buildCourseDraftObjectFromCourse(course),
+        saving: false,
+      };
+      render();
+    }
+
+    function openPermanentDeleteModal(cfg, triggerEl) {
+      captureDialogTrigger(triggerEl);
+      state.deleteConfirmModal = {
+        targetType: cfg.targetType, // "course" | "lesson"
+        courseSlug: cfg.courseSlug,
+        lessonSlug: cfg.lessonSlug || null,
+        title: cfg.title || "Untitled",
+        coord: cfg.coord,
+        typedConfirm: "",
+        busy: false,
+      };
+      render();
     }
 
     function loadLessonIntoStudio(lesson, courseSlug) {
+      state.lessonSessionSeq += 1;
+      studioAudioPlayer.dispose();
+      state.insertMenuAfterIndex = null;
+      state.blockPaletteOpen = false;
+      state.studioDirty = false;
+      state.studioCollapsedQuestions = new Set();
+      state.previewLockedMode = false;
+      state.previewQuizAnswers = {};
+      state.previewQuizResult = null;
+      state.lessonAudioError = null;
+      state.lessonAudioUploading = false;
+
       if (!lesson) {
         const blank = makeBlankLessonDraft();
         blank.courseSlug = courseSlug || "";
@@ -8640,7 +10611,8 @@
           createNotionBlock("paragraph", { text: "" }),
         ];
         state.lessonEditorMode = "blocks";
-        state.blockPaletteOpen = false;
+        state.lessonAudioPanelOpen = false;
+        state.lessonVideoPanelOpen = false;
         return;
       }
 
@@ -8688,18 +10660,41 @@
         duration: lesson.duration || "5 min",
         format: lesson.format || "Reading",
         content: lesson.content,
+        status: lesson.status || "published",
+        publishAtInput: unixToLocalDatetimeInputValue(lesson.publish_at_unix),
+        unlockAtInput: unixToLocalDatetimeInputValue(lesson.unlock_at_unix),
+        unlockAfterDays:
+          typeof lesson.unlock_after_days === "number" && lesson.unlock_after_days > 0
+            ? String(lesson.unlock_after_days)
+            : "",
+        dripAnchor: lesson.drip_anchor || "enrollment",
+        prerequisite: lesson.prerequisite || "",
+        requireQuizPassMode:
+          lesson.require_quiz_pass === true
+            ? "true"
+            : lesson.require_quiz_pass === false
+              ? "false"
+              : "inherit",
+        moduleId: lesson.module_id || "",
+        hasAssignment: Boolean(lesson.has_assignment),
+        audioUrl: lesson.audio_url || null,
+        audioDurationSecs: lesson.audio_duration_secs || null,
+        videoUrl: lesson.video_url || "",
         attachQuiz,
         passThresholdPct,
         questions,
       };
       state.lessonBlocks = markdownToNotionBlocks(lesson.content);
       state.lessonEditorMode = "blocks";
-      state.blockPaletteOpen = false;
+      state.lessonAudioPanelOpen = Boolean(lesson.audio_url);
+      state.lessonVideoPanelOpen = Boolean(lesson.video_url);
     }
 
     function openCourseStudio(courseSlug) {
       const course = findCourseBySlug(courseSlug);
       if (!course) {
+        state.lessonSessionSeq += 1;
+        studioAudioPlayer.dispose();
         state.classroomView = "gallery";
         render();
         return;
@@ -8707,7 +10702,10 @@
       state.activeCourseSlug = course.d_slug;
       state.classroomView = "studio";
       state.classroomSubTab = "courses";
-      state.studioOrderDirty = false;
+      state.studioCollapsedModules = new Set();
+      state.studioRenamingModuleId = null;
+      state.studioNewModuleTitle = "";
+      syncWorkingOutlineFromCourse(course);
       const items = getLessonsForCourse(course);
       if (items.length > 0) {
         loadLessonIntoStudio(items[0].lesson, course.d_slug);
@@ -8723,6 +10721,10 @@
 
     function renderClassroomGallery(perms) {
       const wrap = el("div", { className: "stack-lg" });
+      const pendingSlot = el("div", { id: "classroom-pending-banner-slot" });
+      const banner = renderPendingSignBanner();
+      if (banner) pendingSlot.appendChild(banner);
+      wrap.appendChild(pendingSlot);
 
       const headerActions = [];
       if (state.pendingSignRequests.length > 0) {
@@ -8744,11 +10746,15 @@
           "New Course",
         ]);
         newCourseBtn.addEventListener("click", function () {
-          startCourseWizard(null);
-          render();
+          openCreateCourseModal(newCourseBtn);
         });
         headerActions.push(newCourseBtn);
       }
+
+      const filteredCourses = filterCoursesByGalleryTab(
+        state.classroomCourses,
+        state.classroomGalleryFilter,
+      );
 
       wrap.appendChild(
         el("div", { className: "gallery-header" }, [
@@ -8757,6 +10763,8 @@
             el("span", {
               className: "field-hint",
               text:
+                String(filteredCourses.length) +
+                " of " +
                 String(state.classroomCourses.length) +
                 " course" +
                 (state.classroomCourses.length === 1 ? "" : "s"),
@@ -8765,6 +10773,33 @@
           el("div", { className: "btn-row" }, headerActions),
         ]),
       );
+
+      // 4 Gallery Filter Pills (All Active, Published, Drafts & Scheduled, Archived)
+      const filterGroup = el("div", {
+        className: "pill-group",
+        role: "group",
+        "aria-label": "Filter courses by visibility",
+      });
+      for (let i = 0; i < CLASSROOM_GALLERY_FILTERS.length; i += 1) {
+        const f = CLASSROOM_GALLERY_FILTERS[i];
+        const count = filterCoursesByGalleryTab(state.classroomCourses, f.id).length;
+        const active = state.classroomGalleryFilter === f.id;
+        const pill = el(
+          "button",
+          {
+            type: "button",
+            className: active ? "filter-pill is-active" : "filter-pill",
+            "aria-pressed": active ? "true" : "false",
+          },
+          [f.label + " (" + String(count) + ")"],
+        );
+        pill.addEventListener("click", function () {
+          state.classroomGalleryFilter = f.id;
+          render();
+        });
+        filterGroup.appendChild(pill);
+      }
+      wrap.appendChild(filterGroup);
 
       if (state.classroomCourses.length === 0) {
         const emptyCta = perms.canWriteClassroom
@@ -8775,26 +10810,37 @@
           : null;
         if (emptyCta) {
           emptyCta.addEventListener("click", function () {
-            startCourseWizard(null);
-            render();
+            openCreateCourseModal(emptyCta);
           });
         }
         wrap.appendChild(
           el("section", { className: "card empty-state" }, [
             iconEl("graduation-cap", "icon-xl"),
-            el("p", { text: "No courses yet. Start a guided course with cover artwork and visual lessons." }),
+            el("p", { text: "No courses yet. Create a draft course and start writing visual lessons right away." }),
             emptyCta,
           ]),
         );
         return wrap;
       }
 
+      if (filteredCourses.length === 0) {
+        wrap.appendChild(
+          el("section", { className: "card empty-state" }, [
+            iconEl("filter", "icon-xl"),
+            el("p", { text: "No courses match this filter." }),
+          ]),
+        );
+        return wrap;
+      }
+
       const grid = el("div", { className: "course-gallery-grid" });
-      for (let i = 0; i < state.classroomCourses.length; i += 1) {
-        const c = state.classroomCourses[i];
+      for (let i = 0; i < filteredCourses.length; i += 1) {
+        const c = filteredCourses[i];
         const coverSrc = resolveCourseCover(c, state.courseCoverOverrides);
         const allowsTourist = Array.isArray(c.allowed_roles) && c.allowed_roles.includes("tourist");
         const courseLessons = getLessonsForCourse(c);
+        const statusMeta = formatClassroomStatusMeta(c.status);
+        const canEditCourse = canEditCourseForUser(c, state.me ? state.me.pubkey : "", perms);
 
         const openCourse = function () {
           openCourseStudio(c.d_slug);
@@ -8836,27 +10882,26 @@
         const titleEl = el("h4", { className: "course-cover-title" }, titleBtn);
 
         const footActions = [];
-        if (perms.canWriteClassroom) {
+        if (canEditCourse) {
           const settingsBtn = el(
             "button",
             {
               type: "button",
               className: "btn btn-ghost btn-sm",
-              title: "Edit course settings",
-              "aria-label": "Edit settings for " + c.title,
+              title: "Course settings",
+              "aria-label": "Course settings for " + c.title,
             },
             iconEl("gear", "icon-sm"),
           );
           settingsBtn.addEventListener("click", function (evt) {
             evt.stopPropagation();
-            startCourseWizard(c);
-            render();
+            openCourseSettingsDrawer(c, settingsBtn);
           });
           footActions.push(settingsBtn);
         }
 
         const openBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
-          "Open",
+          canEditCourse ? "Open Studio" : "View Course",
           iconEl("arrow-right", "icon-sm"),
         ]);
         openBtn.addEventListener("click", openCourse);
@@ -8865,6 +10910,16 @@
         const card = el("article", { className: "course-cover-card" }, [
           media,
           el("div", { className: "course-cover-body" }, [
+            el("div", { className: "course-cover-meta-row" }, [
+              el("span", { className: statusMeta.pillCls }, [
+                iconEl(statusMeta.icon, "icon-sm"),
+                statusMeta.label,
+              ]),
+              el("span", { className: "pill pill-neutral", text: formatPacingModeLabel(c.pacing_mode) }),
+              !canEditCourse && perms.canWriteClassroom
+                ? el("span", { className: "pill pill-neutral" }, [iconEl("padlock", "icon-sm"), "Read-Only"])
+                : null,
+            ]),
             titleEl,
             el("p", {
               className: "course-cover-desc",
@@ -8886,650 +10941,1483 @@
       return wrap;
     }
 
-    function renderCourseWizard(perms) {
-      const d = state.courseDraft;
-      const step = state.wizardStep;
-      const isDirectNip07 = canDirectNip07ClassroomSign();
-      const shell = el("div", { className: "wizard-shell" });
-
-      // Top back row
-      const backBtn = el("button", { type: "button", className: "btn btn-ghost btn-sm" }, [
-        iconEl("arrow-left", "icon-sm"),
-        "Back to Courses",
-      ]);
-      backBtn.addEventListener("click", function () {
-        state.classroomView = "gallery";
-        render();
+    function renderCourseCoverPickerSection(d, perms, inputIdPrefix) {
+      const inputId = inputIdPrefix + "-cover-input";
+      const coverBox = el("div", { className: "course-cover-box" });
+      const coverUploadDisabled = !perms.canWriteClassroom || d.coverUploading;
+      const customCoverInput = el("input", {
+        id: inputId,
+        className: "sr-only",
+        type: "file",
+        accept: "image/jpeg,image/png,image/webp",
+        disabled: coverUploadDisabled,
       });
+      customCoverInput.addEventListener("change", function () {
+        const file = customCoverInput.files && customCoverInput.files[0];
+        if (!file) return;
+        uploadCustomCoverFileToBlossom(d, file);
+      });
+      const uploadTriggerLabel = el(
+        "label",
+        {
+          for: inputId,
+          className: coverUploadDisabled
+            ? "btn btn-secondary btn-sm file-upload-trigger is-disabled"
+            : "btn btn-secondary btn-sm file-upload-trigger",
+        },
+        [
+          iconEl("upload", "icon-sm"),
+          d.coverUploading
+            ? "Uploading\u2026"
+            : d.coverImageUrl
+              ? "Replace Cover Image"
+              : "Upload Cover Image",
+        ],
+      );
 
-      shell.appendChild(
-        el("div", { className: "gallery-header" }, [
-          backBtn,
-          el("span", {
-            className: "pill pill-neutral",
-            text: d.editingSlug ? "Edit Course" : "New Course Guide",
-          }),
+      const coverStatusPills = [];
+      if (d.coverUploading) {
+        coverStatusPills.push(renderStatusInline("caution", "Uploading cover\u2026"));
+      } else if (d.coverUploadedSuccess && d.coverImageUrl) {
+        coverStatusPills.push(renderStatusInline("positive", "Cover image saved"));
+      } else if (d.coverImageUrl) {
+        coverStatusPills.push(renderStatusInline("positive", "Cover image attached"));
+      }
+
+      const coverBtnRow = [
+        el("div", { className: "file-upload-wrap" }, [customCoverInput, uploadTriggerLabel]),
+      ];
+      if ((d.coverImageUrl || d.coverPreviewDataUrl || d.selectedPresetSrc) && perms.canWriteClassroom) {
+        const removeCoverBtn = el("button", { type: "button", className: "btn btn-danger btn-sm" }, [
+          iconEl("trash", "icon-sm icon-danger"),
+          "Remove Cover",
+        ]);
+        removeCoverBtn.addEventListener("click", function () {
+          const targetSlug = String(d.editingSlug || d.slug || "").trim().toLowerCase();
+          if (targetSlug && state.courseCoverOverrides[targetSlug]) {
+            delete state.courseCoverOverrides[targetSlug];
+          }
+          d.coverUploadSeq = (d.coverUploadSeq || 0) + 1;
+          d.coverImageUrl = null;
+          d.coverPreviewDataUrl = null;
+          d.selectedPresetSrc = null;
+          d.coverUploading = false;
+          d.coverUploadedSuccess = false;
+          d.coverError = null;
+          render();
+        });
+        coverBtnRow.push(removeCoverBtn);
+      }
+
+      const coverControlChildren = [el("div", { className: "btn-row" }, coverBtnRow)];
+      if (coverStatusPills.length > 0) {
+        coverControlChildren.push(el("div", { className: "merchant-meta" }, coverStatusPills));
+      }
+      if (d.coverError) {
+        coverControlChildren.push(
+          el("div", { className: "banner banner-danger", role: "alert" }, [
+            iconEl("warning", "icon-sm icon-danger"),
+            el("span", { text: d.coverError }),
+          ]),
+        );
+      }
+
+      const coverPreviewRowChildren = [];
+      if (d.coverPreviewDataUrl || d.selectedPresetSrc || d.coverImageUrl) {
+        const previewFrame = el("div", { className: "course-cover-preview-frame" });
+        if (isSafeImageDataUrl(d.coverPreviewDataUrl)) {
+          previewFrame.appendChild(
+            createSafeImageEl(d.coverPreviewDataUrl, "Course cover preview", "course-cover-preview-img"),
+          );
+        } else if (d.selectedPresetSrc && SAFE_COVER_SRC_RE.test(d.selectedPresetSrc)) {
+          previewFrame.appendChild(
+            createSafeImageEl(d.selectedPresetSrc, "Course cover preview", "course-cover-preview-img"),
+          );
+        } else if (d.coverImageUrl) {
+          const existingSha = extractBlossomCoverSha256(d.coverImageUrl);
+          if (existingSha) {
+            const expectedCoverUrl = d.coverImageUrl;
+            const epoch = state.coverSessionEpoch;
+            previewFrame.appendChild(
+              el("span", {
+                className: "course-cover-placeholder",
+                text: state.coverPreviewFailed.has(existingSha) ? "Preview unavailable" : "Loading preview\u2026",
+              }),
+            );
+            ensureCoverDataUrl(existingSha).then(function (dataUrl) {
+              if (
+                !previewFrame.isConnected ||
+                epoch !== state.coverSessionEpoch ||
+                !isCourseDraftActive(d) ||
+                d.coverImageUrl !== expectedCoverUrl
+              ) {
+                return;
+              }
+              if (isSafeImageDataUrl(dataUrl)) {
+                d.coverPreviewDataUrl = dataUrl;
+                previewFrame.replaceChildren(
+                  createSafeImageEl(dataUrl, "Course cover preview", "course-cover-preview-img"),
+                );
+              } else {
+                previewFrame.replaceChildren(
+                  el("span", { className: "course-cover-placeholder", text: "Preview unavailable" }),
+                );
+              }
+            });
+          }
+        }
+        coverPreviewRowChildren.push(previewFrame);
+      }
+      coverPreviewRowChildren.push(el("div", { className: "course-cover-controls" }, coverControlChildren));
+      coverBox.appendChild(el("div", { className: "course-cover-preview-wrap" }, coverPreviewRowChildren));
+
+      const coverGrid = el("div", { className: "cover-picker-grid" });
+      for (let i = 0; i < COURSE_COVER_PRESETS.length; i += 1) {
+        const preset = COURSE_COVER_PRESETS[i];
+        const selected = d.selectedPresetSrc === preset.src;
+        const presetBtn = el(
+          "button",
+          {
+            type: "button",
+            className: selected ? "cover-preset-btn is-selected" : "cover-preset-btn",
+            disabled: !perms.canWriteClassroom || d.coverUploading,
+          },
+          [
+            createSafeImageEl(preset.src, preset.label, "cover-preset-img"),
+            el("span", { className: "cover-preset-label", text: preset.label }),
+          ],
+        );
+        presetBtn.addEventListener("click", function () {
+          if (!perms.canWriteClassroom || d.coverUploading) return;
+          uploadPresetCoverToBlossom(d, preset);
+        });
+        coverGrid.appendChild(presetBtn);
+      }
+
+      return el("div", { className: "field" }, [
+        el("label", { for: inputId, text: "Course Cover Image" }),
+        coverBox,
+        el("div", {
+          className: "field-hint",
+          text: "JPEG, PNG, or WebP up to 2 MB \u00B7 EXIF metadata stripped automatically",
+        }),
+        coverGrid,
+      ]);
+    }
+
+    function renderCourseRolesSection(d, disabled) {
+      const box = el("div", { className: "stack-md" });
+      const presetRow = el("div", { className: "pill-group" });
+      const audiencePresets = [
+        {
+          label: "Everyone (incl. Visitors)",
+          roles: ["tourist", "probation_member", "neighbor", "program_member", "verified_merchant", "educator", "owner"],
+        },
+        {
+          label: "Community Members",
+          roles: ["neighbor", "program_member", "verified_merchant", "educator", "owner"],
+        },
+        {
+          label: "Merchants Only",
+          roles: ["verified_merchant", "educator", "owner"],
+        },
+      ];
+      for (let i = 0; i < audiencePresets.length; i += 1) {
+        const ap = audiencePresets[i];
+        const pBtn = el("button", { type: "button", className: "filter-pill", disabled, text: ap.label });
+        pBtn.addEventListener("click", function () {
+          d.allowedRoles = new Set(ap.roles);
+          render();
+        });
+        presetRow.appendChild(pBtn);
+      }
+      box.appendChild(presetRow);
+
+      const touristDef = CLASSROOM_ROLES[0];
+      const touristCb = el("input", {
+        type: "checkbox",
+        checked: d.allowedRoles.has(touristDef.id),
+        disabled,
+      });
+      touristCb.addEventListener("change", function () {
+        if (touristCb.checked) d.allowedRoles.add(touristDef.id);
+        else d.allowedRoles.delete(touristDef.id);
+      });
+      box.appendChild(
+        el("label", { className: "role-check-tourist" }, [
+          touristCb,
+          iconEl("tourist", "icon-sm"),
+          el("span", { text: "Visitors Welcome \u2014 open to visiting tourists" }),
         ]),
       );
 
-      // 3-Step Visual Stepper
-      const stepsMeta = [
-        { num: 1, title: "Basics & Cover", sub: "Title, summary & image" },
-        { num: 2, title: "Audience", sub: "Who can view it" },
-        { num: 3, title: "Lessons & Publish", sub: "Order & sign" },
-      ];
-      const stepper = el("div", { className: "wizard-stepper" });
-      for (let i = 0; i < stepsMeta.length; i += 1) {
-        const sm = stepsMeta[i];
-        const isDone = sm.num < step;
-        const isActive = sm.num === step;
-        const btn = el(
-          "button",
-          {
-            type: "button",
-            className:
-              "wizard-step-pill" +
-              (isActive ? " is-active" : "") +
-              (isDone ? " is-done" : ""),
-          },
-          [
-            el("span", { className: "wizard-step-num", text: isDone ? "\u2713" : String(sm.num) }),
-            el("div", { className: "wizard-step-text" }, [
-              el("span", { className: "wizard-step-title", text: sm.title }),
-              el("span", { className: "wizard-step-sub", text: sm.sub }),
-            ]),
-          ],
-        );
-        btn.addEventListener("click", function () {
-          if (sm.num < step) {
-            state.wizardStep = sm.num;
-            render();
-          }
-        });
-        stepper.appendChild(btn);
-      }
-      shell.appendChild(stepper);
-
-      const card = el("section", { className: "card form-stack" });
-
-      if (step === 1) {
-        card.appendChild(
-          el("div", null, [
-            el("h3", { className: "card-title", text: "1. Name your course & pick a cover" }),
-            el("p", {
-              className: "card-subtitle",
-              text: "Learners browse courses visually by their cover picture and short description.",
-            }),
-          ]),
-        );
-
-        const titleInput = el("input", {
-          id: "course-title-input",
-          className: "input",
-          type: "text",
-          maxlength: "128",
-          required: true,
-          placeholder: "e.g. Community Walking Tour",
-          value: d.title,
-        });
-        const slugInput = el("input", {
-          id: "course-slug-input",
-          className: "input input-mono",
-          type: "text",
-          maxlength: "128",
-          readonly: Boolean(d.editingSlug),
-          placeholder: "e.g. community-walking-tour",
-          value: d.slug,
-        });
-        titleInput.addEventListener("input", function () {
-          d.title = titleInput.value;
-          if (!d.editingSlug && !d.slugTouched) {
-            d.slug = slugifyClassroomId(d.title);
-            slugInput.value = d.slug;
-          }
-        });
-        slugInput.addEventListener("input", function () {
-          d.slugTouched = true;
-          d.slug = slugInput.value.trim().toLowerCase();
-        });
-
-        const descInput = el("textarea", {
-          id: "course-desc-input",
-          className: "textarea",
-          rows: "3",
-          placeholder: "Write 1\u20132 friendly sentences explaining what members will learn.",
-        });
-        descInput.value = d.description;
-        descInput.addEventListener("input", function () {
-          d.description = descInput.value;
-        });
-
-        card.appendChild(
-          el("div", { className: "field" }, [
-            el("label", { for: "course-title-input", text: "Course Title" }),
-            titleInput,
-          ]),
-        );
-        card.appendChild(
-          el("div", { className: "field" }, [
-            el("label", { for: "course-desc-input", text: "Short Description" }),
-            descInput,
-          ]),
-        );
-
-        // Unified Course Cover Picker: 4 Kijiji Artwork Presets + Styled Custom Upload
-        const coverBox = el("div", { className: "course-cover-box" });
-        const coverUploadDisabled = !perms.canWriteClassroom || d.coverUploading;
-        const customCoverInput = el("input", {
-          id: "course-cover-input",
-          className: "sr-only",
-          type: "file",
-          accept: "image/jpeg,image/png,image/webp",
-          disabled: coverUploadDisabled,
-        });
-        customCoverInput.addEventListener("change", function () {
-          const file = customCoverInput.files && customCoverInput.files[0];
-          if (!file) return;
-          uploadCustomCoverFileToBlossom(d, file);
-        });
-        const uploadTriggerLabel = el(
-          "label",
-          {
-            for: "course-cover-input",
-            className: coverUploadDisabled
-              ? "btn btn-secondary btn-sm file-upload-trigger is-disabled"
-              : "btn btn-secondary btn-sm file-upload-trigger",
-          },
-          [
-            iconEl("upload", "icon-sm"),
-            d.coverUploading
-              ? "Uploading\u2026"
-              : d.coverImageUrl
-                ? "Replace Cover Image"
-                : "Upload Cover Image",
-          ],
-        );
-
-        const coverStatusPills = [];
-        if (d.coverUploading) {
-          coverStatusPills.push(renderStatusInline("caution", "Uploading cover\u2026"));
-        } else if (d.coverUploadedSuccess && d.coverImageUrl) {
-          coverStatusPills.push(renderStatusInline("positive", "Cover image saved"));
-        } else if (d.coverImageUrl) {
-          coverStatusPills.push(renderStatusInline("positive", "Cover image attached"));
-        }
-
-        const coverBtnRow = [
-          el("div", { className: "file-upload-wrap" }, [customCoverInput, uploadTriggerLabel]),
-        ];
-        if ((d.coverImageUrl || d.coverPreviewDataUrl || d.selectedPresetSrc) && perms.canWriteClassroom) {
-          const removeCoverBtn = el("button", { type: "button", className: "btn btn-danger btn-sm" }, [
-            iconEl("trash", "icon-sm icon-danger"),
-            "Remove Cover",
-          ]);
-          removeCoverBtn.addEventListener("click", function () {
-            const targetSlug = String(d.editingSlug || d.slug || "").trim().toLowerCase();
-            if (targetSlug && state.courseCoverOverrides[targetSlug]) {
-              delete state.courseCoverOverrides[targetSlug];
-            }
-            d.coverUploadSeq = (d.coverUploadSeq || 0) + 1;
-            d.coverImageUrl = null;
-            d.coverPreviewDataUrl = null;
-            d.selectedPresetSrc = null;
-            d.coverUploading = false;
-            d.coverUploadedSuccess = false;
-            d.coverError = null;
-            render();
-          });
-          coverBtnRow.push(removeCoverBtn);
-        }
-        const coverControlChildren = [el("div", { className: "btn-row" }, coverBtnRow)];
-        if (coverStatusPills.length > 0) {
-          coverControlChildren.push(el("div", { className: "merchant-meta" }, coverStatusPills));
-        }
-        if (d.coverError) {
-          coverControlChildren.push(
-            el("div", { className: "banner banner-danger", role: "alert" }, [
-              iconEl("warning", "icon-sm icon-danger"),
-              el("span", { text: d.coverError }),
-            ]),
-          );
-        }
-
-        const coverPreviewRowChildren = [];
-        if (d.coverPreviewDataUrl || d.selectedPresetSrc || d.coverImageUrl) {
-          const previewFrame = el("div", { className: "course-cover-preview-frame" });
-          if (isSafeImageDataUrl(d.coverPreviewDataUrl)) {
-            previewFrame.appendChild(
-              createSafeImageEl(d.coverPreviewDataUrl, "Course cover preview", "course-cover-preview-img"),
-            );
-          } else if (d.selectedPresetSrc && SAFE_COVER_SRC_RE.test(d.selectedPresetSrc)) {
-            previewFrame.appendChild(
-              createSafeImageEl(d.selectedPresetSrc, "Course cover preview", "course-cover-preview-img"),
-            );
-          } else if (d.coverImageUrl) {
-            const existingSha = extractBlossomCoverSha256(d.coverImageUrl);
-            if (existingSha) {
-              const expectedCoverUrl = d.coverImageUrl;
-              const epoch = state.coverSessionEpoch;
-              previewFrame.appendChild(
-                el("span", {
-                  className: "course-cover-placeholder",
-                  text: state.coverPreviewFailed.has(existingSha) ? "Preview unavailable" : "Loading preview\u2026",
-                }),
-              );
-              ensureCoverDataUrl(existingSha).then(function (dataUrl) {
-                if (
-                  !previewFrame.isConnected ||
-                  epoch !== state.coverSessionEpoch ||
-                  state.courseDraft !== d ||
-                  d.coverImageUrl !== expectedCoverUrl
-                ) {
-                  return;
-                }
-                if (isSafeImageDataUrl(dataUrl)) {
-                  d.coverPreviewDataUrl = dataUrl;
-                  previewFrame.replaceChildren(
-                    createSafeImageEl(dataUrl, "Course cover preview", "course-cover-preview-img"),
-                  );
-                } else {
-                  previewFrame.replaceChildren(
-                    el("span", { className: "course-cover-placeholder", text: "Preview unavailable" }),
-                  );
-                }
-              });
-            }
-          }
-          coverPreviewRowChildren.push(previewFrame);
-        }
-        coverPreviewRowChildren.push(el("div", { className: "course-cover-controls" }, coverControlChildren));
-        coverBox.appendChild(el("div", { className: "course-cover-preview-wrap" }, coverPreviewRowChildren));
-
-        const coverGrid = el("div", { className: "cover-picker-grid" });
-        for (let i = 0; i < COURSE_COVER_PRESETS.length; i += 1) {
-          const preset = COURSE_COVER_PRESETS[i];
-          const selected = d.selectedPresetSrc === preset.src;
-          const presetBtn = el(
-            "button",
-            {
-              type: "button",
-              className: selected ? "cover-preset-btn is-selected" : "cover-preset-btn",
-              disabled: !perms.canWriteClassroom || d.coverUploading,
-            },
-            [
-              createSafeImageEl(preset.src, preset.label, "cover-preset-img"),
-              el("span", { className: "cover-preset-label", text: preset.label }),
-            ],
-          );
-          presetBtn.addEventListener("click", function () {
-            if (!perms.canWriteClassroom || d.coverUploading) return;
-            uploadPresetCoverToBlossom(d, preset);
-          });
-          coverGrid.appendChild(presetBtn);
-        }
-
-        card.appendChild(
-          el("div", { className: "field" }, [
-            el("label", { for: "course-cover-input", text: "Course Cover Image" }),
-            coverBox,
-            el("div", {
-              className: "field-hint",
-              text: "JPEG, PNG, or WebP up to 2 MB \u00B7 EXIF metadata stripped automatically",
-            }),
-            el("div", {
-              className: "field-hint",
-              text: "Or pick a Kijiji artwork preset below:",
-            }),
-            coverGrid,
-          ]),
-        );
-
-        // Collapsible Advanced URL Slug
-        const adv = el("details", { className: "wizard-advanced" }, [
-          el("summary", { text: "Advanced: Course ID (" + (d.slug || "auto") + ")" }),
-          el("div", { className: "wizard-advanced-body field" }, [
-            el("label", { for: "course-slug-input", text: "URL-safe identifier" }),
-            slugInput,
-          ]),
-        ]);
-        card.appendChild(adv);
-
-        const nextBtn = el(
-          "button",
-          {
-            type: "button",
-            className: "btn btn-primary",
-            disabled: d.coverUploading,
-          },
-          [
-            d.coverUploading ? "Uploading cover\u2026" : "Next: Audience",
-            iconEl("arrow-right", "icon-sm"),
-          ],
-        );
-        nextBtn.addEventListener("click", function () {
-          const t = String(d.title || "").trim();
-          if (!t) {
-            showToast("Please enter a course title first", "danger");
-            return;
-          }
-          if (!d.slug) {
-            d.slug = slugifyClassroomId(t);
-          }
-          const tCheck = detectRawHtmlOrScript(t);
-          const dCheck = detectRawHtmlOrScript(d.description);
-          if (!tCheck.ok || !dCheck.ok) {
-            showToast((!tCheck.ok ? tCheck.reason : dCheck.reason) || "Plain text only", "danger");
-            return;
-          }
-          state.wizardStep = 2;
-          render();
-        });
-
-        card.appendChild(
-          el("div", { className: "wizard-footer" }, [
-            el("span", { className: "field-hint", text: "Step 1 of 3" }),
-            nextBtn,
-          ]),
-        );
-      } else if (step === 2) {
-        card.appendChild(
-          el("div", null, [
-            el("h3", { className: "card-title", text: "2. Choose who can see this course" }),
-            el("p", {
-              className: "card-subtitle",
-              text: "Pick a quick audience preset or adjust individual member roles below.",
-            }),
-          ]),
-        );
-
-        const presetRow = el("div", { className: "pill-group" });
-        const audiencePresets = [
-          {
-            label: "Everyone (incl. Visitors)",
-            roles: ["tourist", "probation_member", "neighbor", "program_member", "verified_merchant", "educator", "owner"],
-          },
-          {
-            label: "Community Members",
-            roles: ["neighbor", "program_member", "verified_merchant", "educator", "owner"],
-          },
-          {
-            label: "Merchants Only",
-            roles: ["verified_merchant", "educator", "owner"],
-          },
-        ];
-        for (let i = 0; i < audiencePresets.length; i += 1) {
-          const ap = audiencePresets[i];
-          const pBtn = el("button", { type: "button", className: "filter-pill", text: ap.label });
-          pBtn.addEventListener("click", function () {
-            d.allowedRoles = new Set(ap.roles);
-            render();
-          });
-          presetRow.appendChild(pBtn);
-        }
-        card.appendChild(presetRow);
-
-        const touristDef = CLASSROOM_ROLES[0];
-        const touristCb = el("input", {
+      const otherRolesGrid = el("div", { className: "role-checkbox-grid" });
+      for (let i = 1; i < CLASSROOM_ROLES.length; i += 1) {
+        const rd = CLASSROOM_ROLES[i];
+        const cb = el("input", {
           type: "checkbox",
-          checked: d.allowedRoles.has(touristDef.id),
+          checked: d.allowedRoles.has(rd.id),
+          disabled,
         });
-        touristCb.addEventListener("change", function () {
-          if (touristCb.checked) d.allowedRoles.add(touristDef.id);
-          else d.allowedRoles.delete(touristDef.id);
+        cb.addEventListener("change", function () {
+          if (cb.checked) d.allowedRoles.add(rd.id);
+          else d.allowedRoles.delete(rd.id);
         });
-        card.appendChild(
-          el("label", { className: "role-check-tourist" }, [
-            touristCb,
-            iconEl("tourist", "icon-sm"),
-            el("span", { text: "Visitors Welcome \u2014 open to visiting tourists" }),
-          ]),
-        );
-
-        const otherRolesGrid = el("div", { className: "role-checkbox-grid" });
-        for (let i = 1; i < CLASSROOM_ROLES.length; i += 1) {
-          const rd = CLASSROOM_ROLES[i];
-          const cb = el("input", {
-            type: "checkbox",
-            checked: d.allowedRoles.has(rd.id),
-          });
-          cb.addEventListener("change", function () {
-            if (cb.checked) d.allowedRoles.add(rd.id);
-            else d.allowedRoles.delete(rd.id);
-          });
-          otherRolesGrid.appendChild(el("label", { className: "role-check-item" }, [cb, rd.label]));
-        }
-        card.appendChild(otherRolesGrid);
-
-        const prevBtn = el("button", { type: "button", className: "btn btn-ghost" }, [
-          iconEl("arrow-left", "icon-sm"),
-          "Back",
-        ]);
-        prevBtn.addEventListener("click", function () {
-          state.wizardStep = 1;
-          render();
-        });
-
-        const nextBtn = el("button", { type: "button", className: "btn btn-primary" }, [
-          "Next: Lessons & Publish",
-          iconEl("arrow-right", "icon-sm"),
-        ]);
-        nextBtn.addEventListener("click", function () {
-          if (d.allowedRoles.size === 0) {
-            showToast("Select at least one role for this course", "danger");
-            return;
-          }
-          state.wizardStep = 3;
-          render();
-        });
-
-        card.appendChild(el("div", { className: "wizard-footer" }, [prevBtn, nextBtn]));
-      } else {
-        card.appendChild(
-          el("div", null, [
-            el("h3", { className: "card-title", text: "3. Attach lessons & publish" }),
-            el("p", {
-              className: "card-subtitle",
-              text: "Include existing lessons now, or publish right away and write new lessons inside the Course Studio.",
-            }),
-          ]),
-        );
-
-        // Summary preview card
-        const roleCount = d.allowedRoles.size;
-        const openToVisitors = d.allowedRoles.has("tourist");
-        const summaryFallbackSrc = isSafeImageDataUrl(d.coverPreviewDataUrl)
-          ? d.coverPreviewDataUrl
-          : d.selectedPresetSrc && SAFE_COVER_SRC_RE.test(d.selectedPresetSrc)
-            ? d.selectedPresetSrc
-            : resolveCourseCover({ d_slug: d.slug, title: d.title }, state.courseCoverOverrides);
-        const summaryThumb = createSafeImageEl(
-          summaryFallbackSrc,
-          d.title || "Course cover",
-          "wizard-summary-thumb",
-        );
-        if (!isSafeImageDataUrl(d.coverPreviewDataUrl) && d.coverImageUrl) {
-          hydrateCourseCoverImg(summaryThumb, { cover_image_url: d.coverImageUrl });
-        }
-        card.appendChild(
-          el("div", { className: "wizard-summary" }, [
-            summaryThumb,
-            el("div", null, [
-              el("div", { className: "toggle-title", text: d.title || "Untitled Course" }),
-              el("div", {
-                className: "field-hint",
-                text:
-                  (openToVisitors ? "Visitors Welcome \u00B7 " : "") +
-                  String(roleCount) +
-                  " role(s) \u00B7 " +
-                  String(d.lessonRefs.length) +
-                  " lesson(s) attached",
-              }),
-            ]),
-          ]),
-        );
-
-        if (state.classroomLessons.length > 0) {
-          const lessonByRef = new Map();
-          const allRefs = [];
-          for (let i = 0; i < state.classroomLessons.length; i += 1) {
-            const l = state.classroomLessons[i];
-            if (!HEX64_RE.test(l.author_pubkey) || !isValidClassroomSlug(l.d_slug)) continue;
-            const ref = "30023:" + l.author_pubkey + ":" + l.d_slug;
-            lessonByRef.set(ref, l);
-            allRefs.push(ref);
-          }
-
-          const orderedDisplayRefs = d.lessonRefs.slice();
-          const selectedSet = new Set(d.lessonRefs);
-          for (let i = 0; i < allRefs.length; i += 1) {
-            if (!selectedSet.has(allRefs[i])) orderedDisplayRefs.push(allRefs[i]);
-          }
-
-          const pickerList = el("div", { className: "lesson-picker-list" });
-          for (let i = 0; i < orderedDisplayRefs.length; i += 1) {
-            const ref = orderedDisplayRefs[i];
-            const lessonObj = lessonByRef.get(ref);
-            const selIdx = d.lessonRefs.indexOf(ref);
-            const isSelected = selIdx !== -1;
-
-            const cb = el("input", { type: "checkbox", checked: isSelected });
-            cb.addEventListener("change", function () {
-              if (cb.checked) {
-                if (!d.lessonRefs.includes(ref)) d.lessonRefs.push(ref);
-              } else {
-                d.lessonRefs = d.lessonRefs.filter(function (r) {
-                  return r !== ref;
-                });
-              }
-              render();
-            });
-
-            const left = el("label", { className: "lesson-picker-left" }, [
-              cb,
-              isSelected ? el("span", { className: "lesson-order-badge", text: String(selIdx + 1) }) : null,
-              el("div", null, [
-                el("div", { className: "toggle-title", text: lessonObj ? lessonObj.title : ref }),
-                el("div", {
-                  className: "field-hint",
-                  text: lessonObj ? (lessonObj.duration || "Reading") : ref,
-                }),
-              ]),
-            ]);
-
-            const rowChildren = [left];
-            if (isSelected) {
-              const upBtn = el(
-                "button",
-                { type: "button", className: "btn btn-ghost btn-sm", disabled: selIdx === 0, "aria-label": "Move up" },
-                iconEl("arrow-up", "icon-sm"),
-              );
-              upBtn.addEventListener("click", function () {
-                if (selIdx <= 0) return;
-                const tmp = d.lessonRefs[selIdx - 1];
-                d.lessonRefs[selIdx - 1] = d.lessonRefs[selIdx];
-                d.lessonRefs[selIdx] = tmp;
-                render();
-              });
-              const downBtn = el(
-                "button",
-                {
-                  type: "button",
-                  className: "btn btn-ghost btn-sm",
-                  disabled: selIdx >= d.lessonRefs.length - 1,
-                  "aria-label": "Move down",
-                },
-                iconEl("arrow-down", "icon-sm"),
-              );
-              downBtn.addEventListener("click", function () {
-                if (selIdx >= d.lessonRefs.length - 1) return;
-                const tmp = d.lessonRefs[selIdx + 1];
-                d.lessonRefs[selIdx + 1] = d.lessonRefs[selIdx];
-                d.lessonRefs[selIdx] = tmp;
-                render();
-              });
-              rowChildren.push(el("div", { className: "btn-row" }, [upBtn, downBtn]));
-            }
-            pickerList.appendChild(
-              el("div", { className: isSelected ? "lesson-picker-row is-selected" : "lesson-picker-row" }, rowChildren),
-            );
-          }
-          card.appendChild(pickerList);
-        }
-
-        const prevBtn = el("button", { type: "button", className: "btn btn-ghost" }, [
-          iconEl("arrow-left", "icon-sm"),
-          "Back",
-        ]);
-        prevBtn.addEventListener("click", function () {
-          state.wizardStep = 2;
-          render();
-        });
-
-        const publishBtn = el(
-          "button",
-          {
-            type: "button",
-            className: isDirectNip07 ? "btn btn-primary" : "btn btn-espresso",
-            disabled: !perms.canWriteClassroom || state.classroomPublishing || d.coverUploading,
-          },
-          [
-            iconEl(isDirectNip07 ? "key" : "send", isDirectNip07 ? "icon-sm" : "icon-sm icon-on-dark"),
-            state.classroomPublishing
-              ? "Publishing\u2026"
-              : d.coverUploading
-                ? "Uploading cover\u2026"
-                : isDirectNip07
-                  ? "Sign & Publish Course"
-                  : "Send to Kijiji Phone to Sign",
-          ],
-        );
-        publishBtn.addEventListener("click", async function () {
-          if (!perms.canWriteClassroom || state.classroomPublishing || d.coverUploading) return;
-          let built;
-          try {
-            built = buildCourseEventDraft({
-              slug: d.slug,
-              title: d.title,
-              description: d.description,
-              cover_image_url: d.coverImageUrl,
-              allowedRoles: d.allowedRoles,
-              educatorPubkey: state.me ? state.me.pubkey : "",
-              lessonRefs: d.lessonRefs,
-            });
-          } catch (err) {
-            showToast(err ? err.message : "Check course details", "danger");
-            return;
-          }
-          if (built.d_slug) {
-            if (d.coverImageUrl && d.selectedPresetSrc && SAFE_COVER_SRC_RE.test(d.selectedPresetSrc)) {
-              state.courseCoverOverrides[built.d_slug] = d.selectedPresetSrc;
-            } else {
-              delete state.courseCoverOverrides[built.d_slug];
-            }
-          }
-          const ok = await publishOrQueueClassroomDraft(built, "Course");
-          if (ok) {
-            state.classroomView = "gallery";
-            render();
-          }
-        });
-
-        card.appendChild(el("div", { className: "wizard-footer" }, [prevBtn, publishBtn]));
+        otherRolesGrid.appendChild(el("label", { className: "role-check-item" }, [cb, rd.label]));
       }
-
-      shell.appendChild(card);
-      return shell;
+      box.appendChild(otherRolesGrid);
+      return box;
     }
 
-    function renderNotionBlockItem(blk, idx, total) {
+    function renderCreateCourseModal(perms) {
+      const m = state.createCourseModal;
+      if (!m) return null;
+      const d = m.draft;
+      const isDirectNip07 = canDirectNip07ClassroomSign();
+
+      const closeModal = function () {
+        if (m.saving) return;
+        state.createCourseModal = null;
+        render();
+        restoreDialogFocus();
+      };
+
+      const backdrop = el("div", { className: "modal-backdrop" });
+      backdrop.addEventListener("click", function (evt) {
+        if (evt.target === backdrop) closeModal();
+      });
+
+      const dialog = el("div", {
+        className: "modal-dialog",
+        role: "dialog",
+        "aria-modal": "true",
+        "aria-labelledby": "create-course-modal-title",
+        tabindex: "-1",
+      });
+
+      const closeBtn = el(
+        "button",
+        { type: "button", className: "btn btn-ghost btn-sm", disabled: m.saving, "aria-label": "Close modal" },
+        iconEl("close", "icon-sm"),
+      );
+      closeBtn.addEventListener("click", closeModal);
+
+      dialog.appendChild(
+        el("div", { className: "modal-header" }, [
+          el("div", null, [
+            el("h3", {
+              id: "create-course-modal-title",
+              className: "card-title",
+              text: m.waitingSlug ? "Waiting for Phone Signature" : "Create Course",
+            }),
+            el("p", {
+              className: "card-subtitle",
+              text: m.waitingSlug
+                ? "Approve this new draft course on your Kijiji phone. Course Studio opens automatically as soon as it is signed."
+                : "New courses start safely as a hidden Draft so you can build lessons before publishing.",
+            }),
+          ]),
+          closeBtn,
+        ]),
+      );
+
+      if (m.waitingSlug) {
+        const checkBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
+          iconEl("refresh", "icon-sm"),
+          "Check Now",
+        ]);
+        checkBtn.addEventListener("click", async function () {
+          await loadClassroom(false);
+          const created = findCourseBySlug(m.waitingSlug);
+          if (created) {
+            state.createCourseModal = null;
+            showToast("Course signed \u2014 opening Course Studio!", "positive");
+            openCourseStudio(created.d_slug);
+            return;
+          }
+          render();
+        });
+
+        const cancelReqBtn = el("button", { type: "button", className: "btn btn-danger btn-sm" }, [
+          iconEl("close", "icon-sm icon-danger"),
+          "Cancel",
+        ]);
+        cancelReqBtn.addEventListener("click", async function () {
+          if (m.waitingReqId) {
+            await cancelPendingSignReq(m.waitingReqId);
+          } else {
+            closeModal();
+          }
+        });
+
+        dialog.appendChild(
+          el("div", { className: "waiting-phone-card", role: "status", "aria-live": "polite" }, [
+            el("div", { className: "waiting-phone-head" }, [
+              iconEl("phone", "icon-lg"),
+              el("div", null, [
+                el("strong", { text: m.waitingTitle || "New Course Draft" }),
+                el("div", {
+                  className: "field-hint",
+                  text: "Open Workshop \u2192 Admin Dashboard Login on your Kijiji phone and tap Approve.",
+                }),
+              ]),
+            ]),
+            m.waitingExpiresAtUnix
+              ? el("div", {
+                  className: "field-hint mono",
+                  "data-sign-expires": String(m.waitingExpiresAtUnix),
+                  text: "Expires in " + formatCountdownSeconds(m.waitingExpiresAtUnix),
+                })
+              : null,
+            el("div", { className: "btn-row" }, [checkBtn, cancelReqBtn]),
+          ]),
+        );
+
+        backdrop.appendChild(dialog);
+        return backdrop;
+      }
+
+      const titleIn = el("input", {
+        id: "create-course-title",
+        className: "input",
+        type: "text",
+        maxlength: "128",
+        required: true,
+        placeholder: "e.g. Community Walking Tour",
+        value: d.title,
+      });
+      const slugIn = el("input", {
+        id: "create-course-slug",
+        className: "input input-mono",
+        type: "text",
+        maxlength: "128",
+        placeholder: "e.g. community-walking-tour",
+        value: d.slug,
+      });
+      titleIn.addEventListener("input", function () {
+        d.title = titleIn.value;
+        if (!d.slugTouched) {
+          d.slug = slugifyClassroomId(d.title);
+          slugIn.value = d.slug;
+        }
+      });
+      slugIn.addEventListener("input", function () {
+        d.slugTouched = true;
+        d.slug = slugIn.value.trim().toLowerCase();
+      });
+
+      const descIn = el("textarea", {
+        id: "create-course-desc",
+        className: "textarea",
+        rows: "2",
+        placeholder: "Write 1\u20132 friendly sentences explaining what learners will gain.",
+      });
+      descIn.value = d.description;
+      descIn.addEventListener("input", function () {
+        d.description = descIn.value;
+      });
+
+      const pacingSel = el("select", { id: "create-course-pacing", className: "select" });
+      for (let i = 0; i < CLASSROOM_PACING_MODES.length; i += 1) {
+        const pm = CLASSROOM_PACING_MODES[i];
+        pacingSel.appendChild(
+          el("option", { value: pm.id, selected: d.pacingMode === pm.id, text: pm.label + " \u2014 " + pm.desc }),
+        );
+      }
+      pacingSel.addEventListener("change", function () {
+        d.pacingMode = pacingSel.value;
+      });
+
+      dialog.appendChild(
+        el("div", { className: "form-stack" }, [
+          el("div", { className: "field" }, [
+            el("label", { for: "create-course-title", text: "Course Title" }),
+            titleIn,
+          ]),
+          el("div", { className: "field" }, [
+            el("label", { for: "create-course-desc", text: "Short Description" }),
+            descIn,
+          ]),
+          el("div", { className: "field" }, [
+            el("label", { for: "create-course-pacing", text: "Pacing Mode" }),
+            pacingSel,
+          ]),
+          renderCourseCoverPickerSection(d, perms, "create-course"),
+          el("div", { className: "field" }, [
+            el("label", { text: "Who Can Access This Course" }),
+            renderCourseRolesSection(d, m.saving),
+          ]),
+          el("details", { className: "tech-details" }, [
+            el("summary", { text: "Technical details: Course ID (" + (d.slug || "auto") + ")" }),
+            el("div", { className: "tech-details-body field" }, [
+              el("label", { for: "create-course-slug", text: "URL-safe identifier" }),
+              slugIn,
+            ]),
+          ]),
+        ]),
+      );
+
+      const cancelBtn = el("button", { type: "button", className: "btn btn-secondary", disabled: m.saving, text: "Cancel" });
+      cancelBtn.addEventListener("click", closeModal);
+
+      const createBtn = el(
+        "button",
+        {
+          type: "button",
+          className: isDirectNip07 ? "btn btn-primary" : "btn btn-espresso",
+          disabled: !perms.canWriteClassroom || m.saving || d.coverUploading || state.classroomPublishing,
+        },
+        [
+          iconEl(isDirectNip07 ? "key" : "send", isDirectNip07 ? "icon-sm" : "icon-sm icon-on-dark"),
+          m.saving
+            ? "Creating\u2026"
+            : d.coverUploading
+              ? "Uploading cover\u2026"
+              : isDirectNip07
+                ? "Create Draft & Open Studio"
+                : "Create Draft via Phone Signature",
+        ],
+      );
+      createBtn.addEventListener("click", async function () {
+        if (!perms.canWriteClassroom || m.saving || d.coverUploading) return;
+        if (!d.slug) d.slug = slugifyClassroomId(d.title);
+        let built;
+        try {
+          built = buildCourseEventDraft({
+            slug: d.slug,
+            title: d.title,
+            description: d.description,
+            cover_image_url: d.coverImageUrl,
+            allowedRoles: d.allowedRoles,
+            educatorPubkey: state.me ? state.me.pubkey : "",
+            lessonRefs: [],
+            status: "draft",
+            pacingMode: d.pacingMode,
+            requireSequentialOrder: d.pacingMode === "sequential",
+            requireQuizPass: false,
+            modules: [],
+          });
+        } catch (err) {
+          showToast(err ? err.message : "Check course details", "danger");
+          return;
+        }
+        if (built.d_slug) {
+          if (d.coverImageUrl && d.selectedPresetSrc && SAFE_COVER_SRC_RE.test(d.selectedPresetSrc)) {
+            state.courseCoverOverrides[built.d_slug] = d.selectedPresetSrc;
+          } else {
+            delete state.courseCoverOverrides[built.d_slug];
+          }
+        }
+        m.saving = true;
+        render();
+        const res = await publishOrQueueClassroomDraft(built, "Draft course", { silentToast: true });
+        if (!state.createCourseModal) return;
+        m.saving = false;
+        if (!res.ok) {
+          render();
+          return;
+        }
+        if (res.mode === "nip07") {
+          state.createCourseModal = null;
+          showToast("Draft course created \u2014 welcome to Course Studio!", "positive");
+          openCourseStudio(built.d_slug);
+        } else {
+          m.waitingSlug = built.d_slug;
+          m.waitingTitle = d.title || built.d_slug;
+          m.waitingReqId = res.req && res.req.req_id ? res.req.req_id : null;
+          m.waitingExpiresAtUnix =
+            res.req && res.req.expires_at_unix
+              ? Number(res.req.expires_at_unix)
+              : Math.floor(Date.now() / 1000) + 600;
+          syncClassroomPendingPolling();
+          render();
+        }
+      });
+
+      dialog.appendChild(el("div", { className: "modal-footer" }, [cancelBtn, createBtn]));
+      backdrop.appendChild(dialog);
+      return backdrop;
+    }
+
+    function renderCourseSettingsDrawer(perms) {
+      const drawerState = state.courseSettingsDrawer;
+      if (!drawerState) return null;
+      const course = findCourseBySlug(drawerState.courseSlug);
+      if (!course) return null;
+      const d = drawerState.draft;
+      const canEditCourse = canEditCourseForUser(course, state.me ? state.me.pubkey : "", perms);
+      const isDirectNip07 = canDirectNip07ClassroomSign();
+
+      const closeDrawer = function () {
+        if (drawerState.saving) return;
+        state.courseSettingsDrawer = null;
+        render();
+        restoreDialogFocus();
+      };
+
+      const backdrop = el("div", { className: "inspector-backdrop" });
+      backdrop.addEventListener("click", function (evt) {
+        if (evt.target === backdrop) closeDrawer();
+      });
+
+      const drawer = el("aside", {
+        className: "inspector-drawer",
+        role: "dialog",
+        "aria-modal": "true",
+        "aria-labelledby": "course-settings-drawer-title",
+        tabindex: "-1",
+      });
+
+      const closeBtn = el(
+        "button",
+        { type: "button", className: "btn btn-ghost btn-sm", disabled: drawerState.saving, "aria-label": "Close course settings" },
+        iconEl("close", "icon-sm"),
+      );
+      closeBtn.addEventListener("click", closeDrawer);
+
+      drawer.appendChild(
+        el("div", { className: "inspector-header" }, [
+          el("div", null, [
+            el("h3", { id: "course-settings-drawer-title", className: "card-title", text: "Course Settings" }),
+            el("p", { className: "card-subtitle", text: "Visibility, pacing rules, audience access, and lifecycle actions." }),
+          ]),
+          closeBtn,
+        ]),
+      );
+
+      const body = el("div", { className: "inspector-body" });
+
+      // Section 1: Basics & Cover
+      const titleIn = el("input", {
+        id: "settings-course-title",
+        className: "input",
+        type: "text",
+        maxlength: "128",
+        disabled: !canEditCourse || drawerState.saving,
+        value: d.title,
+      });
+      titleIn.addEventListener("input", function () {
+        d.title = titleIn.value;
+      });
+
+      const descIn = el("textarea", {
+        id: "settings-course-desc",
+        className: "textarea",
+        rows: "3",
+        disabled: !canEditCourse || drawerState.saving,
+      });
+      descIn.value = d.description;
+      descIn.addEventListener("input", function () {
+        d.description = descIn.value;
+      });
+
+      body.appendChild(
+        el("section", { className: "inspector-section" }, [
+          el("div", { className: "inspector-section-label", text: "Basics & Cover" }),
+          el("div", { className: "field" }, [
+            el("label", { for: "settings-course-title", text: "Course Title" }),
+            titleIn,
+          ]),
+          el("div", { className: "field" }, [
+            el("label", { for: "settings-course-desc", text: "Short Description" }),
+            descIn,
+          ]),
+          renderCourseCoverPickerSection(d, { canWriteClassroom: canEditCourse }, "settings-course"),
+        ]),
+      );
+
+      // Section 2: Visibility
+      const statusSel = el("select", {
+        id: "settings-course-status",
+        className: "select",
+        disabled: !canEditCourse || drawerState.saving,
+      }, [
+        el("option", { value: "draft", selected: d.status === "draft", text: "Draft (hidden from learners)" }),
+        el("option", { value: "scheduled", selected: d.status === "scheduled", text: "Scheduled (publish on date)" }),
+        el("option", { value: "published", selected: d.status === "published", text: "Published (visible to allowed roles)" }),
+        el("option", { value: "archived", selected: d.status === "archived", text: "Archived (hidden, reversible)" }),
+      ]);
+      statusSel.addEventListener("change", function () {
+        d.status = statusSel.value;
+        if (d.status !== "scheduled") d.publishAtInput = "";
+        render();
+      });
+
+      const pubAtIn = el("input", {
+        id: "settings-course-publish-at",
+        className: "input",
+        type: "datetime-local",
+        disabled: !canEditCourse || drawerState.saving,
+        value: d.publishAtInput || "",
+      });
+      pubAtIn.addEventListener("input", function () {
+        d.publishAtInput = pubAtIn.value;
+      });
+
+      body.appendChild(
+        el("section", { className: "inspector-section" }, [
+          el("div", { className: "inspector-section-label", text: "Visibility" }),
+          el("div", { className: "field" }, [
+            el("label", { for: "settings-course-status", text: "Course Status" }),
+            statusSel,
+          ]),
+          d.status === "scheduled"
+            ? el("div", { className: "field" }, [
+                el("label", { for: "settings-course-publish-at", text: "Publish Date & Time" }),
+                pubAtIn,
+                el("span", {
+                  className: "field-hint",
+                  text: "Learners cannot see this course until the scheduled date and time arrives.",
+                }),
+              ])
+            : null,
+        ]),
+      );
+
+      // Section 3: Pacing & Progression
+      const pacingSel = el("select", {
+        id: "settings-course-pacing",
+        className: "select",
+        disabled: !canEditCourse || drawerState.saving,
+      });
+      for (let i = 0; i < CLASSROOM_PACING_MODES.length; i += 1) {
+        const pm = CLASSROOM_PACING_MODES[i];
+        pacingSel.appendChild(
+          el("option", { value: pm.id, selected: d.pacingMode === pm.id, text: pm.label }),
+        );
+      }
+      pacingSel.addEventListener("change", function () {
+        d.pacingMode = pacingSel.value;
+        render();
+      });
+
+      const seqCb = el("input", {
+        id: "settings-require-seq",
+        type: "checkbox",
+        checked: d.requireSequentialOrder,
+        disabled: !canEditCourse || drawerState.saving,
+      });
+      seqCb.addEventListener("change", function () {
+        d.requireSequentialOrder = seqCb.checked;
+      });
+
+      const quizPassCb = el("input", {
+        id: "settings-require-quiz",
+        type: "checkbox",
+        checked: d.requireQuizPass,
+        disabled: !canEditCourse || drawerState.saving,
+      });
+      quizPassCb.addEventListener("change", function () {
+        d.requireQuizPass = quizPassCb.checked;
+      });
+
+      const cohortIn = el("input", {
+        id: "settings-cohort-start",
+        className: "input",
+        type: "datetime-local",
+        disabled: !canEditCourse || drawerState.saving,
+        value: d.cohortStartInput || "",
+      });
+      cohortIn.addEventListener("input", function () {
+        d.cohortStartInput = cohortIn.value;
+      });
+
+      body.appendChild(
+        el("section", { className: "inspector-section" }, [
+          el("div", { className: "inspector-section-label", text: "Pacing & Progression" }),
+          el("div", { className: "field" }, [
+            el("label", { for: "settings-course-pacing", text: "Pacing Mode" }),
+            pacingSel,
+          ]),
+          el("label", { className: "toggle-row", for: "settings-require-seq" }, [
+            el("div", null, [
+              el("div", { className: "toggle-title", text: "Require lessons in order" }),
+              el("div", { className: "toggle-desc", text: "Learners finish each lesson before opening the next." }),
+            ]),
+            seqCb,
+          ]),
+          el("label", { className: "toggle-row", for: "settings-require-quiz" }, [
+            el("div", null, [
+              el("div", { className: "toggle-title", text: "Require passing quiz to advance" }),
+              el("div", { className: "toggle-desc", text: "Learners must pass attached quizzes before unlocking the next lesson." }),
+            ]),
+            quizPassCb,
+          ]),
+          el("div", { className: "field" }, [
+            el("label", { for: "settings-cohort-start", text: "Optional Cohort Start Date" }),
+            cohortIn,
+            el("span", {
+              className: "field-hint",
+              text: "Used when lessons unlock a set number of days after the cohort starts.",
+            }),
+          ]),
+        ]),
+      );
+
+      // Section 4: Audience Access
+      body.appendChild(
+        el("section", { className: "inspector-section" }, [
+          el("div", { className: "inspector-section-label", text: "Audience Access" }),
+          renderCourseRolesSection(d, !canEditCourse || drawerState.saving),
+        ]),
+      );
+
+      // Section 5: Lifecycle (Archive & Permanent Delete)
+      if (canEditCourse) {
+        const isArchived = course.status === "archived";
+        const archiveBtn = el("button", {
+          type: "button",
+          className: "btn btn-secondary btn-sm",
+          disabled: drawerState.saving || state.classroomPublishing,
+        }, [
+          iconEl(isArchived ? "refresh" : "padlock", "icon-sm"),
+          isArchived ? "Restore Course to Draft" : "Archive Course",
+        ]);
+        archiveBtn.addEventListener("click", async function () {
+          let built;
+          try {
+            built = buildUpdatedCourseEventFromCourse(course, {
+              status: isArchived ? "draft" : "archived",
+              publishAtUnix: null,
+            });
+          } catch (err) {
+            showToast(err ? err.message : "Could not update course status", "danger");
+            return;
+          }
+          drawerState.saving = true;
+          render();
+          const res = await publishOrQueueClassroomDraft(
+            built,
+            isArchived ? "Course restored" : "Course archived",
+          );
+          if (state.courseSettingsDrawer) state.courseSettingsDrawer.saving = false;
+          if (res.ok) {
+            state.courseSettingsDrawer = null;
+            restoreDialogFocus();
+          }
+          render();
+        });
+
+        const deleteBtn = el("button", {
+          type: "button",
+          className: "btn btn-danger btn-sm",
+          disabled: drawerState.saving || state.classroomPublishing,
+        }, [
+          iconEl("trash", "icon-sm icon-danger"),
+          "Permanent Delete Course",
+        ]);
+        deleteBtn.addEventListener("click", function () {
+          state.courseSettingsDrawer = null;
+          openPermanentDeleteModal(
+            {
+              targetType: "course",
+              courseSlug: course.d_slug,
+              title: course.title,
+              coord: "30004:" + course.author_pubkey + ":" + course.d_slug,
+            },
+            deleteBtn,
+          );
+        });
+
+        body.appendChild(
+          el("section", { className: "inspector-section" }, [
+            el("div", { className: "inspector-section-label", text: "Course Lifecycle" }),
+            el("p", {
+              className: "field-hint",
+              text: "Archiving hides a course from learners while keeping your lessons safe to restore later.",
+            }),
+            el("div", { className: "btn-row" }, [archiveBtn, deleteBtn]),
+          ]),
+        );
+      }
+
+      // Collapsed Technical Details
+      body.appendChild(
+        el("section", { className: "inspector-section" }, [
+          el("details", { className: "tech-details" }, [
+            el("summary", { text: "Technical details" }),
+            el("div", { className: "tech-details-body mono" }, [
+              el("span", { text: "Course ID: " + course.d_slug }),
+              el("span", { text: "Author: " + formatNpubShort(course.author_pubkey) }),
+            ]),
+          ]),
+        ]),
+      );
+
+      drawer.appendChild(body);
+
+      const cancelBtn = el("button", { type: "button", className: "btn btn-secondary", disabled: drawerState.saving, text: "Cancel" });
+      cancelBtn.addEventListener("click", closeDrawer);
+
+      const saveBtn = el(
+        "button",
+        {
+          type: "button",
+          className: isDirectNip07 ? "btn btn-primary" : "btn btn-espresso",
+          disabled: !canEditCourse || drawerState.saving || d.coverUploading || state.classroomPublishing,
+        },
+        [
+          iconEl(isDirectNip07 ? "key" : "send", isDirectNip07 ? "icon-sm" : "icon-sm icon-on-dark"),
+          drawerState.saving
+            ? "Saving\u2026"
+            : isDirectNip07
+              ? "Save Course Settings"
+              : "Send Settings to Phone",
+        ],
+      );
+      saveBtn.addEventListener("click", async function () {
+        if (!canEditCourse || drawerState.saving || d.coverUploading) return;
+        const publishAtUnix = d.status === "scheduled" ? localDatetimeInputValueToUnix(d.publishAtInput) : null;
+        if (d.status === "scheduled" && !publishAtUnix) {
+          showToast("Choose a valid future publish date and time for Scheduled visibility.", "danger");
+          return;
+        }
+        const cohortStartUnix = d.cohortStartInput ? localDatetimeInputValueToUnix(d.cohortStartInput) : null;
+        if (d.cohortStartInput && !cohortStartUnix) {
+          showToast("Cohort start date must be between 2020 and 2100.", "danger");
+          return;
+        }
+        let built;
+        try {
+          built = buildCourseEventDraft({
+            slug: course.d_slug,
+            title: d.title,
+            description: d.description,
+            cover_image_url: d.coverImageUrl,
+            allowedRoles: d.allowedRoles,
+            educatorPubkey: course.author_pubkey || (state.me ? state.me.pubkey : ""),
+            lessonRefs: state.studioOrderDirty ? state.studioWorkingLessonRefs : course.lesson_refs,
+            status: d.status,
+            publishAtUnix,
+            pacingMode: d.pacingMode,
+            requireSequentialOrder: d.requireSequentialOrder,
+            requireQuizPass: d.requireQuizPass,
+            cohortStartUnix,
+            unlockedLessons: course.unlocked_lessons,
+            modules: state.studioOrderDirty ? state.studioWorkingModules : course.modules,
+          });
+        } catch (err) {
+          showToast(err ? err.message : "Check course settings", "danger");
+          return;
+        }
+        if (built.d_slug) {
+          if (d.coverImageUrl && d.selectedPresetSrc && SAFE_COVER_SRC_RE.test(d.selectedPresetSrc)) {
+            state.courseCoverOverrides[built.d_slug] = d.selectedPresetSrc;
+          } else {
+            delete state.courseCoverOverrides[built.d_slug];
+          }
+        }
+        drawerState.saving = true;
+        render();
+        const res = await publishOrQueueClassroomDraft(built, "Course settings");
+        if (state.courseSettingsDrawer) state.courseSettingsDrawer.saving = false;
+        if (res.ok) {
+          const updatedCourse = findCourseBySlug(course.d_slug);
+          if (updatedCourse) syncWorkingOutlineFromCourse(updatedCourse);
+          state.courseSettingsDrawer = null;
+          restoreDialogFocus();
+        }
+        render();
+      });
+
+      drawer.appendChild(el("div", { className: "inspector-footer" }, [cancelBtn, saveBtn]));
+      backdrop.appendChild(drawer);
+      return backdrop;
+    }
+
+    function renderUnsavedChangesModal() {
+      const m = state.unsavedChangesModal;
+      if (!m) return null;
+
+      const keepEditing = function () {
+        state.unsavedChangesModal = null;
+        render();
+        restoreDialogFocus();
+      };
+
+      const discardChanges = function () {
+        const proceed = m.onProceed;
+        state.unsavedChangesModal = null;
+        state.studioDirty = false;
+        state.studioOrderDirty = false;
+        if (typeof proceed === "function") {
+          proceed();
+        } else {
+          render();
+        }
+      };
+
+      const backdrop = el("div", { className: "modal-backdrop" });
+      backdrop.addEventListener("click", function (evt) {
+        if (evt.target === backdrop) keepEditing();
+      });
+
+      const dialog = el("div", {
+        className: "modal-dialog modal-dialog-sm",
+        role: "alertdialog",
+        "aria-modal": "true",
+        "aria-labelledby": "unsaved-changes-title",
+        "aria-describedby": "unsaved-changes-desc",
+        tabindex: "-1",
+      });
+
+      const keepBtn = el("button", {
+        type: "button",
+        className: "btn btn-primary",
+        "data-default-focus": "true",
+        text: "Keep Editing",
+      });
+      keepBtn.addEventListener("click", keepEditing);
+
+      const discardBtn = el("button", {
+        type: "button",
+        className: "btn btn-danger",
+        text: "Discard Changes",
+      });
+      discardBtn.addEventListener("click", discardChanges);
+
+      dialog.appendChild(
+        el("div", { className: "modal-header" }, [
+          el("div", null, [
+            el("h3", { id: "unsaved-changes-title", className: "card-title" }, [
+              iconEl("warning", "icon-sm"),
+              "Unsaved changes",
+            ]),
+            el("p", {
+              id: "unsaved-changes-desc",
+              className: "card-subtitle",
+              text: "You have unsaved edits in Course Studio. Keep editing to save your work, or discard these changes to leave.",
+            }),
+          ]),
+        ]),
+      );
+      dialog.appendChild(el("div", { className: "modal-footer" }, [discardBtn, keepBtn]));
+      backdrop.appendChild(dialog);
+      return backdrop;
+    }
+
+    function renderPermanentDeleteModal(perms) {
+      const m = state.deleteConfirmModal;
+      if (!m) return null;
+      const isLesson = m.targetType === "lesson";
+      const course = findCourseBySlug(m.courseSlug);
+
+      const closeModal = function () {
+        if (m.busy) return;
+        state.deleteConfirmModal = null;
+        render();
+        restoreDialogFocus();
+      };
+
+      const backdrop = el("div", { className: "modal-backdrop" });
+      backdrop.addEventListener("click", function (evt) {
+        if (evt.target === backdrop) closeModal();
+      });
+
+      const dialog = el("div", {
+        className: "modal-dialog modal-dialog-sm",
+        role: "alertdialog",
+        "aria-modal": "true",
+        "aria-labelledby": "perm-delete-title",
+        "aria-describedby": "perm-delete-desc",
+        tabindex: "-1",
+      });
+
+      const archiveInsteadBtn = el("button", {
+        type: "button",
+        className: "btn btn-secondary",
+        disabled: m.busy,
+      }, [
+        iconEl("padlock", "icon-sm"),
+        "Archive Instead",
+      ]);
+      archiveInsteadBtn.addEventListener("click", async function () {
+        if (m.busy) return;
+        m.busy = true;
+        render();
+        try {
+          if (isLesson) {
+            const lessonObj = state.classroomLessons.find(function (l) {
+              return l.d_slug === m.lessonSlug;
+            });
+            if (lessonObj) {
+              const built = buildLessonEventDraftFromExistingLesson(lessonObj, {
+                status: "archived",
+                publishAtUnix: null,
+              });
+              const res = await publishOrQueueClassroomDraft(built, "Lesson archived", { allowReentry: true });
+              if (res.ok) {
+                state.deleteConfirmModal = null;
+                restoreDialogFocus();
+              }
+            }
+          } else if (course) {
+            const built = buildUpdatedCourseEventFromCourse(course, {
+              status: "archived",
+              publishAtUnix: null,
+            });
+            const res = await publishOrQueueClassroomDraft(built, "Course archived", { allowReentry: true });
+            if (res.ok) {
+              state.deleteConfirmModal = null;
+              restoreDialogFocus();
+            }
+          }
+        } catch (err) {
+          showToast(formatClassroomApiError(err, "Could not archive"), "danger");
+        } finally {
+          if (state.deleteConfirmModal) state.deleteConfirmModal.busy = false;
+          render();
+        }
+      });
+
+      const confirmIn = el("input", {
+        id: "perm-delete-confirm-input",
+        className: "input",
+        type: "text",
+        autocomplete: "off",
+        placeholder: "Type DELETE to confirm",
+        disabled: m.busy,
+        value: m.typedConfirm,
+      });
+
+      const confirmBtn = el("button", {
+        type: "button",
+        className: "btn btn-danger-solid",
+        disabled: m.busy || m.typedConfirm.trim().toUpperCase() !== "DELETE",
+      }, [
+        iconEl("trash", "icon-sm icon-on-dark"),
+        m.busy ? "Deleting\u2026" : "Permanent Delete",
+      ]);
+
+      confirmIn.addEventListener("input", function () {
+        m.typedConfirm = confirmIn.value;
+        confirmBtn.disabled = m.busy || m.typedConfirm.trim().toUpperCase() !== "DELETE";
+      });
+
+      confirmBtn.addEventListener("click", async function () {
+        if (m.busy || m.typedConfirm.trim().toUpperCase() !== "DELETE") return;
+        m.busy = true;
+        render();
+
+        try {
+          if (isLesson) {
+            const isLinked = course && course.lesson_refs.includes(m.coord);
+            if (isLinked) {
+              // Strictly sequential 2-step delete: Step 1 Detach from Course FIRST, Step 2 Permanent Delete SECOND!
+              const nextRefs = course.lesson_refs.filter(function (r) {
+                return r !== m.coord;
+              });
+              const nextUnlocked = course.unlocked_lessons.filter(function (r) {
+                return r !== m.coord;
+              });
+              const detachDraft = buildUpdatedCourseEventFromCourse(course, {
+                lessonRefs: nextRefs,
+                unlockedLessons: nextUnlocked,
+              });
+              const step1Res = await publishOrQueueClassroomDraft(detachDraft, "Course detach", {
+                allowReentry: true,
+                silentToast: true,
+              });
+              if (!step1Res.ok) {
+                if (state.deleteConfirmModal) state.deleteConfirmModal.busy = false;
+                render();
+                return;
+              }
+              if (step1Res.mode === "nip07") {
+                const delDraft = buildClassroomDeleteEventDraft({
+                  targets: [m.coord],
+                  summaryTitle: m.title,
+                  reason: "Removed by course author",
+                });
+                const step2Res = await deleteOrQueueClassroomEvent(delDraft, m.title, {
+                  allowReentry: true,
+                  silentToast: false,
+                });
+                state.deleteConfirmModal = null;
+                if (step2Res.ok) {
+                  state.studioTwoStepFlow = null;
+                  const freshCourse = findCourseBySlug(m.courseSlug);
+                  if (freshCourse) syncWorkingOutlineFromCourse(freshCourse);
+                  if (state.lessonDraft && state.lessonDraft.editingSlug === m.lessonSlug) {
+                    const remaining = freshCourse ? getLessonsForCourse(freshCourse) : [];
+                    loadLessonIntoStudio(remaining.length > 0 ? remaining[0].lesson : null, m.courseSlug);
+                  }
+                } else {
+                  state.studioTwoStepFlow = {
+                    type: "delete_lesson",
+                    courseSlug: m.courseSlug,
+                    lessonSlug: m.lessonSlug,
+                    lessonTitle: m.title,
+                    lessonCoord: m.coord,
+                    step: 2,
+                    status: "step2_failed",
+                    step1ReqId: null,
+                    step2ReqId: null,
+                    errorMsg: "Lesson was detached from this course, but permanent delete did not complete.",
+                  };
+                }
+                restoreDialogFocus();
+                render();
+                return;
+              }
+              // Phone Signing: ONLY Step 1 queued now; Step 2 queues strictly after Step 1 completes!
+              state.studioTwoStepFlow = {
+                type: "delete_lesson",
+                courseSlug: m.courseSlug,
+                lessonSlug: m.lessonSlug,
+                lessonTitle: m.title,
+                lessonCoord: m.coord,
+                step: 1,
+                status: "waiting_step1",
+                step1ReqId: step1Res.req ? step1Res.req.req_id : null,
+                step2ReqId: null,
+                errorMsg: null,
+              };
+              state.deleteConfirmModal = null;
+              showToast("Step 1 of 2 sent to phone: Detach lesson from course first.", "positive");
+              announceStudioLive("Step 1 of 2 sent to phone: Detach lesson from course.");
+              syncClassroomPendingPolling();
+              restoreDialogFocus();
+              render();
+              return;
+            }
+            // Already detached -> direct 1-step Permanent Delete
+            const delDraft = buildClassroomDeleteEventDraft({
+              targets: [m.coord],
+              summaryTitle: m.title,
+              reason: "Removed by course author",
+            });
+            const res = await deleteOrQueueClassroomEvent(delDraft, m.title, { allowReentry: true });
+            state.deleteConfirmModal = null;
+            if (res.ok && res.mode === "nip07") {
+              if (state.lessonDraft && state.lessonDraft.editingSlug === m.lessonSlug) {
+                const freshCourse = findCourseBySlug(m.courseSlug);
+                const remaining = freshCourse ? getLessonsForCourse(freshCourse) : [];
+                loadLessonIntoStudio(remaining.length > 0 ? remaining[0].lesson : null, m.courseSlug);
+              }
+            }
+            restoreDialogFocus();
+            render();
+            return;
+          }
+
+          // Permanent Course Delete
+          const delDraft = buildClassroomDeleteEventDraft({
+            targets: [m.coord],
+            summaryTitle: m.title,
+            reason: "Course removed by author",
+          });
+          const res = await deleteOrQueueClassroomEvent(delDraft, m.title, { allowReentry: true });
+          state.deleteConfirmModal = null;
+          if (res.ok && res.mode === "nip07") {
+            state.lessonSessionSeq += 1;
+            studioAudioPlayer.dispose();
+            state.activeCourseSlug = null;
+            state.classroomView = "gallery";
+            state.studioDirty = false;
+            state.studioOrderDirty = false;
+          }
+          restoreDialogFocus();
+          render();
+        } catch (err) {
+          showToast(formatClassroomApiError(err, "Could not complete permanent delete"), "danger");
+          if (state.deleteConfirmModal) state.deleteConfirmModal.busy = false;
+          render();
+        }
+      });
+
+      const cancelBtn = el("button", { type: "button", className: "btn btn-ghost", disabled: m.busy, text: "Cancel" });
+      cancelBtn.addEventListener("click", closeModal);
+
+      dialog.appendChild(
+        el("div", { className: "modal-header" }, [
+          el("div", null, [
+            el("h3", { id: "perm-delete-title", className: "card-title" }, [
+              iconEl("trash", "icon-sm icon-danger"),
+              isLesson ? "Permanently Delete Lesson?" : "Permanently Delete Course?",
+            ]),
+            el("p", {
+              id: "perm-delete-desc",
+              className: "card-subtitle",
+              text:
+                'We recommend reversible Archive first so you can restore "' +
+                m.title +
+                '" anytime. Permanent delete removes it from the relay and cannot be undone.',
+            }),
+          ]),
+        ]),
+      );
+
+      dialog.appendChild(
+        el("div", { className: "delete-confirm-box" }, [
+          isLesson && course && course.lesson_refs.includes(m.coord)
+            ? el("div", {
+                className: "field-hint",
+                text: "This runs in 2 safe steps: (1) detach from this course syllabus, then (2) permanently delete the lesson.",
+              })
+            : null,
+          el("div", { className: "field" }, [
+            el("label", { for: "perm-delete-confirm-input", text: "Type DELETE to confirm permanent removal" }),
+            confirmIn,
+          ]),
+        ]),
+      );
+
+      dialog.appendChild(el("div", { className: "modal-footer" }, [cancelBtn, archiveInsteadBtn, confirmBtn]));
+      backdrop.appendChild(dialog);
+      return backdrop;
+    }
+
+    function renderStudioAudioPlayer(audioUrl, fallbackDurationSecs) {
+      const parsed = parseBlossomCoverUrl(audioUrl);
+      if (!parsed) return null;
+      const sha = parsed.sha256;
+      const snap = studioAudioPlayer.getSnapshot();
+      const isCurrent = snap.sha256 === sha;
+      const isPlaying = isCurrent && snap.status === "playing";
+      const isLoading = isCurrent && snap.status === "loading";
+      const isError = isCurrent && snap.status === "error";
+      const fallbackDur = Number(fallbackDurationSecs || 0);
+      const effDur = isCurrent && snap.durationSecs > 0 ? snap.durationSecs : fallbackDur;
+      const effCur = isCurrent ? snap.currentTimeSecs : 0;
+
+      const host = el("div", {
+        className: "studio-audio-player",
+        role: "region",
+        "aria-label": "Lesson audio player",
+        "data-studio-audio-sha": sha,
+        "data-audio-fallback-dur": String(fallbackDur),
+      });
+
+      const playIcon = iconEl(isPlaying ? "pause" : "play", "icon-sm");
+      playIcon.setAttribute("data-audio-play-icon", "true");
+      const playLabel = el("span", {
+        "data-audio-play-label": "true",
+        text: isLoading ? "Loading\u2026" : isPlaying ? "Pause" : "Play",
+      });
+      const playBtn = el(
+        "button",
+        {
+          type: "button",
+          className: "btn btn-primary btn-sm",
+          "data-audio-play-btn": "true",
+          "aria-pressed": isPlaying ? "true" : "false",
+          "aria-label": isPlaying ? "Pause lesson audio" : "Play lesson audio",
+          disabled: isLoading,
+        },
+        [playIcon, playLabel],
+      );
+      playBtn.addEventListener("click", function () {
+        studioAudioPlayer.togglePlay(sha);
+      });
+
+      const rewindBtn = el(
+        "button",
+        {
+          type: "button",
+          className: "btn btn-secondary btn-sm",
+          "data-audio-rewind-btn": "true",
+          "aria-label": "Rewind 15 seconds",
+          disabled: !isCurrent || !snap.hasDecodedBuffer,
+        },
+        [iconEl("rewind-15", "icon-sm"), "-15s"],
+      );
+      rewindBtn.addEventListener("click", function () {
+        studioAudioPlayer.seekBy(-15);
+      });
+
+      const forwardBtn = el(
+        "button",
+        {
+          type: "button",
+          className: "btn btn-secondary btn-sm",
+          "data-audio-forward-btn": "true",
+          "aria-label": "Forward 15 seconds",
+          disabled: !isCurrent || !snap.hasDecodedBuffer,
+        },
+        [iconEl("forward-15", "icon-sm"), "+15s"],
+      );
+      forwardBtn.addEventListener("click", function () {
+        studioAudioPlayer.seekBy(15);
+      });
+
+      const maxRange = effDur > 0 ? Math.ceil(effDur) : 100;
+      const scrubber = el("input", {
+        type: "range",
+        className: "studio-audio-scrubber",
+        "data-audio-scrubber": "true",
+        min: "0",
+        max: String(maxRange),
+        step: "1",
+        value: String(Math.min(maxRange, Math.floor(effCur))),
+        disabled: !isCurrent || !snap.hasDecodedBuffer,
+        "aria-label": "Audio playback position",
+        "aria-valuetext": formatMediaSeconds(effCur) + " of " + formatMediaSeconds(effDur),
+      });
+      scrubber.addEventListener("input", function () {
+        studioAudioPlayer.seekTo(Number(scrubber.value));
+      });
+      scrubber.addEventListener("keydown", function (evt) {
+        if (evt.key === "ArrowLeft") {
+          evt.preventDefault();
+          studioAudioPlayer.seekBy(-5);
+        } else if (evt.key === "ArrowRight") {
+          evt.preventDefault();
+          studioAudioPlayer.seekBy(5);
+        } else if (evt.key === "PageDown") {
+          evt.preventDefault();
+          studioAudioPlayer.seekBy(-15);
+        } else if (evt.key === "PageUp") {
+          evt.preventDefault();
+          studioAudioPlayer.seekBy(15);
+        } else if (evt.key === "Home") {
+          evt.preventDefault();
+          studioAudioPlayer.seekTo(0);
+        } else if (evt.key === "End") {
+          evt.preventDefault();
+          const curSnap = studioAudioPlayer.getSnapshot();
+          studioAudioPlayer.seekTo(curSnap.durationSecs || 0);
+        }
+      });
+
+      // Intentionally NOT in aria-live to prevent 1 Hz screen-reader spam (C-3.1)
+      const timeDisplay = el("span", {
+        className: "studio-audio-time",
+        "data-audio-time": "true",
+        text: formatMediaSeconds(effCur) + " / " + formatMediaSeconds(effDur),
+      });
+
+      const statusBox = el("div", {
+        "data-audio-status": "true",
+        className: isLoading ? "field-hint" : isError ? "banner banner-danger" : "is-hidden",
+        role: isError ? "alert" : null,
+        text: isLoading ? "Loading and decoding audio\u2026" : isError ? snap.errorMessage || "Audio playback failed." : "",
+      });
+
+      const retryBtn = el(
+        "button",
+        {
+          type: "button",
+          className: isError ? "btn btn-secondary btn-sm" : "btn btn-secondary btn-sm is-hidden",
+          "data-audio-retry-btn": "true",
+        },
+        [iconEl("refresh", "icon-sm"), "Retry"],
+      );
+      retryBtn.addEventListener("click", function () {
+        studioAudioPlayer.retry(sha);
+      });
+
+      host.appendChild(
+        el("div", { className: "studio-audio-controls" }, [playBtn, rewindBtn, forwardBtn, retryBtn]),
+      );
+      host.appendChild(el("div", { className: "studio-audio-scrubber-wrap" }, [scrubber, timeDisplay]));
+      host.appendChild(statusBox);
+      return host;
+    }
+
+    function renderBlockPaletteGrid(onInsertBlockType, disabled) {
+      const palette = el("div", { className: "block-palette" });
+      for (let i = 0; i < NOTION_BLOCK_TYPES.length; i += 1) {
+        const bt = NOTION_BLOCK_TYPES[i];
+        const pBtn = el("button", { type: "button", className: "block-palette-btn", disabled }, [
+          iconEl(bt.icon, "icon-sm"),
+          bt.label,
+        ]);
+        pBtn.addEventListener("click", function () {
+          onInsertBlockType(bt.type);
+        });
+        palette.appendChild(pBtn);
+      }
+
+      const audioQuickBtn = el("button", { type: "button", className: "block-palette-btn", disabled }, [
+        iconEl("headphones", "icon-sm"),
+        "Audio Lesson",
+      ]);
+      audioQuickBtn.addEventListener("click", function () {
+        state.lessonAudioPanelOpen = true;
+        state.insertMenuAfterIndex = null;
+        state.blockPaletteOpen = false;
+        renderAndRestoreFocus("lesson-audio-upload-trigger");
+      });
+      palette.appendChild(audioQuickBtn);
+
+      const videoQuickBtn = el("button", { type: "button", className: "block-palette-btn", disabled }, [
+        iconEl("video", "icon-sm"),
+        "YouTube Video",
+      ]);
+      videoQuickBtn.addEventListener("click", function () {
+        state.lessonVideoPanelOpen = true;
+        state.insertMenuAfterIndex = null;
+        state.blockPaletteOpen = false;
+        renderAndRestoreFocus("lesson-video-url-input");
+      });
+      palette.appendChild(videoQuickBtn);
+
+      return palette;
+    }
+
+    function renderInsertBlockSlot(afterIndex, canEdit) {
+      if (!canEdit) return null;
+      const isOpen = state.insertMenuAfterIndex === afterIndex;
+      const focusId = "insert-after-" + String(afterIndex);
+      const trigger = el(
+        "button",
+        {
+          type: "button",
+          className: "studio-insert-trigger",
+          "data-focus-id": focusId,
+          "aria-expanded": isOpen ? "true" : "false",
+          "aria-label": "Insert block after block " + String(afterIndex + 1),
+        },
+        [iconEl("plus", "icon-sm"), isOpen ? "Close" : "Insert"],
+      );
+      trigger.addEventListener("click", function () {
+        state.insertMenuAfterIndex = isOpen ? null : afterIndex;
+        state.blockPaletteOpen = false;
+        renderAndRestoreFocus(focusId);
+      });
+
+      const slot = el("div", { className: "studio-insert-slot" }, [
+        el("div", { className: "studio-insert-line" }, [
+          el("span", { className: "studio-insert-rule", "aria-hidden": "true" }),
+          trigger,
+          el("span", { className: "studio-insert-rule", "aria-hidden": "true" }),
+        ]),
+      ]);
+
+      if (isOpen) {
+        slot.appendChild(
+          renderBlockPaletteGrid(function (type) {
+            const newBlk = createNotionBlock(type);
+            state.lessonBlocks.splice(afterIndex + 1, 0, newBlk);
+            state.insertMenuAfterIndex = null;
+            state.studioDirty = true;
+            syncLessonBlocksToDraft();
+            announceStudioLive("Inserted " + type.replace(/_/g, " ") + " block.");
+            renderAndRestoreFocus("block-type-" + newBlk.id);
+          }, false),
+        );
+      }
+
+      return slot;
+    }
+
+    function renderNotionBlockItem(blk, idx, total, canEdit) {
+      const readOnly = canEdit === false;
       const box = el("div", { className: "notion-block" });
 
-      const typeSel = el("select", { className: "notion-type-select", "aria-label": "Block type" });
+      const typeSel = el("select", {
+        className: "notion-type-select",
+        "data-focus-id": "block-type-" + blk.id,
+        "aria-label": "Block type",
+        disabled: readOnly,
+      });
       for (let i = 0; i < NOTION_BLOCK_TYPES.length; i += 1) {
         const bt = NOTION_BLOCK_TYPES[i];
         typeSel.appendChild(el("option", { value: bt.type, selected: blk.type === bt.type, text: bt.label }));
       }
       typeSel.addEventListener("change", function () {
+        if (readOnly) return;
         const nextType = typeSel.value;
         const textVal =
           blk.type === "checklist"
@@ -9545,22 +12433,34 @@
               })
             : createNotionBlock(nextType, { id: blk.id, text: textVal, tone: blk.tone });
         state.lessonBlocks[idx] = nextBlock;
+        state.studioDirty = true;
         syncLessonBlocksToDraft();
-        render();
+        renderAndRestoreFocus("block-type-" + blk.id);
       });
 
+      const upFocusId = "block-up-" + blk.id;
+      const downFocusId = "block-down-" + blk.id;
       const upBtn = el(
         "button",
-        { type: "button", className: "notion-icon-btn", disabled: idx === 0, title: "Move block up", "aria-label": "Move block up" },
+        {
+          type: "button",
+          className: "notion-icon-btn",
+          "data-focus-id": upFocusId,
+          disabled: readOnly || idx === 0,
+          title: "Move block up",
+          "aria-label": "Move block " + String(idx + 1) + " up",
+        },
         iconEl("arrow-up", "icon-sm"),
       );
       upBtn.addEventListener("click", function () {
-        if (idx <= 0) return;
+        if (readOnly || idx <= 0) return;
         const tmp = state.lessonBlocks[idx - 1];
         state.lessonBlocks[idx - 1] = state.lessonBlocks[idx];
         state.lessonBlocks[idx] = tmp;
+        state.studioDirty = true;
         syncLessonBlocksToDraft();
-        render();
+        announceStudioLive("Moved block up to position " + String(idx) + ".");
+        renderAndRestoreFocus(idx - 1 === 0 ? downFocusId : upFocusId);
       });
 
       const downBtn = el(
@@ -9568,44 +12468,61 @@
         {
           type: "button",
           className: "notion-icon-btn",
-          disabled: idx >= total - 1,
+          "data-focus-id": downFocusId,
+          disabled: readOnly || idx >= total - 1,
           title: "Move block down",
-          "aria-label": "Move block down",
+          "aria-label": "Move block " + String(idx + 1) + " down",
         },
         iconEl("arrow-down", "icon-sm"),
       );
       downBtn.addEventListener("click", function () {
-        if (idx >= total - 1) return;
+        if (readOnly || idx >= total - 1) return;
         const tmp = state.lessonBlocks[idx + 1];
         state.lessonBlocks[idx + 1] = state.lessonBlocks[idx];
         state.lessonBlocks[idx] = tmp;
+        state.studioDirty = true;
         syncLessonBlocksToDraft();
-        render();
+        announceStudioLive("Moved block down to position " + String(idx + 2) + ".");
+        renderAndRestoreFocus(idx + 1 >= total - 1 ? upFocusId : downFocusId);
       });
 
       const delBtn = el(
         "button",
-        { type: "button", className: "notion-icon-btn", title: "Remove block", "aria-label": "Remove block" },
+        {
+          type: "button",
+          className: "notion-icon-btn",
+          disabled: readOnly,
+          title: "Remove block",
+          "aria-label": "Remove block " + String(idx + 1),
+        },
         iconEl("trash", "icon-sm icon-danger"),
       );
       delBtn.addEventListener("click", function () {
+        if (readOnly) return;
         state.lessonBlocks.splice(idx, 1);
         if (state.lessonBlocks.length === 0) {
           state.lessonBlocks.push(createNotionBlock("paragraph", { text: "" }));
         }
+        state.studioDirty = true;
         syncLessonBlocksToDraft();
+        announceStudioLive("Removed block.");
         render();
       });
 
       const toolbarLeft = [typeSel];
       if (blk.type === "callout") {
-        const toneSel = el("select", { className: "notion-type-select", "aria-label": "Callout tone" }, [
-          el("option", { value: "tip", selected: blk.tone === "tip", text: "Tip" }),
-          el("option", { value: "note", selected: blk.tone === "note", text: "Note" }),
-          el("option", { value: "warning", selected: blk.tone === "warning", text: "Warning" }),
-        ]);
+        const toneSel = el(
+          "select",
+          { className: "notion-type-select", "aria-label": "Callout tone", disabled: readOnly },
+          [
+            el("option", { value: "tip", selected: blk.tone === "tip", text: "Tip" }),
+            el("option", { value: "note", selected: blk.tone === "note", text: "Note" }),
+            el("option", { value: "warning", selected: blk.tone === "warning", text: "Warning" }),
+          ],
+        );
         toneSel.addEventListener("change", function () {
           blk.tone = toneSel.value;
+          state.studioDirty = true;
           syncLessonBlocksToDraft();
           render();
         });
@@ -9624,6 +12541,99 @@
         return box;
       }
 
+      if (blk.type === "image") {
+        const imgBox = el("div", { className: "studio-image-block" });
+        const inputId = "inline-img-input-" + blk.id;
+        const fileIn = el("input", {
+          id: inputId,
+          type: "file",
+          className: "sr-only",
+          accept: "image/jpeg,image/png,image/webp",
+          disabled: readOnly || blk.uploading,
+        });
+        fileIn.addEventListener("change", function () {
+          const f = fileIn.files && fileIn.files[0];
+          fileIn.value = "";
+          if (!f || readOnly) return;
+          uploadInlineImageBlockToBlossom(blk, f);
+        });
+        const uploadLbl = el(
+          "label",
+          {
+            for: inputId,
+            className:
+              readOnly || blk.uploading
+                ? "btn btn-secondary btn-sm file-upload-trigger is-disabled"
+                : "btn btn-secondary btn-sm file-upload-trigger",
+          },
+          [
+            iconEl("upload", "icon-sm"),
+            blk.uploading ? "Uploading\u2026" : blk.url ? "Replace Image" : "Upload Image (up to 5 MB)",
+          ],
+        );
+
+        const parsedImg = parseBlossomCoverUrl(blk.url);
+        if (parsedImg) {
+          const previewWrap = el("div", { className: "studio-image-preview-wrap" });
+          const cached = state.classroomMediaImageCache.get(parsedImg.sha256);
+          if (isSafeImageDataUrl(cached)) {
+            previewWrap.appendChild(
+              createSafeImageEl(cached, blk.alt || "Lesson image", "studio-image-preview-img"),
+            );
+          } else {
+            previewWrap.appendChild(
+              el("span", { className: "studio-image-placeholder", text: "Loading image preview\u2026" }),
+            );
+            const epoch = state.classroomMediaSessionEpoch;
+            ensureClassroomMediaImageDataUrl(parsedImg.sha256).then(function (dataUrl) {
+              if (!previewWrap.isConnected || epoch !== state.classroomMediaSessionEpoch) return;
+              if (isSafeImageDataUrl(dataUrl)) {
+                previewWrap.replaceChildren(
+                  createSafeImageEl(dataUrl, blk.alt || "Lesson image", "studio-image-preview-img"),
+                );
+              } else {
+                previewWrap.replaceChildren(
+                  el("span", { className: "studio-image-placeholder", text: "Image preview unavailable" }),
+                );
+              }
+            });
+          }
+          imgBox.appendChild(previewWrap);
+        }
+
+        const altIn = el("input", {
+          type: "text",
+          className: "input",
+          maxlength: "120",
+          disabled: readOnly,
+          placeholder: "Describe this image for screen readers (alt text)\u2026",
+          value: blk.alt || "",
+        });
+        altIn.addEventListener("input", function () {
+          blk.alt = altIn.value;
+          state.studioDirty = true;
+          syncLessonBlocksToDraft();
+        });
+
+        imgBox.appendChild(
+          el("div", { className: "btn-row" }, [
+            el("div", { className: "file-upload-wrap" }, [fileIn, uploadLbl]),
+            el("span", { className: "field-hint", text: "JPEG, PNG, or WebP up to 5 MB \u00B7 EXIF stripped" }),
+          ]),
+        );
+        if (blk.error) {
+          imgBox.appendChild(
+            el("div", { className: "banner banner-danger", role: "alert" }, [
+              iconEl("warning", "icon-sm icon-danger"),
+              el("span", { text: blk.error }),
+            ]),
+          );
+        }
+        imgBox.appendChild(altIn);
+        box.appendChild(imgBox);
+        return box;
+      }
+
       if (blk.type === "heading1" || blk.type === "heading2" || blk.type === "heading3") {
         const cls =
           blk.type === "heading1"
@@ -9634,11 +12644,13 @@
         const inp = el("input", {
           type: "text",
           className: cls,
+          disabled: readOnly,
           placeholder: blk.type === "heading1" ? "Heading 1" : blk.type === "heading2" ? "Heading 2" : "Heading 3",
           value: blk.text || "",
         });
         inp.addEventListener("input", function () {
           blk.text = inp.value;
+          state.studioDirty = true;
           syncLessonBlocksToDraft();
         });
         box.appendChild(inp);
@@ -9650,50 +12662,59 @@
         const items = Array.isArray(blk.items) ? blk.items : [];
         for (let cIdx = 0; cIdx < items.length; cIdx += 1) {
           const item = items[cIdx];
-          const cb = el("input", { type: "checkbox", checked: Boolean(item.checked) });
+          const cb = el("input", { type: "checkbox", checked: Boolean(item.checked), disabled: readOnly });
           cb.addEventListener("change", function () {
             item.checked = cb.checked;
+            state.studioDirty = true;
             syncLessonBlocksToDraft();
           });
           const itemIn = el("input", {
             type: "text",
             className: "notion-field notion-field-p",
+            disabled: readOnly,
             placeholder: "Checklist item\u2026",
             value: item.text || "",
           });
           itemIn.addEventListener("input", function () {
             item.text = itemIn.value;
+            state.studioDirty = true;
             syncLessonBlocksToDraft();
           });
           const rmBtn =
-            items.length > 1
+            items.length > 1 && !readOnly
               ? el("button", { type: "button", className: "notion-icon-btn", "aria-label": "Remove item" }, iconEl("close", "icon-sm"))
               : null;
           if (rmBtn) {
             rmBtn.addEventListener("click", function () {
               items.splice(cIdx, 1);
+              state.studioDirty = true;
               syncLessonBlocksToDraft();
               render();
             });
           }
           rowsWrap.appendChild(el("div", { className: "notion-check-row" }, [cb, itemIn, rmBtn]));
         }
-        const addItemBtn = el("button", { type: "button", className: "btn btn-ghost btn-sm" }, [
-          iconEl("plus", "icon-sm"),
-          "Add checklist item",
-        ]);
-        addItemBtn.addEventListener("click", function () {
-          blk.items.push({ checked: false, text: "" });
-          syncLessonBlocksToDraft();
-          render();
-        });
+        const addItemBtn = !readOnly
+          ? el("button", { type: "button", className: "btn btn-ghost btn-sm" }, [
+              iconEl("plus", "icon-sm"),
+              "Add checklist item",
+            ])
+          : null;
+        if (addItemBtn) {
+          addItemBtn.addEventListener("click", function () {
+            blk.items.push({ checked: false, text: "" });
+            state.studioDirty = true;
+            syncLessonBlocksToDraft();
+            render();
+          });
+        }
         box.appendChild(rowsWrap);
-        box.appendChild(addItemBtn);
+        if (addItemBtn) box.appendChild(addItemBtn);
         return box;
       }
 
       const placeholderMap = {
-        paragraph: "Write text, use **bold** or *italic*, or type / to add a block\u2026",
+        paragraph: "Write text, use **bold** or *italic*, or press Insert below to add a block\u2026",
         callout: "Highlight a helpful tip, note, or safety reminder\u2026",
         quote: "Write a memorable quote or takeaway\u2026",
         bullet_list: "One bullet point per line\u2026",
@@ -9703,15 +12724,17 @@
       const ta = el("textarea", {
         className: "notion-field notion-field-p",
         rows: blk.type === "paragraph" ? "2" : "3",
+        disabled: readOnly,
         placeholder: placeholderMap[blk.type] || "Write here\u2026",
       });
       ta.value = blk.text || "";
       ta.addEventListener("input", function () {
         blk.text = ta.value;
-        if (blk.type === "paragraph" && ta.value === "/") {
+        state.studioDirty = true;
+        if (!readOnly && blk.type === "paragraph" && ta.value === "/") {
           blk.text = "";
           ta.value = "";
-          state.blockPaletteOpen = true;
+          state.insertMenuAfterIndex = idx;
           syncLessonBlocksToDraft();
           render();
           return;
@@ -9741,15 +12764,55 @@
     function renderCourseStudio(perms) {
       const course = findCourseBySlug(state.activeCourseSlug);
       if (!course) {
+        state.lessonSessionSeq += 1;
+        studioAudioPlayer.dispose();
         state.classroomView = "gallery";
         return renderClassroomGallery(perms);
       }
 
       const wrap = el("div", { className: "stack-lg" });
+      const canEditCourse = canEditCourseForUser(course, state.me ? state.me.pubkey : "", perms);
       const courseCover = resolveCourseCover(course, state.courseCoverOverrides);
-      const courseLessons = getLessonsForCourse(course);
+      const workingModules = state.studioOrderDirty
+        ? state.studioWorkingModules
+        : Array.isArray(course.modules)
+          ? course.modules
+          : [];
+      const workingRefs = state.studioOrderDirty ? state.studioWorkingLessonRefs : course.lesson_refs;
+      const courseLessons = getLessonsForCourse(course, workingRefs);
+      const unlinkedLessons = getCourseUnlinkedLessons(course, state.classroomLessons);
+      const courseStatusMeta = formatClassroomStatusMeta(course.status);
       const d = state.lessonDraft;
       const isDirectNip07 = canDirectNip07ClassroomSign();
+
+      // Accessible polite live region for outline/block/quiz reorders & quick-unlock toggles (C-3.2)
+      wrap.appendChild(
+        el("div", {
+          id: "studio-live-region",
+          className: "sr-only",
+          "aria-live": "polite",
+          "aria-atomic": "true",
+          text: state.studioLiveMessage || "",
+        }),
+      );
+
+      // Pending phone signature banner slot
+      const pendingSlot = el("div", { id: "classroom-pending-banner-slot" });
+      const pendingBanner = renderPendingSignBanner();
+      if (pendingBanner) pendingSlot.appendChild(pendingBanner);
+      wrap.appendChild(pendingSlot);
+
+      // Non-author Educator Read-Only Banner (C-1.4)
+      if (!canEditCourse) {
+        wrap.appendChild(
+          el("div", { className: "banner banner-info", role: "status" }, [
+            iconEl("padlock", "icon-sm"),
+            el("span", {
+              text: "Read-Only Mode \u2014 This course was authored by another educator. You can inspect lessons and test quizzes, while editing, reordering, unlocking, and deleting are disabled.",
+            }),
+          ]),
+        );
+      }
 
       // Top Studio Bar
       const backBtn = el("button", { type: "button", className: "btn btn-ghost btn-sm" }, [
@@ -9757,99 +12820,117 @@
         "Courses",
       ]);
       backBtn.addEventListener("click", function () {
-        state.classroomView = "gallery";
-        state.activeCourseSlug = null;
-        render();
+        guardStudioUnsavedChanges(function () {
+          state.lessonSessionSeq += 1;
+          studioAudioPlayer.dispose();
+          state.classroomView = "gallery";
+          state.activeCourseSlug = null;
+          state.studioDirty = false;
+          state.studioOrderDirty = false;
+          render();
+        }, backBtn);
       });
 
       const barActions = [];
-      if (perms.canWriteClassroom) {
-        const mdFileInput = el("input", {
-          type: "file",
-          accept: ".md,.markdown,.txt,text/markdown,text/plain",
-          className: "hidden-file-input",
-        });
-        mdFileInput.addEventListener("change", function () {
-          const file = mdFileInput.files && mdFileInput.files[0];
-          mdFileInput.value = "";
-          if (!perms.canWriteClassroom || !file) return;
-          const sizeNum = Number(file.size);
-          if (!Number.isFinite(sizeNum) || sizeNum <= 0) {
-            showToast("Markdown file is empty.", "danger");
+      const mdFileInput = el("input", {
+        type: "file",
+        accept: ".md,.markdown,.txt,text/markdown,text/plain",
+        className: "hidden-file-input",
+        disabled: !canEditCourse,
+      });
+      mdFileInput.addEventListener("change", function () {
+        const file = mdFileInput.files && mdFileInput.files[0];
+        mdFileInput.value = "";
+        if (!canEditCourse || !file) return;
+        const sizeNum = Number(file.size);
+        if (!Number.isFinite(sizeNum) || sizeNum <= 0) {
+          showToast("Markdown file is empty.", "danger");
+          return;
+        }
+        if (sizeNum > MAX_MARKDOWN_IMPORT_BYTES) {
+          showToast("Markdown file must be 64 KB or smaller.", "danger");
+          return;
+        }
+        const onLoaded = function (rawText) {
+          let parsed;
+          try {
+            parsed = parseMarkdownImport(rawText, file.name || "imported.md");
+          } catch (parseErr) {
+            showToast(parseErr ? parseErr.message : "Could not safely import Markdown file.", "danger");
             return;
           }
-          if (sizeNum > MAX_MARKDOWN_IMPORT_BYTES) {
-            showToast("Markdown file must be 64 KB or smaller.", "danger");
-            return;
-          }
-          const onLoaded = function (rawText) {
-            let parsed;
-            try {
-              parsed = parseMarkdownImport(rawText, file.name || "imported.md");
-            } catch (parseErr) {
-              showToast(parseErr ? parseErr.message : "Could not safely import Markdown file.", "danger");
-              return;
-            }
-            const blank = makeBlankLessonDraft();
-            blank.title = parsed.title;
-            blank.slug = slugifyClassroomId(parsed.title);
-            blank.courseSlug = course.d_slug;
-            blank.content = parsed.markdown;
-            state.lessonDraft = blank;
-            state.lessonBlocks = parsed.blocks;
-            state.lessonEditorMode = "blocks";
-            render();
-            showToast(
-              parsed.hadUnsafeHtml
-                ? "Imported Markdown into visual blocks (raw HTML removed safely)"
-                : "Imported Markdown into visual blocks",
-              "positive",
-            );
-          };
-          if (typeof file.text === "function") {
-            file.text().then(onLoaded).catch(function () {
-              showToast("Could not read Markdown file", "danger");
-            });
-          } else if (typeof FileReader === "function") {
-            const reader = new FileReader();
-            reader.onload = function () {
-              onLoaded(String(reader.result || ""));
-            };
-            reader.onerror = function () {
-              showToast("Could not read Markdown file", "danger");
-            };
-            reader.readAsText(file);
-          }
-        });
-
-        const importMdBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
-          iconEl("upload", "icon-sm"),
-          "Import .md",
-        ]);
-        importMdBtn.addEventListener("click", function () {
-          mdFileInput.click();
-        });
-
-        const settingsBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
-          iconEl("gear", "icon-sm"),
-          "Course Settings",
-        ]);
-        settingsBtn.addEventListener("click", function () {
-          startCourseWizard(course);
+          state.lessonSessionSeq += 1;
+          studioAudioPlayer.dispose();
+          const blank = makeBlankLessonDraft();
+          blank.title = parsed.title;
+          blank.slug = slugifyClassroomId(parsed.title);
+          blank.courseSlug = course.d_slug;
+          blank.content = parsed.markdown;
+          state.lessonDraft = blank;
+          state.lessonBlocks = parsed.blocks;
+          state.lessonEditorMode = "blocks";
+          state.studioDirty = true;
           render();
-        });
+          showToast(
+            parsed.hadUnsafeHtml
+              ? "Imported Markdown into visual blocks (raw HTML removed safely)"
+              : "Imported Markdown into visual blocks",
+            "positive",
+          );
+        };
+        if (typeof file.text === "function") {
+          file.text().then(onLoaded).catch(function () {
+            showToast("Could not read Markdown file", "danger");
+          });
+        } else if (typeof FileReader === "function") {
+          const reader = new FileReader();
+          reader.onload = function () {
+            onLoaded(String(reader.result || ""));
+          };
+          reader.onerror = function () {
+            showToast("Could not read Markdown file", "danger");
+          };
+          reader.readAsText(file);
+        }
+      });
 
-        barActions.push(mdFileInput, importMdBtn, settingsBtn);
-      }
+      const importMdBtn = el(
+        "button",
+        { type: "button", className: "btn btn-secondary btn-sm", disabled: !canEditCourse },
+        [iconEl("upload", "icon-sm"), "Import .md"],
+      );
+      importMdBtn.addEventListener("click", function () {
+        if (!canEditCourse) return;
+        guardStudioUnsavedChanges(function () {
+          mdFileInput.click();
+        }, importMdBtn);
+      });
+
+      const settingsBtn = el(
+        "button",
+        { type: "button", className: "btn btn-secondary btn-sm", disabled: !canEditCourse },
+        [iconEl("gear", "icon-sm"), "Course Settings"],
+      );
+      settingsBtn.addEventListener("click", function () {
+        if (!canEditCourse) return;
+        openCourseSettingsDrawer(course, settingsBtn);
+      });
+
+      barActions.push(mdFileInput, importMdBtn, settingsBtn);
+
       if (state.pendingSignRequests.length > 0) {
         const qBtn = el("button", { type: "button", className: "btn btn-primary btn-sm" }, [
           iconEl("phone", "icon-sm"),
           "Phone Queue (" + String(state.pendingSignRequests.length) + ")",
         ]);
         qBtn.addEventListener("click", function () {
-          state.classroomView = "pending";
-          state.classroomSubTab = "pending";
-          render();
+          guardStudioUnsavedChanges(function () {
+            state.lessonSessionSeq += 1;
+            studioAudioPlayer.dispose();
+            state.classroomView = "pending";
+            state.classroomSubTab = "pending";
+            render();
+          }, qBtn);
         });
         barActions.push(qBtn);
       }
@@ -9861,81 +12942,836 @@
           el("div", { className: "studio-bar-left" }, [
             backBtn,
             studioThumb,
-            el("h3", { className: "studio-course-title", text: course.title }),
+            el("div", { className: "studio-bar-meta" }, [
+              el("h3", { className: "studio-course-title", text: course.title }),
+              el("span", { className: courseStatusMeta.pillCls }, [
+                iconEl(courseStatusMeta.icon, "icon-sm"),
+                courseStatusMeta.label,
+              ]),
+              el("span", { className: "pill pill-neutral", text: formatPacingModeLabel(course.pacing_mode) }),
+            ]),
           ]),
           el("div", { className: "btn-row" }, barActions),
         ]),
       );
 
-      // Left Pane: Lessons Outline for this course
-      const outline = el("aside", { className: "studio-outline" });
-      const addLessonBtn = perms.canWriteClassroom
-        ? el("button", { type: "button", className: "btn btn-primary btn-sm" }, [
-            iconEl("plus", "icon-sm"),
-            "New Lesson",
-          ])
-        : null;
-      if (addLessonBtn) {
-        addLessonBtn.addEventListener("click", function () {
+      // Sequential 2-Step Signing Stepper (role="status", aria-live="polite", C-2.1 / C-2.2)
+      const flow = state.studioTwoStepFlow;
+      if (flow && flow.courseSlug === course.d_slug) {
+        const isDeleteFlow = flow.type === "delete_lesson";
+        const step1Done = flow.step === 2;
+        const step1Label = isDeleteFlow
+          ? "Step 1 of 2: Detach from Course"
+          : "Step 1 of 2: Publish Lesson";
+        const step2Label = isDeleteFlow
+          ? "Step 2 of 2: Permanent Delete"
+          : "Step 2 of 2: Update Course Syllabus";
+
+        const stepperChildren = [
+          el("div", { className: "merchant-head" }, [
+            el("strong", {
+              text: isDeleteFlow
+                ? "Permanent Delete Progress \u2014 " + flow.lessonTitle
+                : "New Lesson Signing Progress \u2014 " + flow.lessonTitle,
+            }),
+            flow.status === "step2_failed"
+              ? el("button", {
+                  type: "button",
+                  className: "btn btn-ghost btn-sm",
+                  text: "Dismiss",
+                })
+              : null,
+          ]),
+          el("div", { className: "studio-stepper-steps" }, [
+            el(
+              "div",
+              { className: "studio-stepper-item " + (step1Done ? "is-done" : "is-active") },
+              [iconEl(step1Done ? "check-circle" : "phone", "icon-sm"), step1Label],
+            ),
+            el(
+              "div",
+              { className: "studio-stepper-item " + (step1Done ? "is-active" : "") },
+              [iconEl(isDeleteFlow ? "trash" : "book", "icon-sm"), step2Label],
+            ),
+          ]),
+        ];
+
+        if (flow.status === "step2_failed") {
+          const dismissBtn = stepperChildren[0].querySelector("button");
+          if (dismissBtn) {
+            dismissBtn.addEventListener("click", function () {
+              state.studioTwoStepFlow = null;
+              render();
+            });
+          }
+          stepperChildren.push(
+            el("div", { className: "field-hint", text: flow.errorMsg || "Step 2 did not finish yet." }),
+          );
+          if (isDeleteFlow) {
+            const retryDelBtn = el(
+              "button",
+              {
+                type: "button",
+                className: "btn btn-danger-solid btn-sm",
+                disabled: !canEditCourse || state.classroomPublishing,
+              },
+              [iconEl("trash", "icon-sm icon-on-dark"), "Retry Permanent Delete"],
+            );
+            retryDelBtn.addEventListener("click", async function () {
+              let delDraft;
+              try {
+                delDraft = buildClassroomDeleteEventDraft({
+                  targets: [flow.lessonCoord],
+                  summaryTitle: flow.lessonTitle,
+                  reason: "Removed by course author",
+                });
+              } catch (err) {
+                showToast(err ? err.message : "Could not prepare delete request", "danger");
+                return;
+              }
+              const res = await deleteOrQueueClassroomEvent(delDraft, flow.lessonTitle);
+              if (res.ok) {
+                if (res.mode === "nip07") {
+                  state.studioTwoStepFlow = null;
+                  const freshCourse = findCourseBySlug(course.d_slug);
+                  if (freshCourse) syncWorkingOutlineFromCourse(freshCourse);
+                } else {
+                  flow.status = "waiting_step2";
+                  flow.step2ReqId = res.req ? res.req.req_id : null;
+                  syncClassroomPendingPolling();
+                }
+                render();
+              }
+            });
+            stepperChildren.push(el("div", { className: "btn-row" }, [retryDelBtn]));
+          }
+        }
+
+        wrap.appendChild(
+          el("section", { className: "studio-stepper", role: "status", "aria-live": "polite" }, stepperChildren),
+        );
+      }
+
+      // Recovery Banner for Lessons Published in Step 1 but Not Yet Linked in Course Syllabus (C-2.1)
+      if (unlinkedLessons.length > 0 && canEditCourse) {
+        const finishStep2Btn = el(
+          "button",
+          {
+            type: "button",
+            className: "btn btn-primary btn-sm",
+            disabled: state.classroomPublishing,
+          },
+          [
+            iconEl(isDirectNip07 ? "key" : "send", "icon-sm"),
+            "Finish Step 2: Update Course Syllabus",
+          ],
+        );
+        finishStep2Btn.addEventListener("click", async function () {
+          const nextRefs = course.lesson_refs.slice();
+          for (let i = 0; i < unlinkedLessons.length; i += 1) {
+            if (!nextRefs.includes(unlinkedLessons[i].ref)) {
+              nextRefs.push(unlinkedLessons[i].ref);
+            }
+          }
+          let builtCourse;
+          try {
+            builtCourse = buildUpdatedCourseEventFromCourse(course, { lessonRefs: nextRefs });
+          } catch (err) {
+            showToast(err ? err.message : "Could not update course syllabus", "danger");
+            return;
+          }
+          const res = await publishOrQueueClassroomDraft(builtCourse, "Course syllabus");
+          if (res.ok && res.mode === "nip07") {
+            const fresh = findCourseBySlug(course.d_slug);
+            if (fresh) syncWorkingOutlineFromCourse(fresh);
+            state.studioTwoStepFlow = null;
+            render();
+          }
+        });
+
+        wrap.appendChild(
+          el("div", { className: "banner banner-caution", role: "status" }, [
+            iconEl("warning", "icon-sm"),
+            el("div", { className: "stack-md" }, [
+              el("strong", {
+                text:
+                  String(unlinkedLessons.length) +
+                  " lesson" +
+                  (unlinkedLessons.length === 1 ? " is" : "s are") +
+                  " saved, but not yet in this course syllabus.",
+              }),
+              el("div", { className: "btn-row" }, [finishStep2Btn]),
+            ]),
+          ]),
+        );
+      }
+
+      // ==================== LEFT PANE: CURRICULUM OUTLINE (280px) ====================
+      const outline = el("aside", { className: "studio-outline", "aria-label": "Course curriculum outline" });
+
+      const addLessonBtn = el(
+        "button",
+        { type: "button", className: "btn btn-primary btn-sm", disabled: !canEditCourse },
+        [iconEl("plus", "icon-sm"), "New Lesson"],
+      );
+      addLessonBtn.addEventListener("click", function () {
+        if (!canEditCourse) return;
+        guardStudioUnsavedChanges(function () {
           loadLessonIntoStudio(null, course.d_slug);
           render();
-        });
-      }
+        }, addLessonBtn);
+      });
 
       outline.appendChild(
         el("div", { className: "studio-outline-head" }, [
-          el("h4", { className: "studio-outline-title", text: "Lessons (" + String(courseLessons.length) + ")" }),
+          el("h4", { className: "studio-outline-title", text: "Curriculum (" + String(courseLessons.length) + ")" }),
           addLessonBtn,
         ]),
       );
 
-      if (courseLessons.length === 0) {
-        outline.appendChild(
-          el("p", {
-            className: "field-hint",
-            text: "Write your first lesson on the right, or click Import .md above.",
-          }),
+      // Explicit "Save Order" bar whenever lesson/module order is dirty (C-2.1)
+      if (state.studioOrderDirty && canEditCourse) {
+        const saveOrderBtn = el(
+          "button",
+          {
+            type: "button",
+            className: isDirectNip07 ? "btn btn-primary btn-sm" : "btn btn-espresso btn-sm",
+            disabled: state.classroomPublishing,
+          },
+          [
+            iconEl(isDirectNip07 ? "key" : "send", isDirectNip07 ? "icon-sm" : "icon-sm icon-on-dark"),
+            "Save Order",
+          ],
         );
-      } else {
-        const list = el("div", { className: "studio-lesson-list" });
-        for (let i = 0; i < courseLessons.length; i += 1) {
-          const item = courseLessons[i];
-          const l = item.lesson;
-          const isActive = d.editingSlug === l.d_slug;
-          const row = el(
+        saveOrderBtn.addEventListener("click", async function () {
+          let builtCourse;
+          try {
+            builtCourse = buildUpdatedCourseEventFromCourse(course, {
+              lessonRefs: state.studioWorkingLessonRefs,
+              modules: state.studioWorkingModules,
+            });
+          } catch (err) {
+            showToast(err ? err.message : "Could not save course order", "danger");
+            return;
+          }
+          const res = await publishOrQueueClassroomDraft(builtCourse, "Course order");
+          if (res.ok) {
+            state.studioOrderDirty = false;
+            const fresh = findCourseBySlug(course.d_slug);
+            if (fresh) syncWorkingOutlineFromCourse(fresh);
+            announceStudioLive("Saved course curriculum order.");
+            render();
+          }
+        });
+
+        const resetOrderBtn = el("button", {
+          type: "button",
+          className: "btn btn-ghost btn-sm",
+          disabled: state.classroomPublishing,
+          text: "Reset",
+        });
+        resetOrderBtn.addEventListener("click", function () {
+          syncWorkingOutlineFromCourse(course);
+          announceStudioLive("Discarded unsaved curriculum order changes.");
+          render();
+        });
+
+        outline.appendChild(
+          el("div", { className: "studio-order-bar", role: "status" }, [
+            el("span", { className: "toggle-title", text: "Outline order changed" }),
+            el("div", { className: "btn-row" }, [saveOrderBtn, resetOrderBtn]),
+          ]),
+        );
+      }
+
+      // Helper to mutate working outline arrays safely
+      function ensureWorkingOutlineInitialized() {
+        if (!state.studioOrderDirty) {
+          state.studioWorkingModules = Array.isArray(course.modules)
+            ? course.modules.map(function (m, idx) {
+                return { id: m.id, title: m.title, order: idx };
+              })
+            : [];
+          state.studioWorkingLessonRefs = Array.isArray(course.lesson_refs) ? course.lesson_refs.slice() : [];
+        }
+      }
+
+      // Render a single lesson item inside an <ol>
+      function renderOutlineLessonLi(item, globalIndex) {
+        const l = item.lesson;
+        const isActive = d.editingSlug === l.d_slug;
+        const lStatusMeta = formatClassroomStatusMeta(l.status);
+        const isManuallyUnlocked = course.unlocked_lessons.includes(item.ref);
+        const refIdx = workingRefs.indexOf(item.ref);
+
+        const selectBtn = el(
+          "button",
+          {
+            type: "button",
+            className: "studio-lesson-main-btn",
+            "aria-current": isActive ? "true" : null,
+          },
+          [
+            el("span", { className: "studio-lesson-num", text: String(globalIndex + 1) }),
+            el("div", { className: "studio-lesson-info" }, [
+              el("span", { className: "studio-lesson-name", text: l.title }),
+              el("div", { className: "studio-lesson-meta-row" }, [
+                el("span", { className: "studio-lesson-mini-badge" }, [
+                  iconEl(lStatusMeta.icon, "icon-sm"),
+                  lStatusMeta.label,
+                ]),
+                !item.linked
+                  ? el("span", { className: "studio-lesson-mini-badge studio-lesson-mini-badge-warn" }, [
+                      iconEl("warning", "icon-sm"),
+                      "Not yet in syllabus",
+                    ])
+                  : null,
+                isManuallyUnlocked
+                  ? el("span", { className: "studio-lesson-mini-badge studio-lesson-mini-badge-ok" }, [
+                      iconEl("check-circle", "icon-sm"),
+                      "Unlocked",
+                    ])
+                  : l.unlock_at_unix || (l.unlock_after_days && l.unlock_after_days > 0) || course.pacing_mode === "manual"
+                    ? el("span", { className: "studio-lesson-mini-badge" }, [
+                        iconEl("padlock", "icon-sm"),
+                        l.unlock_after_days ? "Day " + String(l.unlock_after_days) : "Gated",
+                      ])
+                    : null,
+                l.audio_url ? el("span", { className: "studio-lesson-mini-badge" }, iconEl("headphones", "icon-sm")) : null,
+                l.video_url ? el("span", { className: "studio-lesson-mini-badge" }, iconEl("video", "icon-sm")) : null,
+                l.has_quiz ? el("span", { className: "studio-lesson-mini-badge" }, iconEl("quiz", "icon-sm")) : null,
+              ]),
+            ]),
+          ],
+        );
+        selectBtn.addEventListener("click", function () {
+          if (d.editingSlug === l.d_slug) return;
+          guardStudioUnsavedChanges(function () {
+            loadLessonIntoStudio(l, course.d_slug);
+            render();
+          }, selectBtn);
+        });
+
+        const controls = [];
+        if (canEditCourse) {
+          const upId = "lesson-up-" + l.d_slug;
+          const downId = "lesson-down-" + l.d_slug;
+          const upBtn = el(
             "button",
             {
               type: "button",
-              className: isActive ? "studio-lesson-item is-active" : "studio-lesson-item",
-              "aria-current": isActive ? "true" : null,
+              className: "notion-icon-btn",
+              "data-focus-id": upId,
+              disabled: !item.linked || refIdx <= 0,
+              title: "Move lesson up",
+              "aria-label": "Move " + l.title + " up",
             },
-            [
-              el("span", { className: "studio-lesson-num", text: String(i + 1) }),
-              el("div", { className: "studio-lesson-info" }, [
-                el("span", { className: "studio-lesson-name", text: l.title }),
-                el("span", {
-                  className: "studio-lesson-sub",
-                  text: (l.duration || "5 min") + (l.has_quiz ? " \u00B7 Quiz" : ""),
-                }),
-              ]),
-            ],
+            iconEl("arrow-up", "icon-sm"),
           );
-          row.addEventListener("click", function () {
-            loadLessonIntoStudio(l, course.d_slug);
-            render();
+          upBtn.addEventListener("click", function () {
+            if (!item.linked || refIdx <= 0) return;
+            ensureWorkingOutlineInitialized();
+            const tmp = state.studioWorkingLessonRefs[refIdx - 1];
+            state.studioWorkingLessonRefs[refIdx - 1] = state.studioWorkingLessonRefs[refIdx];
+            state.studioWorkingLessonRefs[refIdx] = tmp;
+            state.studioOrderDirty = true;
+            announceStudioLive("Moved " + l.title + " up to position " + String(refIdx) + ". Save Order to publish.");
+            renderAndRestoreFocus(refIdx - 1 === 0 ? downId : upId);
           });
-          list.appendChild(row);
+
+          const downBtn = el(
+            "button",
+            {
+              type: "button",
+              className: "notion-icon-btn",
+              "data-focus-id": downId,
+              disabled: !item.linked || refIdx < 0 || refIdx >= workingRefs.length - 1,
+              title: "Move lesson down",
+              "aria-label": "Move " + l.title + " down",
+            },
+            iconEl("arrow-down", "icon-sm"),
+          );
+          downBtn.addEventListener("click", function () {
+            if (!item.linked || refIdx < 0 || refIdx >= workingRefs.length - 1) return;
+            ensureWorkingOutlineInitialized();
+            const tmp = state.studioWorkingLessonRefs[refIdx + 1];
+            state.studioWorkingLessonRefs[refIdx + 1] = state.studioWorkingLessonRefs[refIdx];
+            state.studioWorkingLessonRefs[refIdx] = tmp;
+            state.studioOrderDirty = true;
+            announceStudioLive("Moved " + l.title + " down to position " + String(refIdx + 2) + ". Save Order to publish.");
+            renderAndRestoreFocus(refIdx + 1 >= workingRefs.length - 1 ? upId : downId);
+          });
+
+          // 1-click "Unlock Now" / "Re-Lock" toggle
+          const unlockFocusId = "lesson-unlock-" + l.d_slug;
+          const unlockBtn = el(
+            "button",
+            {
+              type: "button",
+              className: isManuallyUnlocked ? "btn btn-positive btn-sm" : "btn btn-ghost btn-sm",
+              "data-focus-id": unlockFocusId,
+              disabled: !item.linked || state.classroomPublishing,
+              title: "Overrides time and manual locks without publishing drafts or skipping required quizzes.",
+              "aria-pressed": isManuallyUnlocked ? "true" : "false",
+            },
+            [iconEl("padlock", "icon-sm"), isManuallyUnlocked ? "Re-Lock" : "Unlock Now"],
+          );
+          unlockBtn.addEventListener("click", async function () {
+            if (!item.linked || state.classroomPublishing) return;
+            const nextUnlocked = isManuallyUnlocked
+              ? course.unlocked_lessons.filter(function (r) {
+                  return r !== item.ref;
+                })
+              : course.unlocked_lessons.concat([item.ref]);
+            let builtCourse;
+            try {
+              builtCourse = buildUpdatedCourseEventFromCourse(course, { unlockedLessons: nextUnlocked });
+            } catch (err) {
+              showToast(err ? err.message : "Could not update unlock override", "danger");
+              return;
+            }
+            const res = await publishOrQueueClassroomDraft(
+              builtCourse,
+              isManuallyUnlocked ? "Lesson re-locked" : "Lesson unlocked",
+            );
+            if (res.ok) {
+              announceStudioLive(
+                isManuallyUnlocked
+                  ? "Re-locked " + l.title + "."
+                  : "Unlocked " + l.title + " for learners.",
+              );
+              renderAndRestoreFocus(unlockFocusId);
+            }
+          });
+
+          const dupBtn = el(
+            "button",
+            {
+              type: "button",
+              className: "notion-icon-btn",
+              title: "Duplicate lesson",
+              "aria-label": "Duplicate " + l.title,
+            },
+            iconEl("copy", "icon-sm"),
+          );
+          dupBtn.addEventListener("click", function () {
+            guardStudioUnsavedChanges(function () {
+              loadLessonIntoStudio(l, course.d_slug);
+              state.lessonDraft.editingSlug = null;
+              state.lessonDraft.title = l.title + " (Copy)";
+              state.lessonDraft.slug = slugifyClassroomId(state.lessonDraft.title + "-" + String(Date.now()).slice(-4));
+              state.lessonDraft.slugTouched = false;
+              state.lessonDraft.status = "draft";
+              state.lessonDraft.publishAtInput = "";
+              state.studioDirty = true;
+              showToast("Duplicated lesson as a new draft", "positive");
+              render();
+            }, dupBtn);
+          });
+
+          const isLessonArchived = l.status === "archived";
+          const archiveLessonBtn = el(
+            "button",
+            {
+              type: "button",
+              className: "notion-icon-btn",
+              disabled: state.classroomPublishing,
+              title: isLessonArchived ? "Restore lesson to draft" : "Archive lesson (reversible)",
+              "aria-label": isLessonArchived ? "Restore " + l.title : "Archive " + l.title,
+            },
+            iconEl(isLessonArchived ? "refresh" : "padlock", "icon-sm"),
+          );
+          archiveLessonBtn.addEventListener("click", async function () {
+            if (state.classroomPublishing) return;
+            let built;
+            try {
+              built = buildLessonEventDraftFromExistingLesson(l, {
+                status: isLessonArchived ? "draft" : "archived",
+                publishAtUnix: null,
+              });
+            } catch (err) {
+              showToast(formatClassroomApiError(err, "Could not update lesson status"), "danger");
+              return;
+            }
+            const res = await publishOrQueueClassroomDraft(
+              built,
+              isLessonArchived ? "Lesson restored" : "Lesson archived",
+            );
+            if (res.ok) {
+              announceStudioLive(
+                isLessonArchived
+                  ? "Restored " + l.title + " to draft."
+                  : "Archived " + l.title + ".",
+              );
+              render();
+            }
+          });
+
+          const delBtn = el(
+            "button",
+            {
+              type: "button",
+              className: "notion-icon-btn",
+              disabled: state.classroomPublishing,
+              title: "Archive or permanently delete lesson",
+              "aria-label": "Delete " + l.title,
+            },
+            iconEl("trash", "icon-sm icon-danger"),
+          );
+          delBtn.addEventListener("click", function () {
+            openPermanentDeleteModal(
+              {
+                targetType: "lesson",
+                courseSlug: course.d_slug,
+                lessonSlug: l.d_slug,
+                title: l.title,
+                coord: item.ref,
+              },
+              delBtn,
+            );
+          });
+
+          controls.push(
+            el("div", { className: "studio-lesson-controls" }, [
+              el("div", { className: "notion-block-actions" }, [upBtn, downBtn, dupBtn, archiveLessonBtn, delBtn]),
+              unlockBtn,
+            ]),
+          );
         }
-        outline.appendChild(list);
+
+        return el(
+          "li",
+          { className: "studio-lesson-li" },
+          el(
+            "div",
+            { className: isActive ? "studio-lesson-row is-active" : "studio-lesson-row" },
+            [selectBtn].concat(controls),
+          ),
+        );
       }
 
-      // Right Pane: Notion-Style Visual Writing Canvas
+      // Group lessons by Modules + Unsectioned
+      const validModuleIds = new Set(workingModules.map(function (m) { return m.id; }));
+      const lessonsByModule = new Map();
+      for (let i = 0; i < workingModules.length; i += 1) {
+        lessonsByModule.set(workingModules[i].id, []);
+      }
+      const unsectionedLessons = [];
+      for (let i = 0; i < courseLessons.length; i += 1) {
+        const entry = { item: courseLessons[i], globalIndex: i };
+        const modId = courseLessons[i].lesson.module_id;
+        if (modId && validModuleIds.has(modId)) {
+          lessonsByModule.get(modId).push(entry);
+        } else {
+          unsectionedLessons.push(entry);
+        }
+      }
+
+      if (courseLessons.length === 0 && workingModules.length === 0) {
+        outline.appendChild(
+          el("p", {
+            className: "field-hint",
+            text: "Write your first lesson on the right, organize into modules below, or click Import .md above.",
+          }),
+        );
+      } else {
+        const modulesWrap = el("div", { className: "studio-module-list" });
+
+        for (let mIdx = 0; mIdx < workingModules.length; mIdx += 1) {
+          const mod = workingModules[mIdx];
+          const modEntries = lessonsByModule.get(mod.id) || [];
+          const isCollapsed = state.studioCollapsedModules.has(mod.id);
+          const isRenaming = state.studioRenamingModuleId === mod.id;
+          const modUpId = "mod-up-" + mod.id;
+          const modDownId = "mod-down-" + mod.id;
+
+          const sec = el("section", { className: "studio-module-section" });
+          const toggleBtn = el(
+            "button",
+            {
+              type: "button",
+              className: "studio-module-toggle",
+              "aria-expanded": isCollapsed ? "false" : "true",
+            },
+            [
+              iconEl(isCollapsed ? "chevron-right" : "chevron-down", "icon-sm"),
+              el("span", { className: "studio-module-title", text: mod.title }),
+              el("span", { className: "field-hint", text: "(" + String(modEntries.length) + ")" }),
+            ],
+          );
+          toggleBtn.addEventListener("click", function () {
+            if (state.studioCollapsedModules.has(mod.id)) {
+              state.studioCollapsedModules.delete(mod.id);
+            } else {
+              state.studioCollapsedModules.add(mod.id);
+            }
+            render();
+          });
+
+          const modActionNodes = [];
+          if (canEditCourse) {
+            const renameBtn = el(
+              "button",
+              { type: "button", className: "notion-icon-btn", title: "Rename module", "aria-label": "Rename module " + mod.title },
+              iconEl("edit", "icon-sm"),
+            );
+            renameBtn.addEventListener("click", function () {
+              state.studioRenamingModuleId = mod.id;
+              state.studioRenameModuleDraft = mod.title;
+              render();
+            });
+
+            const mUpBtn = el(
+              "button",
+              {
+                type: "button",
+                className: "notion-icon-btn",
+                "data-focus-id": modUpId,
+                disabled: mIdx === 0,
+                title: "Move module up",
+                "aria-label": "Move module " + mod.title + " up",
+              },
+              iconEl("arrow-up", "icon-sm"),
+            );
+            mUpBtn.addEventListener("click", function () {
+              if (mIdx <= 0) return;
+              ensureWorkingOutlineInitialized();
+              const tmp = state.studioWorkingModules[mIdx - 1];
+              state.studioWorkingModules[mIdx - 1] = state.studioWorkingModules[mIdx];
+              state.studioWorkingModules[mIdx] = tmp;
+              state.studioOrderDirty = true;
+              announceStudioLive("Moved module " + mod.title + " up. Save Order to publish.");
+              renderAndRestoreFocus(mIdx - 1 === 0 ? modDownId : modUpId);
+            });
+
+            const mDownBtn = el(
+              "button",
+              {
+                type: "button",
+                className: "notion-icon-btn",
+                "data-focus-id": modDownId,
+                disabled: mIdx >= workingModules.length - 1,
+                title: "Move module down",
+                "aria-label": "Move module " + mod.title + " down",
+              },
+              iconEl("arrow-down", "icon-sm"),
+            );
+            mDownBtn.addEventListener("click", function () {
+              if (mIdx >= workingModules.length - 1) return;
+              ensureWorkingOutlineInitialized();
+              const tmp = state.studioWorkingModules[mIdx + 1];
+              state.studioWorkingModules[mIdx + 1] = state.studioWorkingModules[mIdx];
+              state.studioWorkingModules[mIdx] = tmp;
+              state.studioOrderDirty = true;
+              announceStudioLive("Moved module " + mod.title + " down. Save Order to publish.");
+              renderAndRestoreFocus(mIdx + 1 >= workingModules.length - 1 ? modUpId : modDownId);
+            });
+
+            const mDelBtn = el(
+              "button",
+              {
+                type: "button",
+                className: "notion-icon-btn",
+                title: "Remove module (lessons move to Unsectioned)",
+                "aria-label": "Delete module " + mod.title,
+              },
+              iconEl("trash", "icon-sm icon-danger"),
+            );
+            mDelBtn.addEventListener("click", function () {
+              ensureWorkingOutlineInitialized();
+              state.studioWorkingModules = state.studioWorkingModules.filter(function (x) {
+                return x.id !== mod.id;
+              });
+              if (state.lessonDraft.moduleId === mod.id) {
+                state.lessonDraft.moduleId = "";
+              }
+              state.studioOrderDirty = true;
+              announceStudioLive("Removed module " + mod.title + ". Its lessons are now in Unsectioned.");
+              render();
+            });
+
+            modActionNodes.push(renameBtn, mUpBtn, mDownBtn, mDelBtn);
+          }
+
+          sec.appendChild(
+            el("div", { className: "studio-module-header" }, [
+              toggleBtn,
+              modActionNodes.length > 0 ? el("div", { className: "studio-module-actions" }, modActionNodes) : null,
+            ]),
+          );
+
+          if (isRenaming && canEditCourse) {
+            const renIn = el("input", {
+              type: "text",
+              className: "input",
+              maxlength: "80",
+              "aria-label": "New module title",
+              value: state.studioRenameModuleDraft,
+            });
+            renIn.addEventListener("input", function () {
+              state.studioRenameModuleDraft = renIn.value;
+            });
+            const saveRenBtn = el("button", { type: "button", className: "btn btn-primary btn-sm", text: "Save" });
+            saveRenBtn.addEventListener("click", function () {
+              const nextTitle = String(state.studioRenameModuleDraft || "").trim();
+              if (!nextTitle || nextTitle.length > 80) {
+                showToast("Module title must be 1 to 80 characters.", "danger");
+                return;
+              }
+              try {
+                assertSafeClassroomPlainText(nextTitle, "Module title", false);
+              } catch (err) {
+                showToast(err ? err.message : "Invalid module title", "danger");
+                return;
+              }
+              ensureWorkingOutlineInitialized();
+              for (let k = 0; k < state.studioWorkingModules.length; k += 1) {
+                if (state.studioWorkingModules[k].id === mod.id) {
+                  state.studioWorkingModules[k].title = nextTitle;
+                }
+              }
+              state.studioRenamingModuleId = null;
+              state.studioOrderDirty = true;
+              announceStudioLive("Renamed module to " + nextTitle + ". Save Order to publish.");
+              render();
+            });
+            const cancelRenBtn = el("button", { type: "button", className: "btn btn-ghost btn-sm", text: "Cancel" });
+            cancelRenBtn.addEventListener("click", function () {
+              state.studioRenamingModuleId = null;
+              render();
+            });
+            sec.appendChild(
+              el("div", { className: "studio-inline-rename" }, [
+                renIn,
+                el("div", { className: "btn-row" }, [saveRenBtn, cancelRenBtn]),
+              ]),
+            );
+          }
+
+          if (!isCollapsed) {
+            if (modEntries.length === 0) {
+              sec.appendChild(el("p", { className: "field-hint", text: "No lessons assigned to this module yet." }));
+            } else {
+              const ol = el("ol", { className: "studio-lesson-ol" });
+              for (let j = 0; j < modEntries.length; j += 1) {
+                ol.appendChild(renderOutlineLessonLi(modEntries[j].item, modEntries[j].globalIndex));
+              }
+              sec.appendChild(ol);
+            }
+          }
+
+          modulesWrap.appendChild(sec);
+        }
+
+        // Unsectioned Lessons Section
+        if (unsectionedLessons.length > 0 || workingModules.length === 0) {
+          const unsecCollapsed = state.studioCollapsedModules.has("__unsectioned__");
+          const unsecSec = el("section", { className: "studio-module-section" });
+          if (workingModules.length > 0) {
+            const unsecToggle = el(
+              "button",
+              {
+                type: "button",
+                className: "studio-module-toggle",
+                "aria-expanded": unsecCollapsed ? "false" : "true",
+              },
+              [
+                iconEl(unsecCollapsed ? "chevron-right" : "chevron-down", "icon-sm"),
+                el("span", { className: "studio-module-title", text: "Unsectioned" }),
+                el("span", { className: "field-hint", text: "(" + String(unsectionedLessons.length) + ")" }),
+              ],
+            );
+            unsecToggle.addEventListener("click", function () {
+              if (state.studioCollapsedModules.has("__unsectioned__")) {
+                state.studioCollapsedModules.delete("__unsectioned__");
+              } else {
+                state.studioCollapsedModules.add("__unsectioned__");
+              }
+              render();
+            });
+            unsecSec.appendChild(el("div", { className: "studio-module-header" }, [unsecToggle]));
+          }
+
+          if (!unsecCollapsed) {
+            const ol = el("ol", { className: "studio-lesson-ol" });
+            for (let j = 0; j < unsectionedLessons.length; j += 1) {
+              ol.appendChild(renderOutlineLessonLi(unsectionedLessons[j].item, unsectionedLessons[j].globalIndex));
+            }
+            unsecSec.appendChild(ol);
+          }
+          modulesWrap.appendChild(unsecSec);
+        }
+
+        outline.appendChild(modulesWrap);
+      }
+
+      // Add Module inline form (<= 32 modules)
+      if (canEditCourse) {
+        const atModCap = workingModules.length >= MAX_CLASSROOM_MODULES_PER_COURSE;
+        const modIn = el("input", {
+          type: "text",
+          className: "input",
+          maxlength: "80",
+          disabled: atModCap,
+          placeholder: atModCap ? "Maximum 32 modules reached" : "New module name\u2026",
+          "aria-label": "New module name",
+          value: state.studioNewModuleTitle,
+        });
+        modIn.addEventListener("input", function () {
+          state.studioNewModuleTitle = modIn.value;
+        });
+        const addModBtn = el(
+          "button",
+          { type: "button", className: "btn btn-secondary btn-sm", disabled: atModCap },
+          [iconEl("plus", "icon-sm"), "Add Module"],
+        );
+        addModBtn.addEventListener("click", function () {
+          const title = String(state.studioNewModuleTitle || "").trim();
+          if (!title || title.length > 80) {
+            showToast("Enter a module title (1 to 80 characters).", "danger");
+            return;
+          }
+          try {
+            assertSafeClassroomPlainText(title, "Module title", false);
+          } catch (err) {
+            showToast(err ? err.message : "Invalid module title", "danger");
+            return;
+          }
+          ensureWorkingOutlineInitialized();
+          if (state.studioWorkingModules.length >= MAX_CLASSROOM_MODULES_PER_COURSE) return;
+          const baseId = slugifyClassroomId(title).slice(0, 50) || "module";
+          let candId = baseId;
+          let suffix = 2;
+          const existingIds = new Set(state.studioWorkingModules.map(function (x) { return x.id; }));
+          while (existingIds.has(candId)) {
+            candId = baseId.slice(0, 56) + "-" + String(suffix++);
+          }
+          state.studioWorkingModules.push({ id: candId, title, order: state.studioWorkingModules.length });
+          state.studioNewModuleTitle = "";
+          state.studioOrderDirty = true;
+          announceStudioLive("Added module " + title + ". Click Save Order to publish.");
+          render();
+        });
+
+        outline.appendChild(
+          el("div", { className: "studio-add-module-form" }, [
+            modIn,
+            addModBtn,
+            el("span", {
+              className: "field-hint",
+              text: "Unlock Now overrides time and manual locks without publishing drafts or skipping required quizzes.",
+            }),
+          ]),
+        );
+      }
+
+      // ==================== RIGHT PANE: VISUAL WRITING CANVAS ====================
       const canvas = el("section", { className: "studio-canvas" });
 
-      const modeTabs = el("div", { className: "studio-mode-tabs", role: "tablist" });
+      const modeTabs = el("div", { className: "studio-mode-tabs", role: "tablist", "aria-label": "Lesson editor view" });
       const modes = [
         { id: "blocks", icon: "edit", label: "Blocks" },
-        { id: "preview", icon: "eye", label: "Preview" },
+        { id: "preview", icon: "eye", label: "Mobile Preview" },
         { id: "quiz", icon: "quiz", label: d.attachQuiz ? "Quiz (" + String(d.questions.length) + ")" : "Quiz" },
       ];
       for (let i = 0; i < modes.length; i += 1) {
@@ -9944,8 +13780,10 @@
           "button",
           {
             type: "button",
+            id: "studio-tab-" + m.id,
             role: "tab",
             "aria-selected": state.lessonEditorMode === m.id ? "true" : "false",
+            "aria-controls": "studio-panel-" + m.id,
             className: state.lessonEditorMode === m.id ? "studio-mode-btn is-active" : "studio-mode-btn",
           },
           [iconEl(m.icon, "icon-sm"), m.label],
@@ -9958,22 +13796,32 @@
         modeTabs.appendChild(mBtn);
       }
 
+      const lessonStatusMeta = formatClassroomStatusMeta(d.status);
       canvas.appendChild(
         el("div", { className: "studio-canvas-top" }, [
-          el("span", {
-            className: "pill pill-neutral",
-            text: d.editingSlug ? "Editing Lesson" : "New Lesson in " + course.title,
-          }),
+          el("div", { className: "btn-row" }, [
+            el("span", { className: lessonStatusMeta.pillCls }, [
+              iconEl(lessonStatusMeta.icon, "icon-sm"),
+              lessonStatusMeta.label,
+            ]),
+            el("span", {
+              className: "pill pill-neutral",
+              text: d.editingSlug ? "Editing Lesson" : "New Lesson in " + course.title,
+            }),
+            state.studioDirty ? el("span", { className: "pill pill-bitcoin", text: "Unsaved edits" }) : null,
+          ]),
           modeTabs,
         ]),
       );
 
-      // Clean Notion Title + Summary
+      // Title + Summary + Metadata Strip
       const titleInput = el("input", {
         id: "lesson-title-input",
         className: "notion-title-input",
         type: "text",
         maxlength: "128",
+        "aria-label": "Lesson title",
+        disabled: !canEditCourse,
         placeholder: "Lesson title\u2026",
         value: d.title,
       });
@@ -9982,6 +13830,7 @@
         if (!d.editingSlug && !d.slugTouched) {
           d.slug = slugifyClassroomId(d.title);
         }
+        state.studioDirty = true;
       });
 
       const summaryInput = el("input", {
@@ -9989,37 +13838,97 @@
         className: "notion-summary-input",
         type: "text",
         maxlength: "240",
+        "aria-label": "Lesson summary",
+        disabled: !canEditCourse,
         placeholder: "Add a short summary shown on lesson cards\u2026",
         value: d.summary,
       });
       summaryInput.addEventListener("input", function () {
         d.summary = summaryInput.value;
+        state.studioDirty = true;
+      });
+
+      const lessonStatusSel = el(
+        "select",
+        { className: "select", "aria-label": "Lesson visibility", disabled: !canEditCourse },
+        [
+          el("option", { value: "draft", selected: d.status === "draft", text: "Draft" }),
+          el("option", { value: "scheduled", selected: d.status === "scheduled", text: "Scheduled" }),
+          el("option", { value: "published", selected: d.status === "published", text: "Published" }),
+          el("option", { value: "archived", selected: d.status === "archived", text: "Archived" }),
+        ],
+      );
+      lessonStatusSel.addEventListener("change", function () {
+        d.status = lessonStatusSel.value;
+        if (d.status !== "scheduled") d.publishAtInput = "";
+        state.studioDirty = true;
+        render();
+      });
+
+      const lessonPubAtIn =
+        d.status === "scheduled"
+          ? el("input", {
+              type: "datetime-local",
+              className: "input",
+              "aria-label": "Lesson publish date and time",
+              disabled: !canEditCourse,
+              value: d.publishAtInput || "",
+            })
+          : null;
+      if (lessonPubAtIn) {
+        lessonPubAtIn.addEventListener("input", function () {
+          d.publishAtInput = lessonPubAtIn.value;
+          state.studioDirty = true;
+        });
+      }
+
+      const moduleSel = el(
+        "select",
+        { className: "select", "aria-label": "Lesson module", disabled: !canEditCourse },
+        [el("option", { value: "", selected: !d.moduleId, text: "Unsectioned" })].concat(
+          workingModules.map(function (m) {
+            return el("option", { value: m.id, selected: d.moduleId === m.id, text: m.title });
+          }),
+        ),
+      );
+      moduleSel.addEventListener("change", function () {
+        d.moduleId = moduleSel.value;
+        state.studioDirty = true;
       });
 
       const durationIn = el("input", {
         className: "input",
         type: "text",
         maxlength: "32",
+        disabled: !canEditCourse,
         placeholder: "5 min",
+        "aria-label": "Estimated reading time",
         value: d.duration,
       });
       durationIn.addEventListener("input", function () {
         d.duration = durationIn.value;
+        state.studioDirty = true;
       });
 
-      const formatSel = el("select", { className: "select" });
+      const formatSel = el("select", { className: "select", "aria-label": "Lesson format", disabled: !canEditCourse });
       for (let i = 0; i < LESSON_FORMATS.length; i += 1) {
         const fmt = LESSON_FORMATS[i];
         formatSel.appendChild(el("option", { value: fmt, selected: fmt === d.format, text: fmt }));
       }
       formatSel.addEventListener("change", function () {
         d.format = formatSel.value;
+        state.studioDirty = true;
       });
 
       canvas.appendChild(titleInput);
       canvas.appendChild(summaryInput);
       canvas.appendChild(
         el("div", { className: "notion-meta-strip" }, [
+          el("span", { className: "field-hint", text: "Status" }),
+          lessonStatusSel,
+          lessonPubAtIn,
+          el("span", { className: "field-hint", text: "Module" }),
+          moduleSel,
           el("span", { className: "field-hint", text: "Duration" }),
           durationIn,
           el("span", { className: "field-hint", text: "Format" }),
@@ -10027,64 +13936,671 @@
         ]),
       );
 
+      // ==================== TAB PANEL: BLOCKS ====================
       if (state.lessonEditorMode === "blocks") {
-        const blocksWrap = el("div", { className: "notion-blocks" });
-        for (let i = 0; i < state.lessonBlocks.length; i += 1) {
-          blocksWrap.appendChild(renderNotionBlockItem(state.lessonBlocks[i], i, state.lessonBlocks.length));
-        }
-        canvas.appendChild(blocksWrap);
-
-        const addBlockToggle = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
-          iconEl("plus", "icon-sm"),
-          state.blockPaletteOpen ? "Close Block Menu" : "Add Block",
-        ]);
-        addBlockToggle.addEventListener("click", function () {
-          state.blockPaletteOpen = !state.blockPaletteOpen;
-          render();
+        const blocksPanel = el("div", {
+          id: "studio-panel-blocks",
+          role: "tabpanel",
+          "aria-labelledby": "studio-tab-blocks",
+          className: "stack-md",
         });
-        canvas.appendChild(el("div", { className: "btn-row" }, [addBlockToggle]));
 
-        if (state.blockPaletteOpen) {
-          const palette = el("div", { className: "block-palette" });
-          for (let i = 0; i < NOTION_BLOCK_TYPES.length; i += 1) {
-            const bt = NOTION_BLOCK_TYPES[i];
-            const pBtn = el("button", { type: "button", className: "block-palette-btn" }, [
-              iconEl(bt.icon, "icon-sm"),
-              bt.label,
+        // Quick-attach media buttons when Audio or Video panels are closed
+        if (canEditCourse) {
+          const mediaQuickBtns = [];
+          if (!state.lessonAudioPanelOpen && !d.audioUrl) {
+            const addAudBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
+              iconEl("headphones", "icon-sm"),
+              "Add Audio Lesson",
             ]);
-            pBtn.addEventListener("click", function () {
-              state.lessonBlocks.push(createNotionBlock(bt.type));
-              state.blockPaletteOpen = false;
-              syncLessonBlocksToDraft();
+            addAudBtn.addEventListener("click", function () {
+              state.lessonAudioPanelOpen = true;
+              renderAndRestoreFocus("lesson-audio-upload-trigger");
+            });
+            mediaQuickBtns.push(addAudBtn);
+          }
+          if (!state.lessonVideoPanelOpen && !d.videoUrl) {
+            const addVidBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
+              iconEl("video", "icon-sm"),
+              "Add YouTube Video",
+            ]);
+            addVidBtn.addEventListener("click", function () {
+              state.lessonVideoPanelOpen = true;
+              renderAndRestoreFocus("lesson-video-url-input");
+            });
+            mediaQuickBtns.push(addVidBtn);
+          }
+          if (mediaQuickBtns.length > 0) {
+            blocksPanel.appendChild(el("div", { className: "btn-row" }, mediaQuickBtns));
+          }
+        }
+
+        // Audio Lesson Media Panel (MP3/OGG/M4A <= 15 MiB + WCAG Web Audio Player, C-3.1)
+        if (state.lessonAudioPanelOpen || d.audioUrl) {
+          const audioPanel = el("section", { className: "studio-media-panel" });
+          const audioInputId = "lesson-audio-file-input";
+          const audioFileIn = el("input", {
+            id: audioInputId,
+            "data-focus-id": "lesson-audio-upload-trigger",
+            type: "file",
+            className: "sr-only",
+            accept: "audio/mpeg,audio/ogg,audio/mp4,.mp3,.ogg,.m4a",
+            disabled: !canEditCourse || state.lessonAudioUploading,
+          });
+          audioFileIn.addEventListener("change", function () {
+            const f = audioFileIn.files && audioFileIn.files[0];
+            audioFileIn.value = "";
+            if (!f || !canEditCourse) return;
+            uploadLessonAudioToBlossom(f);
+          });
+          const audioUploadLbl = el(
+            "label",
+            {
+              for: audioInputId,
+              className:
+                !canEditCourse || state.lessonAudioUploading
+                  ? "btn btn-secondary btn-sm file-upload-trigger is-disabled"
+                  : "btn btn-secondary btn-sm file-upload-trigger",
+            },
+            [
+              iconEl("upload", "icon-sm"),
+              state.lessonAudioUploading
+                ? "Uploading audio\u2026"
+                : d.audioUrl
+                  ? "Replace Audio"
+                  : "Upload Audio (MP3, OGG, M4A \u2264 15 MB)",
+            ],
+          );
+
+          const removeAudioBtn =
+            canEditCourse
+              ? el("button", { type: "button", className: "btn btn-ghost btn-sm" }, [
+                  iconEl("trash", "icon-sm icon-danger"),
+                  d.audioUrl ? "Remove Audio" : "Hide",
+                ])
+              : null;
+          if (removeAudioBtn) {
+            removeAudioBtn.addEventListener("click", function () {
+              studioAudioPlayer.dispose();
+              d.audioUrl = null;
+              d.audioDurationSecs = null;
+              state.lessonAudioPanelOpen = false;
+              state.lessonAudioError = null;
+              state.studioDirty = true;
               render();
             });
-            palette.appendChild(pBtn);
           }
-          canvas.appendChild(palette);
+
+          audioPanel.appendChild(
+            el("div", { className: "merchant-head" }, [
+              el("span", { className: "toggle-title" }, [iconEl("headphones", "icon-sm"), "Audio Lesson"]),
+              removeAudioBtn,
+            ]),
+          );
+          audioPanel.appendChild(
+            el("div", { className: "btn-row" }, [
+              el("div", { className: "file-upload-wrap" }, [audioFileIn, audioUploadLbl]),
+              d.audioUrl
+                ? el("span", { className: "field-hint", text: "Audio loads lazily when you press Play." })
+                : el("span", { className: "field-hint", text: "MP3, OGG, or M4A up to 15 MB." }),
+            ]),
+          );
+          if (state.lessonAudioError) {
+            audioPanel.appendChild(
+              el("div", { className: "banner banner-danger", role: "alert" }, [
+                iconEl("warning", "icon-sm icon-danger"),
+                el("span", { text: state.lessonAudioError }),
+              ]),
+            );
+          }
+          if (d.audioUrl) {
+            const durIn = el("input", {
+              id: "lesson-audio-duration-secs",
+              type: "number",
+              className: "input",
+              min: "1",
+              max: String(CLASSROOM_AUDIO_MAX_DURATION_SECS),
+              disabled: !canEditCourse,
+              placeholder: "Seconds (e.g. 180)",
+              value: d.audioDurationSecs ? String(d.audioDurationSecs) : "",
+            });
+            durIn.addEventListener("input", function () {
+              const v = Number.parseInt(durIn.value, 10);
+              d.audioDurationSecs = Number.isFinite(v) && v >= 1 && v <= CLASSROOM_AUDIO_MAX_DURATION_SECS ? v : null;
+              state.studioDirty = true;
+            });
+            const playerEl = renderStudioAudioPlayer(d.audioUrl, d.audioDurationSecs);
+            if (playerEl) audioPanel.appendChild(playerEl);
+            audioPanel.appendChild(
+              el("div", { className: "field" }, [
+                el("label", { for: "lesson-audio-duration-secs", text: "Audio Duration (seconds, optional)" }),
+                durIn,
+              ]),
+            );
+          }
+          blocksPanel.appendChild(audioPanel);
         }
+
+        // YouTube Video Panel (Strict YouTube-only validator, safe thumbnail-free preview card, ZERO iframe)
+        if (state.lessonVideoPanelOpen || d.videoUrl) {
+          const videoPanel = el("section", { className: "studio-media-panel" });
+          const cleanVideo = String(d.videoUrl || "").trim();
+          const ytId = cleanVideo ? extractYoutubeVideoId(cleanVideo) : null;
+
+          const removeVidBtn = canEditCourse
+            ? el("button", { type: "button", className: "btn btn-ghost btn-sm" }, [
+                iconEl("trash", "icon-sm icon-danger"),
+                cleanVideo ? "Remove Video" : "Hide",
+              ])
+            : null;
+          if (removeVidBtn) {
+            removeVidBtn.addEventListener("click", function () {
+              d.videoUrl = "";
+              state.lessonVideoPanelOpen = false;
+              state.studioDirty = true;
+              render();
+            });
+          }
+
+          const vidIn = el("input", {
+            id: "lesson-video-url-input",
+            "data-focus-id": "lesson-video-url-input",
+            type: "url",
+            className: "input",
+            maxlength: "512",
+            disabled: !canEditCourse,
+            placeholder: "Paste a YouTube link (youtu.be/... or youtube.com/watch?v=...)",
+            value: d.videoUrl || "",
+          });
+          const vidFeedback = el("div", { className: "field-hint" });
+          function updateVideoPreviewFeedback() {
+            const v = String(d.videoUrl || "").trim();
+            if (!v) {
+              vidFeedback.textContent = "Accepts HTTPS YouTube links only (youtu.be, youtube.com/watch?v=, or youtube-nocookie.com/embed/).";
+              vidFeedback.className = "field-hint";
+              return;
+            }
+            const id = extractYoutubeVideoId(v);
+            if (id) {
+              vidFeedback.textContent = "Valid YouTube video ready for mobile learners.";
+              vidFeedback.className = "field-hint";
+            } else {
+              vidFeedback.textContent = "Invalid video link. Use a standard HTTPS YouTube URL (youtu.be, youtube.com/watch?v=, or youtube-nocookie.com/embed/).";
+              vidFeedback.className = "banner banner-danger";
+            }
+          }
+          updateVideoPreviewFeedback();
+          vidIn.addEventListener("input", function () {
+            d.videoUrl = vidIn.value;
+            state.studioDirty = true;
+            if (extractYoutubeVideoId(vidIn.value.trim()) && d.format === "Reading") {
+              d.format = "Video + Reading";
+            }
+            updateVideoPreviewFeedback();
+          });
+          vidIn.addEventListener("change", function () {
+            render();
+          });
+
+          videoPanel.appendChild(
+            el("div", { className: "merchant-head" }, [
+              el("span", { className: "toggle-title" }, [iconEl("video", "icon-sm"), "YouTube Video"]),
+              removeVidBtn,
+            ]),
+          );
+          videoPanel.appendChild(
+            el("div", { className: "field" }, [
+              el("label", { for: "lesson-video-url-input", text: "YouTube Link" }),
+              vidIn,
+              vidFeedback,
+            ]),
+          );
+          if (ytId) {
+            videoPanel.appendChild(
+              el("div", { className: "studio-video-card" }, [
+                el("div", { className: "studio-video-card-head" }, [
+                  el("span", { className: "toggle-title" }, [
+                    iconEl("video", "icon-sm"),
+                    "YouTube Video Attached (privacy-enhanced playback in learner app)",
+                  ]),
+                  el("span", { className: "pill pill-positive" }, [iconEl("check-circle", "icon-sm"), "Verified Link"]),
+                ]),
+                el("details", { className: "tech-details" }, [
+                  el("summary", { text: "Technical video reference" }),
+                  el("div", { className: "tech-details-body mono", text: "Video ID: " + ytId }),
+                ]),
+              ]),
+            );
+          }
+          blocksPanel.appendChild(videoPanel);
+        }
+
+        // Visual Blocks + Tab-Reachable Insert-Between-Blocks Triggers
+        const blocksWrap = el("div", { className: "notion-blocks" });
+        for (let i = 0; i < state.lessonBlocks.length; i += 1) {
+          blocksWrap.appendChild(renderNotionBlockItem(state.lessonBlocks[i], i, state.lessonBlocks.length, canEditCourse));
+          const insertSlot = renderInsertBlockSlot(i, canEditCourse);
+          if (insertSlot) blocksWrap.appendChild(insertSlot);
+        }
+        blocksPanel.appendChild(blocksWrap);
+
+        if (canEditCourse) {
+          const addBlockToggle = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
+            iconEl("plus", "icon-sm"),
+            state.blockPaletteOpen ? "Close Block Menu" : "Add Block",
+          ]);
+          addBlockToggle.addEventListener("click", function () {
+            state.blockPaletteOpen = !state.blockPaletteOpen;
+            state.insertMenuAfterIndex = null;
+            render();
+          });
+          blocksPanel.appendChild(el("div", { className: "btn-row" }, [addBlockToggle]));
+
+          if (state.blockPaletteOpen) {
+            blocksPanel.appendChild(
+              renderBlockPaletteGrid(function (type) {
+                const newBlk = createNotionBlock(type);
+                state.lessonBlocks.push(newBlk);
+                state.blockPaletteOpen = false;
+                state.studioDirty = true;
+                syncLessonBlocksToDraft();
+                renderAndRestoreFocus("block-type-" + newBlk.id);
+              }, false),
+            );
+          }
+        }
+
+        // Per-Lesson Schedule, Gating & Homework / Ask Educator Panel
+        const gatingDetails = el("details", { className: "studio-gating-panel" });
+        gatingDetails.appendChild(
+          el("summary", { className: "studio-gating-summary" }, [
+            iconEl("calendar", "icon-sm"),
+            "Lesson Gating, Schedule & Homework",
+          ]),
+        );
+
+        const unlockAtIn = el("input", {
+          id: "lesson-unlock-at",
+          type: "datetime-local",
+          className: "input",
+          disabled: !canEditCourse,
+          value: d.unlockAtInput || "",
+        });
+        unlockAtIn.addEventListener("input", function () {
+          d.unlockAtInput = unlockAtIn.value;
+          state.studioDirty = true;
+        });
+
+        const unlockDaysIn = el("input", {
+          id: "lesson-unlock-days",
+          type: "number",
+          className: "input",
+          min: "0",
+          max: "3650",
+          disabled: !canEditCourse,
+          placeholder: "0 (no day delay)",
+          value: d.unlockAfterDays || "",
+        });
+        unlockDaysIn.addEventListener("input", function () {
+          d.unlockAfterDays = unlockDaysIn.value;
+          state.studioDirty = true;
+        });
+
+        const anchorSel = el("select", { id: "lesson-drip-anchor", className: "select", disabled: !canEditCourse });
+        for (let i = 0; i < CLASSROOM_DRIP_ANCHORS.length; i += 1) {
+          const an = CLASSROOM_DRIP_ANCHORS[i];
+          anchorSel.appendChild(el("option", { value: an.id, selected: d.dripAnchor === an.id, text: an.label }));
+        }
+        anchorSel.addEventListener("change", function () {
+          d.dripAnchor = anchorSel.value;
+          state.studioDirty = true;
+        });
+
+        // Prerequisite selector strictly excluding self!
+        const prereqSel = el("select", { id: "lesson-prereq-select", className: "select", disabled: !canEditCourse });
+        prereqSel.appendChild(el("option", { value: "", selected: !d.prerequisite, text: "None (follow course pacing)" }));
+        for (let i = 0; i < courseLessons.length; i += 1) {
+          const cand = courseLessons[i];
+          if (d.editingSlug && cand.lesson.d_slug === d.editingSlug) continue;
+          if (d.slug && cand.lesson.d_slug === d.slug) continue;
+          prereqSel.appendChild(
+            el("option", {
+              value: cand.ref,
+              selected: d.prerequisite === cand.ref,
+              text: String(i + 1) + ". " + cand.lesson.title,
+            }),
+          );
+        }
+        prereqSel.addEventListener("change", function () {
+          d.prerequisite = prereqSel.value;
+          state.studioDirty = true;
+        });
+
+        const quizGateSel = el("select", { id: "lesson-quiz-gate-select", className: "select", disabled: !canEditCourse }, [
+          el("option", { value: "inherit", selected: d.requireQuizPassMode === "inherit", text: "Inherit course setting" }),
+          el("option", { value: "true", selected: d.requireQuizPassMode === "true", text: "Require passing quiz" }),
+          el("option", { value: "false", selected: d.requireQuizPassMode === "false", text: "Optional quiz" }),
+        ]);
+        quizGateSel.addEventListener("change", function () {
+          d.requireQuizPassMode = quizGateSel.value;
+          state.studioDirty = true;
+        });
+
+        const assignmentCb = el("input", {
+          id: "lesson-has-assignment",
+          type: "checkbox",
+          checked: Boolean(d.hasAssignment),
+          disabled: !canEditCourse,
+        });
+        assignmentCb.addEventListener("change", function () {
+          d.hasAssignment = assignmentCb.checked;
+          state.studioDirty = true;
+        });
+
+        gatingDetails.appendChild(
+          el("div", { className: "studio-gating-grid" }, [
+            el("div", { className: "field" }, [
+              el("label", { for: "lesson-unlock-at", text: "Unlock on Date & Time" }),
+              unlockAtIn,
+            ]),
+            el("div", { className: "field" }, [
+              el("label", { for: "lesson-unlock-days", text: "Unlock After Days (0\u20133650)" }),
+              unlockDaysIn,
+            ]),
+            el("div", { className: "field" }, [
+              el("label", { for: "lesson-drip-anchor", text: "Count Days From" }),
+              anchorSel,
+            ]),
+            el("div", { className: "field" }, [
+              el("label", { for: "lesson-prereq-select", text: "Prerequisite Lesson" }),
+              prereqSel,
+            ]),
+            el("div", { className: "field" }, [
+              el("label", { for: "lesson-quiz-gate-select", text: "Quiz Pass Requirement" }),
+              quizGateSel,
+            ]),
+          ]),
+        );
+
+        gatingDetails.appendChild(
+          el("label", { className: "toggle-row", for: "lesson-has-assignment" }, [
+            el("div", null, [
+              el("div", { className: "toggle-title" }, [
+                iconEl("mail", "icon-sm"),
+                "Homework / Ask Educator",
+              ]),
+              el("div", {
+                className: "toggle-desc",
+                text: "Shows a private end-to-end encrypted homework & question card for learners on this lesson.",
+              }),
+            ]),
+            assignmentCb,
+          ]),
+        );
+        blocksPanel.appendChild(gatingDetails);
+        canvas.appendChild(blocksPanel);
       } else if (state.lessonEditorMode === "preview") {
-        const previewBox = el("div", { className: "notion-preview" });
-        renderNotionBlocksPreview(previewBox, state.lessonBlocks);
-        canvas.appendChild(previewBox);
+        // ==================== TAB PANEL: MOBILE LEARNER PREVIEW (390px) ====================
+        const previewPanel = el("div", {
+          id: "studio-panel-preview",
+          role: "tabpanel",
+          "aria-labelledby": "studio-tab-preview",
+          className: "mobile-preview-stage",
+        });
+
+        const unlockedViewBtn = el(
+          "button",
+          {
+            type: "button",
+            className: !state.previewLockedMode ? "filter-pill is-active" : "filter-pill",
+            "aria-pressed": !state.previewLockedMode ? "true" : "false",
+            text: "Unlocked View",
+          },
+        );
+        unlockedViewBtn.addEventListener("click", function () {
+          state.previewLockedMode = false;
+          render();
+        });
+
+        const lockedViewBtn = el(
+          "button",
+          {
+            type: "button",
+            className: state.previewLockedMode ? "filter-pill is-active" : "filter-pill",
+            "aria-pressed": state.previewLockedMode ? "true" : "false",
+            text: "Locked Banner Preview",
+          },
+        );
+        lockedViewBtn.addEventListener("click", function () {
+          state.previewLockedMode = true;
+          render();
+        });
+
+        previewPanel.appendChild(
+          el("div", { className: "mobile-preview-toolbar" }, [
+            el("span", { className: "field-hint", text: "390px mobile learner frame" }),
+            el("div", { className: "pill-group" }, [unlockedViewBtn, lockedViewBtn]),
+          ]),
+        );
+
+        const phone = el("div", { className: "mobile-preview-frame" });
+        phone.appendChild(
+          el("div", { className: "mobile-preview-header" }, [
+            el("span", { className: "mobile-preview-course-label", text: course.title }),
+            el("h4", { className: "mobile-preview-lesson-title", text: d.title || "Untitled Lesson" }),
+            el("span", {
+              className: "field-hint",
+              text: (d.duration || "5 min") + " \u00B7 " + (d.format || "Reading"),
+            }),
+          ]),
+        );
+
+        const phoneBody = el("div", { className: "mobile-preview-body" });
+
+        if (state.previewLockedMode) {
+          let lockExplain = "Complete the previous lesson to unlock this lesson.";
+          if (d.status === "draft") {
+            lockExplain = "This lesson is a hidden draft and is not visible to learners yet.";
+          } else if (d.status === "scheduled" && d.publishAtInput) {
+            lockExplain = "Scheduled to publish on " + d.publishAtInput.replace("T", " ") + ".";
+          } else if (d.unlockAtInput) {
+            lockExplain = "Unlocks on " + d.unlockAtInput.replace("T", " ") + ".";
+          } else if (d.unlockAfterDays && Number(d.unlockAfterDays) > 0) {
+            lockExplain = "Unlocks " + String(d.unlockAfterDays) + " day(s) after anchor.";
+          } else if (course.pacing_mode === "manual") {
+            lockExplain = "Waiting for educator to unlock this lesson.";
+          }
+          phoneBody.appendChild(
+            el("div", { className: "banner banner-caution" }, [
+              iconEl("padlock", "icon-sm"),
+              el("div", null, [
+                el("strong", { text: "Lesson Locked" }),
+                el("div", { className: "field-hint", text: lockExplain }),
+              ]),
+            ]),
+          );
+        } else {
+          if (d.summary) {
+            phoneBody.appendChild(el("p", { className: "card-subtitle", text: d.summary }));
+          }
+          if (d.audioUrl) {
+            const pAudio = renderStudioAudioPlayer(d.audioUrl, d.audioDurationSecs);
+            if (pAudio) phoneBody.appendChild(pAudio);
+          }
+          const previewYtId = extractYoutubeVideoId(String(d.videoUrl || "").trim());
+          if (previewYtId) {
+            phoneBody.appendChild(
+              el("div", { className: "studio-video-card" }, [
+                el("span", { className: "toggle-title" }, [iconEl("video", "icon-sm"), "Video Lesson"]),
+                el("span", { className: "field-hint", text: "Opens privacy-enhanced YouTube player on learner device." }),
+              ]),
+            );
+          }
+
+          const previewBlocksHost = el("div", { className: "notion-preview" });
+          renderNotionBlocksPreview(previewBlocksHost, state.lessonBlocks, {
+            imageClassName: "mobile-preview-image",
+            getMediaImageDataUrl(sha) {
+              return state.classroomMediaImageCache.get(sha) || null;
+            },
+            ensureMediaImageDataUrl(sha) {
+              return ensureClassroomMediaImageDataUrl(sha);
+            },
+          });
+          phoneBody.appendChild(previewBlocksHost);
+
+          if (d.hasAssignment) {
+            phoneBody.appendChild(
+              el("div", { className: "studio-homework-card" }, [
+                iconEl("mail", "icon-sm"),
+                el("div", null, [
+                  el("div", { className: "toggle-title", text: "Homework & Questions" }),
+                  el("div", {
+                    className: "field-hint",
+                    text: "Learners can send a private encrypted message directly to the course educator.",
+                  }),
+                ]),
+              ]),
+            );
+          }
+
+          // Live Interactive Quiz Self-Check Test inside Mobile Preview
+          if (d.attachQuiz && Array.isArray(d.questions) && d.questions.length > 0) {
+            const qBox = el("div", { className: "mobile-preview-quiz" });
+            qBox.appendChild(
+              el("div", { className: "merchant-head" }, [
+                el("span", { className: "toggle-title" }, [iconEl("quiz", "icon-sm"), "Self-Check Quiz"]),
+                el("span", { className: "pill pill-neutral", text: "Pass " + String(d.passThresholdPct) + "%" }),
+              ]),
+            );
+
+            for (let qIdx = 0; qIdx < d.questions.length; qIdx += 1) {
+              const q = d.questions[qIdx];
+              const qKey = q.id || "q" + String(qIdx + 1);
+              const selectedChoice = state.previewQuizAnswers[qKey] || null;
+              const qGroup = el("div", {
+                className: "stack-md",
+                role: "radiogroup",
+                "aria-label": q.prompt_plain_text || "Question " + String(qIdx + 1),
+              });
+              qGroup.appendChild(
+                el("strong", { text: String(qIdx + 1) + ". " + (q.prompt_plain_text || "(Untitled question)") }),
+              );
+
+              for (let cIdx = 0; cIdx < q.choices.length; cIdx += 1) {
+                const ch = q.choices[cIdx];
+                const isSel = selectedChoice === ch.id;
+                const optBtn = el(
+                  "button",
+                  {
+                    type: "button",
+                    role: "radio",
+                    "aria-checked": isSel ? "true" : "false",
+                    className: isSel ? "mobile-preview-quiz-option is-selected" : "mobile-preview-quiz-option",
+                  },
+                  [
+                    el("span", { className: "pill pill-neutral mono", text: ch.id.toUpperCase() }),
+                    el("span", { text: ch.text_plain_text || "(Empty choice)" }),
+                  ],
+                );
+                optBtn.addEventListener("click", function () {
+                  state.previewQuizAnswers[qKey] = ch.id;
+                  state.previewQuizResult = null;
+                  render();
+                });
+                qGroup.appendChild(optBtn);
+              }
+              if (state.previewQuizResult && q.explanation_plain_text) {
+                qGroup.appendChild(
+                  el("div", { className: "field-hint", text: "Explanation: " + q.explanation_plain_text }),
+                );
+              }
+              qBox.appendChild(qGroup);
+            }
+
+            const checkQuizBtn = el("button", { type: "button", className: "btn btn-primary btn-sm", text: "Check Answers" });
+            checkQuizBtn.addEventListener("click", function () {
+              let correct = 0;
+              for (let qIdx = 0; qIdx < d.questions.length; qIdx += 1) {
+                const q = d.questions[qIdx];
+                const qKey = q.id || "q" + String(qIdx + 1);
+                if (state.previewQuizAnswers[qKey] === q.correct_choice_id) correct += 1;
+              }
+              const scorePct = Math.floor((correct * 100) / d.questions.length);
+              state.previewQuizResult = {
+                correct,
+                total: d.questions.length,
+                scorePct,
+                passed: scorePct >= Number(d.passThresholdPct || 80),
+              };
+              render();
+            });
+
+            const resetQuizBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm", text: "Reset Quiz" });
+            resetQuizBtn.addEventListener("click", function () {
+              state.previewQuizAnswers = {};
+              state.previewQuizResult = null;
+              render();
+            });
+
+            qBox.appendChild(el("div", { className: "btn-row" }, [checkQuizBtn, resetQuizBtn]));
+            if (state.previewQuizResult) {
+              const r = state.previewQuizResult;
+              qBox.appendChild(
+                el(
+                  "div",
+                  { className: r.passed ? "banner banner-positive" : "banner banner-caution", role: "status" },
+                  [
+                    iconEl(r.passed ? "check-circle" : "warning", "icon-sm"),
+                    el("span", {
+                      text:
+                        (r.passed ? "Passed! " : "Not passed yet. ") +
+                        String(r.correct) +
+                        "/" +
+                        String(r.total) +
+                        " (" +
+                        String(r.scorePct) +
+                        "%)",
+                    }),
+                  ],
+                ),
+              );
+            }
+            phoneBody.appendChild(qBox);
+          }
+        }
+
+        phone.appendChild(phoneBody);
+        previewPanel.appendChild(phone);
+        canvas.appendChild(previewPanel);
       } else {
-        // Quiz Mode (QuizSchemaV1)
+        // ==================== TAB PANEL: QUIZ BUILDER (2..=6 CHOICES, <= 20 QUESTIONS, C-1.5) ====================
+        const quizPanel = el("div", {
+          id: "studio-panel-quiz",
+          role: "tabpanel",
+          "aria-labelledby": "studio-tab-quiz",
+          className: "stack-md",
+        });
+
         const quizToggle = el("input", {
           id: "lesson-attach-quiz",
           type: "checkbox",
           checked: d.attachQuiz,
+          disabled: !canEditCourse,
         });
         quizToggle.addEventListener("change", function () {
           d.attachQuiz = quizToggle.checked;
           if (d.attachQuiz && d.format === "Reading") d.format = "Quiz";
           if (d.attachQuiz && d.questions.length === 0) d.questions = [makeBlankQuizQuestion(1)];
+          state.studioDirty = true;
           render();
         });
 
-        canvas.appendChild(
+        quizPanel.appendChild(
           el("label", { className: "toggle-row", for: "lesson-attach-quiz" }, [
             el("div", null, [
               el("div", { className: "toggle-title" }, [iconEl("quiz", "icon-sm"), "Include Self-Check Quiz"]),
-              el("div", { className: "toggle-desc", text: "Add multiple-choice questions learners answer offline." }),
+              el("div", { className: "toggle-desc", text: "Add multiple-choice questions (2\u20136 choices each, up to 20 questions) learners answer offline." }),
             ]),
             quizToggle,
           ]),
@@ -10098,11 +14614,15 @@
             type: "number",
             min: "1",
             max: "100",
+            disabled: !canEditCourse,
             value: String(d.passThresholdPct),
           });
           pctInput.addEventListener("input", function () {
             const v = Number.parseInt(pctInput.value, 10);
-            if (Number.isFinite(v)) d.passThresholdPct = Math.min(100, Math.max(1, v));
+            if (Number.isFinite(v)) {
+              d.passThresholdPct = Math.min(100, Math.max(1, v));
+              state.studioDirty = true;
+            }
           });
           qb.appendChild(
             el("div", { className: "field" }, [
@@ -10113,92 +14633,258 @@
 
           for (let qIdx = 0; qIdx < d.questions.length; qIdx += 1) {
             const q = d.questions[qIdx];
+            const qKey = q.id || "q" + String(qIdx + 1);
+            const isCollapsed = state.studioCollapsedQuestions.has(qKey);
+            const qUpId = "quiz-q-up-" + qKey;
+            const qDownId = "quiz-q-down-" + qKey;
             const qCard = el("div", { className: "quiz-question-card" });
-            const rmQBtn =
-              d.questions.length > 1
-                ? el("button", { type: "button", className: "btn btn-danger btn-sm" }, [
-                    iconEl("trash", "icon-sm icon-danger"),
-                    "Remove",
-                  ])
-                : null;
-            if (rmQBtn) {
-              rmQBtn.addEventListener("click", function () {
-                d.questions.splice(qIdx, 1);
-                render();
+
+            const collapseBtn = el(
+              "button",
+              {
+                type: "button",
+                className: "quiz-question-toggle",
+                "aria-expanded": isCollapsed ? "false" : "true",
+              },
+              [
+                iconEl(isCollapsed ? "chevron-right" : "chevron-down", "icon-sm"),
+                el("span", {
+                  text:
+                    "Question " +
+                    String(qIdx + 1) +
+                    (q.prompt_plain_text ? ": " + q.prompt_plain_text.slice(0, 48) : "") +
+                    " (" +
+                    String(q.choices.length) +
+                    " choices)",
+                }),
+              ],
+            );
+            collapseBtn.addEventListener("click", function () {
+              if (state.studioCollapsedQuestions.has(qKey)) {
+                state.studioCollapsedQuestions.delete(qKey);
+              } else {
+                state.studioCollapsedQuestions.add(qKey);
+              }
+              render();
+            });
+
+            const qHeadActions = [];
+            if (canEditCourse) {
+              const qUpBtn = el(
+                "button",
+                {
+                  type: "button",
+                  className: "notion-icon-btn",
+                  "data-focus-id": qUpId,
+                  disabled: qIdx === 0,
+                  title: "Move question up",
+                  "aria-label": "Move question " + String(qIdx + 1) + " up",
+                },
+                iconEl("arrow-up", "icon-sm"),
+              );
+              qUpBtn.addEventListener("click", function () {
+                if (qIdx <= 0) return;
+                const tmp = d.questions[qIdx - 1];
+                d.questions[qIdx - 1] = d.questions[qIdx];
+                d.questions[qIdx] = tmp;
+                state.studioDirty = true;
+                announceStudioLive("Moved question up to position " + String(qIdx) + ".");
+                renderAndRestoreFocus(qIdx - 1 === 0 ? qDownId : qUpId);
               });
+
+              const qDownBtn = el(
+                "button",
+                {
+                  type: "button",
+                  className: "notion-icon-btn",
+                  "data-focus-id": qDownId,
+                  disabled: qIdx >= d.questions.length - 1,
+                  title: "Move question down",
+                  "aria-label": "Move question " + String(qIdx + 1) + " down",
+                },
+                iconEl("arrow-down", "icon-sm"),
+              );
+              qDownBtn.addEventListener("click", function () {
+                if (qIdx >= d.questions.length - 1) return;
+                const tmp = d.questions[qIdx + 1];
+                d.questions[qIdx + 1] = d.questions[qIdx];
+                d.questions[qIdx] = tmp;
+                state.studioDirty = true;
+                announceStudioLive("Moved question down to position " + String(qIdx + 2) + ".");
+                renderAndRestoreFocus(qIdx + 1 >= d.questions.length - 1 ? qUpId : qDownId);
+              });
+
+              const rmQBtn =
+                d.questions.length > 1
+                  ? el(
+                      "button",
+                      {
+                        type: "button",
+                        className: "notion-icon-btn",
+                        title: "Remove question",
+                        "aria-label": "Remove question " + String(qIdx + 1),
+                      },
+                      iconEl("trash", "icon-sm icon-danger"),
+                    )
+                  : null;
+              if (rmQBtn) {
+                rmQBtn.addEventListener("click", function () {
+                  d.questions.splice(qIdx, 1);
+                  state.studioDirty = true;
+                  announceStudioLive("Removed question " + String(qIdx + 1) + ".");
+                  render();
+                });
+              }
+              qHeadActions.push(qUpBtn, qDownBtn, rmQBtn);
             }
+
             qCard.appendChild(
-              el("div", { className: "merchant-head" }, [
-                el("strong", { text: "Question " + String(qIdx + 1) }),
-                rmQBtn,
+              el("div", { className: "quiz-question-head" }, [
+                collapseBtn,
+                el("div", { className: "notion-block-actions" }, qHeadActions),
               ]),
             );
 
-            const promptIn = el("input", {
-              className: "input",
-              type: "text",
-              placeholder: "Question prompt",
-              value: q.prompt_plain_text,
-            });
-            promptIn.addEventListener("input", function () {
-              q.prompt_plain_text = promptIn.value;
-            });
-            qCard.appendChild(promptIn);
-
-            const radioName = "quiz-correct-q-" + String(qIdx);
-            for (let cIdx = 0; cIdx < q.choices.length; cIdx += 1) {
-              const ch = q.choices[cIdx];
-              const radio = el("input", {
-                type: "radio",
-                name: radioName,
-                checked: q.correct_choice_id === ch.id,
-                title: "Mark as correct answer",
-              });
-              radio.addEventListener("change", function () {
-                if (radio.checked) q.correct_choice_id = ch.id;
-              });
-              const chInput = el("input", {
+            if (!isCollapsed) {
+              const promptIn = el("input", {
                 className: "input",
                 type: "text",
-                placeholder: "Choice " + ch.id.toUpperCase(),
-                value: ch.text_plain_text,
+                "aria-label": "Question " + String(qIdx + 1) + " prompt",
+                disabled: !canEditCourse,
+                placeholder: "Question prompt",
+                value: q.prompt_plain_text,
               });
-              chInput.addEventListener("input", function () {
-                ch.text_plain_text = chInput.value;
+              promptIn.addEventListener("input", function () {
+                q.prompt_plain_text = promptIn.value;
+                state.studioDirty = true;
               });
-              qCard.appendChild(
-                el("div", { className: "quiz-choice-row" }, [
-                  radio,
-                  el("span", { className: "pill pill-neutral mono", text: ch.id.toUpperCase() }),
-                  chInput,
-                ]),
-              );
-            }
+              qCard.appendChild(promptIn);
 
-            if (q.choices.length < 4) {
-              const addChBtn = el("button", { type: "button", className: "btn btn-ghost btn-sm" }, [
-                iconEl("plus", "icon-sm"),
-                "Add Choice",
-              ]);
-              addChBtn.addEventListener("click", function () {
-                const used = new Set(q.choices.map(function (x) { return x.id; }));
-                const nextId = ["a", "b", "c", "d"].find(function (id) { return !used.has(id); }) || "c" + String(q.choices.length + 1);
-                q.choices.push({ id: nextId, text_plain_text: "" });
-                render();
+              // Choices inside role="group" with visible "Correct" / "Mark Correct" aria-pressed toggle buttons
+              const choicesGroup = el("div", {
+                className: "quiz-choice-group",
+                role: "group",
+                "aria-label": "Answer choices for question " + String(qIdx + 1),
               });
-              qCard.appendChild(el("div", { className: "btn-row" }, [addChBtn]));
-            }
+              for (let cIdx = 0; cIdx < q.choices.length; cIdx += 1) {
+                const ch = q.choices[cIdx];
+                const isCorrect = q.correct_choice_id === ch.id;
+                const choiceLetter = ch.id.toUpperCase();
+                const correctBtn = el(
+                  "button",
+                  {
+                    type: "button",
+                    className: isCorrect ? "quiz-correct-btn is-correct" : "quiz-correct-btn",
+                    "aria-pressed": isCorrect ? "true" : "false",
+                    "aria-label": isCorrect
+                      ? "Choice " + choiceLetter + " marked as correct answer"
+                      : "Mark choice " + choiceLetter + " as correct answer",
+                    disabled: !canEditCourse,
+                  },
+                  [
+                    isCorrect ? iconEl("check-circle", "icon-sm icon-positive") : null,
+                    isCorrect ? "Correct" : "Mark Correct",
+                  ],
+                );
+                correctBtn.addEventListener("click", function () {
+                  if (!canEditCourse) return;
+                  q.correct_choice_id = ch.id;
+                  state.studioDirty = true;
+                  render();
+                });
 
-            const expIn = el("input", {
-              className: "input",
-              type: "text",
-              placeholder: "Optional explanation shown after answering",
-              value: q.explanation_plain_text || "",
-            });
-            expIn.addEventListener("input", function () {
-              q.explanation_plain_text = expIn.value;
-            });
-            qCard.appendChild(expIn);
+                const chInput = el("input", {
+                  className: "input",
+                  type: "text",
+                  "aria-label": "Choice " + choiceLetter + " text",
+                  disabled: !canEditCourse,
+                  placeholder: "Choice " + choiceLetter,
+                  value: ch.text_plain_text,
+                });
+                chInput.addEventListener("input", function () {
+                  ch.text_plain_text = chInput.value;
+                  state.studioDirty = true;
+                });
+
+                const rmChoiceBtn = el(
+                  "button",
+                  {
+                    type: "button",
+                    className: "notion-icon-btn",
+                    disabled: !canEditCourse || q.choices.length <= CLASSROOM_QUIZ_MIN_CHOICES,
+                    title:
+                      q.choices.length <= CLASSROOM_QUIZ_MIN_CHOICES
+                        ? "Minimum 2 choices required"
+                        : "Remove choice " + ch.id.toUpperCase(),
+                    "aria-label": "Remove choice " + ch.id.toUpperCase(),
+                  },
+                  iconEl("trash", "icon-sm icon-danger"),
+                );
+                rmChoiceBtn.addEventListener("click", function () {
+                  if (!canEditCourse || q.choices.length <= CLASSROOM_QUIZ_MIN_CHOICES) return;
+                  const removedId = ch.id;
+                  q.choices.splice(cIdx, 1);
+                  if (q.correct_choice_id === removedId && q.choices.length > 0) {
+                    q.correct_choice_id = q.choices[0].id;
+                  }
+                  state.studioDirty = true;
+                  render();
+                });
+
+                choicesGroup.appendChild(
+                  el("div", { className: "quiz-choice-row" }, [
+                    correctBtn,
+                    el("span", { className: "pill pill-neutral mono", text: ch.id.toUpperCase() }),
+                    chInput,
+                    rmChoiceBtn,
+                  ]),
+                );
+              }
+              qCard.appendChild(choicesGroup);
+
+              if (canEditCourse) {
+                const atChoiceCap = q.choices.length >= CLASSROOM_QUIZ_MAX_CHOICES;
+                const addChBtn = el(
+                  "button",
+                  {
+                    type: "button",
+                    className: "btn btn-ghost btn-sm",
+                    disabled: atChoiceCap,
+                  },
+                  [iconEl("plus", "icon-sm"), "Add Choice"],
+                );
+                addChBtn.addEventListener("click", function () {
+                  if (q.choices.length >= CLASSROOM_QUIZ_MAX_CHOICES) return;
+                  const used = new Set(q.choices.map(function (x) { return x.id; }));
+                  const nextId =
+                    ["a", "b", "c", "d", "e", "f"].find(function (id) { return !used.has(id); }) ||
+                    "c" + String(q.choices.length + 1);
+                  q.choices.push({ id: nextId, text_plain_text: "" });
+                  state.studioDirty = true;
+                  render();
+                });
+                qCard.appendChild(
+                  el("div", { className: "btn-row" }, [
+                    addChBtn,
+                    el("span", { className: "field-hint", text: "2 to 6 choices per question" }),
+                  ]),
+                );
+              }
+
+              const expIn = el("input", {
+                className: "input",
+                type: "text",
+                "aria-label": "Optional explanation for question " + String(qIdx + 1),
+                disabled: !canEditCourse,
+                placeholder: "Optional explanation shown after answering",
+                value: q.explanation_plain_text || "",
+              });
+              expIn.addEventListener("input", function () {
+                q.explanation_plain_text = expIn.value;
+                state.studioDirty = true;
+              });
+              qCard.appendChild(expIn);
+            }
             qb.appendChild(qCard);
           }
 
@@ -10212,9 +14898,15 @@
             },
             [iconEl("plus", "icon-sm"), "Add Question"],
           );
+          if (!canEditCourse) addQBtn.disabled = true;
           addQBtn.addEventListener("click", function () {
+            if (!canEditCourse) return;
             if (d.questions.length >= CLASSROOM_QUIZ_MAX_QUESTIONS) return;
-            d.questions.push(makeBlankQuizQuestion(d.questions.length + 1));
+            const nextNum = d.questions.length + 1;
+            const newQ = makeBlankQuizQuestion(nextNum);
+            newQ.id = "q" + String(Date.now()).slice(-4) + "_" + String(nextNum);
+            d.questions.push(newQ);
+            state.studioDirty = true;
             render();
           });
           qb.appendChild(
@@ -10226,32 +14918,63 @@
               }),
             ]),
           );
-          canvas.appendChild(qb);
+          quizPanel.appendChild(qb);
         }
+        canvas.appendChild(quizPanel);
       }
 
-      // Publish Bar
+      // ==================== STUDIO PUBLISH BAR (1-Step Existing vs 2-Step New Lesson) ====================
+      const existingLessonRef = d.editingSlug
+        ? courseLessons.find(function (it) {
+            return it.lesson.d_slug === d.editingSlug && it.linked;
+          })
+        : null;
+      const needsTwoSteps = !existingLessonRef;
+
       const publishBtn = el(
         "button",
         {
           type: "button",
           className: isDirectNip07 ? "btn btn-primary" : "btn btn-espresso",
-          disabled: !perms.canWriteClassroom || state.classroomPublishing,
+          disabled: !canEditCourse || state.classroomPublishing || state.lessonAudioUploading,
         },
         [
           iconEl(isDirectNip07 ? "key" : "send", isDirectNip07 ? "icon-sm" : "icon-sm icon-on-dark"),
           state.classroomPublishing
-            ? "Publishing\u2026"
+            ? "Saving\u2026"
             : isDirectNip07
-              ? "Sign & Publish Lesson"
-              : "Send to Kijiji Phone to Sign",
+              ? needsTwoSteps
+                ? "Sign Lesson & Add to Course"
+                : "Sign & Save Lesson"
+              : needsTwoSteps
+                ? "Send Step 1 to Phone (New Lesson)"
+                : "Send Lesson Update to Phone",
         ],
       );
       publishBtn.addEventListener("click", async function () {
-        if (!perms.canWriteClassroom || state.classroomPublishing) return;
+        if (!canEditCourse || state.classroomPublishing || state.lessonAudioUploading) return;
         syncLessonBlocksToDraft();
         if (!d.slug) d.slug = slugifyClassroomId(d.title);
         d.courseSlug = course.d_slug;
+
+        const publishAtUnix =
+          d.status === "scheduled" ? localDatetimeInputValueToUnix(d.publishAtInput) : null;
+        if (d.status === "scheduled" && !publishAtUnix) {
+          showToast("Choose a valid publish date and time for Scheduled lessons.", "danger");
+          return;
+        }
+        const unlockAtUnix = d.unlockAtInput ? localDatetimeInputValueToUnix(d.unlockAtInput) : null;
+        if (d.unlockAtInput && !unlockAtUnix) {
+          showToast("Lesson unlock date must be between 2020 and 2100.", "danger");
+          return;
+        }
+        const requireQuizPass =
+          d.requireQuizPassMode === "true"
+            ? true
+            : d.requireQuizPassMode === "false"
+              ? false
+              : undefined;
+
         let built;
         try {
           built = buildLessonEventDraft({
@@ -10262,24 +14985,100 @@
             duration: d.duration,
             format: d.format,
             content: d.content,
+            status: d.status,
+            publishAtUnix,
+            unlockAtUnix,
+            unlockAfterDays: d.unlockAfterDays,
+            dripAnchor: d.dripAnchor,
+            prerequisite: d.prerequisite || null,
+            requireQuizPass,
+            moduleId: d.moduleId || null,
+            hasAssignment: d.hasAssignment,
+            audioUrl: d.audioUrl || null,
+            audioDurationSecs: d.audioDurationSecs,
+            videoUrl: String(d.videoUrl || "").trim() || null,
+            authorPubkey: state.me ? state.me.pubkey : "",
             attachQuiz: d.attachQuiz,
             passThresholdPct: d.passThresholdPct,
             questions: d.questions,
           });
         } catch (err) {
-          showToast(err ? err.message : "Check lesson title and content", "danger");
+          showToast(err ? err.message : "Check lesson title, media links, and content", "danger");
           return;
         }
-        await publishOrQueueClassroomDraft(built, "Lesson");
+
+        // Case 1: Editing an already-linked lesson -> strictly 1 signature!
+        if (!needsTwoSteps) {
+          const res = await publishOrQueueClassroomDraft(built, "Lesson");
+          if (res.ok) {
+            state.studioDirty = false;
+            render();
+          }
+          return;
+        }
+
+        // Case 2: New/unlinked lesson -> Sequential Step 1 (Lesson) -> Step 2 (Course Syllabus append)
+        const step1Res = await publishOrQueueClassroomDraft(built, "Lesson", {
+          silentToast: !isDirectNip07,
+        });
+        if (!step1Res.ok) return;
+        state.studioDirty = false;
+        d.editingSlug = built.d_slug;
+
+        if (step1Res.mode === "nip07") {
+          const authorPk =
+            (step1Res.signed && step1Res.signed.pubkey) || (state.me && state.me.pubkey) || "";
+          const freshCourse = findCourseBySlug(course.d_slug) || course;
+          const newCoord = "30023:" + authorPk + ":" + built.d_slug;
+          if (HEX64_RE.test(authorPk) && !freshCourse.lesson_refs.includes(newCoord)) {
+            const nextRefs = freshCourse.lesson_refs.concat([newCoord]);
+            try {
+              const builtCourse = buildUpdatedCourseEventFromCourse(freshCourse, { lessonRefs: nextRefs });
+              const step2Res = await publishOrQueueClassroomDraft(builtCourse, "Course syllabus");
+              if (step2Res.ok) {
+                const updated = findCourseBySlug(course.d_slug);
+                if (updated) syncWorkingOutlineFromCourse(updated);
+              }
+            } catch (err) {
+              showToast(formatClassroomApiError(err, "Lesson saved, but linking to course failed"), "danger");
+            }
+          }
+          render();
+          return;
+        }
+
+        // Phone Signing: Step 1 queued; polling automatically queues Step 2 once Step 1 completes!
+        state.studioTwoStepFlow = {
+          type: "new_lesson",
+          courseSlug: course.d_slug,
+          lessonSlug: built.d_slug,
+          lessonTitle: d.title || built.d_slug,
+          lessonCoord: null,
+          step: 1,
+          status: "waiting_step1",
+          step1ReqId: step1Res.req ? step1Res.req.req_id : null,
+          step2ReqId: null,
+          errorMsg: null,
+        };
+        showToast("Step 1 of 2 sent to your phone. Approve to automatically send Step 2 (syllabus link).", "positive");
+        announceStudioLive("Step 1 of 2 sent to phone for new lesson.");
+        syncClassroomPendingPolling();
+        render();
       });
 
       canvas.appendChild(
         el("div", { className: "studio-publish-bar" }, [
           el("span", {
             className: "field-hint",
-            text: isDirectNip07
-              ? "Signed directly by your browser key."
-              : "Sent to your Kijiji phone for approval & signing.",
+            text: !canEditCourse
+              ? "Read-only course."
+              : needsTwoSteps
+                ? isDirectNip07
+                  ? "New lesson: requires 2 quick signatures (save lesson, then add to course)."
+                  : "New lesson: Step 1 saves lesson on your phone, then Step 2 links it to this course."
+                : isDirectNip07
+                  ? "1 signature updates this lesson directly with your browser key."
+                  : "1 signature on your Kijiji phone updates this lesson.",
           }),
           publishBtn,
         ]),
@@ -10307,8 +15106,12 @@
         iconEl("refresh", "icon-sm"),
         "Check Now",
       ]);
-      refreshBtn.addEventListener("click", function () {
-        loadClassroom(false).then(render);
+      refreshBtn.addEventListener("click", async function () {
+        await loadClassroom(false);
+        if (state.studioTwoStepFlow) {
+          await handleStudioTwoStepAfterRefresh();
+        }
+        render();
       });
 
       card.appendChild(
@@ -10338,7 +15141,6 @@
         const list = el("div", { className: "stack-md" });
         for (let i = 0; i < state.pendingSignRequests.length; i += 1) {
           const req = state.pendingSignRequests[i];
-          const kindLabel = req.kind === 30004 ? "Course" : "Lesson";
           const cancelBtn = el("button", { type: "button", className: "btn btn-danger btn-sm" }, [
             iconEl("trash", "icon-sm icon-danger"),
             "Cancel",
@@ -10349,16 +15151,23 @@
 
           list.appendChild(
             el("div", { className: "pending-sign-item" }, [
-              el("div", null, [
+              el("div", { className: "stack-md" }, [
                 el("div", { className: "merchant-meta" }, [
-                  el("span", { className: "pill pill-gold", text: kindLabel }),
-                  el("strong", { text: req.summary_label || req.d_slug }),
+                  renderSignKindBadge(req),
+                  el("strong", { text: req.summary_label || "Pending Classroom update" }),
                 ]),
                 el("div", {
                   className: "field-hint mono",
                   "data-sign-expires": String(req.expires_at_unix),
                   text: "Expires in " + formatCountdownSeconds(req.expires_at_unix),
                 }),
+                el("details", { className: "tech-details" }, [
+                  el("summary", { text: "Technical reference" }),
+                  el("div", { className: "tech-details-body mono" }, [
+                    el("span", { text: "Request: " + req.req_id }),
+                    req.d_slug ? el("span", { text: "Target ID: " + req.d_slug }) : null,
+                  ]),
+                ]),
               ]),
               cancelBtn,
             ]),
@@ -10373,9 +15182,7 @@
     function renderClassroomTab(perms) {
       const wrap = el("div", { className: "stack-lg" });
 
-      if (state.classroomView === "wizard") {
-        wrap.appendChild(renderCourseWizard(perms));
-      } else if (state.classroomView === "studio") {
+      if (state.classroomView === "studio") {
         wrap.appendChild(renderCourseStudio(perms));
       } else if (state.classroomView === "pending") {
         wrap.appendChild(renderClassroomPendingPanel());
@@ -12800,31 +17607,73 @@
       const inspectorDrawer = renderMerchantInspectorDrawer(perms);
       if (inspectorDrawer) shell.appendChild(inspectorDrawer);
 
+      const courseSettingsDrawer = renderCourseSettingsDrawer(perms);
+      if (courseSettingsDrawer) shell.appendChild(courseSettingsDrawer);
+
       const shopModal = renderShopInviteModal(perms);
       if (shopModal) shell.appendChild(shopModal);
 
       const groupModal = renderCreateGroupModal(perms);
       if (groupModal) shell.appendChild(groupModal);
 
+      const createCourseModal = renderCreateCourseModal(perms);
+      if (createCourseModal) shell.appendChild(createCourseModal);
+
+      const deleteConfirmModal = renderPermanentDeleteModal(perms);
+      if (deleteConfirmModal) shell.appendChild(deleteConfirmModal);
+
+      const unsavedModal = renderUnsavedChangesModal();
+      if (unsavedModal) shell.appendChild(unsavedModal);
+
       appRoot.replaceChildren(shell);
 
-      const nextDialogKey = shopModal
-        ? "shopInvite"
-        : groupModal
-          ? "createGroup"
-          : inspectorDrawer
-            ? "merchantDrawer:" + String(state.merchantDrawer ? state.merchantDrawer.kind : "")
-            : null;
+      const nextDialogKey = unsavedModal
+        ? "unsavedChanges"
+        : deleteConfirmModal
+          ? "permDelete"
+          : createCourseModal
+            ? "createCourse:" + String(state.createCourseModal && state.createCourseModal.waitingSlug ? "wait" : "form")
+            : courseSettingsDrawer
+              ? "courseSettings:" + String(state.courseSettingsDrawer ? state.courseSettingsDrawer.courseSlug : "")
+              : shopModal
+                ? "shopInvite"
+                : groupModal
+                  ? "createGroup"
+                  : inspectorDrawer
+                    ? "merchantDrawer:" + String(state.merchantDrawer ? state.merchantDrawer.kind : "")
+                    : null;
       if (nextDialogKey && nextDialogKey !== state.activeDialogKey) {
         state.activeDialogKey = nextDialogKey;
         window.setTimeout(function () {
           const surface = getActiveDialogSurface();
-          if (surface && !surface.contains(document.activeElement) && typeof surface.focus === "function") {
-            surface.focus();
+          if (surface && !surface.contains(document.activeElement)) {
+            const defaultBtn =
+              typeof surface.querySelector === "function"
+                ? surface.querySelector('[data-default-focus="true"]')
+                : null;
+            if (defaultBtn && typeof defaultBtn.focus === "function") {
+              defaultBtn.focus();
+            } else if (typeof surface.focus === "function") {
+              surface.focus();
+            }
           }
         }, 0);
       } else if (!nextDialogKey) {
         state.activeDialogKey = null;
+      }
+
+      if (state.pendingFocusId) {
+        const targetFocusId = state.pendingFocusId;
+        state.pendingFocusId = null;
+        window.setTimeout(function () {
+          const nodes = document.querySelectorAll("[data-focus-id]");
+          for (let i = 0; i < nodes.length; i += 1) {
+            if (nodes[i].getAttribute("data-focus-id") === targetFocusId && typeof nodes[i].focus === "function") {
+              nodes[i].focus();
+              break;
+            }
+          }
+        }, 0);
       }
     }
 
@@ -12836,7 +17685,18 @@
   root.KijijiAdminNormalizers = Object.freeze({
     INVITE_ROLES,
     CLASSROOM_ROLES,
+    CLASSROOM_QUIZ_MIN_CHOICES,
+    CLASSROOM_QUIZ_MAX_CHOICES,
     CLASSROOM_QUIZ_MAX_QUESTIONS,
+    MAX_CLASSROOM_MODULES_PER_COURSE,
+    MAX_CLASSROOM_UNLOCKED_LESSONS,
+    MAX_CLASSROOM_EVENT_TAGS,
+    CLASSROOM_MEDIA_IMAGE_MAX_BYTES,
+    CLASSROOM_MEDIA_AUDIO_MAX_BYTES,
+    CLASSROOM_MEDIA_IMAGE_CACHE_MAX_ENTRIES,
+    CLASSROOM_PACING_MODES,
+    CLASSROOM_DRIP_ANCHORS,
+    CLASSROOM_GALLERY_FILTERS,
     COURSE_COVER_PRESETS,
     NOTION_BLOCK_TYPES,
     DEFAULT_MARKET_CATEGORIES,
@@ -12873,6 +17733,21 @@
     buildMapPins,
     slugifyClassroomId,
     isValidClassroomSlug,
+    isValidYoutubeVideoId,
+    extractYoutubeVideoId,
+    validateMarkdownPinnedImagesLinear,
+    formatMediaSeconds,
+    unixToLocalDatetimeInputValue,
+    localDatetimeInputValueToUnix,
+    formatClassroomStatusMeta,
+    formatPacingModeLabel,
+    filterCoursesByGalleryTab,
+    canEditCourseForUser,
+    getCourseUnlinkedLessons,
+    normalizeClassroomMediaMime,
+    isLessonUploadStillCurrent,
+    formatClassroomApiError,
+    createLazyAudioPlayerController,
     detectRawHtmlOrScript,
     hasForbiddenControlOrBidi,
     containsGpsPattern,
@@ -12896,6 +17771,7 @@
     buildQuizSchemaV1,
     buildCourseEventDraft,
     buildLessonEventDraft,
+    buildClassroomDeleteEventDraft,
     parseBlossomCoverUrl,
     isValidBlossomCoverUrl,
     extractBlossomCoverSha256,

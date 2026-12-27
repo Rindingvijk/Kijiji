@@ -25,6 +25,8 @@ import '../widgets/blossom_image.dart';
 import '../widgets/classroom_video_card.dart';
 import '../widgets/rounded_sheet.dart';
 import '../widgets/stift_icon.dart';
+import 'classroom_course_detail_sheet.dart'
+    show ClassroomLockPresentation, describeClassroomLessonLock;
 
 typedef CompleteClassroomLessonCallback = ClassroomLessonCompletionResult
     Function(
@@ -46,6 +48,7 @@ Future<void> showClassroomLessonSheet({
   ClassroomTrackItem? lesson,
   ClassroomLessonModel? richLesson,
   ClassroomCourseModel? course,
+  ClassroomCourseModel? Function(String courseId)? loadLatestCourse,
   String? allowedBlossomOriginUrl,
   ValueChanged<String>? onLessonCompleted,
   CompleteClassroomLessonCallback? onCompleteLesson,
@@ -74,6 +77,7 @@ Future<void> showClassroomLessonSheet({
         facade: facade,
         lesson: resolvedLesson,
         course: course,
+        loadLatestCourse: loadLatestCourse,
         allowedBlossomOriginUrl: allowedBlossomOriginUrl,
         onLessonCompleted: onLessonCompleted,
         onCompleteLesson: onCompleteLesson,
@@ -135,6 +139,7 @@ class ClassroomLessonSheet extends StatefulWidget {
     this.facade,
     required this.lesson,
     this.course,
+    this.loadLatestCourse,
     this.allowedBlossomOriginUrl,
     this.onLessonCompleted,
     this.onCompleteLesson,
@@ -146,6 +151,7 @@ class ClassroomLessonSheet extends StatefulWidget {
   final AppRuntimeFacade? facade;
   final ClassroomLessonModel lesson;
   final ClassroomCourseModel? course;
+  final ClassroomCourseModel? Function(String courseId)? loadLatestCourse;
   final String? allowedBlossomOriginUrl;
   final ValueChanged<String>? onLessonCompleted;
   final CompleteClassroomLessonCallback? onCompleteLesson;
@@ -164,14 +170,18 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
 
   final DraggableScrollableController _sheetController =
       DraggableScrollableController();
+  final GlobalKey _quizCardKey = GlobalKey();
   double _sheetExtent = _initialExtent;
 
   LessonAudioPlayer? _audioPlayer;
+  ClassroomCourseModel? _liveCourse;
   final Map<String, String> _selectedAnswers = <String, String>{};
   bool _submittedWrong = false;
   int? _lastScorePct;
   String? _retryMessage;
+  String? _lockErrorMessage;
   late bool _completed = widget.lesson.isCompleted;
+  late bool _quizPassed = widget.lesson.quizPassed;
   bool _syncedWithEducator = false;
   ClassroomCertificateModel? _unlockedCertificate;
   String? _pdfNotice;
@@ -179,13 +189,14 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
   void _initAudioPlayerForCurrentLesson() {
     _audioPlayer?.dispose();
     _audioPlayer = null;
-    if (widget.lesson.hasAudio && !widget.lesson.isDripLocked) {
+    if (widget.lesson.hasAudio && !widget.lesson.isLocked) {
       _audioPlayer = LessonAudioPlayer(
         audioUrl: widget.lesson.audioUrl,
         allowedBlossomOriginUrl: widget.allowedBlossomOriginUrl ??
             widget.facade?.activeBlossomOriginUrl,
         durationLabel:
             widget.lesson.audioDurationLabel ?? widget.lesson.durationLabel,
+        durationSecs: widget.lesson.audioDurationSecs,
       );
     }
   }
@@ -194,6 +205,8 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
   void initState() {
     super.initState();
     _sheetController.addListener(_onExtentChanged);
+    _liveCourse =
+        widget.loadLatestCourse?.call(widget.lesson.courseId) ?? widget.course;
     _initAudioPlayerForCurrentLesson();
   }
 
@@ -201,12 +214,16 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
   void didUpdateWidget(covariant ClassroomLessonSheet oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.lesson.id != widget.lesson.id) {
+      _liveCourse = widget.loadLatestCourse?.call(widget.lesson.courseId) ??
+          widget.course;
       _initAudioPlayerForCurrentLesson();
       _selectedAnswers.clear();
       _submittedWrong = false;
       _lastScorePct = null;
       _retryMessage = null;
+      _lockErrorMessage = null;
       _completed = widget.lesson.isCompleted;
+      _quizPassed = widget.lesson.quizPassed;
       _syncedWithEducator = false;
       _unlockedCertificate = null;
       _pdfNotice = null;
@@ -247,19 +264,28 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
     }
   }
 
-  ClassroomLessonModel? _findNextUnlockedLesson() {
-    final ClassroomCourseModel? course = widget.course;
+  /// Inspects STRICTLY the immediate next lesson (`idx + 1`), NEVER silently jumping past a locked lesson (`C-4.2`).
+  ClassroomLessonModel? _immediateNextLesson(ClassroomCourseModel? course) {
     if (course == null || course.lessons.isEmpty) return null;
     final int currentIdx = course.lessons.indexWhere(
       (ClassroomLessonModel l) => l.id == widget.lesson.id,
     );
-    if (currentIdx < 0) return null;
-    for (int i = currentIdx + 1; i < course.lessons.length; i++) {
-      if (!course.lessons[i].isDripLocked) {
-        return course.lessons[i];
-      }
+    if (currentIdx < 0 || currentIdx + 1 >= course.lessons.length) {
+      return null;
     }
-    return null;
+    return course.lessons[currentIdx + 1];
+  }
+
+  void _scrollToQuizCard(BuildContext context) {
+    final BuildContext? targetCtx = _quizCardKey.currentContext;
+    if (targetCtx == null) return;
+    final bool disableAnim = MediaQuery.disableAnimationsOf(context);
+    Scrollable.ensureVisible(
+      targetCtx,
+      duration: disableAnim ? Duration.zero : const Duration(milliseconds: 220),
+      curve: Curves.easeOutCubic,
+      alignment: 0.1,
+    ).ignore();
   }
 
   bool get _allQuizQuestionsAnswered {
@@ -285,19 +311,36 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
         lesson.id,
         Map<String, String>.unmodifiable(_selectedAnswers),
       );
-      if (result.passed && result.completed) {
+      final ClassroomCourseModel? refreshedCourse =
+          widget.loadLatestCourse?.call(lesson.courseId) ?? _liveCourse;
+      if (result.errorCode == 'CLASSROOM_DRIP_LOCKED') {
         setState(() {
+          _liveCourse = refreshedCourse;
+          _lockErrorMessage =
+              'This lesson is still locked. Finish the required earlier step or check its release schedule before completing.';
+        });
+        return;
+      }
+      if (result.passed && (result.completed || _completed)) {
+        setState(() {
+          _liveCourse = refreshedCourse;
           _submittedWrong = false;
           _completed = true;
+          if (lesson.hasQuiz) {
+            _quizPassed = true;
+          }
           _lastScorePct = result.scorePct;
           _retryMessage = null;
+          _lockErrorMessage = null;
           _syncedWithEducator = result.progressReceiptEncrypted;
           _unlockedCertificate = result.certificate ?? _unlockedCertificate;
         });
       } else {
         setState(() {
+          _liveCourse = refreshedCourse;
           _submittedWrong = true;
           _lastScorePct = result.scorePct;
+          _lockErrorMessage = null;
           _retryMessage = result.message.isNotEmpty
               ? result.message
               : 'Not quite — review the lesson above and try again.';
@@ -322,19 +365,36 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
       setState(() {
         _submittedWrong = false;
         _completed = true;
+        _quizPassed = true;
         _lastScorePct = eval.scorePct;
         _retryMessage = null;
+        _lockErrorMessage = null;
         _syncedWithEducator = true;
       });
       widget.onLessonCompleted?.call(lesson.id);
+      if (mounted) {
+        final ClassroomCourseModel? refreshed =
+            widget.loadLatestCourse?.call(lesson.courseId);
+        if (refreshed != null) {
+          setState(() => _liveCourse = refreshed);
+        }
+      }
       return;
     }
 
     setState(() {
       _completed = true;
+      _lockErrorMessage = null;
       _syncedWithEducator = true;
     });
     widget.onLessonCompleted?.call(lesson.id);
+    if (mounted) {
+      final ClassroomCourseModel? refreshed =
+          widget.loadLatestCourse?.call(lesson.courseId);
+      if (refreshed != null) {
+        setState(() => _liveCourse = refreshed);
+      }
+    }
   }
 
   Future<void> _openHomeworkSheet(BuildContext context) {
@@ -351,7 +411,19 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
 
   @override
   Widget build(BuildContext context) {
-    final ClassroomLessonModel lesson = widget.lesson;
+    final ClassroomCourseModel? liveCourse =
+        widget.loadLatestCourse?.call(widget.lesson.courseId) ??
+            _liveCourse ??
+            widget.course;
+    ClassroomLessonModel lesson = widget.lesson;
+    if (liveCourse != null) {
+      for (final ClassroomLessonModel candidate in liveCourse.lessons) {
+        if (candidate.id == widget.lesson.id) {
+          lesson = candidate;
+          break;
+        }
+      }
+    }
     final double expandProgress =
         ((_sheetExtent - _initialExtent) / (_maxExtent - _initialExtent))
             .clamp(0.0, 1.0);
@@ -365,7 +437,21 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
       allowedBlossomOriginUrl: widget.allowedBlossomOriginUrl ??
           widget.facade?.activeBlossomOriginUrl,
     );
-    final ClassroomLessonModel? nextLesson = _findNextUnlockedLesson();
+    final String? tagYoutubeVideoId = lesson.videoUrl != null
+        ? extractYoutubeVideoId(lesson.videoUrl!)
+        : null;
+    final bool showTagYoutubeCard = tagYoutubeVideoId != null &&
+        !parsed.blocks.any(
+          (LessonMarkdownBlock b) =>
+              b is LessonYoutubeVideoBlock && b.videoId == tagYoutubeVideoId,
+        );
+    final ClassroomLessonModel? immediateNext =
+        _immediateNextLesson(liveCourse);
+    final bool quizBlocksNext =
+        lesson.hasQuiz && lesson.quizRequiredToAdvance && !_quizPassed;
+    final ClassroomLockPresentation? currentLockInfo = lesson.isLocked
+        ? describeClassroomLessonLock(lesson, course: liveCourse)
+        : null;
 
     return NotificationListener<DraggableScrollableNotification>(
       onNotification: (DraggableScrollableNotification n) {
@@ -481,7 +567,7 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
                   ),
                 ),
                 const SizedBox(height: 14),
-                if (lesson.isDripLocked) ...<Widget>[
+                if (lesson.isLocked && currentLockInfo != null) ...<Widget>[
                   Container(
                     key: const Key('classroom_drip_locked_banner'),
                     width: double.infinity,
@@ -491,19 +577,21 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
                       borderRadius: BorderRadius.circular(14),
                     ),
                     child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: <Widget>[
-                        const KijijiStiftIcon(
-                          StiftIconId.clock,
+                        KijijiStiftIcon(
+                          currentLockInfo.icon,
                           size: 20,
                           color: KijijiTokens.statusCaution,
                         ),
                         const SizedBox(width: 10),
                         Expanded(
                           child: Text(
-                            '${lesson.dripStatusLabel} — finish your active lessons first.',
+                            currentLockInfo.label,
                             style: const TextStyle(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w700,
+                              fontSize: 13.5,
+                              height: 1.35,
+                              fontWeight: FontWeight.w800,
                               color: KijijiTokens.statusCaution,
                             ),
                           ),
@@ -511,17 +599,87 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
                       ],
                     ),
                   ),
-                  const SizedBox(height: 14),
+                  if (currentLockInfo.recoveryLesson != null &&
+                      currentLockInfo.recoveryCtaLabel != null &&
+                      widget.onOpenNextLesson != null) ...<Widget>[
+                    const SizedBox(height: 12),
+                    SizedBox(
+                      width: double.infinity,
+                      child: FilledButton.icon(
+                        key: const Key('classroom_locked_recovery_cta'),
+                        onPressed: () {
+                          final ClassroomLessonModel target =
+                              currentLockInfo.recoveryLesson!;
+                          Navigator.of(ctx).pop();
+                          widget.onOpenNextLesson!(target);
+                        },
+                        icon: const KijijiStiftIcon(
+                          StiftIconId.arrowRight,
+                          size: 16,
+                          color: Color(0xFFFFFFFF),
+                        ),
+                        label: Text(currentLockInfo.recoveryCtaLabel!),
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 12),
                   SizedBox(
                     width: double.infinity,
-                    child: FilledButton(
+                    child: OutlinedButton(
                       onPressed: () => Navigator.of(ctx).pop(),
                       child: const Text('Back to Classroom'),
                     ),
                   ),
                 ] else ...<Widget>[
+                  if (_lockErrorMessage != null) ...<Widget>[
+                    Container(
+                      key: const Key('classroom_completion_locked_banner'),
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(12),
+                      margin: const EdgeInsets.only(bottom: 14),
+                      decoration: BoxDecoration(
+                        color: KijijiTokens.statusCautionTint,
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          const KijijiStiftIcon(
+                            StiftIconId.padlock,
+                            size: 18,
+                            color: KijijiTokens.statusCaution,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              _lockErrorMessage!,
+                              style: const TextStyle(
+                                fontSize: 12.5,
+                                height: 1.35,
+                                fontWeight: FontWeight.w700,
+                                color: KijijiTokens.statusCaution,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
                   if (_audioPlayer != null) ...<Widget>[
                     _buildAudioPlayerCard(_audioPlayer!),
+                    const SizedBox(height: 14),
+                  ],
+                  if (showTagYoutubeCard) ...<Widget>[
+                    ClassroomVideoCard(
+                      key: Key('classroom_tag_video_card_$tagYoutubeVideoId'),
+                      videoId: tagYoutubeVideoId,
+                      allowedBlossomOriginUrl: widget.allowedBlossomOriginUrl ??
+                          widget.facade?.activeBlossomOriginUrl,
+                      title: lesson.title,
+                      onOpenExternalUrl: widget.facade != null
+                          ? widget.facade!.openExternalHttpsUrl
+                          : null,
+                    ),
                     const SizedBox(height: 14),
                   ],
                   if (lesson.hasBlossomVideo) ...<Widget>[
@@ -563,7 +721,10 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
                   ],
                   if (lesson.hasQuiz) ...<Widget>[
                     const SizedBox(height: 16),
-                    _buildMasteryQuizCard(lesson.quiz!),
+                    KeyedSubtree(
+                      key: _quizCardKey,
+                      child: _buildMasteryQuizCard(lesson.quiz!),
+                    ),
                   ] else ...<Widget>[
                     const SizedBox(height: 16),
                     if (_completed)
@@ -584,18 +745,63 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
                       ),
                   ],
                   if (lesson.hasAssignment) ...<Widget>[
-                    const SizedBox(height: 12),
-                    SizedBox(
+                    const SizedBox(height: 14),
+                    Container(
+                      key: const Key('classroom_homework_card'),
                       width: double.infinity,
-                      child: OutlinedButton.icon(
-                        key: const Key('classroom_homework_btn'),
-                        onPressed: () => _openHomeworkSheet(ctx).ignore(),
-                        icon: const KijijiStiftIcon(
-                          StiftIconId.mail,
-                          size: 16,
-                          color: KijijiTokens.surfaceEspresso,
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: KijijiTokens.surfaceEditorialTint,
+                        borderRadius: BorderRadius.circular(16),
+                        border: Border.all(
+                          color: KijijiTokens.surfaceCappuccino,
+                          width: 1,
                         ),
-                        label: const Text('Ask Educator / Submit Homework'),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: <Widget>[
+                          const Row(
+                            children: <Widget>[
+                              KijijiStiftIcon(
+                                StiftIconId.mail,
+                                size: 17,
+                                color: KijijiTokens.surfaceEspresso,
+                              ),
+                              SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  'Homework & Educator Q&A',
+                                  style: TextStyle(
+                                    fontSize: 13.5,
+                                    fontWeight: FontWeight.w800,
+                                    color: KijijiTokens.inkPrimary,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 4),
+                          const Text(
+                            'Send a private encrypted reflection or question directly to your local community educator.',
+                            style: TextStyle(
+                              fontSize: 12,
+                              height: 1.35,
+                              color: KijijiTokens.inkSecondary,
+                            ),
+                          ),
+                          const SizedBox(height: 10),
+                          OutlinedButton.icon(
+                            key: const Key('classroom_homework_btn'),
+                            onPressed: () => _openHomeworkSheet(ctx).ignore(),
+                            icon: const KijijiStiftIcon(
+                              StiftIconId.mail,
+                              size: 16,
+                              color: KijijiTokens.surfaceEspresso,
+                            ),
+                            label: const Text('Ask Educator / Submit Homework'),
+                          ),
+                        ],
                       ),
                     ),
                   ],
@@ -624,26 +830,134 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
                         label: const Text('View Certificate'),
                       ),
                     ),
-                  ] else if (_completed &&
-                      nextLesson != null &&
-                      widget.onOpenNextLesson != null) ...<Widget>[
+                  ] else if (quizBlocksNext) ...<Widget>[
                     const SizedBox(height: 12),
-                    SizedBox(
+                    Container(
+                      key: const Key('classroom_quiz_gate_notice'),
                       width: double.infinity,
-                      child: FilledButton.icon(
-                        key: const Key('classroom_next_lesson_btn'),
-                        onPressed: () {
-                          Navigator.of(ctx).pop();
-                          widget.onOpenNextLesson!(nextLesson);
-                        },
-                        icon: const KijijiStiftIcon(
-                          StiftIconId.arrowRight,
-                          size: 16,
-                          color: Color(0xFFFFFFFF),
-                        ),
-                        label: const Text('Next Lesson →'),
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: KijijiTokens.statusCautionTint,
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: <Widget>[
+                          Row(
+                            children: <Widget>[
+                              const KijijiStiftIcon(
+                                StiftIconId.padlock,
+                                size: 16,
+                                color: KijijiTokens.statusCaution,
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  immediateNext != null
+                                      ? 'Pass this lesson quiz to unlock the next lesson.'
+                                      : 'Pass this lesson quiz to complete this course.',
+                                  style: const TextStyle(
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w800,
+                                    color: KijijiTokens.statusCaution,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 10),
+                          OutlinedButton.icon(
+                            key: const Key('classroom_jump_to_quiz_btn'),
+                            onPressed: () => _scrollToQuizCard(ctx),
+                            icon: const KijijiStiftIcon(
+                              StiftIconId.quiz,
+                              size: 15,
+                              color: KijijiTokens.surfaceEspresso,
+                            ),
+                            label: Text(
+                              _submittedWrong ? 'Retake Quiz' : 'Jump to Quiz',
+                            ),
+                          ),
+                        ],
                       ),
                     ),
+                  ] else if (_completed && immediateNext != null) ...<Widget>[
+                    const SizedBox(height: 12),
+                    if (!immediateNext.isLocked &&
+                        widget.onOpenNextLesson != null)
+                      SizedBox(
+                        width: double.infinity,
+                        child: FilledButton.icon(
+                          key: const Key('classroom_next_lesson_btn'),
+                          onPressed: () {
+                            Navigator.of(ctx).pop();
+                            widget.onOpenNextLesson!(immediateNext);
+                          },
+                          icon: const KijijiStiftIcon(
+                            StiftIconId.arrowRight,
+                            size: 16,
+                            color: Color(0xFFFFFFFF),
+                          ),
+                          label: const Text('Next Lesson →'),
+                        ),
+                      )
+                    else if (immediateNext.isLocked) ...<Widget>[
+                      Builder(
+                        builder: (BuildContext _) {
+                          final ClassroomLockPresentation nextLock =
+                              describeClassroomLessonLock(
+                            immediateNext,
+                            course: liveCourse,
+                          );
+                          return Container(
+                            key: const Key(
+                              'classroom_next_lesson_locked_notice',
+                            ),
+                            width: double.infinity,
+                            padding: const EdgeInsets.all(12),
+                            decoration: BoxDecoration(
+                              color: KijijiTokens.surfacePaper,
+                              borderRadius: BorderRadius.circular(14),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: <Widget>[
+                                Row(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: <Widget>[
+                                    KijijiStiftIcon(
+                                      nextLock.icon,
+                                      size: 16,
+                                      color: KijijiTokens.statusCaution,
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Expanded(
+                                      child: Text(
+                                        "Up next: '${immediateNext.title}' · ${nextLock.label}",
+                                        style: const TextStyle(
+                                          fontSize: 12.5,
+                                          height: 1.35,
+                                          fontWeight: FontWeight.w800,
+                                          color: KijijiTokens.inkPrimary,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 10),
+                                OutlinedButton(
+                                  key: const Key(
+                                    'classroom_back_to_course_btn',
+                                  ),
+                                  onPressed: () => Navigator.of(ctx).pop(),
+                                  child: const Text('Back to Course'),
+                                ),
+                              ],
+                            ),
+                          );
+                        },
+                      ),
+                    ],
                   ],
                   const SizedBox(height: 10),
                   SizedBox(
@@ -778,26 +1092,29 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
               : null,
         );
       case LessonBlossomImageBlock():
-        return ClipRRect(
-          borderRadius: BorderRadius.circular(14),
-          child: KijijiBlossomImage(
-            facade: widget.facade,
-            imageUrl: block.imageUrl,
-            allowedBlossomOriginUrl:
-                widget.allowedBlossomOriginUrl ??
-                widget.facade?.activeBlossomOriginUrl,
-            fit: BoxFit.cover,
-            semanticLabel: block.altText.isNotEmpty
-                ? block.altText
-                : 'Lesson illustration',
-            fallbackBuilder: (_) => Container(
-              height: 96,
-              color: KijijiTokens.surfacePaper,
-              alignment: Alignment.center,
-              child: const KijijiStiftIcon(
-                StiftIconId.image,
-                size: 28,
-                color: KijijiTokens.inkMuted,
+        return ConstrainedBox(
+          constraints: const BoxConstraints(maxHeight: 320),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(14),
+            child: KijijiBlossomImage(
+              facade: widget.facade,
+              imageUrl: block.imageUrl,
+              allowedBlossomOriginUrl:
+                  widget.allowedBlossomOriginUrl ??
+                  widget.facade?.activeBlossomOriginUrl,
+              fit: BoxFit.cover,
+              semanticLabel: block.altText.isNotEmpty
+                  ? block.altText
+                  : 'Lesson illustration',
+              fallbackBuilder: (_) => Container(
+                height: 96,
+                color: KijijiTokens.surfacePaper,
+                alignment: Alignment.center,
+                child: const KijijiStiftIcon(
+                  StiftIconId.image,
+                  size: 28,
+                  color: KijijiTokens.inkMuted,
+                ),
               ),
             ),
           ),
@@ -920,21 +1237,28 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
                       pos.inMilliseconds.clamp(0, maxMs.toInt()).toDouble();
                   return Column(
                     children: <Widget>[
-                      SliderTheme(
-                        data: SliderTheme.of(context).copyWith(
-                          activeTrackColor: KijijiTokens.accentBitcoin,
-                          inactiveTrackColor: KijijiTokens.surfaceCappuccino,
-                          thumbColor: KijijiTokens.surfaceEspresso,
-                          trackHeight: 4,
-                        ),
-                        child: Slider(
-                          key: const Key('classroom_audio_slider'),
-                          min: 0.0,
-                          max: maxMs,
-                          value: curMs,
-                          onChanged: (double v) => player
-                              .seekTo(Duration(milliseconds: v.round()))
-                              .ignore(),
+                      Semantics(
+                        label: 'Audio playback position',
+                        child: SliderTheme(
+                          data: SliderTheme.of(context).copyWith(
+                            activeTrackColor: KijijiTokens.accentBitcoin,
+                            inactiveTrackColor: KijijiTokens.surfaceCappuccino,
+                            thumbColor: KijijiTokens.surfaceEspresso,
+                            trackHeight: 4,
+                          ),
+                          child: Slider(
+                            key: const Key('classroom_audio_slider'),
+                            min: 0.0,
+                            max: maxMs,
+                            value: curMs,
+                            semanticFormatterCallback: (double ms) =>
+                                formatAudioTimestamp(
+                              Duration(milliseconds: ms.round()),
+                            ),
+                            onChanged: (double v) => player
+                                .seekTo(Duration(milliseconds: v.round()))
+                                .ignore(),
+                          ),
                         ),
                       ),
                       Row(
@@ -1174,7 +1498,7 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
               const KijijiStiftIcon(
                 StiftIconId.quiz,
                 size: 15,
-                color: KijijiTokens.accentBitcoin,
+                color: KijijiTokens.accentBitcoinInk,
               ),
               const SizedBox(width: 6),
               Expanded(
@@ -1188,7 +1512,7 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
                     fontSize: 10.5,
                     fontWeight: FontWeight.w800,
                     letterSpacing: 0.6,
-                    color: KijijiTokens.accentBitcoin,
+                    color: KijijiTokens.accentBitcoinInk,
                   ),
                 ),
               ),
@@ -1228,7 +1552,7 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
               ),
             ),
           ],
-          if (_completed)
+          if (_quizPassed)
             _buildLessonCompletedBanner(quiz)
           else
             SizedBox(
@@ -1239,9 +1563,13 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
                     ? _submitQuizOrComplete
                     : null,
                 child: Text(
-                  isSingleQuestion
-                      ? 'Check Answer & Complete Lesson'
-                      : 'Check Answers & Complete Lesson',
+                  _completed
+                      ? (isSingleQuestion
+                          ? 'Check Answer & Pass Quiz'
+                          : 'Check Answers & Pass Quiz')
+                      : (isSingleQuestion
+                          ? 'Check Answer & Complete Lesson'
+                          : 'Check Answers & Complete Lesson'),
                 ),
               ),
             ),

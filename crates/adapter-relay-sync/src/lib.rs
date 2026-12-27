@@ -1004,6 +1004,22 @@ impl CommunityRelayClient {
         io_timeout: Duration,
         trace_id: &str,
     ) -> Result<Vec<NostrEventEnvelope>, DomainError> {
+        let (events, _) = self
+            .fetch_events_with_eose_flag(sub_id, filter, io_timeout, trace_id)
+            .await?;
+        Ok(events)
+    }
+
+    /// Variant of [`Self::fetch_events_until_eose`] returning `(events, reached_clean_eose)` where
+    /// `reached_clean_eose` is `true` STRICTLY when the relay delivered `EOSE` with
+    /// `events.len() < MAX_EVENTS_PER_SYNC` (never truncated at `200`, `SEC-FB-05`).
+    pub async fn fetch_events_with_eose_flag(
+        &mut self,
+        sub_id: &str,
+        filter: Value,
+        io_timeout: Duration,
+        trace_id: &str,
+    ) -> Result<(Vec<NostrEventEnvelope>, bool), DomainError> {
         let deadline = tokio::time::Instant::now() + io_timeout;
         let bounded_filter = clamp_req_filter_limit(filter);
         let req_frame = serde_json::json!(["REQ", sub_id, bounded_filter]).to_string();
@@ -1030,12 +1046,13 @@ impl CommunityRelayClient {
                     }
                     if events.len() >= MAX_EVENTS_PER_SYNC {
                         let _ = self.close_subscription(sub_id, remaining, trace_id).await;
-                        return Ok(events);
+                        return Ok((events, false));
                     }
                 }
                 RelayInboundFrame::Eose { sub_id: eose_sub } if eose_sub == sub_id => {
                     let _ = self.close_subscription(sub_id, remaining, trace_id).await;
-                    return Ok(events);
+                    let clean_eose = events.len() < MAX_EVENTS_PER_SYNC;
+                    return Ok((events, clean_eose));
                 }
                 RelayInboundFrame::Closed {
                     sub_id: closed_sub,
@@ -1600,6 +1617,26 @@ impl PublicInternationalRelayClient {
         trace_id: &str,
     ) -> Result<Vec<NostrEventEnvelope>, DomainError> {
         let deadline = tokio::time::Instant::now() + io_timeout;
+        self.fetch_events_until_eose_until(sub_id, filter, deadline, trace_id)
+            .await
+    }
+
+    /// Variant of [`Self::fetch_events_until_eose`] bounded strictly by a shared `deadline`
+    /// (`SEC-FB-07` — single shared `overall_deadline` across multi-pass Trending fetches).
+    pub async fn fetch_events_until_eose_until(
+        &mut self,
+        sub_id: &str,
+        filter: Value,
+        deadline: tokio::time::Instant,
+        trace_id: &str,
+    ) -> Result<Vec<NostrEventEnvelope>, DomainError> {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(DomainError::new(
+                ErrorCode::RelayUnreachable,
+                "adapter-relay-sync::public_client",
+                trace_id,
+            ));
+        }
         let bounded_filter = clamp_req_filter_limit(filter);
         let req_frame = serde_json::json!(["REQ", sub_id, bounded_filter]).to_string();
         self.send_text_until(req_frame, deadline, trace_id).await?;

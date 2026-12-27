@@ -106,9 +106,40 @@
 		}
 	}
 
-	# Nostr NIP-11 (`GET /`), WebSocket (`/` and `/ws`), NIP-05, Mode A LNURL-Pay & Relay REST APIs
+	# Route-scoped request_body caps on Admin & Relay REST APIs (`ADR-0006` §17.3, `SEC-FB-01`)
+	@api_classroom_media_upload {
+		path /api/v1/admin/classroom/media-upload
+	}
+	handle @api_classroom_media_upload {
+		request_body {
+			max_size 16MB
+		}
+		reverse_proxy relay-server:8080
+	}
+
+	@api_admin_image_uploads {
+		path /api/v1/admin/classroom/cover-upload /api/v1/admin/profile/media-upload
+	}
+	handle @api_admin_image_uploads {
+		request_body {
+			max_size 3MB
+		}
+		reverse_proxy relay-server:8080
+	}
+
+	@api_v1_default {
+		path /api/v1/*
+	}
+	handle @api_v1_default {
+		request_body {
+			max_size 128KB
+		}
+		reverse_proxy relay-server:8080
+	}
+
+	# Nostr NIP-11 (`GET /`), WebSocket (`/` and `/ws`), NIP-05 & Mode A LNURL-Pay
 	@relay_routes {
-		path / /ws /.well-known/nostr.json /.well-known/lnurlp/* /api/v1/*
+		path / /ws /.well-known/nostr.json /.well-known/lnurlp/*
 	}
 	handle @relay_routes {
 		reverse_proxy relay-server:8080

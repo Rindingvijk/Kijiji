@@ -152,3 +152,24 @@ pub const MAX_TOWNSQUARE_IMAGES: usize = 4;
 /// Canonical Classroom `quiz_schema_v1` question ceiling (`ADR-0006` §9.2 & §13.2).
 /// Enforced uniformly across Flutter/Rust client runtime and Relay Admin API.
 pub const CLASSROOM_QUIZ_MAX_QUESTIONS: usize = 20;
+
+/// Canonical Classroom `quiz_schema_v1` choices per question bounds (`ADR-0006` §17.1).
+pub const CLASSROOM_QUIZ_MIN_CHOICES: usize = 2;
+pub const CLASSROOM_QUIZ_MAX_CHOICES: usize = 6;
+
+/// Canonical Classroom event tag, module, manual unlock, and delete caps (`ADR-0006` §17.1 & §17.2).
+pub const CLASSROOM_MAX_EVENT_TAGS: usize = 256;
+pub const CLASSROOM_MAX_MODULES_PER_COURSE: usize = 32;
+pub const CLASSROOM_MAX_UNLOCKED_LESSONS: usize = 128;
+pub const CLASSROOM_MAX_DELETE_TARGETS: usize = 64;
+
+/// Canonical Classroom Unix schedule timestamp bounds (`2020-01-01T00:00:00Z..=2100-01-01T00:00:00Z`, `ADR-0006` §17.1).
+pub const CLASSROOM_MIN_UNIX_TIMESTAMP: i64 = 1_577_836_800;
+pub const CLASSROOM_MAX_UNIX_TIMESTAMP: i64 = 4_102_444_800;
+
+/// Canonical Classroom drip & audio duration caps (`ADR-0006` §17.1).
+pub const CLASSROOM_MAX_UNLOCK_AFTER_DAYS: u16 = 3_650;
+pub const CLASSROOM_MAX_AUDIO_DURATION_SECS: u32 = 14_400;
+
+/// Maximum plain-text reason length on Classroom permanent delete `kind:5` events (`ADR-0006` §17.2).
+pub const CLASSROOM_DELETE_MAX_CONTENT_CHARS: usize = 256;

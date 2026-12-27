@@ -16,7 +16,7 @@
 //!    uses bounded `try_send` so slow consumers cannot OOM `$5/mo` BYOR nodes!
 
 use core_protocol_engine::channel_acl::{
-    can_read_channel, can_read_event_for_pubkey_with_classroom_acl, ChannelAclPolicy,
+    can_read_channel, can_read_classroom_event_at, ChannelAclPolicy, ClassroomCoursePublishAcl,
 };
 use core_types::{CommunityRole, DomainError, ErrorCode, NostrEventEnvelope};
 use std::collections::BTreeMap;
@@ -232,8 +232,9 @@ impl LiveSubscriptionRegistry {
     }
 
     /// Sends a backfill `EVENT` or `EOSE` frame ONLY while holding the lock and confirming `sub_gen`
-    /// is still alive & authorized — enforcing event tags, per-course `kind:30023` Classroom ACLs
-    /// (`FA1`, `MED-1`), AND inherited `effective_channel_scope` (`SEC-P4S1-05`, `SEC-P4S5-01`)!
+    /// is still alive & authorized — enforcing event tags, dynamic `status`/`publish_at_unix` +
+    /// per-course `kind:30023` Classroom ACLs (`FA1`, `FB1`, `SEC-FB-03`), AND inherited
+    /// `effective_channel_scope` (`SEC-P4S1-05`, `SEC-P4S5-01`)!
     #[allow(clippy::too_many_arguments)]
     pub fn send_backfill_frame_if_alive_with_classroom_acl(
         &self,
@@ -244,7 +245,8 @@ impl LiveSubscriptionRegistry {
         expected_gen: u64,
         event_opt: Option<&NostrEventEnvelope>,
         effective_channel_scope: Option<&str>,
-        lesson_course_allowed_roles: Option<&[CommunityRole]>,
+        lesson_course_acls: Option<&[ClassroomCoursePublishAcl]>,
+        now_unix: i64,
         frame: String,
     ) -> bool {
         let Ok(guard) = self.inner.lock() else {
@@ -254,12 +256,13 @@ impl LiveSubscriptionRegistry {
             return false;
         };
         if let Some(ev) = event_opt {
-            if !can_read_event_for_pubkey_with_classroom_acl(
+            if !can_read_classroom_event_at(
                 ev,
                 pubkey,
                 roles,
                 policy,
-                lesson_course_allowed_roles,
+                lesson_course_acls,
+                now_unix,
             ) {
                 return false;
             }
@@ -306,6 +309,7 @@ impl LiveSubscriptionRegistry {
             event_opt,
             effective_channel_scope,
             None,
+            i64::MIN,
             frame,
         )
     }
@@ -341,15 +345,16 @@ impl LiveSubscriptionRegistry {
     }
 
     /// Broadcasts a newly accepted event atomically inside the SAME lock that owns `member_acls`
-    /// and `by_member`, enforcing `can_read_event_for_pubkey_with_classroom_acl` (`kind:1059`
-    /// recipient isolation + `kind:30023` course ACLs + `h`/`d`/`cohort` ACLs) AND inherited
-    /// `effective_channel_scope` (`FA1`, `MED-1`, `SEC-P4S1-04`, `SEC-P4S1-05`, `SEC-P4S5-01`).
+    /// and `by_member`, enforcing `can_read_classroom_event_at` (`kind:1059` recipient isolation +
+    /// dynamic `status`/`publish_at_unix` + per-course `kind:30023` ACLs + `h`/`d`/`cohort` ACLs)
+    /// AND inherited `effective_channel_scope` (`FA1`, `FB1`, `SEC-FB-03`, `SEC-P4S1-04`, `SEC-P4S1-05`, `SEC-P4S5-01`).
     pub fn broadcast_authorized_event_with_classroom_acl(
         &self,
         tenant_id: &str,
         event: &NostrEventEnvelope,
         effective_channel_scope: Option<&str>,
-        lesson_course_allowed_roles: Option<&[CommunityRole]>,
+        lesson_course_acls: Option<&[ClassroomCoursePublishAcl]>,
+        now_unix: i64,
     ) -> usize {
         let mut delivered = 0usize;
         let mut event_scopes =
@@ -371,12 +376,13 @@ impl LiveSubscriptionRegistry {
             let Some((roles, policy)) = guard.member_acls.get(pubkey) else {
                 continue;
             };
-            if !can_read_event_for_pubkey_with_classroom_acl(
+            if !can_read_classroom_event_at(
                 event,
                 pubkey,
                 roles,
                 policy,
-                lesson_course_allowed_roles,
+                lesson_course_acls,
+                now_unix,
             ) {
                 continue;
             }
@@ -424,6 +430,7 @@ impl LiveSubscriptionRegistry {
             event,
             effective_channel_scope,
             None,
+            i64::MIN,
         )
     }
 

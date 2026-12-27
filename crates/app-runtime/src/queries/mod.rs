@@ -8,11 +8,12 @@ use core_protocol_engine::commerce::{
     classify_rate_freshness, convert_sats_to_fiat_minor, default_market_listing_categories,
 };
 use core_types::{
-    ActiveLightningAddressSource, BitcoinNetwork, ClassroomRewardStatus, CommunityLnurlMode,
-    CommunityRole, CourseProvenanceMode, DomainError, LightningAddressState, ListingType,
-    MarketFulfillmentMode, MarketListingStatus, MarketPaymentPreference, MarketStockMode,
-    NostrEventEnvelope, NostrProfileMetadata, ProfileSlot, QuizEvaluationResult, QuizSchemaV1,
-    RateFreshnessBand, WalletBackupState, DEFAULT_MARKET_P2P_EXPIRY_DAYS,
+    ActiveLightningAddressSource, BitcoinNetwork, ClassroomCourseModule, ClassroomPacingMode,
+    ClassroomPublishStatus, ClassroomRewardStatus, CommunityLnurlMode, CommunityRole,
+    CourseProvenanceMode, DomainError, LessonLockReason, LessonLockState, LightningAddressState,
+    ListingType, MarketFulfillmentMode, MarketListingStatus, MarketPaymentPreference,
+    MarketStockMode, NostrEventEnvelope, NostrProfileMetadata, ProfileSlot, QuizEvaluationResult,
+    QuizSchemaV1, RateFreshnessBand, WalletBackupState, DEFAULT_MARKET_P2P_EXPIRY_DAYS,
     DEFAULT_PLATFORM_LNURL_DOMAIN, DEFAULT_QUICK_ZAP_SATS,
 };
 use serde::{Deserialize, Serialize};
@@ -553,7 +554,10 @@ pub struct MarketListingDto {
     pub event: NostrEventEnvelope,
 }
 
-/// Federated Classroom lesson projection DTO (`ADR-0006` §9).
+/// Ordered course module section DTO (`{ id, title, order }`, `ADR-0006` §17.1 & §17.4).
+pub type ClassroomModuleDto = ClassroomCourseModule;
+
+/// Federated Classroom lesson projection DTO (`ADR-0006` §9 & §17.4).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClassroomLessonDto {
     pub id: String,
@@ -583,9 +587,39 @@ pub struct ClassroomLessonDto {
     pub quiz: Option<QuizSchemaV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_quiz_score_pct: Option<u8>,
+    #[serde(default)]
+    pub status: ClassroomPublishStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publish_at_unix: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module_id: Option<String>,
+    #[serde(default)]
+    pub lock_state: LessonLockState,
+    #[serde(default)]
+    pub lock_reason: LessonLockReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unlock_at_unix: Option<i64>,
+    #[serde(default)]
+    pub unlock_in_days: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prerequisite_lesson_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prerequisite_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_duration_secs: Option<u32>,
+    #[serde(default)]
+    pub quiz_required_to_advance: bool,
+    #[serde(default)]
+    pub quiz_passed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_quiz_score_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at_unix: Option<i64>,
 }
 
-/// Federated Classroom course syllabus projection DTO (`ADR-0006` §9).
+/// Federated Classroom course syllabus projection DTO (`ADR-0006` §9 & §17.4).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClassroomCourseDto {
     pub id: String,
@@ -616,6 +650,22 @@ pub struct ClassroomCourseDto {
     pub certificate_id: Option<String>,
     #[serde(default)]
     pub certificate_show_on_profile: bool,
+    #[serde(default)]
+    pub status: ClassroomPublishStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publish_at_unix: Option<i64>,
+    #[serde(default)]
+    pub pacing_mode: ClassroomPacingMode,
+    #[serde(default)]
+    pub require_sequential_order: bool,
+    #[serde(default)]
+    pub require_quiz_pass: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cohort_start_unix: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrolled_at_unix: Option<i64>,
+    #[serde(default)]
+    pub modules: Vec<ClassroomModuleDto>,
     #[serde(default)]
     pub lessons: Vec<ClassroomLessonDto>,
 }

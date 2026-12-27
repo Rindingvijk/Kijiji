@@ -17,6 +17,7 @@ import '../../application/classroom/lesson_markdown_parser.dart'
     show
         LessonMarkdownBlock,
         LessonYoutubeVideoBlock,
+        extractYoutubeVideoId,
         parseLessonMarkdownBlocks,
         sanitizePinnedBlossomAttachmentUrl;
 import '../theme.dart';
@@ -25,6 +26,159 @@ import '../widgets/rounded_sheet.dart';
 import '../widgets/stift_icon.dart';
 import 'classroom_certificate_sheet.dart' show classroomRewardStatusCopy;
 
+const List<String> _kUtcShortMonths = <String>[
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
+];
+
+/// Formats a UTC Unix timestamp concisely as `<Mon> <D>` (e.g. `Jan 15`).
+String formatClassroomShortDateUtc(int unixSeconds) {
+  final DateTime dt = DateTime.fromMillisecondsSinceEpoch(
+    unixSeconds * 1000,
+    isUtc: true,
+  );
+  final String month = _kUtcShortMonths[(dt.month - 1).clamp(0, 11)];
+  return '$month ${dt.day}';
+}
+
+/// Non-color-dependent icon + WCAG-AA human copy + optional recovery target for any locked lesson (`C-4.1`).
+class ClassroomLockPresentation {
+  const ClassroomLockPresentation({
+    required this.icon,
+    required this.label,
+    this.recoveryLesson,
+    this.recoveryCtaLabel,
+  });
+
+  final StiftIconId icon;
+  final String label;
+  final ClassroomLessonModel? recoveryLesson;
+  final String? recoveryCtaLabel;
+}
+
+/// Resolves the canonical icon, plain-language copy, and actionable recovery CTA for a locked lesson.
+ClassroomLockPresentation describeClassroomLessonLock(
+  ClassroomLessonModel lesson, {
+  ClassroomCourseModel? course,
+}) {
+  ClassroomLessonModel? prereqLesson;
+  if (course != null && lesson.prerequisiteLessonId != null) {
+    for (final ClassroomLessonModel candidate in course.lessons) {
+      if (candidate.id == lesson.prerequisiteLessonId) {
+        prereqLesson = candidate;
+        break;
+      }
+    }
+  }
+  final String? prereqTitle = (lesson.prerequisiteTitle ?? '').trim().isNotEmpty
+      ? lesson.prerequisiteTitle!.trim()
+      : null;
+  final bool canRecover = prereqLesson != null && !prereqLesson.isLocked;
+
+  switch (lesson.lockReason) {
+    case 'prerequisite_incomplete':
+      return ClassroomLockPresentation(
+        icon: StiftIconId.padlock,
+        label: prereqTitle != null
+            ? 'Locked · Complete "$prereqTitle" first'
+            : 'Locked · Complete the previous lesson first',
+        recoveryLesson: canRecover ? prereqLesson : null,
+        recoveryCtaLabel: canRecover
+            ? 'Go to ${prereqTitle ?? prereqLesson.title}'
+            : null,
+      );
+    case 'quiz_pass_required':
+      final int? passPct = prereqLesson?.quiz?.passThresholdPct;
+      final String label = prereqTitle != null
+          ? (passPct != null
+              ? 'Locked · Pass "$prereqTitle" quiz ($passPct%+) first'
+              : 'Locked · Pass "$prereqTitle" quiz first')
+          : 'Locked · Pass the previous lesson quiz first';
+      return ClassroomLockPresentation(
+        icon: StiftIconId.quiz,
+        label: label,
+        recoveryLesson: canRecover ? prereqLesson : null,
+        recoveryCtaLabel: canRecover
+            ? 'Take Quiz in ${prereqTitle ?? prereqLesson.title}'
+            : null,
+      );
+    case 'scheduled_date':
+      final String dateText = lesson.unlockAtUnix != null
+          ? 'Locked · Available ${formatClassroomShortDateUtc(lesson.unlockAtUnix!)}'
+          : (lesson.unlockInDays == 1
+              ? 'Locked · Available tomorrow'
+              : (lesson.unlockInDays > 1
+                  ? 'Locked · Available in ${lesson.unlockInDays} days'
+                  : 'Locked · Available soon'));
+      return ClassroomLockPresentation(
+        icon: StiftIconId.calendar,
+        label: dateText,
+      );
+    case 'relative_drip_days':
+      final String dripText = lesson.unlockInDays == 1
+          ? 'Locked · Available tomorrow'
+          : (lesson.unlockInDays > 1
+              ? 'Locked · Available in ${lesson.unlockInDays} days'
+              : 'Locked · Available soon');
+      return ClassroomLockPresentation(
+        icon: StiftIconId.clock,
+        label: dripText,
+      );
+    case 'awaiting_educator_unlock':
+      return const ClassroomLockPresentation(
+        icon: StiftIconId.padlock,
+        label: 'Locked · Waiting for educator unlock',
+      );
+    case 'draft_or_scheduled':
+      return ClassroomLockPresentation(
+        icon: StiftIconId.padlock,
+        label: lesson.unlockAtUnix != null
+            ? 'Available ${formatClassroomShortDateUtc(lesson.unlockAtUnix!)}'
+            : 'Coming soon',
+      );
+    default:
+      final String fallback = lesson.unlockAtUnix != null
+          ? 'Locked · Available ${formatClassroomShortDateUtc(lesson.unlockAtUnix!)}'
+          : (lesson.unlockInDays == 1
+              ? 'Locked · Available tomorrow'
+              : (lesson.unlockInDays > 1
+                  ? 'Locked · Available in ${lesson.unlockInDays} days'
+                  : 'Locked · Available soon'));
+      return ClassroomLockPresentation(
+        icon: StiftIconId.padlock,
+        label: fallback,
+      );
+  }
+}
+
+/// Compact human-friendly summary of a course's pacing configuration (`C-4.1`).
+String describeCoursePacingSummary(ClassroomCourseModel course) {
+  final String base;
+  switch (course.pacingMode) {
+    case 'sequential':
+      base = 'In order';
+    case 'scheduled':
+      base = 'Scheduled dates';
+    case 'relative_days':
+      base = 'Drip schedule';
+    case 'manual':
+      base = 'Educator-paced';
+    default:
+      base = course.requireSequentialOrder ? 'In order' : 'Self-paced';
+  }
+  return course.requireQuizPass ? '$base · Quiz to advance' : base;
+}
+
 Future<void> showClassroomCourseDetailSheet({
   required BuildContext context,
   AppRuntimeFacade? facade,
@@ -32,11 +186,11 @@ Future<void> showClassroomCourseDetailSheet({
   required ClassroomCourseModel? Function(String courseId) loadLatestCourse,
   required String? allowedBlossomOriginUrl,
   required bool Function(String courseId, bool savedOffline) onToggleSaveOffline,
-  required void Function(
+  required Future<void> Function(
     ClassroomCourseModel course,
     ClassroomLessonModel lesson,
   ) onOpenLesson,
-  VoidCallback? onViewCertificate,
+  Future<void> Function()? onViewCertificate,
 }) {
   return showExpandableCommunitySheet<void>(
     context: context,
@@ -71,11 +225,11 @@ class ClassroomCourseDetailSheet extends StatefulWidget {
   final ClassroomCourseModel? Function(String courseId) loadLatestCourse;
   final String? allowedBlossomOriginUrl;
   final bool Function(String courseId, bool savedOffline) onToggleSaveOffline;
-  final void Function(
+  final Future<void> Function(
     ClassroomCourseModel course,
     ClassroomLessonModel lesson,
   ) onOpenLesson;
-  final VoidCallback? onViewCertificate;
+  final Future<void> Function()? onViewCertificate;
 
   @override
   State<ClassroomCourseDetailSheet> createState() =>
@@ -96,6 +250,7 @@ class _ClassroomCourseDetailSheetState
   void initState() {
     super.initState();
     _sheetController.addListener(_onExtentChanged);
+    widget.facade?.recordClassroomCourseOpened(widget.initialCourse.id);
   }
 
   @override
@@ -103,6 +258,25 @@ class _ClassroomCourseDetailSheetState
     _sheetController.removeListener(_onExtentChanged);
     _sheetController.dispose();
     super.dispose();
+  }
+
+  Future<void> _handleOpenLesson(
+    ClassroomCourseModel course,
+    ClassroomLessonModel lesson,
+  ) async {
+    await widget.onOpenLesson(course, lesson);
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  Future<void> _handleViewCertificate() async {
+    final Future<void> Function()? handler = widget.onViewCertificate;
+    if (handler == null) return;
+    await handler();
+    if (mounted) {
+      setState(() {});
+    }
   }
 
   void _onExtentChanged() {
@@ -135,10 +309,12 @@ class _ClassroomCourseDetailSheetState
     final List<String> tags = <String>[];
     final List<LessonMarkdownBlock> blocks =
         parseLessonMarkdownBlocks(lesson.markdownBody);
-    final bool hasYoutube = blocks.any(
+    final bool hasMarkdownYoutube = blocks.any(
       (LessonMarkdownBlock b) => b is LessonYoutubeVideoBlock,
     );
-    if (hasYoutube || lesson.hasBlossomVideo) {
+    final bool hasTagYoutube =
+        lesson.videoUrl != null && extractYoutubeVideoId(lesson.videoUrl!) != null;
+    if (hasMarkdownYoutube || hasTagYoutube || lesson.hasBlossomVideo) {
       tags.add('Video');
     }
     if (lesson.hasAudio) {
@@ -149,6 +325,9 @@ class _ClassroomCourseDetailSheetState
     }
     if (lesson.hasQuiz) {
       tags.add('Quiz');
+    }
+    if (lesson.hasAssignment) {
+      tags.add('Homework');
     }
     return tags;
   }
@@ -349,6 +528,40 @@ class _ClassroomCourseDetailSheetState
                           ],
                         ),
                       ),
+                    Container(
+                      key: const Key('course_detail_pacing_chip'),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: KijijiTokens.surfacePaper,
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          KijijiStiftIcon(
+                            course.pacingMode == 'scheduled'
+                                ? StiftIconId.calendar
+                                : (course.pacingMode == 'relative_days'
+                                    ? StiftIconId.clock
+                                    : StiftIconId.compass),
+                            size: 13,
+                            color: KijijiTokens.inkSecondary,
+                          ),
+                          const SizedBox(width: 5),
+                          Text(
+                            describeCoursePacingSummary(course),
+                            style: const TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w700,
+                              color: KijijiTokens.inkSecondary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
                   ],
                 ),
                 const SizedBox(height: 10),
@@ -417,7 +630,9 @@ class _ClassroomCourseDetailSheetState
                           backgroundColor: KijijiTokens.surfaceSunGold,
                           foregroundColor: KijijiTokens.surfaceEspresso,
                         ),
-                        onPressed: widget.onViewCertificate,
+                        onPressed: () {
+                          _handleViewCertificate().ignore();
+                        },
                         icon: const KijijiStiftIcon(
                           StiftIconId.certificate,
                           size: 16,
@@ -449,7 +664,7 @@ class _ClassroomCourseDetailSheetState
                       SizedBox(width: 8),
                       Expanded(
                         child: Text(
-                          'Progress is shared privately with your community educator',
+                          'Your lesson progress stays private on your device',
                           style: TextStyle(
                             fontSize: 12,
                             color: KijijiTokens.inkSecondary,
@@ -460,22 +675,138 @@ class _ClassroomCourseDetailSheetState
                   ),
                 ),
                 const SizedBox(height: 16),
-                const Text(
-                  'Lessons',
-                  style: TextStyle(
-                    fontSize: 15,
-                    fontWeight: FontWeight.w800,
-                    color: KijijiTokens.inkPrimary,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                for (int i = 0; i < course.lessons.length; i++)
-                  _buildLessonRow(course, course.lessons[i], i + 1),
+                ..._buildCurriculumSections(course),
                 ],
               ),
             ),
           );
         },
+      ),
+    );
+  }
+
+  List<Widget> _buildCurriculumSections(ClassroomCourseModel course) {
+    if (course.modules.isEmpty) {
+      return <Widget>[
+        const Text(
+          'Lessons',
+          style: TextStyle(
+            fontSize: 15,
+            fontWeight: FontWeight.w800,
+            color: KijijiTokens.inkPrimary,
+          ),
+        ),
+        const SizedBox(height: 8),
+        for (int i = 0; i < course.lessons.length; i++)
+          _buildLessonRow(course, course.lessons[i], i + 1),
+      ];
+    }
+
+    final List<ClassroomModuleModel> sortedModules =
+        List<ClassroomModuleModel>.of(course.modules)
+          ..sort(
+            (ClassroomModuleModel a, ClassroomModuleModel b) =>
+                a.order != b.order
+                    ? a.order.compareTo(b.order)
+                    : a.id.compareTo(b.id),
+          );
+    final Set<String> definedModuleIds =
+        sortedModules.map((ClassroomModuleModel m) => m.id).toSet();
+
+    final List<Widget> widgets = <Widget>[];
+    int continuousIndex = 1;
+
+    for (final ClassroomModuleModel mod in sortedModules) {
+      final List<ClassroomLessonModel> modLessons = course.lessons
+          .where((ClassroomLessonModel l) => l.moduleId == mod.id)
+          .toList(growable: false);
+      if (modLessons.isEmpty) continue;
+      final int doneCount =
+          modLessons.where((ClassroomLessonModel l) => l.isCompleted).length;
+      widgets.add(
+        _buildModuleSectionHeader(
+          key: Key('course_module_header_${mod.id}'),
+          title: mod.title,
+          doneCount: doneCount,
+          totalCount: modLessons.length,
+        ),
+      );
+      for (final ClassroomLessonModel lesson in modLessons) {
+        widgets.add(_buildLessonRow(course, lesson, continuousIndex++));
+      }
+      widgets.add(const SizedBox(height: 6));
+    }
+
+    final List<ClassroomLessonModel> additionalLessons = course.lessons
+        .where(
+          (ClassroomLessonModel l) =>
+              l.moduleId == null || !definedModuleIds.contains(l.moduleId),
+        )
+        .toList(growable: false);
+    if (additionalLessons.isNotEmpty) {
+      final int doneCount = additionalLessons
+          .where((ClassroomLessonModel l) => l.isCompleted)
+          .length;
+      widgets.add(
+        _buildModuleSectionHeader(
+          key: const Key('course_module_header_additional'),
+          title: 'Additional Lessons',
+          doneCount: doneCount,
+          totalCount: additionalLessons.length,
+        ),
+      );
+      for (final ClassroomLessonModel lesson in additionalLessons) {
+        widgets.add(_buildLessonRow(course, lesson, continuousIndex++));
+      }
+    }
+
+    return widgets;
+  }
+
+  Widget _buildModuleSectionHeader({
+    required Key key,
+    required String title,
+    required int doneCount,
+    required int totalCount,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8, top: 4),
+      child: Semantics(
+        header: true,
+        child: Row(
+          key: key,
+          children: <Widget>[
+            Expanded(
+              child: Text(
+                title,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 14.5,
+                  fontWeight: FontWeight.w800,
+                  color: KijijiTokens.inkPrimary,
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+              decoration: BoxDecoration(
+                color: KijijiTokens.surfacePaper,
+                borderRadius: BorderRadius.circular(999),
+              ),
+              child: Text(
+                '$doneCount/$totalCount',
+                style: const TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w800,
+                  color: KijijiTokens.inkSecondary,
+                  fontFeatures: KijijiTokens.tabularFigures,
+                ),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -576,7 +907,11 @@ class _ClassroomCourseDetailSheetState
     int indexNumber,
   ) {
     final List<String> mediaTags = _mediaTagsForLesson(lesson);
-    return Padding(
+    final bool isLocked = lesson.isLocked;
+    final ClassroomLockPresentation? lockPresentation =
+        isLocked ? describeClassroomLessonLock(lesson, course: course) : null;
+
+    final Widget rowContent = Padding(
       padding: const EdgeInsets.only(bottom: 10),
       child: Material(
         color: KijijiTokens.surfaceEditorialTint,
@@ -584,7 +919,9 @@ class _ClassroomCourseDetailSheetState
         child: InkWell(
           key: Key('course_lesson_row_${lesson.id}'),
           borderRadius: BorderRadius.circular(16),
-          onTap: () => widget.onOpenLesson(course, lesson),
+          onTap: () {
+            _handleOpenLesson(course, lesson).ignore();
+          },
           child: Padding(
             padding: const EdgeInsets.all(13),
             child: Row(
@@ -596,7 +933,7 @@ class _ClassroomCourseDetailSheetState
                   decoration: BoxDecoration(
                     color: lesson.isCompleted
                         ? KijijiTokens.statusPositiveTint
-                        : lesson.isDripLocked
+                        : isLocked
                             ? KijijiTokens.surfacePaper
                             : KijijiTokens.statusCautionTint,
                     borderRadius: BorderRadius.circular(12),
@@ -605,15 +942,13 @@ class _ClassroomCourseDetailSheetState
                   child: KijijiStiftIcon(
                     lesson.isCompleted
                         ? StiftIconId.checkCircle
-                        : lesson.isDripLocked
-                            ? StiftIconId.clock
-                            : StiftIconId.play,
+                        : (lockPresentation?.icon ?? StiftIconId.play),
                     size: 19,
                     color: lesson.isCompleted
-                        ? KijijiTokens.statusPositive
-                        : lesson.isDripLocked
-                            ? KijijiTokens.inkMuted
-                            : KijijiTokens.accentBitcoin,
+                        ? KijijiTokens.statusPositiveInk
+                        : isLocked
+                            ? KijijiTokens.inkSecondary
+                            : KijijiTokens.accentBitcoinInk,
                   ),
                 ),
                 const SizedBox(width: 12),
@@ -623,10 +958,12 @@ class _ClassroomCourseDetailSheetState
                     children: <Widget>[
                       Text(
                         lesson.title,
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontSize: 14,
                           fontWeight: FontWeight.w800,
-                          color: KijijiTokens.inkPrimary,
+                          color: isLocked
+                              ? KijijiTokens.inkSecondary
+                              : KijijiTokens.inkPrimary,
                         ),
                       ),
                       const SizedBox(height: 3),
@@ -650,28 +987,41 @@ class _ClassroomCourseDetailSheetState
                             style: const TextStyle(
                               fontSize: 11,
                               fontWeight: FontWeight.w700,
-                              color: KijijiTokens.inkMuted,
+                              color: KijijiTokens.inkSecondary,
                               fontFeatures: KijijiTokens.tabularFigures,
                             ),
                           ),
-                          if (lesson.isDripLocked)
+                          if (lockPresentation != null)
                             Container(
                               key: Key('course_lesson_drip_${lesson.id}'),
                               padding: const EdgeInsets.symmetric(
                                 horizontal: 7,
-                                vertical: 2,
+                                vertical: 3,
                               ),
                               decoration: BoxDecoration(
                                 color: KijijiTokens.statusCautionTint,
                                 borderRadius: BorderRadius.circular(999),
                               ),
-                              child: Text(
-                                lesson.dripStatusLabel,
-                                style: const TextStyle(
-                                  fontSize: 10.5,
-                                  fontWeight: FontWeight.w800,
-                                  color: KijijiTokens.statusCaution,
-                                ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: <Widget>[
+                                  KijijiStiftIcon(
+                                    lockPresentation.icon,
+                                    size: 11,
+                                    color: KijijiTokens.statusCaution,
+                                  ),
+                                  const SizedBox(width: 4),
+                                  Flexible(
+                                    child: Text(
+                                      lockPresentation.label,
+                                      style: const TextStyle(
+                                        fontSize: 10.5,
+                                        fontWeight: FontWeight.w800,
+                                        color: KijijiTokens.statusCaution,
+                                      ),
+                                    ),
+                                  ),
+                                ],
                               ),
                             ),
                           for (final String tag in mediaTags)
@@ -681,8 +1031,12 @@ class _ClassroomCourseDetailSheetState
                                 vertical: 2,
                               ),
                               decoration: BoxDecoration(
-                                color: KijijiTokens.surfacePaper,
+                                color: KijijiTokens.surfaceCardWhite,
                                 borderRadius: BorderRadius.circular(999),
+                                border: Border.all(
+                                  color: KijijiTokens.surfaceCappuccino,
+                                  width: 1,
+                                ),
                               ),
                               child: Text(
                                 tag,
@@ -699,13 +1053,21 @@ class _ClassroomCourseDetailSheetState
                   ),
                 ),
                 const SizedBox(width: 6),
-                const Padding(
-                  padding: EdgeInsets.only(top: 8),
-                  child: KijijiStiftIcon(
-                    StiftIconId.chevronRight,
-                    size: 17,
-                    color: KijijiTokens.inkMuted,
-                  ),
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: isLocked
+                      ? KijijiStiftIcon(
+                          StiftIconId.padlock,
+                          key: Key('course_lesson_lock_trailing_${lesson.id}'),
+                          size: 16,
+                          color: KijijiTokens.inkSecondary,
+                          semanticLabel: 'Locked',
+                        )
+                      : const KijijiStiftIcon(
+                          StiftIconId.chevronRight,
+                          size: 17,
+                          color: KijijiTokens.inkMuted,
+                        ),
                 ),
               ],
             ),
@@ -713,5 +1075,13 @@ class _ClassroomCourseDetailSheetState
         ),
       ),
     );
+
+    if (lockPresentation != null) {
+      return Semantics(
+        label: '${lesson.title}, ${lockPresentation.label}',
+        child: rowContent,
+      );
+    }
+    return rowContent;
   }
 }

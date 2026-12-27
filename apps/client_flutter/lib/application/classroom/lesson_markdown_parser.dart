@@ -18,7 +18,233 @@ final RegExp _forbiddenUrlCharsPattern = RegExp(
   "'"
   r'\\\u0000-\u001F\u007F\u202A-\u202E\u2066-\u2069]',
 );
-final RegExp _markdownImageLinePattern = RegExp(r'^!\[([^\]]*)\]\(([^)]+)\)$');
+
+/// Single-pass `O(n)` zero-backtracking Markdown link reference definition detector
+/// (`^[ ]{0,3}[label]: dest`, matching `validate_markdown_pinned_images_linear`, `SEC-FB-04`).
+bool _isMarkdownLinkReferenceDefinitionLine(String rawLine) {
+  int p = 0;
+  final int len = rawLine.length;
+  while (p < len && p < 3 && rawLine.codeUnitAt(p) == 0x20) {
+    p++;
+  }
+  if (p >= len || rawLine.codeUnitAt(p) != 0x5B /* '[' */) {
+    return false;
+  }
+  p++;
+  final int labelStart = p;
+  bool closed = false;
+  while (p < len) {
+    final int ch = rawLine.codeUnitAt(p);
+    if (ch == 0x5C /* '\\' */ && p + 1 < len) {
+      p += 2;
+      continue;
+    }
+    if (ch == 0x5B /* '[' */) {
+      return false;
+    }
+    if (ch == 0x5D /* ']' */) {
+      closed = p > labelStart;
+      p++;
+      break;
+    }
+    p++;
+  }
+  return closed && p < len && rawLine.codeUnitAt(p) == 0x3A /* ':' */;
+}
+
+/// Linear single-pass `O(n)` Markdown image extractor matching Rust's
+/// `validate_markdown_pinned_images_linear` (`SEC-FB-04`):
+/// - Handles nested `[...]` alt text, `<...>` angle-bracketed destinations, and optional quoted titles.
+/// - Emits `LessonBlossomImageBlock` strictly when the destination passes `sanitizePinnedBlossomAttachmentUrl`.
+/// - Silently drops ANY unpinned external URL or ANY reference-style/shortcut image (`![alt][ref]`,
+///   `![alt][]`, `![ref]`), incrementing `droppedCount` and emitting ZERO network image requests!
+({
+  List<LessonBlossomImageBlock> images,
+  String remainingText,
+  int droppedCount,
+}) _extractLinearPinnedMarkdownImages(
+  String line, {
+  required String? allowedBlossomOriginUrl,
+}) {
+  final List<LessonBlossomImageBlock> images = <LessonBlossomImageBlock>[];
+  final StringBuffer remainder = StringBuffer();
+  int droppedCount = 0;
+  final int len = line.length;
+  int i = 0;
+
+  while (i < len) {
+    if (line.codeUnitAt(i) == 0x5C /* '\\' */ && i + 1 < len) {
+      remainder.write(line.substring(i, i + 2));
+      i += 2;
+      continue;
+    }
+    if (line.codeUnitAt(i) == 0x21 /* '!' */ &&
+        i + 1 < len &&
+        line.codeUnitAt(i + 1) == 0x5B /* '[' */) {
+      // Single-pass scan for matching closing `]` supporting nested `[...]` in alt text.
+      int p = i + 2;
+      int depth = 1;
+      final int altStart = p;
+      while (p < len && depth > 0) {
+        final int ch = line.codeUnitAt(p);
+        if (ch == 0x5C /* '\\' */ && p + 1 < len) {
+          p += 2;
+          continue;
+        }
+        if (ch == 0x5B /* '[' */) {
+          depth++;
+        } else if (ch == 0x5D /* ']' */) {
+          depth--;
+          if (depth == 0) break;
+        }
+        p++;
+      }
+      if (depth != 0 || p >= len) {
+        // Unclosed `![...` -> drop silently as malformed image syntax.
+        droppedCount++;
+        break;
+      }
+      final String altText = line.substring(altStart, p).trim();
+      final int afterBracket = p + 1;
+
+      if (afterBracket >= len || line.codeUnitAt(afterBracket) != 0x28 /* '(' */) {
+        // Reference-style (`![alt][ref]`, `![alt][]`) or shortcut (`![ref]`) image -> DROP silently!
+        droppedCount++;
+        int skip = afterBracket;
+        if (skip < len && line.codeUnitAt(skip) == 0x5B /* '[' */) {
+          skip++;
+          while (skip < len && line.codeUnitAt(skip) != 0x5D /* ']' */) {
+            if (line.codeUnitAt(skip) == 0x5C && skip + 1 < len) {
+              skip += 2;
+              continue;
+            }
+            skip++;
+          }
+          if (skip < len && line.codeUnitAt(skip) == 0x5D) {
+            skip++;
+          }
+        }
+        i = skip;
+        continue;
+      }
+
+      // Inline image `![alt](dest "title")`
+      int q = afterBracket + 1;
+      while (q < len &&
+          (line.codeUnitAt(q) == 0x20 || line.codeUnitAt(q) == 0x09)) {
+        q++;
+      }
+      String? dest;
+      bool validClose = false;
+      if (q < len && line.codeUnitAt(q) == 0x3C /* '<' */) {
+        q++;
+        final int dStart = q;
+        bool badAngle = false;
+        while (q < len && line.codeUnitAt(q) != 0x3E /* '>' */) {
+          final int ch = line.codeUnitAt(q);
+          if (ch == 0x3C || ch == 0x5C || ch == 0x0A || ch == 0x0D) {
+            badAngle = true;
+            break;
+          }
+          q++;
+        }
+        if (!badAngle && q < len && line.codeUnitAt(q) == 0x3E) {
+          dest = line.substring(dStart, q);
+          q++; // consume '>'
+        }
+      } else {
+        final int dStart = q;
+        int parenDepth = 0;
+        while (q < len) {
+          final int ch = line.codeUnitAt(q);
+          if (ch == 0x20 || ch == 0x09 || ch == 0x0A || ch == 0x0D) {
+            break;
+          }
+          if (ch == 0x28 /* '(' */) {
+            parenDepth++;
+            q++;
+          } else if (ch == 0x29 /* ')' */) {
+            if (parenDepth == 0) break;
+            parenDepth--;
+            q++;
+          } else {
+            q++;
+          }
+        }
+        dest = line.substring(dStart, q);
+      }
+
+      while (q < len &&
+          (line.codeUnitAt(q) == 0x20 || line.codeUnitAt(q) == 0x09)) {
+        q++;
+      }
+      // Optional title `"..."` / `'...'` / `(...)`
+      if (q < len &&
+          (line.codeUnitAt(q) == 0x22 ||
+              line.codeUnitAt(q) == 0x27 ||
+              line.codeUnitAt(q) == 0x28)) {
+        final int closeCode =
+            line.codeUnitAt(q) == 0x28 ? 0x29 : line.codeUnitAt(q);
+        q++;
+        bool closedTitle = false;
+        while (q < len) {
+          if (line.codeUnitAt(q) == 0x5C && q + 1 < len) {
+            q += 2;
+            continue;
+          }
+          if (line.codeUnitAt(q) == closeCode) {
+            q++;
+            closedTitle = true;
+            break;
+          }
+          q++;
+        }
+        if (!closedTitle) {
+          dest = null;
+        }
+        while (q < len &&
+            (line.codeUnitAt(q) == 0x20 || line.codeUnitAt(q) == 0x09)) {
+          q++;
+        }
+      }
+      if (q < len && line.codeUnitAt(q) == 0x29 /* ')' */) {
+        validClose = true;
+        q++;
+      }
+
+      if (validClose && dest != null) {
+        final String? pinnedUrl = sanitizePinnedBlossomAttachmentUrl(
+          dest.trim(),
+          allowedBlossomOriginUrl: allowedBlossomOriginUrl,
+        );
+        if (pinnedUrl != null) {
+          images.add(
+            LessonBlossomImageBlock(
+              altText: altText,
+              imageUrl: pinnedUrl,
+            ),
+          );
+        } else {
+          droppedCount++;
+        }
+        i = q;
+      } else {
+        droppedCount++;
+        i = q < len ? q : len;
+      }
+      continue;
+    }
+
+    remainder.writeCharCode(line.codeUnitAt(i));
+    i++;
+  }
+
+  return (
+    images: images,
+    remainingText: remainder.toString().trim(),
+    droppedCount: droppedCount,
+  );
+}
 
 const List<String> _rawHtmlForbiddenNeedles = <String>[
   '<script',
@@ -391,6 +617,13 @@ ParsedLessonMarkdown parseLessonMarkdown(
       continue;
     }
 
+    // SEC-FB-04: Drop Markdown link reference definitions (`[ref]: https://...`) silently
+    // so reference-style external URLs never render or leak.
+    if (_isMarkdownLinkReferenceDefinitionLine(rawLine)) {
+      flushParagraph();
+      continue;
+    }
+
     // Standalone clean YouTube URL line -> Click-to-Play video block
     final String? ytId = extractYoutubeVideoId(trimmed);
     if (ytId != null) {
@@ -404,27 +637,30 @@ ParsedLessonMarkdown parseLessonMarkdown(
       continue;
     }
 
-    // Standalone Markdown image line -> ONLY origin-pinned community Blossom images allowed
-    final RegExpMatch? imgMatch = _markdownImageLinePattern.firstMatch(trimmed);
-    if (imgMatch != null) {
-      flushParagraph();
-      final String alt = (imgMatch.group(1) ?? '').trim();
-      final String rawUrl = (imgMatch.group(2) ?? '').trim();
-      final String? pinnedUrl = sanitizePinnedBlossomAttachmentUrl(
-        rawUrl,
+    // Linear zero-backtracking Markdown image scanner (`SEC-FB-04`):
+    // supports nested `[...]` alt text, `<url>`, optional titles; drops unpinned external & ref-style images!
+    if (trimmed.contains('![')) {
+      final ({
+        List<LessonBlossomImageBlock> images,
+        String remainingText,
+        int droppedCount,
+      }) imgScan = _extractLinearPinnedMarkdownImages(
+        trimmed,
         allowedBlossomOriginUrl: allowedBlossomOriginUrl,
       );
-      if (pinnedUrl != null) {
-        blocks.add(
-          LessonBlossomImageBlock(
-            altText: alt,
-            imageUrl: pinnedUrl,
-          ),
-        );
-      } else {
-        droppedUnpinnedImages++;
+      droppedUnpinnedImages += imgScan.droppedCount;
+      if (imgScan.images.isNotEmpty || imgScan.droppedCount > 0) {
+        flushParagraph();
+        if (imgScan.remainingText.isNotEmpty) {
+          blocks.add(
+            LessonParagraphBlock(
+              spans: parseLessonInlineSpans(imgScan.remainingText),
+            ),
+          );
+        }
+        blocks.addAll(imgScan.images);
+        continue;
       }
-      continue;
     }
 
     // Headings (`### `, `## `, `# `)

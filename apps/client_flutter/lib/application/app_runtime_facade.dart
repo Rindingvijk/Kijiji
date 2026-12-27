@@ -1124,6 +1124,7 @@ abstract class AppRuntimeFacade {
   List<ClassroomCourseModel> loadClassroomCourses({
     List<String>? callerRolesOverride,
   });
+  bool recordClassroomCourseOpened(String courseId);
   List<ClassroomCertificateModel> loadClassroomCertificates();
   List<ClassroomCertificateModel> loadProfileVisibleCertificates(String pubkey);
   ClassroomLessonCompletionResult completeClassroomLesson({
@@ -8581,6 +8582,23 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
   }
 
   @override
+  bool recordClassroomCourseOpened(String courseId) {
+    final int idx = _classroomCourses.indexWhere(
+      (ClassroomCourseModel c) => c.id == courseId,
+    );
+    if (idx < 0) return false;
+    final ClassroomCourseModel course = _classroomCourses[idx];
+    if (!canLearnerAccessCourse(course.allowedRoles, _activeMemberRoles)) {
+      return false;
+    }
+    if (course.enrolledAtUnix != null) {
+      return true;
+    }
+    _classroomCourses[idx] = course.copyWith(enrolledAtUnix: nowUnix);
+    return true;
+  }
+
+  @override
   List<ClassroomCertificateModel> loadClassroomCertificates() =>
       List<ClassroomCertificateModel>.unmodifiable(_classroomCertificates);
 
@@ -8659,7 +8677,7 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
       );
     }
     final ClassroomLessonModel lesson = course.lessons[lessonIdx];
-    if (lesson.isDripLocked) {
+    if (lesson.isLocked) {
       return ClassroomLessonCompletionResult(
         courseId: courseId,
         lessonId: lessonId,
@@ -8670,7 +8688,7 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
         progressRecipientCount: 0,
         courseCompletedNow: false,
         errorCode: 'CLASSROOM_DRIP_LOCKED',
-        message: 'This lesson is still drip-locked.',
+        message: 'This lesson is currently locked.',
       );
     }
 
@@ -8697,10 +8715,32 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
 
     final List<ClassroomLessonModel> nextLessons =
         List<ClassroomLessonModel>.of(course.lessons);
+    final int bestScore = lesson.bestQuizScorePct != null &&
+            lesson.bestQuizScorePct! > scorePct
+        ? lesson.bestQuizScorePct!
+        : scorePct;
     nextLessons[lessonIdx] = lesson.copyWith(
       isCompleted: true,
       lastQuizScorePct: scorePct,
+      bestQuizScorePct: lesson.hasQuiz ? bestScore : lesson.bestQuizScorePct,
+      quizPassed: lesson.hasQuiz ? true : lesson.quizPassed,
+      completedAtUnix: lesson.completedAtUnix ?? nowUnix,
     );
+    // Re-evaluate immediate dependent lessons whose lock depended on this lesson in FakeAppRuntimeFacade.
+    for (int j = 0; j < nextLessons.length; j++) {
+      final ClassroomLessonModel candidate = nextLessons[j];
+      if (candidate.isLocked &&
+          (candidate.lockReason == 'prerequisite_incomplete' ||
+              candidate.lockReason == 'quiz_pass_required') &&
+          (candidate.prerequisiteLessonId == lessonId ||
+              (candidate.prerequisiteLessonId == null && j == lessonIdx + 1))) {
+        nextLessons[j] = candidate.copyWith(
+          isDripLocked: false,
+          lockState: 'unlocked',
+          lockReason: 'unlocked',
+        );
+      }
+    }
 
     final bool wasAlreadyCompleted = course.isCompleted;
     ClassroomCourseModel updatedCourse = course.copyWith(lessons: nextLessons);
@@ -13354,7 +13394,10 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
     final bool hasProtected = request.tags.any(
       (List<String> t) => t.length == 1 && t[0] == '-',
     );
-    if (!hasProtected || (request.kind != 30004 && request.kind != 30023)) {
+    if (!hasProtected ||
+        (request.kind != 30004 &&
+            request.kind != 30023 &&
+            request.kind != 5)) {
       return AdminSignCompleteResult(
         success: false,
         errorCode: 'RELAY_SCOPE_LEAK_BLOCKED',
@@ -13375,6 +13418,48 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
     _pendingAdminSignRequests.removeWhere(
       (PendingAdminSignRequestModel r) => r.reqId == request.reqId,
     );
+
+    if (request.isPermanentDelete) {
+      final List<String> deletedCoords = <String>[];
+      for (final List<String> t in request.tags) {
+        if (t.length == 2 && t[0] == 'a') {
+          deletedCoords.add(t[1]);
+          final List<String> parts = t[1].split(':');
+          if (parts.length == 3) {
+            if (parts[0] == '30004') {
+              _classroomCourses.removeWhere(
+                (ClassroomCourseModel c) => c.id == parts[2],
+              );
+            } else if (parts[0] == '30023') {
+              for (int i = 0; i < _classroomCourses.length; i++) {
+                final ClassroomCourseModel c = _classroomCourses[i];
+                final List<ClassroomLessonModel> remaining = c.lessons
+                    .where((ClassroomLessonModel l) => l.id != parts[2])
+                    .toList(growable: false);
+                if (remaining.length != c.lessons.length) {
+                  _classroomCourses[i] = c.copyWith(lessons: remaining);
+                }
+              }
+            }
+          }
+        }
+      }
+      return AdminSignCompleteResult(
+        success: true,
+        reqId: request.reqId,
+        status: 'completed',
+        eventId: 'e' * 64,
+        kind: 5,
+        dSlug: request.dSlug,
+        deletedCount: deletedCoords.length,
+        deletedCoords: List<String>.unmodifiable(deletedCoords),
+        deletedEventIds: List<String>.unmodifiable(
+          List<String>.filled(deletedCoords.length, 'f' * 64),
+        ),
+        message: 'Permanently deleted from Classroom.',
+        traceId: traceId,
+      );
+    }
 
     // Project newly signed kind:30004 course straight into local Classroom catalog!
     if (request.kind == 30004) {

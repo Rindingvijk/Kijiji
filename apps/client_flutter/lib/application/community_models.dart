@@ -1311,7 +1311,20 @@ class ClassroomQuizModel {
   }
 }
 
-/// Rich offline-first Nostr `kind:30023` Classroom Lesson (`ADR-0006` §9).
+/// Ordered Classroom course module/section (`ADR-0006` §17.1 & §17.4).
+class ClassroomModuleModel {
+  const ClassroomModuleModel({
+    required this.id,
+    required this.title,
+    required this.order,
+  });
+
+  final String id;
+  final String title;
+  final int order;
+}
+
+/// Rich offline-first Nostr `kind:30023` Classroom Lesson (`ADR-0006` §9 & §17.4).
 class ClassroomLessonModel {
   const ClassroomLessonModel({
     required this.id,
@@ -1333,7 +1346,24 @@ class ClassroomLessonModel {
     this.blossomVideoUrl,
     this.quiz,
     this.lastQuizScorePct,
-  });
+    this.status = 'published',
+    this.publishAtUnix,
+    this.moduleId,
+    String? lockState,
+    String? lockReason,
+    this.unlockAtUnix,
+    int? unlockInDays,
+    this.prerequisiteLessonId,
+    this.prerequisiteTitle,
+    this.videoUrl,
+    this.audioDurationSecs,
+    this.quizRequiredToAdvance = false,
+    this.quizPassed = false,
+    this.bestQuizScorePct,
+    this.completedAtUnix,
+  })  : lockState = lockState ?? (isDripLocked ? 'locked' : 'unlocked'),
+        lockReason = lockReason ?? (isDripLocked ? 'scheduled_date' : 'unlocked'),
+        unlockInDays = unlockInDays ?? (dripUnlockDaysRemaining ?? 0);
 
   final String id;
   final String courseId;
@@ -1354,14 +1384,35 @@ class ClassroomLessonModel {
   final String? blossomVideoUrl;
   final ClassroomQuizModel? quiz;
   final int? lastQuizScorePct;
+  final String status;
+  final int? publishAtUnix;
+  final String? moduleId;
+  final String lockState;
+  final String lockReason;
+  final int? unlockAtUnix;
+  final int unlockInDays;
+  final String? prerequisiteLessonId;
+  final String? prerequisiteTitle;
+  final String? videoUrl;
+  final int? audioDurationSecs;
+  final bool quizRequiredToAdvance;
+  final bool quizPassed;
+  final int? bestQuizScorePct;
+  final int? completedAtUnix;
+
+  bool get isLocked => lockState == 'locked' || isDripLocked;
 
   bool get hasAudio =>
       (audioUrl != null && audioUrl!.trim().isNotEmpty) ||
-      (audioDurationLabel != null && audioDurationLabel!.trim().isNotEmpty);
+      (audioDurationLabel != null && audioDurationLabel!.trim().isNotEmpty) ||
+      (audioDurationSecs != null && audioDurationSecs! > 0);
 
   bool get hasPdf =>
       (pdfUrl != null && pdfUrl!.trim().isNotEmpty) ||
       (pdfTitle != null && pdfTitle!.trim().isNotEmpty);
+
+  bool get hasYoutubeVideo =>
+      videoUrl != null && videoUrl!.trim().isNotEmpty;
 
   bool get hasBlossomVideo =>
       blossomVideoUrl != null && blossomVideoUrl!.trim().isNotEmpty;
@@ -1369,11 +1420,13 @@ class ClassroomLessonModel {
   bool get hasQuiz => quiz != null && quiz!.questions.isNotEmpty;
 
   String get dripStatusLabel {
-    if (!isDripLocked) {
+    if (!isLocked) {
       return isCompleted ? 'Completed' : 'Ready';
     }
-    if (dripUnlockDaysRemaining != null && dripUnlockDaysRemaining! > 0) {
-      final int days = dripUnlockDaysRemaining!;
+    final int days = unlockInDays > 0
+        ? unlockInDays
+        : (dripUnlockDaysRemaining ?? 0);
+    if (days > 0) {
       return days == 1 ? 'Unlocks in 1 day' : 'Unlocks in $days days';
     }
     return 'Unlocks soon';
@@ -1399,7 +1452,27 @@ class ClassroomLessonModel {
     String? blossomVideoUrl,
     ClassroomQuizModel? quiz,
     int? lastQuizScorePct,
+    String? status,
+    int? publishAtUnix,
+    String? moduleId,
+    String? lockState,
+    String? lockReason,
+    int? unlockAtUnix,
+    int? unlockInDays,
+    String? prerequisiteLessonId,
+    String? prerequisiteTitle,
+    String? videoUrl,
+    int? audioDurationSecs,
+    bool? quizRequiredToAdvance,
+    bool? quizPassed,
+    int? bestQuizScorePct,
+    int? completedAtUnix,
   }) {
+    final bool nextIsDripLocked = isDripLocked ?? this.isDripLocked;
+    final String nextLockState = lockState ??
+        (isDripLocked != null
+            ? (nextIsDripLocked ? 'locked' : 'unlocked')
+            : this.lockState);
     return ClassroomLessonModel(
       id: id ?? this.id,
       courseId: courseId ?? this.courseId,
@@ -1409,7 +1482,7 @@ class ClassroomLessonModel {
       formatLabel: formatLabel ?? this.formatLabel,
       markdownBody: markdownBody ?? this.markdownBody,
       isCompleted: isCompleted ?? this.isCompleted,
-      isDripLocked: isDripLocked ?? this.isDripLocked,
+      isDripLocked: nextIsDripLocked,
       dripUnlockDaysRemaining:
           dripUnlockDaysRemaining ?? this.dripUnlockDaysRemaining,
       hasAssignment: hasAssignment ?? this.hasAssignment,
@@ -1421,6 +1494,22 @@ class ClassroomLessonModel {
       blossomVideoUrl: blossomVideoUrl ?? this.blossomVideoUrl,
       quiz: quiz ?? this.quiz,
       lastQuizScorePct: lastQuizScorePct ?? this.lastQuizScorePct,
+      status: status ?? this.status,
+      publishAtUnix: publishAtUnix ?? this.publishAtUnix,
+      moduleId: moduleId ?? this.moduleId,
+      lockState: nextLockState,
+      lockReason: lockReason ?? this.lockReason,
+      unlockAtUnix: unlockAtUnix ?? this.unlockAtUnix,
+      unlockInDays: unlockInDays ?? this.unlockInDays,
+      prerequisiteLessonId: prerequisiteLessonId ?? this.prerequisiteLessonId,
+      prerequisiteTitle: prerequisiteTitle ?? this.prerequisiteTitle,
+      videoUrl: videoUrl ?? this.videoUrl,
+      audioDurationSecs: audioDurationSecs ?? this.audioDurationSecs,
+      quizRequiredToAdvance:
+          quizRequiredToAdvance ?? this.quizRequiredToAdvance,
+      quizPassed: quizPassed ?? this.quizPassed,
+      bestQuizScorePct: bestQuizScorePct ?? this.bestQuizScorePct,
+      completedAtUnix: completedAtUnix ?? this.completedAtUnix,
     );
   }
 
@@ -1439,9 +1528,9 @@ class ClassroomLessonModel {
       formatLabel: formatLabel,
       statusLabel: isCompleted
           ? 'Completed'
-          : (isDripLocked ? dripStatusLabel : 'In Progress'),
+          : (isLocked ? dripStatusLabel : 'In Progress'),
       isCompleted: isCompleted,
-      isDripLocked: isDripLocked,
+      isDripLocked: isLocked,
       lessonBodyPlainText: markdownBody,
       quizQuestion: firstQ?.prompt ?? '',
       quizChoices: firstQ != null
@@ -1455,7 +1544,7 @@ class ClassroomLessonModel {
   }
 }
 
-/// Role-scoped Nostr `kind:30004` Classroom Course (`ADR-0006` §9).
+/// Role-scoped Nostr `kind:30004` Classroom Course (`ADR-0006` §9 & §17.4).
 class ClassroomCourseModel {
   const ClassroomCourseModel({
     required this.id,
@@ -1475,6 +1564,14 @@ class ClassroomCourseModel {
     this.rewardStatus = ClassroomRewardStatus.none,
     this.certificateId,
     this.certificateShowOnProfile = false,
+    this.status = 'published',
+    this.publishAtUnix,
+    this.pacingMode = 'free',
+    this.requireSequentialOrder = false,
+    this.requireQuizPass = false,
+    this.cohortStartUnix,
+    this.enrolledAtUnix,
+    this.modules = const <ClassroomModuleModel>[],
     this.lessons = const <ClassroomLessonModel>[],
   });
 
@@ -1495,6 +1592,14 @@ class ClassroomCourseModel {
   final ClassroomRewardStatus rewardStatus;
   final String? certificateId;
   final bool certificateShowOnProfile;
+  final String status;
+  final int? publishAtUnix;
+  final String pacingMode;
+  final bool requireSequentialOrder;
+  final bool requireQuizPass;
+  final int? cohortStartUnix;
+  final int? enrolledAtUnix;
+  final List<ClassroomModuleModel> modules;
   final List<ClassroomLessonModel> lessons;
 
   int get completedLessonsCount =>
@@ -1511,7 +1616,9 @@ class ClassroomCourseModel {
 
   ClassroomLessonModel? get nextActiveLesson {
     for (final ClassroomLessonModel lesson in lessons) {
-      if (!lesson.isCompleted && !lesson.isDripLocked) {
+      if (!lesson.isCompleted &&
+          lesson.lockState == 'unlocked' &&
+          !lesson.isDripLocked) {
         return lesson;
       }
     }
@@ -1570,6 +1677,14 @@ class ClassroomCourseModel {
     ClassroomRewardStatus? rewardStatus,
     String? certificateId,
     bool? certificateShowOnProfile,
+    String? status,
+    int? publishAtUnix,
+    String? pacingMode,
+    bool? requireSequentialOrder,
+    bool? requireQuizPass,
+    int? cohortStartUnix,
+    int? enrolledAtUnix,
+    List<ClassroomModuleModel>? modules,
     List<ClassroomLessonModel>? lessons,
   }) {
     return ClassroomCourseModel(
@@ -1591,6 +1706,15 @@ class ClassroomCourseModel {
       certificateId: certificateId ?? this.certificateId,
       certificateShowOnProfile:
           certificateShowOnProfile ?? this.certificateShowOnProfile,
+      status: status ?? this.status,
+      publishAtUnix: publishAtUnix ?? this.publishAtUnix,
+      pacingMode: pacingMode ?? this.pacingMode,
+      requireSequentialOrder:
+          requireSequentialOrder ?? this.requireSequentialOrder,
+      requireQuizPass: requireQuizPass ?? this.requireQuizPass,
+      cohortStartUnix: cohortStartUnix ?? this.cohortStartUnix,
+      enrolledAtUnix: enrolledAtUnix ?? this.enrolledAtUnix,
+      modules: modules ?? this.modules,
       lessons: lessons ?? this.lessons,
     );
   }
@@ -4598,11 +4722,12 @@ class PendingAdminSignRequestModel {
   String get targetSlug => dSlug;
 
   bool get isClassroom =>
-      reqId.startsWith('srq_') || kind == 30004 || kind == 30023;
+      reqId.startsWith('srq_') || kind == 30004 || kind == 30023 || kind == 5;
   bool get isGovernance =>
       reqId.startsWith('gsq_') || kind == 1 || kind == 30078;
   bool get isCourse => kind == 30004;
   bool get isLesson => kind == 30023;
+  bool get isPermanentDelete => kind == 5;
   bool get isAnnouncement => kind == 1;
   bool get isCommunityGroup => kind == 30078;
 
@@ -4612,6 +4737,8 @@ class PendingAdminSignRequestModel {
         return 'Course';
       case 30023:
         return 'Lesson';
+      case 5:
+        return 'Permanent Delete';
       case 1:
         return 'Announcement';
       case 30078:
@@ -4671,7 +4798,7 @@ class PendingAdminSignRequestModel {
     final String summaryLabel = (m['summary_label'] ?? '').toString().trim();
     final String dSlug = (m['d_slug'] ?? '').toString().trim();
     if (reqId.isEmpty ||
-        (kind != 30004 && kind != 30023) ||
+        (kind != 30004 && kind != 30023 && kind != 5) ||
         summaryLabel.isEmpty ||
         dSlug.isEmpty) {
       return null;
@@ -4748,6 +4875,9 @@ class AdminSignCompleteResult {
     this.eventId,
     this.kind,
     this.dSlug,
+    this.deletedCount,
+    this.deletedCoords = const <String>[],
+    this.deletedEventIds = const <String>[],
     this.errorCode,
     this.traceId,
   });
@@ -4759,6 +4889,9 @@ class AdminSignCompleteResult {
   final String? eventId;
   final int? kind;
   final String? dSlug;
+  final int? deletedCount;
+  final List<String> deletedCoords;
+  final List<String> deletedEventIds;
   final String? errorCode;
   final String? traceId;
 

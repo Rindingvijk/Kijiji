@@ -6447,6 +6447,13 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     if (id.isEmpty) return null;
     final int dripDays =
         (m['drip_unlock_days_remaining'] as num?)?.toInt() ?? 0;
+    final int unlockInDays =
+        (m['unlock_in_days'] as num?)?.toInt() ?? dripDays;
+    final bool isDripLocked = (m['is_drip_locked'] as bool?) ?? false;
+    final String lockState = _nonEmptyString(m['lock_state']) ??
+        (isDripLocked ? 'locked' : 'unlocked');
+    final String lockReason = _nonEmptyString(m['lock_reason']) ??
+        (isDripLocked ? 'scheduled_date' : 'unlocked');
     return ClassroomLessonModel(
       id: id,
       courseId: (m['course_id'] ?? '').toString(),
@@ -6456,7 +6463,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       formatLabel: (m['format_label'] ?? '').toString(),
       markdownBody: (m['markdown_body'] ?? '').toString(),
       isCompleted: (m['is_completed'] as bool?) ?? false,
-      isDripLocked: (m['is_drip_locked'] as bool?) ?? false,
+      isDripLocked: isDripLocked || lockState == 'locked',
       dripUnlockDaysRemaining: dripDays > 0 ? dripDays : null,
       hasAssignment: (m['has_assignment'] as bool?) ?? false,
       audioUrl: _nonEmptyString(m['audio_url']),
@@ -6467,7 +6474,32 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       blossomVideoUrl: _nonEmptyString(m['blossom_video_url']),
       quiz: _parseClassroomQuizDto(m['quiz']),
       lastQuizScorePct: (m['last_quiz_score_pct'] as num?)?.toInt(),
+      status: _nonEmptyString(m['status']) ?? 'published',
+      publishAtUnix: (m['publish_at_unix'] as num?)?.toInt(),
+      moduleId: _nonEmptyString(m['module_id']),
+      lockState: lockState,
+      lockReason: lockReason,
+      unlockAtUnix: (m['unlock_at_unix'] as num?)?.toInt(),
+      unlockInDays: unlockInDays,
+      prerequisiteLessonId: _nonEmptyString(m['prerequisite_lesson_id']),
+      prerequisiteTitle: _nonEmptyString(m['prerequisite_title']),
+      videoUrl: _nonEmptyString(m['video_url']),
+      audioDurationSecs: (m['audio_duration_secs'] as num?)?.toInt(),
+      quizRequiredToAdvance: (m['quiz_required_to_advance'] as bool?) ?? false,
+      quizPassed: (m['quiz_passed'] as bool?) ?? false,
+      bestQuizScorePct: (m['best_quiz_score_pct'] as num?)?.toInt(),
+      completedAtUnix: (m['completed_at_unix'] as num?)?.toInt(),
     );
+  }
+
+  static ClassroomModuleModel? _parseClassroomModuleDto(Object? raw) {
+    if (raw is! Map<Object?, Object?>) return null;
+    final Map<String, dynamic> m = Map<String, dynamic>.from(raw);
+    final String id = (m['id'] ?? '').toString().trim();
+    final String title = (m['title'] ?? '').toString().trim();
+    if (id.isEmpty || title.isEmpty) return null;
+    final int order = (m['order'] as num?)?.toInt() ?? 0;
+    return ClassroomModuleModel(id: id, title: title, order: order);
   }
 
   static ClassroomCertificateModel? _parseClassroomCertificateDto(Object? raw) {
@@ -6503,6 +6535,12 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
             .map((dynamic e) => e.toString().trim().toLowerCase())
             .where((String s) => s.isNotEmpty)
             .toList(growable: false);
+    final List<ClassroomModuleModel> modules = <ClassroomModuleModel>[];
+    for (final dynamic rm
+        in (m['modules'] as List<dynamic>?) ?? const <dynamic>[]) {
+      final ClassroomModuleModel? parsed = _parseClassroomModuleDto(rm);
+      if (parsed != null) modules.add(parsed);
+    }
     final List<ClassroomLessonModel> lessons = <ClassroomLessonModel>[];
     for (final dynamic rl
         in (m['lessons'] as List<dynamic>?) ?? const <dynamic>[]) {
@@ -6527,6 +6565,15 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       certificateId: _nonEmptyString(m['certificate_id']),
       certificateShowOnProfile:
           (m['certificate_show_on_profile'] as bool?) ?? false,
+      status: _nonEmptyString(m['status']) ?? 'published',
+      publishAtUnix: (m['publish_at_unix'] as num?)?.toInt(),
+      pacingMode: _nonEmptyString(m['pacing_mode']) ?? 'free',
+      requireSequentialOrder:
+          (m['require_sequential_order'] as bool?) ?? false,
+      requireQuizPass: (m['require_quiz_pass'] as bool?) ?? false,
+      cohortStartUnix: (m['cohort_start_unix'] as num?)?.toInt(),
+      enrolledAtUnix: (m['enrolled_at_unix'] as num?)?.toInt(),
+      modules: List<ClassroomModuleModel>.unmodifiable(modules),
       lessons: List<ClassroomLessonModel>.unmodifiable(lessons),
     );
   }
@@ -6648,6 +6695,28 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       return overview.courses;
     }
     return _contentDelegate.loadClassroomCourses();
+  }
+
+  @override
+  bool recordClassroomCourseOpened(String courseId) {
+    _ensureOpen();
+    final String cleanId = courseId.trim();
+    if (cleanId.isEmpty) return false;
+    _guardNoNul(cleanId, 'courseId');
+    final Map<String, dynamic> resp = dispatchRuntimeCommandJson(
+      <String, dynamic>{
+        'command': 'record_classroom_course_opened',
+        'course_id': cleanId,
+      },
+      traceId: 'dart-ffi-classroom-open-${_cmdCounter++}',
+    );
+    if (resp['status'] == 'ok') {
+      return true;
+    }
+    if (!isLiveCommunityMode) {
+      return _contentDelegate.recordClassroomCourseOpened(cleanId);
+    }
+    return false;
   }
 
   @override
@@ -13105,16 +13174,33 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       final Map<String, dynamic> dto = _parseOkJsonPayload(resp, traceId);
       final String status = _nonEmptyString(dto['status']) ?? '';
       final String? eventId = _nonEmptyString(dto['event_id']);
+      final int kind = (dto['kind'] as num?)?.toInt() ?? request.kind;
       final bool ok = status == 'completed' && eventId != null;
+      final int? deletedCount = (dto['deleted_count'] as num?)?.toInt();
+      final List<String> deletedCoords =
+          ((dto['deleted_coords'] as List<dynamic>?) ?? const <dynamic>[])
+              .map((dynamic e) => e.toString())
+              .where((String s) => s.isNotEmpty)
+              .toList(growable: false);
+      final List<String> deletedEventIds =
+          ((dto['deleted_event_ids'] as List<dynamic>?) ?? const <dynamic>[])
+              .map((dynamic e) => e.toString())
+              .where((String s) => s.isNotEmpty)
+              .toList(growable: false);
       return AdminSignCompleteResult(
         success: ok,
         reqId: _nonEmptyString(dto['req_id']) ?? request.reqId,
         status: status,
         eventId: eventId,
-        kind: (dto['kind'] as num?)?.toInt() ?? request.kind,
+        kind: kind,
         dSlug: _nonEmptyString(dto['d_slug']) ?? request.dSlug,
+        deletedCount: deletedCount,
+        deletedCoords: List<String>.unmodifiable(deletedCoords),
+        deletedEventIds: List<String>.unmodifiable(deletedEventIds),
         message: ok
-            ? 'Signed & published to Classroom!'
+            ? (kind == 5
+                ? 'Permanently deleted from Classroom.'
+                : 'Signed & published to Classroom!')
             : 'Could not complete Classroom signature.',
         traceId: traceId,
       );

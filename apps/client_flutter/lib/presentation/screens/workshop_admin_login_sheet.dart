@@ -210,7 +210,9 @@ class _WorkshopAdminLoginSheetState extends State<WorkshopAdminLoginSheet> {
               ? (req.isAnnouncement
                   ? 'Announcement signed & published!'
                   : 'Community group signed & published!')
-              : 'Signed & published to Classroom!';
+              : (req.isPermanentDelete
+                  ? 'Permanently deleted from Classroom.'
+                  : 'Signed & published to Classroom!');
           _signErrorMessage = null;
         });
         // Trigger community sync (best-effort) so Classroom / Townsquare / Chats reflect the event immediately!
@@ -1129,6 +1131,7 @@ class _WorkshopAdminLoginSheetState extends State<WorkshopAdminLoginSheet> {
 
   Widget _buildPendingSignRequestCard(PendingAdminSignRequestModel req) {
     final bool isSigningThis = _signingReqId == req.reqId;
+    final bool isDelete = req.isPermanentDelete;
     final List<String> roleLabels = req.roleDisplayLabels;
 
     return Container(
@@ -1136,9 +1139,16 @@ class _WorkshopAdminLoginSheetState extends State<WorkshopAdminLoginSheet> {
       margin: const EdgeInsets.only(bottom: 10),
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
-        color: KijijiTokens.surfacePaper,
+        color: isDelete
+            ? KijijiTokens.surfaceCardWhite
+            : KijijiTokens.surfacePaper,
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: KijijiTokens.surfaceCappuccino, width: 1),
+        border: Border.all(
+          color: isDelete
+              ? KijijiTokens.statusDanger.withAlpha(130)
+              : KijijiTokens.surfaceCappuccino,
+          width: isDelete ? 1.5 : 1,
+        ),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1150,32 +1160,40 @@ class _WorkshopAdminLoginSheetState extends State<WorkshopAdminLoginSheet> {
                 padding:
                     const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
                 decoration: BoxDecoration(
-                  color: (req.isCourse || req.isAnnouncement)
-                      ? KijijiTokens.surfaceSunGold
-                      : KijijiTokens.surfaceCardWhite,
+                  color: isDelete
+                      ? KijijiTokens.statusDangerTint
+                      : ((req.isCourse || req.isAnnouncement)
+                          ? KijijiTokens.surfaceSunGold
+                          : KijijiTokens.surfaceCardWhite),
                   borderRadius: BorderRadius.circular(999),
                 ),
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: <Widget>[
                     KijijiStiftIcon(
-                      req.isCourse
-                          ? StiftIconId.graduationCap
-                          : (req.isLesson
-                              ? StiftIconId.book
-                              : (req.isAnnouncement
-                                  ? StiftIconId.megaphone
-                                  : StiftIconId.people)),
+                      isDelete
+                          ? StiftIconId.trash
+                          : (req.isCourse
+                              ? StiftIconId.graduationCap
+                              : (req.isLesson
+                                  ? StiftIconId.book
+                                  : (req.isAnnouncement
+                                      ? StiftIconId.megaphone
+                                      : StiftIconId.people))),
                       size: 12,
-                      color: KijijiTokens.surfaceEspresso,
+                      color: isDelete
+                          ? KijijiTokens.statusDanger
+                          : KijijiTokens.surfaceEspresso,
                     ),
                     const SizedBox(width: 4),
                     Text(
                       req.kindLabel,
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 11,
                         fontWeight: FontWeight.w800,
-                        color: KijijiTokens.surfaceEspresso,
+                        color: isDelete
+                            ? KijijiTokens.statusDanger
+                            : KijijiTokens.surfaceEspresso,
                       ),
                     ),
                   ],
@@ -1225,6 +1243,18 @@ class _WorkshopAdminLoginSheetState extends State<WorkshopAdminLoginSheet> {
               color: KijijiTokens.inkPrimary,
             ),
           ),
+          if (isDelete) ...<Widget>[
+            const SizedBox(height: 6),
+            const Text(
+              'Permanently deletes this Classroom item from your community relay. This action cannot be undone.',
+              style: TextStyle(
+                fontSize: 12,
+                height: 1.35,
+                fontWeight: FontWeight.w600,
+                color: KijijiTokens.statusDanger,
+              ),
+            ),
+          ],
           if (roleLabels.isNotEmpty) ...<Widget>[
             const SizedBox(height: 6),
             Row(
@@ -1258,7 +1288,9 @@ class _WorkshopAdminLoginSheetState extends State<WorkshopAdminLoginSheet> {
                   ? null
                   : () => _signAndPublishRequest(req).ignore(),
               style: FilledButton.styleFrom(
-                backgroundColor: KijijiTokens.surfaceEspresso,
+                backgroundColor: isDelete
+                    ? KijijiTokens.statusDanger
+                    : KijijiTokens.surfaceEspresso,
                 foregroundColor: const Color(0xFFFFFFFF),
               ),
               icon: isSigningThis
@@ -1270,14 +1302,19 @@ class _WorkshopAdminLoginSheetState extends State<WorkshopAdminLoginSheet> {
                         color: Color(0xFFFFFFFF),
                       ),
                     )
-                  : const KijijiStiftIcon(
-                      StiftIconId.key,
+                  : KijijiStiftIcon(
+                      isDelete ? StiftIconId.trash : StiftIconId.key,
                       size: 16,
-                      color: KijijiTokens.surfaceSunGold,
+                      color: isDelete
+                          ? const Color(0xFFFFFFFF)
+                          : KijijiTokens.surfaceSunGold,
                     ),
-              label: const Text(
-                'Sign & Publish',
-                style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800),
+              label: Text(
+                isDelete ? 'Sign & Delete Permanently' : 'Sign & Publish',
+                style: const TextStyle(
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w800,
+                ),
               ),
             ),
           ),

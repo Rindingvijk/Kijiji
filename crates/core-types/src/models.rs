@@ -517,6 +517,220 @@ pub enum ClassroomRewardStatus {
     SpotsFilled,
 }
 
+/// Publication lifecycle status for `kind:30004` courses and `kind:30023` lessons (`ADR-0006` §17.1 & §17.2).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClassroomPublishStatus {
+    Draft,
+    Scheduled,
+    #[default]
+    Published,
+    Archived,
+}
+
+impl ClassroomPublishStatus {
+    #[must_use]
+    pub const fn as_tag_str(self) -> &'static str {
+        match self {
+            Self::Draft => "draft",
+            Self::Scheduled => "scheduled",
+            Self::Published => "published",
+            Self::Archived => "archived",
+        }
+    }
+
+    #[must_use]
+    pub fn from_tag_str(raw: &str) -> Option<Self> {
+        match raw {
+            "draft" => Some(Self::Draft),
+            "scheduled" => Some(Self::Scheduled),
+            "published" => Some(Self::Published),
+            "archived" => Some(Self::Archived),
+            _ => None,
+        }
+    }
+}
+
+/// Course-level pacing strategy (`ADR-0006` §17.1 & §17.4).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClassroomPacingMode {
+    #[default]
+    Free,
+    Sequential,
+    Scheduled,
+    RelativeDays,
+    Manual,
+}
+
+impl ClassroomPacingMode {
+    #[must_use]
+    pub const fn as_tag_str(self) -> &'static str {
+        match self {
+            Self::Free => "free",
+            Self::Sequential => "sequential",
+            Self::Scheduled => "scheduled",
+            Self::RelativeDays => "relative_days",
+            Self::Manual => "manual",
+        }
+    }
+
+    #[must_use]
+    pub fn from_tag_str(raw: &str) -> Option<Self> {
+        match raw {
+            "free" => Some(Self::Free),
+            "sequential" => Some(Self::Sequential),
+            "scheduled" => Some(Self::Scheduled),
+            "relative_days" => Some(Self::RelativeDays),
+            "manual" => Some(Self::Manual),
+            _ => None,
+        }
+    }
+}
+
+/// Anchor timestamp used by `RelativeDays` drip schedules (`ADR-0006` §17.1 & §17.4).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClassroomDripAnchor {
+    #[default]
+    Enrollment,
+    PreviousLesson,
+    CohortStart,
+}
+
+impl ClassroomDripAnchor {
+    #[must_use]
+    pub const fn as_tag_str(self) -> &'static str {
+        match self {
+            Self::Enrollment => "enrollment",
+            Self::PreviousLesson => "previous_lesson",
+            Self::CohortStart => "cohort_start",
+        }
+    }
+
+    #[must_use]
+    pub fn from_tag_str(raw: &str) -> Option<Self> {
+        match raw {
+            "enrollment" => Some(Self::Enrollment),
+            "previous_lesson" => Some(Self::PreviousLesson),
+            "cohort_start" => Some(Self::CohortStart),
+            _ => None,
+        }
+    }
+}
+
+/// Binary lesson lock outcome returned by pure-core `evaluate_lesson_unlock_state` (`ADR-0006` §17.4).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LessonLockState {
+    #[default]
+    Unlocked,
+    Locked,
+}
+
+impl LessonLockState {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unlocked => "unlocked",
+            Self::Locked => "locked",
+        }
+    }
+}
+
+/// Canonical 8-variant reason taxonomy explaining why a lesson is unlocked or locked (`ADR-0006` §17.4).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LessonLockReason {
+    #[default]
+    Unlocked,
+    ManualOverride,
+    PrerequisiteIncomplete,
+    QuizPassRequired,
+    ScheduledDate,
+    RelativeDripDays,
+    AwaitingEducatorUnlock,
+    DraftOrScheduled,
+}
+
+impl LessonLockReason {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unlocked => "unlocked",
+            Self::ManualOverride => "manual_override",
+            Self::PrerequisiteIncomplete => "prerequisite_incomplete",
+            Self::QuizPassRequired => "quiz_pass_required",
+            Self::ScheduledDate => "scheduled_date",
+            Self::RelativeDripDays => "relative_drip_days",
+            Self::AwaitingEducatorUnlock => "awaiting_educator_unlock",
+            Self::DraftOrScheduled => "draft_or_scheduled",
+        }
+    }
+}
+
+/// Ordered module/section definition carried in `kind:30004` `["module", id, title, order]` tags (`ADR-0006` §17.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClassroomCourseModule {
+    pub id: String,
+    pub title: String,
+    pub order: u16,
+}
+
+/// Predecessor mastery and completion snapshot passed to `evaluate_lesson_unlock_state` (`ADR-0006` §17.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LessonUnlockPredecessor {
+    pub lesson_id: String,
+    pub has_quiz: bool,
+    pub effective_require_quiz_pass: bool,
+    pub completed: bool,
+    pub completed_at_unix: Option<i64>,
+    pub quiz_passed: bool,
+}
+
+/// Pure input record for deterministic `evaluate_lesson_unlock_state` (`ADR-0006` §17.4).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LessonUnlockInput {
+    /// Derived strictly from authoritative `active_roles` (`Owner | BoardAdmin | Educator`).
+    pub is_educator_or_steward: bool,
+    pub course_status: ClassroomPublishStatus,
+    pub course_publish_at_unix: Option<i64>,
+    pub lesson_status: ClassroomPublishStatus,
+    pub lesson_publish_at_unix: Option<i64>,
+    /// Canonical lesson coordinate `"30023:<64-lower-hex>:<d_slug>"`.
+    pub lesson_coord: String,
+    pub course_pacing_mode: ClassroomPacingMode,
+    pub course_require_sequential_order: bool,
+    pub course_cohort_start_unix: Option<i64>,
+    /// Course-level `["unlocked_lesson", coord]` time/manual pacing override list.
+    pub course_unlocked_lesson_coords: Vec<String>,
+    /// Explicit `["prerequisite", coord]` predecessor within the same course, if any.
+    pub explicit_prerequisite: Option<LessonUnlockPredecessor>,
+    /// Immediately preceding lesson in canonical `a`-tag syllabus order, if any.
+    pub sequential_previous_lesson: Option<LessonUnlockPredecessor>,
+    pub lesson_unlock_at_unix: Option<i64>,
+    pub lesson_unlock_after_days: Option<u16>,
+    pub lesson_drip_anchor: ClassroomDripAnchor,
+    /// Legacy `cohort_start` + `week_offset` fallback fields.
+    pub legacy_cohort_start_unix: Option<i64>,
+    pub legacy_cohort_week_offset: Option<u64>,
+    /// Local monotonic learner enrollment timestamp for this course.
+    pub enrolled_at_unix: Option<i64>,
+}
+
+/// Deterministic unlock evaluation returned by `evaluate_lesson_unlock_state` (`ADR-0006` §17.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LessonUnlockDecision {
+    pub lock_state: LessonLockState,
+    pub lock_reason: LessonLockReason,
+    pub unlock_at_unix: Option<i64>,
+    pub unlock_in_days: u32,
+    pub prerequisite_lesson_id: Option<String>,
+}
+
+/// Spec alias matching `ADR-0006` §17.4 `LessonUnlockEvaluation`.
+pub type LessonUnlockEvaluation = LessonUnlockDecision;
+
 /// Release 1.1 Reserved `AiAssistantPort` strict opt-in context reference (`FE-05` / `NEG-14`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
