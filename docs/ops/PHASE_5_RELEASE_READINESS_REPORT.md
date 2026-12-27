@@ -104,3 +104,22 @@ Per [`docs/ops/PHASE_5_EXECUTION_PLAN.md`](PHASE_5_EXECUTION_PLAN.md) §5.5 and 
 | **`qa-strategist`** | Independent QA, Soak & Reproducibility Gate (`GC5-01`, `GC5-02`, `GC5-04`, `GC5-05`, `GC5-07`, `GC5-08`, `GC5-09`) | `[x] Slice 5.4d PASS — 2026-12-15` ([`54d`](../reviews/qa-phase5-slice54d-gate.md)) · `[x] Slice 5.4c PASS — 2026-12-16` ([`54c`](../reviews/qa-phase5-slice54c-gate.md)) · *Milestone 1B (`GC5-08`) & Final Prod Gate pending `24–72 h` soak completion (`GC5-07`), M2 Regtest Spark (`GC5-05`) & `GC5-09` APK refresh / RC signing* |
 | **`deploy-ops` Independent Verifier** | Independent Ops & Rollback Release Gate (`author != verifier`, `GC5-02`, `GC5-03`, `GC5-06`–`GC5-10`) | `[x] Slice 5.4d PASS — 2026-12-15` ([`54d`](../reviews/ops-phase5-slice54d-gate.md)) · `[x] Slice 5.4c PASS — 2026-12-16` ([`54c`](../reviews/ops-phase5-slice54c-gate.md)) · *Milestone 1B (`GC5-03`/`08`) & Final Prod Gate pending `24–72 h` soak completion (`GC5-07`), permanent Kijiji domain & `GC5-09` RC signing* |
 | **Human Operator (Ramon Korpel)** | **Final Production Go-Live Authorization (`GC5-10`) & Release Signing Ceremony (`Q5`)** | `[ ] PENDING HUMAN OPERATOR SIGN-OFF` *(Overall Status strictly **`HOLD`**)* |
+
+---
+
+## 7. Phase 5 Addendum — Live Pilot State & Fase A Operational Sync (`2026-12-27`)
+
+- **Addendum Date (UTC):** `2026-12-27` *(Kijiji v1.0 Master Roadmap — Fase A / Human HITL approved by Ramon Korpel)*
+- **Overall Production Go-Live Recommendation:** **Remains strictly `HOLD`** *(no premature gate promotion; `GC5-05`, `GC5-07`, `GC5-09`, and `GC5-10` remain `HOLD / OPEN` below)*.
+
+### 7.1 Directly Recorded Live Pilot & Fase A Changes (`2026-12-27`)
+1. **Live Pilot Node (`bb-kimbo-relay-01`):** Running commit **`49a6040`** (`Sprint I-1` Operations Desk Admin Dashboard `/admin/`, same-origin `kind:0` avatars, `2×` login timer hardening, flat Townsquare chrome, `ADR-0006 §16` Amendment 9, migrations `0001..0007`, and live `ADR-0007` OSM/tile proxy).
+2. **Live Android Pilot Handset (Samsung Galaxy S24+):** Running neutral `org.kijiji.community` client build from commit **`5a919fb`** (mirror/strip external banner on `LocalCommunity` `kind:0` & supersede stale outbox `kind:0`, `ADR-0006 §16.3`).
+3. **Official Kijiji Brand Domain Acquired (`getkijiji.com`):** Permanent neutral brand domain **`getkijiji.com`** acquired (docs portal configured for **`https://docs.getkijiji.com`**, superseding temporary `rindingvijk.com` staging/docs placeholder; default `@getkijiji.com` Lightning Address + `NIP-05` fallback planned in **Fase C**). Community #1 (*Bitcoin Babies*) continues hosting its relay & media origins independently on its own domain.
+4. **Fase A BYOR Operations & Blossom GC Hardening:** Automated BYOR backup/health scripts (`infra/`) and automated Blossom orphan/hard-TTL garbage collection (`services/relay-server/`) introduced in Fase A (parallel lanes FA1 & FA2) ahead of Fase B (`Sprint I-2` Complete Course Creator Studio) and Fase C (`GC5-10` Spark Mainnet Go-Live).
+
+### 7.2 Honest Open Gate Posture (`2026-12-27` — Unchanged `HOLD / OPEN`)
+- **`GC5-05` (`HOLD / OPEN`):** Live end-to-end Regtest -> Mainnet Spark payment verification & readiness pending Fase C (`breez-sdk-spark` remains locked to `Network::Regtest`; `live-spark-mainnet` OFF).
+- **`GC5-07` (`HOLD / OPEN`):** Continuous `24–72 h` remote BYOR soak report with `0` `P0`/`P1` breaches and independent verifier sign-off still required before Production Go-Live.
+- **`GC5-09` (`HOLD / OPEN`):** Clean-room `--network=none` reproducible `org.kijiji.community` RC APK refresh and Human maintainer air-gapped hardware signing ceremony (`Q5`: APK `v2+v3`, `SHA256SUMS.txt` + `.asc` + `.minisig`, Nostr `kind:30063`) remain open.
+- **`GC5-10` (`HOLD / OPEN`):** Spark Mainnet Go-Live & Ring 1/2 production promotion remain strictly **`HOLD`** pending `10/10` verified gate closures and explicit **Human Operator (Ramon Korpel)** sign-off.

@@ -1,0 +1,26 @@
+---
+title: Blast-Radius Tiers & Security
+description: Tier 1, Tier 2, and Tier 3 path governance in BOUNDED_CONTEXTS_AND_TIER_MAP.md, guard.mjs fail-closed enforcement, and core architectural DAG rules.
+---
+
+import StatusBadge from '../../../src/components/StatusBadge.astro';
+
+<StatusBadge kind="implemented" label="Implemented · .agents/hooks/guard.mjs" />
+
+`Project_Communty_App` enforces a fail-closed, three-tier blast-radius governance model (`docs/architecture/BOUNDED_CONTEXTS_AND_TIER_MAP.md`, enforced programmatically by `.agents/hooks/guard.mjs` and tested by `just test-hooks`). Any unmapped repository path defaults automatically to **Tier 1 (Default-Deny)**.
+
+## Three Blast-Radius Tiers
+
+| Tier | Badge | Representative Paths | Governance Rule |
+| :--- | :--- | :--- | :--- |
+| **Tier 1: Critical / Immutable** | <StatusBadge kind="tier1" /> | `crates/core-{types,ports,protocol-engine,redaction,custody}/**`, `crates/adapter-{wallet-spark,merchant-delegation,admission,blossom-security,push-allowlist,ai-firewall}/**`, `crates/tools-sandbox/**`, `crates/app-runtime/src/{lib.rs,ffi_cabi.rs,security/**}`, `migrations/**`, `services/pdf-sanitizer-worker/**`, `services/relay-server/src/{db.rs,admission.rs,auth_nip98.rs,startup_preflight.rs,sovereign_export.rs,tombstone_ledger.rs,live_revocation.rs}`, `apps/admin_web/**`, `apps/client_flutter/lib/core/security/**`, `infra/{caddy,pdf-sandbox,seccomp,start9,umbrel}/**`, `scripts/**`, `docs-site/scripts/**`, `design/tools/**`, `**/Cargo.toml`, `Cargo.lock`, `deny.toml`, `**/pubspec.yaml`, `justfile`, Accepted `docs/adr/ADR-*.md` | Human-directed authorship + full security, QA, and code-review sign-off. Zero autonomous bug-fix mutations. |
+| **Tier 2: Guarded Services & App Logic** | <StatusBadge kind="tier2" /> | `crates/adapter-relay-sync/**`, `crates/app-runtime/src/queries/**`, `crates/test-doubles/**`, `services/relay-server/src/ws_transport/**`, `apps/client_flutter/lib/application/**`, `apps/client_flutter/lib/features/workshop/**`, `infra/compose/**` (except `otel-collector.yaml` which is Tier 1) | Guarded changes requiring full offline Rust/Flutter gates and separation of duties (`author != verifier`). |
+| **Tier 3: Isolated Leaf, UI & Docs** | <StatusBadge kind="tier3" /> | `apps/client_flutter/lib/presentation/**`, `apps/client_flutter/l10n/**`, `apps/client_flutter/assets/**`, `design/**` (static assets only; executable scripts remain Tier 1), `docs-site/content/**`, `tests/fixtures/**` | Isolated leaf presentation, localization, brand assets, and Markdown documentation. |
+
+## Core Dependency DAG Rules (`DAG-01` – `DAG-05`)
+
+- **`DAG-01` & `DAG-05` (Zero-I/O Core Crates):** `core-types`, `core-ports`, `core-protocol-engine`, `core-custody`, and `core-redaction` perform zero network or filesystem I/O and accept deterministic `ClockPort` / `EntropyPort` traits so negative security tests (`tests/neg_suites`) run 100% offline with zero flake.
+- **`DAG-02` (Workshop Hard Isolation):** `apps/client_flutter/lib/features/workshop/**` and future AI/tool sandboxes have **zero imports** from `lib/core/security/`, custody, wallet, DM, or homework layers.
+- **`DAG-03` (Presentation Isolation):** `apps/client_flutter/lib/presentation/**` has **zero imports** of `dart:ffi` or `lib/core/security/`. All state and commands flow exclusively through `AppRuntimeFacade`.
+- **`SEC-P3-03` (Zero `lopdf` in Relay Server):** `services/relay-server` must maintain `0` `lopdf` dependencies (`just check-zero-lopdf`). All PDF parsing is confined to the jailed `services/pdf-sanitizer-worker` container.
+- **Banned Crates (`deny.toml` & `just check-live-tls-offline`):** `reqwest`, `openssl-sys`, and `aws-lc*` are prohibited in favor of pure-Rust `hyper` + `tokio` + `rustls` (offline-clean and reproducible).

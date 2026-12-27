@@ -1,0 +1,47 @@
+---
+title: "Module 2: Members & Invite Trees"
+description: Managing community roles, Host Direct NIP-43 invites, live WebSocket revocation, cycle-proof invite subtree revocation, and Builder Stamps.
+---
+
+import StatusBadge from '../../../src/components/StatusBadge.astro';
+
+<StatusBadge kind="implemented" label="Backend Live · Admin SPA Planned" />
+
+**Access:** `Owner` and `BoardAdmin` (full non-`Owner` management); `Moderator` (**non-Steward moderation only** — cannot edit or revoke `Owner`, `BoardAdmin`, or `Moderator`).
+
+The underlying admission and revocation backend (`services/relay-server/src/admission.rs` and `live_revocation.rs`) is implemented and tested today; the visual Module 2 UI ships inside `apps/admin_web/**` per `ADR-0006` §4.3.
+
+## Member Roster & Live Role Revocation
+
+Every member row in `community_members` persists roles, `enrolled_cohorts`, ban state, and immutable provenance fields (`invited_by_pubkey`, `invite_source`, `invited_at_unix`).
+
+- Changing roles or banning a member writes to `moderation_audit_log` inside `begin_write_tx()` and synchronously triggers `live_revocation.rs`.
+- Open WebSocket subscriptions belonging to the revoked pubkey immediately receive `CLOSED restricted: RELAY_CHANNEL_ACL_DENIED` **before** any subsequent `EVENT` frame can be delivered.
+- Removing the last `Owner` is always blocked (`MODERATION_LAST_OWNER_BLOCKED`).
+
+## Host Direct `NIP-43` Invites
+
+Stewards can issue single-use or cohort batch invite codes (`inv_<32hex>`):
+
+- **Live API (`POST /api/v1/admission/invites` & `DELETE /api/v1/admission/invites/{code_sha256}`):**
+  - `Owner` and `BoardAdmin` may grant `probation_member`, `neighbor`, `program_member`, `verified_merchant`, or `educator`.
+  - `Moderator` is restricted to `probation_member` and `neighbor`, and can revoke only their own or peer-Moderator invites.
+  - Hard cap: `MAX_ACTIVE_ADMISSION_INVITES = 1_000` active unrevoked invites.
+  - Only the lowercase 64-hex SHA-256 digest (`code_sha256`) is stored in the database; the plaintext code is displayed once and zeroized.
+- **CLI Equivalent:** `/relay-server --issue-invite --role <role> --max-uses <1..=100> --ttl-seconds <300..=604800>`.
+
+## Cycle-Proof `invited_by` Subtree Revocation (`ADR-0006` §4.2)
+
+To stop coordinated invite abuse (`3^k` Sybil chains) without collateral privilege escalation:
+
+- Stewards can revoke an abusive inviter and their entire downstream `invited_by` subtree in one audited transaction using a **cycle-proof recursive CTE** (`visited` guard).
+- **Hard Safety Bounds:**
+  - `MAX_INVITE_TREE_DEPTH = 16`
+  - `MAX_INVITE_TREE_REVOCATION_NODES = 500`
+  - `STEWARD_BULK_DESTRUCTIVE_LIMIT` (`>= 10 / 10m` requires explicit high-friction confirmation)
+- **Strict Privilege Protection:** `Owner` is **never** revocable via subtree revocation; `Moderator` cannot revoke `Owner`, `BoardAdmin`, or `Moderator` descendants (fail-safe skip/abort + Steward alert).
+- **Accountability Pause:** Banning an abusive member automatically triggers a **`30 d` accountability pause** (`WOT_ACCOUNTABILITY_PAUSE_DAYS = 30`) on their inviter's physical QR-issuance and vouch privileges (`VOUCHER_ACCOUNTABILITY_PAUSED`).
+
+## Community Builder Stamps (`NIP-58`)
+
+Non-monetary `NIP-58` visual stamps (for example *Community Welcomer*) count an invitee **only after** `14 d` (`WOT_NEWCOMER_COOLDOWN_DAYS = 14`) in good standing (non-banned, non-revoked). Zero satoshi signup bounties exist in core protocol.

@@ -1,0 +1,52 @@
+---
+title: Countertop POS & Receipts
+description: Decision A1 3-tier merchant staff delegation, hardened read-only 2nd-screen POS display (?pos_display=), and optional Classic Bluetooth ESC/POS receipt printing.
+---
+
+import StatusBadge from '../../../src/components/StatusBadge.astro';
+
+<StatusBadge kind="implemented" label="Implemented · adapter-merchant-delegation & receipt.rs" />
+
+Kijiji lets neighborhood shops accept Bitcoin across a busy counter with staff devices and dedicated customer-facing QR screens — without ever sharing the Shop Owner's spending keys.
+
+## Decision A1: 3-Tier Delegated Shop Staff
+
+Implemented in `crates/adapter-merchant-delegation/src/lib.rs`:
+
+| Shop Role | Allowed Operations | Blocked Operations (`ErrorCode`) |
+| :--- | :--- | :--- |
+| **`VerifiedMerchant` (Owner)** | Full shop control, Spend PIN-gated treasury/payout edits, staff pairing & 1-tap revocation | None |
+| **`ShopManager`** | Receive-only POS, publish/edit shop products & discounts, optional `#merchants` channel | Spending (`MERCHANT_MANAGER_SPEND_FORBIDDEN`), payout edits (`MERCHANT_MANAGER_PAYOUT_EDIT_FORBIDDEN`), staff management (`MERCHANT_MANAGER_STAFF_MGMT_FORBIDDEN`) |
+| **`CashierPos`** | Strictly Receive-only POS checkout | Spending (`MERCHANT_POS_SPEND_FORBIDDEN`), payout edits (`MERCHANT_POS_PAYOUT_EDIT_FORBIDDEN`), publishing/discounts (`MERCHANT_POS_DISCOUNT_FORBIDDEN`) |
+
+### Staff Pairing & Instant Revocation
+
+1. Owner mints a 128-bit single-use pairing code `pair_<32hex>` (`PAIRING_CODE_TTL_SECONDS = 300 s`, max `256` active records, `5` failed claims / `900 s` rate limit, constant-time SHA-256 lookup).
+2. Staff device claims the pairing code and receives a 128-bit `del_<32hex>` delegation token. **Zero** Shop Treasury spend keys leave the Owner's phone.
+3. Owner revokes any staff device in 1 tap (optionally auto-pausing staff-published offers) with **zero Shop seed rotation**.
+
+## Hardened 2nd-Screen Countertop POS (`?pos_display=`)
+
+Any spare tablet or phone on the shop counter can open a read-only customer checkout screen at:
+
+```text
+https://relay.example.org/app/?pos_display=pos_<32lowerhex>
+```
+
+### Security Invariants (`SEC-P4S6-SPEC-05`)
+
+- **Token-Only Boot:** `apps/client_flutter/lib/main.dart` enters `CustomerPosDisplayScreen` directly — zero `AppRuntimeFacade`, zero wallet keys, zero balance, zero transaction history, and zero navigation dock. Legacy query parameters (`invoice`, `amount`) are ignored.
+- **RAM-Only Relay Store:** Sessions live strictly in relay RAM (`POST /api/v1/pos-display/sessions`, max TTL `300 s`, `5` active/creator, `1_000` global cap, max `100_000_000` sats, `2_048 B` invoice).
+- **Live Revocation on Every Poll:** `GET /api/v1/pos-display/sessions/{token}` (`120 req/min/IP`) re-checks the merchant's ban status and staff delegation on **every** poll, returning uniform `404` on invalid, expired, or revoked sessions, plus `Cache-Control: no-store` and `Referrer-Policy: no-referrer`.
+- **Client-Side Invoice Verification:** Display verifies BIP-173 BOLT11/Spark structure before rendering the high-contrast `#1E1512`-on-`#FFFFFF` QR code.
+- **Settlement & Paid Celebration (`ADR-0006` §4.5):** Calling `POST /api/v1/pos-display/sessions/{token}/settle` immediately zeroes the invoice (`invoice: null`), caps session expiry to `now + 15 s` (`POS_DISPLAY_PAID_GRACE_SECONDS = 15`), and displays a WCAG-AAA Kijiji Sun Gold (`#F9C53D`) *"Thank you · Paid"* celebration with Deep Espresso (`#1E1512`, `> 10:1` contrast) ink before returning to Idle after `5 s`.
+- **Same-Origin Merchant Branding (`ADR-0006` §4.5):** Planned `GET /api/v1/pos-display/sessions/{token}/branding/{avatar|cover}` serves EXIF-stripped raster avatars/covers (`<= 512 KiB`) strictly from `'self'` so `/app/*` CSP stays tight.
+
+## Optional Thermal Receipt Printer (`ReceiptPrinterPort`)
+
+<StatusBadge kind="implemented" label="Tier-1 Core + Dart Seam · Off by Default" />
+
+- Gated strictly client-side by `FF_RECEIPT_PRINTER_ENABLED = false` (per-device merchant opt-in; not a server flag).
+- Targets OS-paired Classic Bluetooth SPP/RFCOMM `$25` ESC/POS thermal printers (`58 mm` / `80 mm`) using `BLUETOOTH_CONNECT` (Android API 31+) with **zero** Bluetooth scan permissions and zero proprietary vendor SDKs.
+- **Tier-1 Pure ESC/POS Formatter (`crates/core-protocol-engine/src/receipt.rs`):** Restricts text fields to printable ASCII `0x20..=0x7E`, rejects/strips injected `0x1B` (ESC) and `0x1D` (GS) control bytes, and enforces `ErrorCode::ReceiptPiiViolation` — blocking `npub1`, `nsec1`, `ncryptsec1`, `lnbc`/`lntb`/`lnbcrt`, `spark1`, 64-hex hashes/preimages, capability tokens (`pos_`, `inv_`, `pair_`, `del_`, `pqr_`, `pop_`, `adm_`), BIP-39 seeds, and Spend PINs while permitting structured `public_merchant_qr_text`.
+- Fault-isolated via `MockReceiptPrinterAdapter`: printer failures (`BluetoothDisabled`, `PrinterDisconnected`, `PaperOut`, `WriteTimeout`) **never** block or roll back settled Bitcoin payments.

@@ -40,7 +40,7 @@ use core_protocol_engine::{
 use core_redaction::{contains_gps_pattern, scrub_text_value};
 use core_types::{
     BitcoinNetwork, CommunityRole, DomainError, ErrorCode, NostrEventEnvelope, ProfileSlot,
-    QuizSchemaV1, RelayScope, SPEND_PIN_AUTOLOCK_SECONDS,
+    QuizSchemaV1, RelayScope, CLASSROOM_QUIZ_MAX_QUESTIONS, SPEND_PIN_AUTOLOCK_SECONDS,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -129,7 +129,7 @@ fn validate_classroom_quiz_json_strict(quiz_json: &str, trace_id: &str) -> Resul
     if parsed.schema_version != "1"
         || parsed.quiz_id.trim().is_empty()
         || parsed.questions.is_empty()
-        || parsed.questions.len() > 20
+        || parsed.questions.len() > CLASSROOM_QUIZ_MAX_QUESTIONS
         || parsed.pass_threshold_pct > 100
     {
         return Err(DomainError::new(
@@ -4623,7 +4623,7 @@ mod tests {
                         challenge_id: "qch_sprint_e_short_001".to_string(),
                         short_code: Some("KJ48AF1C".to_string()),
                         sas_code: "7391".to_string(),
-                        relay_origin: "https://relay.kijiji.example".to_string(),
+                        relay_origin: "https://relay.kijiji.org".to_string(),
                         expires_at_unix: 1_799_000_090,
                     })
                 })
@@ -4723,7 +4723,16 @@ mod tests {
             .unwrap();
         {
             let mut cg = rt.communities.lock().unwrap();
-            *cg = CommunityRegistryState::seeded();
+            let mut seeded = CommunityRegistryState::seeded();
+            for c in &mut seeded.joined {
+                if c.community_id == seeded.active_community_id {
+                    c.relay_url = "wss://relay.kijiji.org".to_string();
+                    c.blossom_url = "https://media.kijiji.org".to_string();
+                    c.lnurl_domain = "kijiji.org".to_string();
+                }
+            }
+            seeded.joined.retain(|c| c.community_id == seeded.active_community_id);
+            *cg = seeded;
         }
         rt.persist_communities_state_if_configured("t-e3-comm-save").unwrap();
 
@@ -4782,7 +4791,7 @@ mod tests {
                 &rt,
                 serde_json::json!({
                     "command": "resolve_admin_qr_login",
-                    "input": "kijiji-admin-login://v1?relay=https%3A%2F%2Frelay.kijiji.example&challenge=chg_abc12345&code=4829"
+                    "input": "kijiji-admin-login://v1?relay=https%3A%2F%2Frelay.kijiji.org&challenge=chg_abc12345&code=4829"
                 }),
             );
             assert!(matches!(
@@ -4824,7 +4833,7 @@ mod tests {
             &rt,
             serde_json::json!({
                 "command": "resolve_admin_qr_login",
-                "input": "kijiji-admin-login://v1?relay=https%3A%2F%2Frelay.kijiji.example&challenge=chg_abc12345&code=4829&poll_secret=leak"
+                "input": "kijiji-admin-login://v1?relay=https%3A%2F%2Frelay.kijiji.org&challenge=chg_abc12345&code=4829&poll_secret=leak"
             }),
         );
         assert!(matches!(
@@ -4837,12 +4846,12 @@ mod tests {
             &rt,
             serde_json::json!({
                 "command": "resolve_admin_qr_login",
-                "input": "kijiji-admin-login://v1?relay=https%3A%2F%2Frelay.kijiji.example&challenge=chg_local_9999&code=4829"
+                "input": "kijiji-admin-login://v1?relay=https%3A%2F%2Frelay.kijiji.org&challenge=chg_local_9999&code=4829"
             }),
         ));
         assert_eq!(uri_ok["challenge_id"], "chg_local_9999");
         assert_eq!(uri_ok["sas_code"], "4829");
-        assert_eq!(uri_ok["relay_origin"], "https://relay.kijiji.example");
+        assert_eq!(uri_ok["relay_origin"], "https://relay.kijiji.org");
         assert_eq!(uri_ok["expires_at_unix"], now + 90);
         assert!(transport.captured_resolve_code.lock().unwrap().is_none());
 
@@ -4869,7 +4878,7 @@ mod tests {
         assert_eq!(res_auth_ev.first_tag_value("method"), Some("POST"));
         assert_eq!(
             res_auth_ev.first_tag_value("u"),
-            Some("https://relay.kijiji.example/api/v1/admin/auth/qr-resolve")
+            Some("https://relay.kijiji.org/api/v1/admin/auth/qr-resolve")
         );
         let expected_res_sha =
             sha256_hex(build_admin_qr_resolve_request_body("KJ48AF1C").as_bytes());
@@ -4907,7 +4916,7 @@ mod tests {
         assert_eq!(app_auth_ev.first_tag_value("method"), Some("POST"));
         assert_eq!(
             app_auth_ev.first_tag_value("u"),
-            Some("https://relay.kijiji.example/api/v1/admin/auth/qr-approve")
+            Some("https://relay.kijiji.org/api/v1/admin/auth/qr-approve")
         );
         let expected_app_sha = sha256_hex(
             build_admin_qr_approve_request_body("qch_sprint_e_short_001", "7391").as_bytes(),

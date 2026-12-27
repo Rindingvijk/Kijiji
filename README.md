@@ -1,63 +1,56 @@
-# Project_Communty_App
+# Kijiji (`Project_Communty_App`)
 
-**Status:** Phase 0 — Foundational Plan & Antigravity Multi-Agent Operating Model (Documentation Only)
+**Status:** Phase 5 — Deployment & Operations Readiness (`master`, `ADR-0001`–`ADR-0007` + `ADR-0006 §16` Amendment 9 Accepted)  
+**Official Brand & Docs:** **`getkijiji.com`** · Documentation Portal: **`https://docs.getkijiji.com`** (`docs-site/`)
 
-`Project_Communty_App` is a greenfield community application project currently in **Phase 0**. This repository intentionally contains **only planning, governance, and multi-agent workflow documentation** tailored to the **Antigravity / Gemini** agent environment.
+> **Honest Go-Live Status (`GC5-10` — `HOLD`):** Production Spark Mainnet Go-Live remains strictly **`HOLD`**. `breez-sdk-spark` `0.29.0` is currently locked to `Network::Regtest` (`live-spark-mainnet` OFF) pending Fase B (`Sprint I-2` Complete Course Creator Studio), Fase C (`@getkijiji.com` fallback domain services), `24–72 h` continuous remote BYOR soak (`GC5-07`), `Q5` offline hardware release signing (`GC5-09`), and explicit Human Operator sign-off. See [`docs/ops/PHASE_5_RELEASE_READINESS_REPORT.md`](docs/ops/PHASE_5_RELEASE_READINESS_REPORT.md).
 
-- **Zero Application Code:** No source code, build scripts, or package manifests exist in Phase 0.
-- **Tech Stack Open:** Programming languages, frameworks, databases, hosting, and third-party SaaS vendors remain undecided until **Phase 3 (Architecture & Tech-Stack Decision Gates)**.
-- **Automated Bug-Fixing Foundation:** Structural, observability, verification, and safety prerequisites for future automated bug fixing by agents (**R3**) are specified now and deferred for implementation across Phases 1–5.
-
----
-
-## Workspace Map
-
-| Path | Purpose |
-| :--- | :--- |
-| `AGENTS.md` | Primary always-active root rules for Antigravity and agent tooling (no frontmatter, concise). |
-| `GEMINI.md` | Gemini CLI / Antigravity companion root entrypoint aligned with `AGENTS.md`. |
-| `.agents/rules/` | Modular Antigravity rules (`always_on`, `glob`, `model_decision`) enforcing governance, security, ADR, UX, QA/R3, review/deploy, and hygiene. |
-| `.agents/agents/` | Custom Antigravity subagent/main-agent role definitions (`coordinator`, `brainstorm`, `architect`, `design`, `security-auditor`, `code-reviewer`, `qa-strategist`, `bugfix-triage`, `deploy-ops`, `doc-steward`) with explicit least-privilege `tools`. |
-| `.agents/skills/` | Slash-command SOP skills (`/<skill-name>`) replacing deprecated `.agents/workflows/*.md`. |
-| `docs/FOUNDATIONAL_PLAN.md` | Master Phase 0 -> Phase 5 roadmap, Stack-Openness Policy, R3 integration map, and Phase 1 kickoff playbook. |
-| `docs/AUTOMATED_BUGFIX_PREREQUISITES.md` | Concrete 8-pillar R3 specification and cross-phase readiness checklist (foundation spec only). |
-| `docs/workflow/` | Antigravity architecture, 10-role + future-Implementer charter (`ROLE_MATRIX.md`), coordination & gates, and hooks/sandbox blueprint. |
-| `docs/planning/` | Reusable stack-neutral templates for Phase 1 Discovery, Phase 2 Integrations, Phase 3 Stack Evaluation, and Phase Gate Checklists. |
-| `docs/adr/` | Architecture Decision Record template (`ADR-0000-template.md`) and initial foundation record (`ADR-0001`). |
-| `docs/security/` | Community-app threat domains and baseline security controls (`SECURITY_BASELINES.md`). |
-| `docs/design/` | Stack-agnostic UX, WCAG accessibility, and community safety/moderation UX principles (`DESIGN_AND_SAFETY_PRINCIPLES.md`). |
-| `docs/qa/` | Stack-agnostic test pyramid, acceptance testability, and deterministic repro packet spec (`TEST_STRATEGY_AND_REPRO_SPEC.md`). |
-| `docs/ops/` | Environment promotion, observability, canary, and rollback baselines (`DEPLOYMENT_AND_ROLLBACK_BASELINE.md`). |
+Kijiji is a neutral, self-hostable, non-custodial Bitcoin circular-economy community platform built on **Rust**, **Flutter/Dart**, **Spark (`breez-sdk-spark`)**, **Nostr (`rust-nostr`)**, **Axum/sqlx**, and FOSS self-hosting infrastructure. Each community runs its own closed sovereign relay, media origin, and optional Admin Dashboard on its own domain with zero vendor lock-in and 1-click sovereign exit.
 
 ---
 
-## Using This Workspace in Antigravity / Gemini
+## Architecture Overview
 
-1. **Open the workspace root** (`b:\Vibecode_Projects\Project_Communty_App`) in Antigravity IDE or Antigravity CLI (`agy`).
-2. **Invoke specialized workflows via slash commands** backed by `.agents/skills/*/SKILL.md`:
-   - `/orchestrate` — Route multi-role tasks, manage phase gates, and coordinate `run_workflow` / `swarm` runs.
-   - `/brainstorm-session` — Run structured divergent/convergent community discovery.
-   - `/design-critique` — Produce or critique stack-agnostic UX, IA, accessibility, and safety flows.
-   - `/architecture-adr` — Author or review ADRs and system boundaries without premature stack lock-in.
-   - `/security-review` — Run community threat modeling and security gate checks.
-   - `/qa-verify` — Audit acceptance criteria testability and verification plans.
-   - `/code-review-gate` — Perform independent read-only artifact/diff review.
-   - `/deploy-readiness` — Verify release, environment, and rollback readiness gates.
-   - `/bugfix-triage-prep` — Normalize defects into deterministic R3 Reproduction Packets.
-   - `/doc-audit` — Audit rule budgets (< 24 KB/file, < 20k tokens), frontmatter hygiene, and doc consistency.
-3. **Why `.agents/skills/` instead of `.agents/workflows/`:** Antigravity has deprecated `.agents/workflows/*.md` in favor of `.agents/skills/<name>/SKILL.md` (which adds `/<name>` slash invocation, semantic discovery, and supporting assets). See [`docs/workflow/ANTIGRAVITY_ARCHITECTURE.md`](docs/workflow/ANTIGRAVITY_ARCHITECTURE.md).
+| Layer | Implementation Status (`master`) | Primary Paths |
+| :--- | :--- | :--- |
+| **Shared Rust Core (`13` workspace crates)** | **Live** — pure zero-I/O protocol engine, 16-class R3.3 redaction, key custody, Spark wallet adapter, merchant delegation, admission, Blossom security, blind-push allowlist, dual-scope relay sync, 17-export C-ABI FFI runtime (`app-runtime`), and deterministic `test-doubles` + `tests/neg_suites` | `crates/*`, `tests/neg_suites/` |
+| **Rust Server Binaries (`2` services)** | **Live** — `relay-server` (closed `NIP-42`/`43`/`29` Axum relay, embedded Blossom, `/api/v1/admin/*`, `ADR-0007` Mercator tile proxy & pure OSM Overpass sync, 1-click sovereign export) and `pdf-sanitizer-worker` (jailed `--network=none` `FROM scratch` pure-Rust `lopdf` sanitizer with 48-syscall `seccomp`) | `services/relay-server/`, `services/pdf-sanitizer-worker/` |
+| **Dual-Engine SQL Migrations (`7` relay migrations)** | **Live** — strict SQLite WAL + PostgreSQL 16+ parity (`0001`..`0007`) plus `migrations/client_sqlite/0001_init.sql` | `migrations/` |
+| **Flutter FOSS Client (`org.kijiji.community`)** | **Live** — 7-tab neutral Kijiji shell, `0` GPS permissions, `0` GMS/Firebase blobs, `en`/`fr`/`sw`/`ur` (Urdu RTL), Local Merchant Map (`flutter_map`), 2nd-screen POS, Federated Classroom, and offline Web Companion (`/app/` with SHA-384 SRI & strict CSP) | `apps/client_flutter/` |
+| **Self-Hosted Admin Dashboard (`/admin/`)** | **Live ("Operations Desk")** — immutable zero-`innerHTML` Tier-1 static SPA served same-origin with strict CSP (`img-src 'self' data:`), passwordless `NIP-07`/`46`/`98` auth, Profile, Townsquare, Chats, Merchants Inspector Drawer, Classroom Studio, same-origin `kind:0` avatars, and 1-tap Phone Signing (`srq_`/`gsq_`) | `apps/admin_web/` |
+| **FOSS Infrastructure & Docs Portal** | **Live** — `FROM scratch` MUSL containers, Caddy dual-origin TLS/CSP, BYOR & Managed Compose, OTel 16-class R3.3 scrubber, reproducible `--network=none` FOSS APK builder, and Astro Starlight docs portal (`https://docs.getkijiji.com`) | `infra/`, `.ci/`, `design/`, `docs-site/` |
 
 ---
 
-## How to Start Phase 1 (Quickstart)
+## Quick Local Verification (`just`)
 
-1. **Initialize Git before multi-agent isolation:**
-   `b:\Vibecode_Projects\Project_Communty_App` does not yet contain a `.git` repository. Before starting Phase 1+ work—especially parallel agent runs using Antigravity `workspace: "branch"` or `"share"` isolation—initialize Git at the repo root:
-   ```text
-   git init
-   ```
-   *(Commit the Phase 0 documentation baseline first so all later worktrees have a clean common ancestor.)*
-2. **Kick off Phase 1 Discovery:**
-   Follow the Phase 1 Kickoff Playbook in [`docs/FOUNDATIONAL_PLAN.md`](docs/FOUNDATIONAL_PLAN.md) and run `/orchestrate` with `/brainstorm-session` to populate [`docs/planning/PHASE_1_DISCOVERY_TEMPLATE.md`](docs/planning/PHASE_1_DISCOVERY_TEMPLATE.md).
-3. **Respect Phase Gates:**
-   Do not evaluate or select frameworks/vendors until Phase 1 (Requirements & Community-Domain Discovery) and Phase 2 (Integrations & External Services Discovery) pass their Phase Gate checklists.
+All primary verification gates run deterministically and offline via [`justfile`](justfile):
+
+```sh
+# 1. Governance, hook tests, FFI export hygiene, SRI/CSP, Spark Bitcoin-only & secret checks
+just check-governance
+
+# 2. Offline Rust static analysis & test suite (SQLX_OFFLINE=true)
+just lint-rust
+just test-rust
+
+# 3. Flutter static analysis & FFI-parity widget/unit tests (offline, --no-pub)
+just lint-flutter
+just test-flutter
+
+# 4. Full 3x repeated zero-flake R3 verification gate (Pillar R3.5)
+just verify-r3-gate
+
+# 5. Documentation portal anti-poisoning lint (docs-site/)
+node docs-site/scripts/lint-docs.mjs --source-only
+```
+
+---
+
+## Key Documentation & Governance
+
+- **Wiki / Self-Hosting Portal:** [`docs-site/`](docs-site/) (`https://docs.getkijiji.com`) — see [`docs-site/content/docs/overview/status.mdx`](docs-site/content/docs/overview/status.mdx) for the live vs. planned subsystem matrix.
+- **Architecture & Blast-Radius Tiers:** [`docs/architecture/BOUNDED_CONTEXTS_AND_TIER_MAP.md`](docs/architecture/BOUNDED_CONTEXTS_AND_TIER_MAP.md) & [`docs/adr/`](docs/adr/) (`ADR-0001`–`ADR-0007`).
+- **Release Readiness & Ops Runbooks:** [`docs/ops/PHASE_5_RELEASE_READINESS_REPORT.md`](docs/ops/PHASE_5_RELEASE_READINESS_REPORT.md), [`docs/ops/STAGING_AND_BYOR_DEPLOYMENT_RUNBOOK.md`](docs/ops/STAGING_AND_BYOR_DEPLOYMENT_RUNBOOK.md), [`docs/ops/REPRODUCIBLE_RELEASE_AND_SIGNING_RUNBOOK.md`](docs/ops/REPRODUCIBLE_RELEASE_AND_SIGNING_RUNBOOK.md).
+- **Roadmap & R3 Prerequisites:** [`docs/FOUNDATIONAL_PLAN.md`](docs/FOUNDATIONAL_PLAN.md) & [`docs/AUTOMATED_BUGFIX_PREREQUISITES.md`](docs/AUTOMATED_BUGFIX_PREREQUISITES.md).
+- **Antigravity Multi-Agent Governance:** [`AGENTS.md`](AGENTS.md), [`GEMINI.md`](GEMINI.md), [`docs/workflow/ROLE_MATRIX.md`](docs/workflow/ROLE_MATRIX.md), and slash skills in `.agents/skills/` (deprecated `.agents/workflows/*.md` remain strictly forbidden).

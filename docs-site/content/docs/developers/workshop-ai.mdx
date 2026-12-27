@@ -1,0 +1,86 @@
+---
+title: Building the Workshop AI Feature
+description: Step-by-step developer guide to extending Kijiji's Workshop AI helper safely — current placeholder code, DAG-02/SEC-EXP-03 invariants, AiAssistantPort, adapter-ai-firewall, and read-only HTTP MCP.
+---
+
+import StatusBadge from '../../../src/components/StatusBadge.astro';
+
+<StatusBadge kind="implemented" label="Client Seam & Placeholder Live" /> <StatusBadge kind="planned" label="Live Inference · Release 1.1 / Milestone 3" />
+
+The **Workshop** tab hosts two community-scoped extensions: a **Community Tools Hub** and an opt-in, privacy-first **Community AI Helper**. Because Kijiji holds non-custodial Bitcoin seeds and E2EE community conversations on the same device, Workshop AI is governed by strict compile-time and runtime isolation walls.
+
+Read this guide end-to-end before writing code for the Workshop AI feature.
+
+## 1. What Exists in Code Today
+
+Three foundational pieces are already implemented and tested in the repository:
+
+1. **Client Isolation Placeholder (`apps/client_flutter/lib/features/workshop/workshop_placeholder.dart`):**
+   - Renders `WorkshopReservedPlaceholder` strictly inside Tier-2 `lib/features/workshop/`.
+   - Enforces `DAG-02`: **zero imports** from `lib/core/security/`, custody, wallet, DM, or homework layers.
+   - Enforces `SEC-EXP-03`: renders `samplePlainTextAiAnswer` strictly inside a non-interactive `Text` widget (`key: Key('workshop_ai_plain_text')`) — **zero** `GestureDetector`, **zero** `InkWell`, and **zero** `Linkify` / auto-linked URLs, `lightning:` invoices, or `nostr:` URIs.
+2. **Tab Shell Integration (`apps/client_flutter/lib/presentation/tabs/workshop_tab.dart`):**
+   - Strictly Tier 3 (`DAG-03`: zero `lib/core/security/` or `dart:ffi` imports).
+   - Displays quick-prompt preview state and delegates rendering to `WorkshopReservedPlaceholder`.
+3. **Core Rust Types & Ports (`crates/core-types/` & `crates/core-ports/`):**
+   - Typed `AiContextRef` allowlist struct and reserved `AiAssistantPort` trait.
+   - Canonical error codes already defined in `crates/core-types/src/error.rs`:
+     - `AI_PRIVACY_FIREWALL_BLOCKED` (`ErrorCode::AiPrivacyFirewallBlocked`)
+     - `AI_PROVIDER_UNAVAILABLE` (`ErrorCode::AiProviderUnavailable`)
+     - `TOOLS_SANDBOX_BRIDGE_DENIED` (`ErrorCode::ToolsSandboxBridgeDenied`)
+
+## 2. Hard Red-Line Prohibitions (Non-Negotiable)
+
+Any PR adding live Workshop AI inference or tools **must** preserve all five invariants:
+
+| Invariant | Exact Rule |
+| :--- | :--- |
+| **`DAG-02` Compile-Time Isolation** | `lib/features/workshop/**` and `crates/adapter-ai-assistant/**` must never import `core-custody`, `adapter-wallet-spark`, `lib/core/security/`, `NIP-17` DM stores, `NIP-78` learner progress, or homework repositories. |
+| **Strict Read-Only `AiContextRef` Allowlist** | Outbound context may contain **ONLY**: (1) sanitized open/allowlisted `NIP-23` Classroom lessons, (2) sanitized `NIP-52` Community Events & `NIP-23` Community News (never `kind:31925` RSVPs!), (3) public Verified Merchant Directory profiles & active public deals, and (4) the user's explicit current prompt. |
+| **16-Class Redaction Firewall (`crates/adapter-ai-firewall`)** | Every outbound prompt and context slice passes through Tier-1 `crates/adapter-ai-firewall` + `crates/core-redaction` (`RedactionGate`). If any of the 16 R3.3 classes trigger (seeds, Spark shares, `nsec`, `BOLT11`, DMs, homework, member PII, IPs, coordinates, etc.), the request **fails closed** with `AI_PRIVACY_FIREWALL_BLOCKED`. |
+| **`SEC-EXP-03` Plain-Text Rendering** | AI responses must render **strictly as non-clickable plain text** with an explicit UI disclosure showing *where* inference ran (on-device vs. community LAN relay vs. opt-in HTTPS endpoint). Zero clickable Markdown links, zero auto-linked `lightning:` invoices, zero tool-initiated wallet prompts. |
+| **Zero Autonomous Writes & Zero `stdio` MCP** | On the relay/admin side (`ADR-0006` §4.3 Module 4), MCP integrations are strictly **read-only HTTP**. Zero `stdio` subprocess execution inside `relay-server` and zero autonomous write/mutation MCP tools. |
+
+## 3. Target Implementation Architecture (Release 1.1)
+
+```text
+Flutter UI (Tier 3: workshop_tab.dart)
+  |  plain-text prompt + explicit inference destination badge
+  v
+Workshop Feature (Tier 2: lib/features/workshop/, DAG-02 isolated)
+  |  AppRuntimeFacade -> Rust C-ABI command
+  v
+AiAssistantPort (Tier 1 trait in crates/core-ports)
+  |
+  +---> Tier 1: crates/adapter-ai-firewall (HITL_REQUIRED)
+  |       1. Verifies AiContextRef allowlist (drops kind:31925, DMs, homework, wallet)
+  |       2. Runs 16-class core-redaction scrubber -> AI_PRIVACY_FIREWALL_BLOCKED on leak
+  |       3. Enforces PCA_AI_ALLOWED_UPSTREAMS + SSRF pinning (hyper/tokio, 0 reqwest)
+  |
+  +---> Tier 2: crates/adapter-ai-assistant (swappable provider)
+          - MockAiUpstreamClient (default offline / CI / R3 deterministic replay)
+          - Local LAN HTTP upstream (e.g., Ollama / llama.cpp on community LAN)
+          - Opt-in HTTPS upstream (max_redirects=0, <= 256 KiB response, <= 30 s timeout)
+```
+
+## 4. Network & Dependency Rules for Contributors
+
+When implementing `crates/adapter-ai-firewall` (Tier 1) and `crates/adapter-ai-assistant` (Tier 2):
+
+1. **Use pure-Rust `hyper` + `tokio` + `rustls` behind an opt-in Cargo feature:** Never add `reqwest`, `openssl-sys`, or `aws-lc*` (blocked by `deny.toml` and `just check-live-tls-offline`). Default builds must remain 100% offline.
+2. **Enforce `PCA_AI_ALLOWED_UPSTREAMS` Fail-Closed Boot Validation (`startup_preflight.rs`):**
+   - `FF_ADMIN_AI_INTEGRATIONS_ENABLED` defaults to `false`.
+   - Enabling it with an empty or malformed `PCA_AI_ALLOWED_UPSTREAMS` fails boot with `RELAY_FAIL_CLOSED_MISCONFIGURED`.
+   - Unconditionally block cloud metadata and special-use ranges (`169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254`, `::ffff:169.254.169.254`, `0.0.0.0/8`, `::/128`, multicast) and internal infrastructure ports (`relay-server`, `/metrics`, `postgres`, `clamd`, Caddy admin/internal ports).
+   - Require `https://` for all non-LAN upstreams, post-DNS dial-time IP pinning, `max_redirects = 0`, `<= 256 KiB` response cap, and `<= 30 s` total timeout.
+3. **Provide Deterministic Offline Tests (`MockAiUpstreamClient`):** Every new AI flow must ship with deterministic negative tests in `tests/neg_suites` proving:
+   - Prompt containing a BIP-39 phrase, `nsec1...`, `lnbc...`, or DM snippet returns `AI_PRIVACY_FIREWALL_BLOCKED` with `0` outbound bytes sent.
+   - Response containing `https://evil.example` or `lightning:lnbc...` renders strictly as inert plain `Text` in Flutter widget tests (`workshop_ai_plain_text` has zero tap handlers).
+   - Default build (`cargo test --workspace --offline`) passes 3× with zero network access (`just verify-r3-gate`).
+
+## 5. Step-by-Step Contributor Checklist
+
+1. **Keep Tier-1 and Tier-2 PRs Cleanly Scoped:** `crates/adapter-ai-firewall/**`, `crates/tools-sandbox/**`, and `Cargo.toml` are Tier 1 (`HITL_REQUIRED`); `crates/adapter-ai-assistant/**` and `apps/client_flutter/lib/features/workshop/**` are Tier 2.
+2. **Never Bypass `AppRuntimeFacade`:** Keep `workshop_tab.dart` free of `dart:ffi` (`DAG-03`).
+3. **Never Add Clickable Links to AI Output:** Even if an LLM returns Markdown links or Lightning invoices, strip or render literally as plain `Text` (`SEC-EXP-03`).
+4. **Run Full Local Verification:** Execute `just verify-r3-gate`, `just check-live-tls-offline`, and `just check-prod-ffi-exports` before opening a PR.

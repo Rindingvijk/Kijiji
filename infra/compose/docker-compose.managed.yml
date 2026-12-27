@@ -70,17 +70,27 @@ services:
       FF_MANAGED_TENANT_PROVISIONING: "${FF_MANAGED_TENANT_PROVISIONING:-true}"
       FF_PUBLIC_NOSTR_SCOPE_ENABLED: "${FF_PUBLIC_NOSTR_SCOPE_ENABLED:-true}"
       FF_FIAT_RATE_SECONDARY_ONLY: "${FF_FIAT_RATE_SECONDARY_ONLY:-false}"
-      # Optional ADR-0006 §12 Admin Dashboard & ADR-0007 Privacy-First OSM Raster Tile Proxy / Overpass Sync
-      # Note: PCA_MAP_BBOX uses null pass-through (omitted when unset in .env; never empty-string default!)
+      # Optional ADR-0006 §12 Admin Dashboard, ADR-0007 OSM Tile Proxy/Overpass/Publish & Blossom Quota
+      # Note: PCA_MAP_BBOX, PCA_ADMIN_EXTRA_ORIGINS, PCA_DATA_DIR_MAX_BYTES, PCA_OSM_*, and
+      # PCA_TILE_UPSTREAM_BASE_URL use null pass-through (omitted when unset in .env; never empty-string ""
+      # because relay-server fails closed on "").
       FF_ADMIN_API_WRITES_ENABLED: "${FF_ADMIN_API_WRITES_ENABLED:-true}"
       FF_MAP_OSM_SYNC_ENABLED: "${FF_MAP_OSM_SYNC_ENABLED:-true}"
+      FF_MAP_OSM_PUBLISH_ENABLED: "${FF_MAP_OSM_PUBLISH_ENABLED:-false}"
       FF_MAP_TILE_PROXY_ENABLED: "${FF_MAP_TILE_PROXY_ENABLED:-false}"
       FF_MAP_BTCMAP_SYNC_ENABLED: "${FF_MAP_BTCMAP_SYNC_ENABLED:-false}"
       PCA_TILE_CACHE_DIR: "${PCA_TILE_CACHE_DIR:-/var/lib/pca/tile-cache}"
       PCA_TILE_CACHE_MAX_BYTES: "${PCA_TILE_CACHE_MAX_BYTES:-52428800}"
       PCA_TILE_CACHE_TTL_SECONDS: "${PCA_TILE_CACHE_TTL_SECONDS:-1209600}"
+      PCA_BLOSSOM_MAX_BYTES: "${PCA_BLOSSOM_MAX_BYTES:-2147483648}"
+      PCA_BLOSSOM_DISK_CIRCUIT_BREAKER_PCT: "${PCA_BLOSSOM_DISK_CIRCUIT_BREAKER_PCT:-95}"
+      PCA_DATA_DIR_MAX_BYTES:
       PCA_MAP_BBOX:
       PCA_ADMIN_EXTRA_ORIGINS:
+      PCA_OSM_CLIENT_ID:
+      PCA_OSM_TOKEN_ENCRYPTION_KEY_HEX:
+      PCA_OSM_OVERPASS_URL:
+      PCA_TILE_UPSTREAM_BASE_URL:
     healthcheck:
       test: ["CMD", "/relay-server", "--healthcheck"]
       interval: 30s

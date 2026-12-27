@@ -1,0 +1,62 @@
+---
+title: Introduction & Architecture
+description: High-level architecture of the Kijiji circular-economy platform — Flutter client, shared Rust core, Community Relay, Blossom storage, and Admin Dashboard.
+---
+
+import StatusBadge from '../../../src/components/StatusBadge.astro';
+
+<StatusBadge kind="implemented" label="Implemented · Core Stack & Relay" />
+
+**Kijiji** (`org.kijiji.community`) is an open-source, neutral circular-economy platform for local communities built on Nostr relays, non-custodial Bitcoin (Spark + Lightning), and isolated Blossom media hosting.
+
+Every community runs its own closed, authenticated Community Relay (`services/relay-server`) with no central account server and no server-side custody of member wallet seeds or personal signing keys.
+
+## System Topology
+
+```text
++-------------------------------------------------------------------+
+|                        Kijiji Client App                          |
+|  Flutter (Android FOSS APK / iOS / Web Companion / Desktop)       |
+|  - lib/presentation/ (Tier 3 UI, 7-Tab Shell, Stift Icons)        |
+|  - lib/application/  (Tier 2 Facades, Map, Classroom, POS)        |
+|  - lib/features/workshop/ (DAG-02 Isolated Workshop Surface)      |
++---------------------------------+---------------------------------+
+                                  |  17 Locked C-ABI FFI Exports
+                                  v  (crates/app-runtime/src/ffi_cabi.rs)
++-------------------------------------------------------------------+
+|                    Shared Rust Core (13 Crates)                   |
+|  core-types | core-ports | core-protocol-engine | core-custody    |
+|  core-redaction | adapter-wallet-spark (breez-sdk-spark 0.29.0)   |
+|  adapter-admission | adapter-merchant-delegation | adapter-relay  |
++-------------------+---------------------------+-------------------+
+                    |                           |
+      NIP-42 WSS    |                           |   BUD-11 HTTPS
+      & NIP-98 API  |                           |   (Isolated Origin)
+                    v                           v
++-------------------------------------------------------------------+
+|                   Caddy Edge Proxy (TLS 1.2/1.3)                  |
+|  Primary Origin: https://relay.example.org                        |
+|   -> /ws, /api/v1/*, /.well-known/*, /app/*, /tiles/*, (/admin/*) |
+|  Media Origin:   https://media.example.org                        |
+|   -> /blossom/* (CSP: default-src 'none'; sandbox)                |
++---------------------------------+---------------------------------+
+                                  |
+                                  v
++-------------------------------------------------------------------+
+|          Community Relay Server (services/relay-server)           |
+|  Axum + sqlx (SQLite WAL for BYOR | PostgreSQL 16+ for Managed)   |
+|  - Closed NIP-42/NIP-43 membership & NIP-29 channel ACLs          |
+|  - Embedded Blossom (Class A / B-1 / B-2) + Tombstone Ledger      |
+|  - Live WebSocket revocation + Sovereign Exit bundle export       |
+|  - Jailed FROM scratch pdf-sanitizer-worker (48-syscall seccomp)  |
++-------------------------------------------------------------------+
+```
+
+## Core Architectural Principles
+
+1. **Shared Pure Policy Engine (`crates/core-protocol-engine`):** Both the mobile/desktop client and the community relay compile the exact same zero-I/O Rust policy modules (`channel_acl`, `classroom`, `commerce`, `handles_and_profiles`, `moderation_and_blossom`, `nip42`, `nip57`, `receipt`, `scope_firewall`, `ssrf`).
+2. **Separated Key Custody (`crates/core-custody`):** Personal and Verified Shop identities run as independent vaults (`shop_pubkey != personal_pubkey`). Within each vault, the 12-word BIP-39 Bitcoin wallet seed and the secp256k1 Nostr signing key are generated from separate entropy streams.
+3. **Closed Community Scope Firewall (`NIP-70`):** Local community events carry `["-"]` and cannot be serialized to public `NIP-65` international relays (`RELAY_SCOPE_LEAK_BLOCKED`). Legacy `NIP-04` (`kind:4`) is unconditionally banned across the entire stack.
+4. **Dual-Origin Media Isolation:** User-uploaded images, audio, and PDFs are served exclusively from a distinct media host (`PCA_MEDIA_HOST != PCA_RELAY_HOST`) with `Content-Security-Policy: default-src 'none'; sandbox` and `X-Content-Type-Options: nosniff`.
+5. **Dual-Engine Persistence & 1-Click Exit:** The exact same relay binary runs on SQLite WAL (`BYOR` `$5–$10/mo` VPS) or PostgreSQL `16.8` over TLS (`Managed`), with verified cross-engine migration via `sovereign_export.rs`.
+6. **Zero-Network Deterministic Verification:** Core Rust tests, Flutter widget tests, governance hooks, and this documentation portal build and verify offline without external SaaS dependencies.

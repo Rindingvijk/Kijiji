@@ -2979,6 +2979,14 @@ async fn admin_member_roles_put_handler(
     if !dedup_roles.contains(&CommunityRole::Tourist) {
         state.revoke_tourist(&target_pubkey);
     }
+    if let Err(err) = state
+        .refresh_classroom_lesson_acl_index_locked("admin-member-roles")
+        .await
+    {
+        drop(_write_guard);
+        state.metrics.record_error(MODULE_BOUNDARY, err.code);
+        return admin_json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE");
+    }
     drop(_write_guard);
 
     admin_json_ok(
@@ -3220,6 +3228,14 @@ async fn admin_member_ban_handler(
     if next_banned {
         state.admin_api.evict_sessions_for_pubkey(&target_pubkey);
         state.revoke_tourist(&target_pubkey);
+    }
+    if let Err(err) = state
+        .refresh_classroom_lesson_acl_index_locked("admin-member-ban")
+        .await
+    {
+        drop(_write_guard);
+        state.metrics.record_error(MODULE_BOUNDARY, err.code);
+        return admin_json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE");
     }
     drop(_write_guard);
 

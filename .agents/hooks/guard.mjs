@@ -258,7 +258,7 @@ export function evaluateHookPayload(payload, env = process.env) {
         {
           systemMessage: {
             systemMessage:
-              "Phase 5 Active (Phases 0–4 & ADR-0001..ADR-0006 Signed Off; Tier-1 HITL & Prod Go-Live Human-gated). Blast-Radius Default-Deny guard enabled (unmapped paths -> Tier 1 HITL_REQUIRED; zero deprecated .agents/workflows/**; <24KB rule cap; zero real secrets).",
+              "Phase 5 Active (Phases 0–4 & ADR-0001..ADR-0007 Signed Off; Tier-1 HITL & Prod Go-Live Human-gated). Blast-Radius Default-Deny guard enabled (unmapped paths -> Tier 1 HITL_REQUIRED; zero deprecated .agents/workflows/**; <24KB rule cap; zero real secrets).",
           },
         },
       ],

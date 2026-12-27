@@ -1,0 +1,40 @@
+---
+title: Community Relay & Admission
+description: Complete HTTP and WebSocket route reference, NIP-42/NIP-98 verification rules, live channel revocation, and the NIP-43 admission redeem contract.
+---
+
+import StatusBadge from '../../../src/components/StatusBadge.astro';
+
+<StatusBadge kind="implemented" label="Implemented · services/relay-server" />
+
+Every Kijiji community runs a closed, authenticated Nostr relay (`services/relay-server`, Axum + `sqlx`) that enforces membership on **both** reads (`REQ`) and writes (`EVENT`) via `NIP-42` (`kind:22242`).
+
+## Live HTTP & WebSocket Route Inventory
+
+| Method & Path | Origin | Auth | Key Limits & Behavior |
+| :--- | :--- | :--- | :--- |
+| `GET /` | Relay | Public (`NIP-11` JSON) or WS Upgrade | Non-WS returns `application/nostr+json` (`no-store`) with live non-banned member & merchant counts. |
+| `GET /ws` | Relay | **`NIP-42`** (`kind:22242`, `±300 s`, 32-byte single-use challenge, exact `PCA_CANONICAL_WSS_URL`) | `64 KiB` max frame, `100` unauth sockets max, `15 s` pre-auth timeout, `4` pre-auth frames max, `5` sockets/pubkey, `60` events/min/pubkey, `20` subs/socket, `200` default / `500` max `REQ` limit. |
+| `GET /healthz`, `/health/live` | Internal only (`404` on Caddy) | None | `200 {"status":"live"}` |
+| `GET /readyz`, `/health/ready` | Internal only (`404` on Caddy) | None | Probed by `--healthcheck`. Verifies DB `SELECT 1`, boot preflight, `!redaction_halt`, and Blossom table access. |
+| `GET /metrics` | Separate listener (`PCA_METRICS_BIND_ADDR`) | Loopback / internal `ops_net` | Prometheus exposition (`text/plain; version=0.0.4`), strictly `&'static str` labels. |
+| `GET`/`HEAD /tiles/{z}/{x}/{y}.png` | Relay | Public within `PCA_MAP_BBOX` (`FF_MAP_TILE_PROXY_ENABLED`) | `120 req/min/IP`, `z = 10..=17`, empty query (`400`), `CORP: same-origin`. |
+| `GET /.well-known/nostr.json` | Relay | Public (`PCA_LNURL_EXPOSE_PUBLIC_NIP05=true`) | `60 req/min/IP`, exact `?name=<handle>`, uniform `200 {"names":{}}` on missing/banned/disabled. |
+| `GET /.well-known/lnurlp/{handle}` | Relay | Public (Mode A active non-banned handles) | `60 req/min/IP`, `allowsNostr: true`, `commentAllowed: 140`, pinned `nostrPubkey`. |
+| `POST /api/v1/admission/redeem` | Relay | **`NIP-98`** (non-members allowed; rejects banned & LNURL keys) | Body `<= 4 KiB`, isolated `120 s` replay cache (`4_096`), `5` fails / `900 s` per actor & per IP (`429`), uniform `403 ADMISSION_INVITE_INVALID`. |
+| `POST /api/v1/admission/invites` | Relay | **`NIP-98`** Steward (`Owner`/`BoardAdmin`/`Moderator`) | Body `<= 4 KiB`, `60 req/min/pubkey`, `1_000` max active invites. |
+| `DELETE /api/v1/admission/invites/{code_sha256}` | Relay | **`NIP-98`** Steward (Mod limited to self/peer-Mod) | Idempotent revoke + `INVITE_REVOKED` audit log entry. |
+| `PUT /api/v1/handles/{slot}` | Relay | **`NIP-98`** admitted member (`shop` = `VerifiedMerchant` owner only) | Anti-squatting skeleton check, `<= 2` renames / `30 d` (`0` for Probation), `30 d` cooldown. |
+| `GET /api/v1/map/merchants` | Relay | **`NIP-98`** active member or `Tourist` | Returns `MapMerchantsResponseDto` (zero `tile_url_template`). |
+| `PUT`/`DELETE /api/v1/merchants/me/storefront` | Relay | **`NIP-98`** active `VerifiedMerchant` only | Strict `400` outside `PCA_MAP_BBOX` (zero clamping). |
+| `POST /api/v1/pos-display/sessions` | Relay | **`NIP-98`** `VerifiedMerchant` / `ShopManager` / `CashierPos` | RAM-only `pos_<32hex>`, max `300 s` TTL, `5`/creator, `1_000` global. |
+| `GET /api/v1/pos-display/sessions/{token}` | Relay | Capability token `pos_<32hex>` | `120 req/min/IP`, live delegation/ban re-check every `GET`, uniform `404`. |
+| `POST .../settle` & `DELETE .../{token}` | Relay | **`NIP-98`** creator or shop owner | Zeroizes invoice on settle + `15 s` grace TTL. |
+| `PUT /blossom/upload`, `GET`/`DELETE /blossom/{sha256}` | **Media origin ONLY (`421` on wrong `Host`)** | `BUD-11` / `NIP-98` (`Class A` GET public) | `15 MiB` body cap, uniform `401` on unauth non-Class-A/missing blobs, `410` denylisted, `403` quarantined. |
+
+## Closed Admission & Role Sync (`admission.rs` & `live_revocation.rs`)
+
+1. **Unauthenticated WebSocket Behavior:** Any `REQ` before `NIP-42` `AUTH` fails with `CLOSED auth-required: RELAY_AUTH_CHALLENGE_FAILED` and `0` events returned. Non-member `AUTH` fails with `OK false restricted: RELAY_MEMBERSHIP_DENIED` and immediate disconnect.
+2. **Grantable Roles via Invite:** `probation_member`, `neighbor`, `program_member`, `verified_merchant`, and `educator`. Steward roles (`owner`, `board_admin`, `moderator`) and shop staff roles (`shop_manager`, `cashier_pos`) can **never** be minted via invite redemption.
+3. **Synchronous Live Revocation (`live_revocation.rs`):** When a member is banned or removed from a role/cohort, `live_revocation.rs` updates active RAM channel ACLs and synchronously emits `CLOSED restricted: RELAY_CHANNEL_ACL_DENIED` to affected open sockets before any subsequent `EVENT` can fan out.
+4. **Anti-Enumeration:** Invalid, expired, replayed, revoked, or malformed invites always return identical HTTP `403 ADMISSION_INVITE_INVALID` on the unauthenticated wire (detailed reason codes stay strictly inside `moderation_audit_log`).

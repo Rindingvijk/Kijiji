@@ -59,6 +59,7 @@
 
   const CLASSROOM_ROLE_ID_SET = new Set(CLASSROOM_ROLES.map((r) => r.id));
   const CLASSROOM_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,127}$/;
+  const CLASSROOM_QUIZ_MAX_QUESTIONS = 20;
   const LESSON_REF_RE = /^30023:[0-9a-f]{64}:[a-z0-9][a-z0-9_-]{0,127}$/;
   const HEX64_RE = /^[0-9a-f]{64}$/;
   const ALLOWED_COVER_MIMES = new Set(["image/jpeg", "image/png", "image/webp"]);
@@ -1669,6 +1670,15 @@
     const rawQuestions = Array.isArray(src.questions) ? src.questions : [];
     if (rawQuestions.length === 0) {
       throw new Error("Add at least one quiz question or turn off Attach Quiz.");
+    }
+    if (rawQuestions.length > CLASSROOM_QUIZ_MAX_QUESTIONS) {
+      throw new Error(
+        "A lesson quiz can have at most " +
+          String(CLASSROOM_QUIZ_MAX_QUESTIONS) +
+          " questions (found " +
+          String(rawQuestions.length) +
+          ").",
+      );
     }
     const questions = [];
     for (let i = 0; i < rawQuestions.length; i += 1) {
@@ -10192,15 +10202,30 @@
             qb.appendChild(qCard);
           }
 
-          const addQBtn = el("button", { type: "button", className: "btn btn-secondary btn-sm" }, [
-            iconEl("plus", "icon-sm"),
-            "Add Question",
-          ]);
+          const atQuestionCap = d.questions.length >= CLASSROOM_QUIZ_MAX_QUESTIONS;
+          const addQBtn = el(
+            "button",
+            {
+              type: "button",
+              className: "btn btn-secondary btn-sm",
+              disabled: atQuestionCap,
+            },
+            [iconEl("plus", "icon-sm"), "Add Question"],
+          );
           addQBtn.addEventListener("click", function () {
+            if (d.questions.length >= CLASSROOM_QUIZ_MAX_QUESTIONS) return;
             d.questions.push(makeBlankQuizQuestion(d.questions.length + 1));
             render();
           });
-          qb.appendChild(el("div", { className: "btn-row" }, [addQBtn]));
+          qb.appendChild(
+            el("div", { className: "btn-row" }, [
+              addQBtn,
+              el("span", {
+                className: "field-hint",
+                text: "Up to 20 questions per lesson quiz",
+              }),
+            ]),
+          );
           canvas.appendChild(qb);
         }
       }
@@ -12811,6 +12836,7 @@
   root.KijijiAdminNormalizers = Object.freeze({
     INVITE_ROLES,
     CLASSROOM_ROLES,
+    CLASSROOM_QUIZ_MAX_QUESTIONS,
     COURSE_COVER_PRESETS,
     NOTION_BLOCK_TYPES,
     DEFAULT_MARKET_CATEGORIES,

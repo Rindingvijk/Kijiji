@@ -1,0 +1,65 @@
+---
+title: Workspace & FFI Architecture
+description: Complete 16-crate Rust Cargo workspace map, Flutter tier-layered architecture, and the 17 locked C-ABI FFI exports bridging Dart and Rust.
+---
+
+import StatusBadge from '../../../src/components/StatusBadge.astro';
+
+<StatusBadge kind="implemented" label="Implemented · Cargo.toml & ffi_cabi.rs" />
+
+The `Project_Communty_App` monorepo combines a **16-crate Rust workspace** (`edition = "2021"`, `resolver = "2"`, MIT license, `unsafe_code = "forbid"` workspace-wide) with a **Flutter client** (`apps/client_flutter/`, Dart SDK `>= 3.13.0 < 4.0.0`).
+
+## Rust Workspace Map (`Cargo.toml`)
+
+| Crate / Service | Tier | Responsibility |
+| :--- | :--- | :--- |
+| `crates/core-types` | Tier 1 | Canonical constants, 103 `ErrorCode` variants, domain DTOs (`CommunityRole`, `MediaClass`, `AiContextRef`, `ReceiptDocument`) |
+| `crates/core-ports` | Tier 1 | 4 Determinism Ports (`ClockPort`, `EntropyPort`, `LocalPersistencePort`, `TelemetryAndRedactionPort`) + 12 Domain Ports (incl. reserved `AiAssistantPort`) |
+| `crates/core-redaction` | Tier 1 | 16-class R3.3 pre-egress scrubber (`RedactionGate`) + `TELEMETRY_REDACTION_HALT` breaker |
+| `crates/core-protocol-engine` | Tier 1 | Zero-I/O pure policy engine shared identically by Client & Relay (`channel_acl`, `classroom`, `commerce`, `handles_and_profiles`, `nip42`, `nip57`, `receipt`, `scope_firewall`, `ssrf`) |
+| `crates/core-custody` | Tier 1 | `SeparatedKeyVault`, Decision A2 quiz, Scrypt Spend PIN, 91-byte `NIP-49`, HKDF-SHA256 client storage subkeys |
+| `crates/adapter-admission` | Tier 1 | `NIP-43` admission, WoT vouching, probation rules |
+| `crates/adapter-wallet-spark` | Tier 1 | Deterministic offline adapter + opt-in `live-spark-sdk` (`breez-sdk-spark 0.29.0`) + opt-in `live-tls` Rustls LNURL connector |
+| `crates/adapter-merchant-delegation` | Tier 1 | Decision A1 `ShopManager` / `CashierPos` pairing (`pair_`/`del_`) & instant revocation |
+| `crates/adapter-push-allowlist` | Tier 1 | Exact 3-field `INT-02` blind wake frame + UnifiedPush outbound SSRF guard |
+| `crates/adapter-blossom-security` | Tier 1 | Structural EXIF/IPTC/XMP/trailing-byte image stripper (`img-parts`, zero `lopdf`) |
+| `crates/adapter-relay-sync` | Tier 2 | Dual-scope WS pools, `AppRuntimeRelaySyncBridge`, opt-in `live-relay-tls` |
+| `crates/app-runtime` | Tier 1 / 2 | Single C-ABI `cdylib` facade bridging Flutter ↔ Rust (`lib.rs`, `ffi_cabi.rs`, `security/` = Tier 1; `queries/` = Tier 2) |
+| `crates/test-doubles` | Tier 2 | Offline `VirtualClock`, `SeededDeterministicRng`, fake/mock adapters |
+| `services/relay-server` | Tier 1 / 2 | Axum + `sqlx` dual SQLite/PostgreSQL relay + Embedded Blossom (`0` `lopdf` deps, verified by `just check-zero-lopdf`) |
+| `services/pdf-sanitizer-worker` | Tier 1 | Jailed `--network=none` `FROM scratch` pure-Rust `lopdf` static PDF sanitizer |
+| `tests/neg_suites` | Tier 1 | Deterministic negative security test suites (`NEG-01`..`NEG-24`) |
+
+Workspace Clippy enforces `print_stdout = "deny"`, `print_stderr = "deny"`, `dbg_macro = "deny"`, `unwrap_used = "warn"`, and `expect_used = "warn"`.
+
+## Flutter Layering (`apps/client_flutter/lib/`)
+
+| Directory | Tier | Boundary Rule |
+| :--- | :--- | :--- |
+| `lib/core/security/` | Tier 1 | Native security channels (`FLAG_SECURE`, hardware keystore bridges) and security guards |
+| `lib/application/` | Tier 2 | `AppRuntimeFacade`, `RustFfiRuntimeFacade`, `pos_display_session_client_*`, `dm_payment_request_parser.dart`, `classroom/`, `map/`, `receipt_printer/` |
+| `lib/features/workshop/` | Tier 2 | **`DAG-02` Isolated Workshop surface** — zero imports from `lib/core/security/`, custody, wallet, DM, or homework layers |
+| `lib/presentation/` | Tier 3 | **`DAG-03` UI Presentation** — 7 tabs, 24 screens/sheets, `stift_icon.dart`. Strictly **zero** imports of `dart:ffi` or `lib/core/security/` |
+| `lib/l10n/` | Tier 3 | `app_strings.dart` (`en`, `fr`, `sw`, `ur` RTL) |
+
+## C-ABI FFI Seam (`crates/app-runtime/src/ffi_cabi.rs`)
+
+`ffi_cabi.rs` is the **only** file in the workspace with `#![allow(unsafe_code)]`. Every `extern "C"` entrypoint enforces:
+
+- Compile-time `assert_send_sync::<PcaRuntimeHandle>()` for safe UI + serialized worker isolate sharing
+- `catch_unwind` around all Rust logic (never unwind across FFI)
+- Null handle guard returning `KEYSTORE_UNAVAILABLE`
+- Explicit zeroization of intermediate JSON and PIN buffers (`json_to_cstr`, `pca_runtime_free_string`, `pca_runtime_free_bytes`)
+
+### 17 Locked Production C-ABI Exports
+
+Verified directly on compiled PE32+/ELF/Mach-O symbol tables by `scripts/check_prod_ffi_exports.mjs` (`just check-prod-ffi-exports`) across both default and `--features live-network` builds:
+
+| Group | Exported C-ABI Functions |
+| :--- | :--- |
+| **Memory & Lifecycle** | `pca_runtime_alloc_bytes` (`1..=1_048_576` B), `pca_runtime_free_bytes`, `pca_runtime_free_string`, `pca_runtime_new` (OS `SystemClock`), `pca_runtime_drop` (calls `wipe_all_volatile_state()`) |
+| **Personal Custody & Quiz** | `pca_runtime_provision_native`, `pca_runtime_get_backup_words_json`, `pca_runtime_complete_backup_quiz` |
+| **Shop Custody & Quiz** | `pca_runtime_provision_shop`, `pca_runtime_get_shop_backup_words_json`, `pca_runtime_complete_shop_backup_quiz` |
+| **Typed Command & Queries** | `pca_runtime_dispatch_json`, `pca_runtime_query_wallet_snapshot_json`, `pca_runtime_query_townsquare_feed_json`, `pca_runtime_query_profile_state_json`, `pca_runtime_query_private_dms_json`, `pca_runtime_query_market_listings_json` |
+
+Four test-only harness exports (`pca_runtime_new_with_virtual_clock`, `pca_runtime_advance_virtual_clock`, `pca_runtime_credit_settled_receive_for_test`, `pca_runtime_set_settlement_mode_for_test`) compile strictly under `#[cfg(feature = "test-ffi-harness")]` and are asserted absent (`0` symbols) from every production binary.

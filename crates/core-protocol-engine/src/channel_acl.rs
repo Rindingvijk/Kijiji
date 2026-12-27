@@ -5,7 +5,7 @@
 
 use crate::classroom::{
     can_learner_access_course, parse_course_allowed_roles, reject_raw_html_or_script,
-    KIND_CLASSROOM_DRAFT, KIND_CLASSROOM_SYLLABUS,
+    KIND_CLASSROOM_DRAFT, KIND_CLASSROOM_LESSON, KIND_CLASSROOM_SYLLABUS,
 };
 use crate::handles_and_profiles::is_canonical_hex64;
 use crate::scope_firewall::{KIND_NIP29_CHAT_MESSAGE, KIND_REPOST};
@@ -285,15 +285,23 @@ pub fn can_read_event(
         .all(|scope| can_read_channel(scope, roles, policy))
 }
 
-/// Evaluates read permission for an authenticated `caller_pubkey`, enforcing strict single-recipient
-/// isolation on `kind:1059` (`NIP-17`/`NIP-59` gift wraps for DMs, Confidential Reports & Homework — `SEC-P4S1-04`)
-/// in addition to all `h`/`d`/`cohort` channel ACLs.
+/// Evaluates read permission for an authenticated `caller_pubkey`, enforcing:
+/// - Single-recipient isolation on `kind:1059` (`NIP-17`/`NIP-59` gift wraps for DMs, Confidential
+///   Reports & Homework — `SEC-P4S1-04`)
+/// - Strict `Owner | BoardAdmin | Educator` isolation on `kind:30024` Classroom drafts
+/// - Per-course `["role", ...]` ACLs on `kind:30004` Classroom syllabi
+/// - Per-course `["role", ...]` ACLs on `kind:30023` Classroom lessons using
+///   `lesson_course_allowed_roles` resolved from referencing `kind:30004` courses (or explicit
+///   `["role", ...]` tags on the lesson), failing closed for unattached/course-targeted lessons
+///   while preserving non-course `["t", "community-news"]` longform articles subject to channel ACLs
+/// - All `h`/`d`/`cohort` channel scopes (`can_read_event`).
 #[must_use]
-pub fn can_read_event_for_pubkey(
+pub fn can_read_event_for_pubkey_with_classroom_acl(
     event: &NostrEventEnvelope,
     caller_pubkey: &str,
     roles: &[CommunityRole],
     policy: &ChannelAclPolicy,
+    lesson_course_allowed_roles: Option<&[CommunityRole]>,
 ) -> bool {
     if roles.is_empty() || caller_pubkey.is_empty() {
         return false;
@@ -317,13 +325,66 @@ pub fn can_read_event_for_pubkey(
                 CommunityRole::Owner | CommunityRole::BoardAdmin | CommunityRole::Educator
             )
         }) {
-            return true;
+            return can_read_event(event, roles, policy);
         }
         let allowed_roles = parse_course_allowed_roles(event);
         return can_learner_access_course(&allowed_roles, roles)
             && can_read_event(event, roles, policy);
     }
+    if event.kind == KIND_CLASSROOM_LESSON {
+        if roles.iter().any(|r| {
+            matches!(
+                r,
+                CommunityRole::Owner | CommunityRole::BoardAdmin | CommunityRole::Educator
+            )
+        }) {
+            return can_read_event(event, roles, policy);
+        }
+        if let Some(allowed) = lesson_course_allowed_roles {
+            return can_learner_access_course(allowed, roles)
+                && can_read_event(event, roles, policy);
+        }
+        let targets_course = !event.tag_values("course").is_empty()
+            || !event.tag_values("course_slug").is_empty();
+        if targets_course {
+            return false;
+        }
+        let raw_role_tags = event.tag_values("role");
+        if !raw_role_tags.is_empty() {
+            let mut explicit_roles = Vec::new();
+            for raw in raw_role_tags {
+                if let Some(role) = CommunityRole::from_tag_str(raw) {
+                    if !explicit_roles.contains(&role) {
+                        explicit_roles.push(role);
+                    }
+                }
+            }
+            return can_learner_access_course(&explicit_roles, roles)
+                && can_read_event(event, roles, policy);
+        }
+        let is_community_news = event
+            .tag_values("t")
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("community-news"));
+        if is_community_news {
+            return can_read_event(event, roles, policy);
+        }
+        return false;
+    }
     can_read_event(event, roles, policy)
+}
+
+/// Evaluates read permission for an authenticated `caller_pubkey`, enforcing strict single-recipient
+/// isolation on `kind:1059` (`NIP-17`/`NIP-59` gift wraps for DMs, Confidential Reports & Homework — `SEC-P4S1-04`)
+/// in addition to all `h`/`d`/`cohort` channel ACLs and fail-closed `kind:30023` Classroom lesson ACLs.
+#[must_use]
+pub fn can_read_event_for_pubkey(
+    event: &NostrEventEnvelope,
+    caller_pubkey: &str,
+    roles: &[CommunityRole],
+    policy: &ChannelAclPolicy,
+) -> bool {
+    can_read_event_for_pubkey_with_classroom_acl(event, caller_pubkey, roles, policy, None)
 }
 
 /// Enforces privileged write gates for community governance and credential kinds (`SEC-P4S1-02`):
@@ -541,15 +602,21 @@ pub fn check_news_and_calendar_write(
             .with_detail("only owner, board_admin, or educator may publish community-news"));
         }
         reject_raw_html_or_script(&event.content, trace_id)?;
-    } else if event.kind == KIND_NIP23_LONGFORM
-        && !author_roles.iter().any(|r| *r != CommunityRole::Tourist)
-    {
-        return Err(DomainError::new(
-            ErrorCode::RelayChannelAclDenied,
-            "core-protocol-engine::channel_acl",
-            trace_id,
-        )
-        .with_detail("tourist role cannot publish kind:30023 articles"));
+    } else if event.kind == KIND_NIP23_LONGFORM {
+        let allowed = author_roles.iter().any(|r| {
+            matches!(
+                r,
+                CommunityRole::Owner | CommunityRole::BoardAdmin | CommunityRole::Educator
+            )
+        });
+        if !allowed {
+            return Err(DomainError::new(
+                ErrorCode::RelayChannelAclDenied,
+                "core-protocol-engine::channel_acl",
+                trace_id,
+            )
+            .with_detail("kind:30023 classroom/longform writes restricted to Owner, BoardAdmin, or Educator"));
+        }
     }
 
     if event.kind == KIND_NIP52_CALENDAR {
@@ -617,7 +684,10 @@ pub fn check_community_event_write(
     check_event_channel_writes(event, author_roles, policy, trace_id)?;
     check_news_and_calendar_write(event, author_roles, trace_id)?;
 
-    if matches!(event.kind, KIND_CLASSROOM_SYLLABUS | KIND_CLASSROOM_DRAFT) {
+    if matches!(
+        event.kind,
+        KIND_CLASSROOM_SYLLABUS | KIND_CLASSROOM_LESSON | KIND_CLASSROOM_DRAFT
+    ) {
         let allowed = author_roles.iter().any(|r| {
             matches!(
                 r,
@@ -630,7 +700,9 @@ pub fn check_community_event_write(
                 "core-protocol-engine::channel_acl",
                 trace_id,
             )
-            .with_detail("kind:30004/30024 classroom writes restricted to Owner, BoardAdmin, or Educator"));
+            .with_detail(
+                "kind:30004/30023/30024 classroom writes restricted to Owner, BoardAdmin, or Educator",
+            ));
         }
     }
 
@@ -1242,6 +1314,274 @@ mod tests {
             assert!(
                 check_community_event_write(&manifest_ev, &[allowed], &policy, "t-s11-ok-w")
                     .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn fa1_kind30023_classroom_lesson_acl_enforces_course_roles_and_fails_closed() {
+        let policy = ChannelAclPolicy::default();
+        let pk = "b".repeat(64);
+        let lesson = mk_event(
+            KIND_CLASSROOM_LESSON,
+            vec![
+                vec!["-"],
+                vec!["d", "mothers-lesson-1"],
+                vec!["course", "mothers-cohort"],
+                vec!["title", "Cohort Private Lesson"],
+            ],
+            "Private lesson body",
+        );
+
+        // 1. Course restricted to `ProgramMember`: Tourist & Neighbor DENIED, ProgramMember & Educator/Owner/BoardAdmin ALLOWED
+        let pm_only = [CommunityRole::ProgramMember];
+        assert!(!can_read_event_for_pubkey_with_classroom_acl(
+            &lesson,
+            &pk,
+            &[CommunityRole::Tourist],
+            &policy,
+            Some(&pm_only),
+        ));
+        assert!(!can_read_event_for_pubkey_with_classroom_acl(
+            &lesson,
+            &pk,
+            &[CommunityRole::Neighbor],
+            &policy,
+            Some(&pm_only),
+        ));
+        assert!(can_read_event_for_pubkey_with_classroom_acl(
+            &lesson,
+            &pk,
+            &[CommunityRole::ProgramMember],
+            &policy,
+            Some(&pm_only),
+        ));
+        for staff in [
+            CommunityRole::Educator,
+            CommunityRole::BoardAdmin,
+            CommunityRole::Owner,
+        ] {
+            assert!(can_read_event_for_pubkey_with_classroom_acl(
+                &lesson,
+                &pk,
+                &[staff],
+                &policy,
+                Some(&pm_only),
+            ));
+        }
+
+        // 2. Visitors Welcome (`Tourist` + `Neighbor`) course: Tourist ALLOWED!
+        let visitors_welcome = [CommunityRole::Tourist, CommunityRole::Neighbor];
+        assert!(can_read_event_for_pubkey_with_classroom_acl(
+            &lesson,
+            &pk,
+            &[CommunityRole::Tourist],
+            &policy,
+            Some(&visitors_welcome),
+        ));
+        assert!(can_read_event_for_pubkey_with_classroom_acl(
+            &lesson,
+            &pk,
+            &[CommunityRole::Neighbor],
+            &policy,
+            Some(&visitors_welcome),
+        ));
+        assert!(!can_read_event_for_pubkey_with_classroom_acl(
+            &lesson,
+            &pk,
+            &[CommunityRole::VerifiedMerchant],
+            &policy,
+            Some(&visitors_welcome),
+        ));
+
+        // 3. No course resolved (`None`) -> fails closed on `["course", ...]` and on unattached lessons
+        assert!(!can_read_event_for_pubkey(&lesson, &pk, &[CommunityRole::Tourist], &policy));
+        assert!(!can_read_event_for_pubkey(&lesson, &pk, &[CommunityRole::Neighbor], &policy));
+        assert!(!can_read_event_for_pubkey(&lesson, &pk, &[CommunityRole::ProgramMember], &policy));
+        assert!(can_read_event_for_pubkey(&lesson, &pk, &[CommunityRole::Educator], &policy));
+
+        let unattached_lesson = mk_event(
+            KIND_CLASSROOM_LESSON,
+            vec![vec!["-"], vec!["d", "orphan-lesson"]],
+            "Unattached lesson",
+        );
+        assert!(!can_read_event_for_pubkey(
+            &unattached_lesson,
+            &pk,
+            &[CommunityRole::Tourist],
+            &policy,
+        ));
+        assert!(!can_read_event_for_pubkey(
+            &unattached_lesson,
+            &pk,
+            &[CommunityRole::Neighbor],
+            &policy,
+        ));
+        assert!(can_read_event_for_pubkey(
+            &unattached_lesson,
+            &pk,
+            &[CommunityRole::Owner],
+            &policy,
+        ));
+
+        // 4. Explicit `["role", ...]` tags on lesson honored when no course ACL overrides
+        let explicit_role_lesson = mk_event(
+            KIND_CLASSROOM_LESSON,
+            vec![vec!["-"], vec!["d", "explicit-l1"], vec!["role", "neighbor"]],
+            "Neighbor-only standalone lesson",
+        );
+        assert!(can_read_event_for_pubkey(
+            &explicit_role_lesson,
+            &pk,
+            &[CommunityRole::Neighbor],
+            &policy,
+        ));
+        assert!(!can_read_event_for_pubkey(
+            &explicit_role_lesson,
+            &pk,
+            &[CommunityRole::Tourist],
+            &policy,
+        ));
+        // Invalid explicit role fails closed
+        let bogus_role_lesson = mk_event(
+            KIND_CLASSROOM_LESSON,
+            vec![vec!["-"], vec!["d", "bogus-l1"], vec!["role", "superadmin"]],
+            "Bogus role",
+        );
+        assert!(!can_read_event_for_pubkey(
+            &bogus_role_lesson,
+            &pk,
+            &[CommunityRole::Neighbor],
+            &policy,
+        ));
+
+        // 5. Community News (`["t", "community-news"]` without course attachment) remains readable by members/tourists
+        let news_article = mk_event(
+            KIND_CLASSROOM_LESSON,
+            vec![
+                vec!["-"],
+                vec!["d", "weekly-news"],
+                vec!["t", "community-news"],
+                vec!["h", "announcements"],
+            ],
+            "Community newsletter",
+        );
+        assert!(can_read_event_for_pubkey(
+            &news_article,
+            &pk,
+            &[CommunityRole::Tourist],
+            &policy,
+        ));
+        assert!(can_read_event_for_pubkey(
+            &news_article,
+            &pk,
+            &[CommunityRole::Neighbor],
+            &policy,
+        ));
+        // Spoofing `["t", "community-news"]` on a course-attached lesson NEVER bypasses course ACL!
+        let spoofed_news_lesson = mk_event(
+            KIND_CLASSROOM_LESSON,
+            vec![
+                vec!["-"],
+                vec!["d", "spoofed-l1"],
+                vec!["t", "community-news"],
+                vec!["course", "mothers-cohort"],
+            ],
+            "Spoofed news tag on restricted lesson",
+        );
+        assert!(!can_read_event_for_pubkey_with_classroom_acl(
+            &spoofed_news_lesson,
+            &pk,
+            &[CommunityRole::Tourist],
+            &policy,
+            Some(&pm_only),
+        ));
+        assert!(!can_read_event_for_pubkey(
+            &spoofed_news_lesson,
+            &pk,
+            &[CommunityRole::Tourist],
+            &policy,
+        ));
+
+        // 6. CR-FA-02: Course-targeted lesson with explicit `["role", "tourist"]` MUST STILL fail closed when course ACL is None!
+        let course_plus_role_spoof = mk_event(
+            KIND_CLASSROOM_LESSON,
+            vec![
+                vec!["-"],
+                vec!["d", "delisted-l1"],
+                vec!["course", "mothers-cohort"],
+                vec!["role", "tourist"],
+            ],
+            "Delisted lesson carrying stale role tag",
+        );
+        assert!(!can_read_event_for_pubkey(
+            &course_plus_role_spoof,
+            &pk,
+            &[CommunityRole::Tourist],
+            &policy,
+        ));
+        assert!(can_read_event_for_pubkey(
+            &course_plus_role_spoof,
+            &pk,
+            &[CommunityRole::Educator],
+            &policy,
+        ));
+
+        // 7. MED-2: `kind:30004` scoped to `board-private` MUST respect channel ACL for non-Steward Educator!
+        let board_private_syllabus = mk_event(
+            KIND_CLASSROOM_SYLLABUS,
+            vec![
+                vec!["-"],
+                vec!["d", "board-only-syllabus"],
+                vec!["h", "board-private"],
+                vec!["role", "owner"],
+            ],
+            "Board-private syllabus",
+        );
+        assert!(!can_read_event_for_pubkey(
+            &board_private_syllabus,
+            &pk,
+            &[CommunityRole::Educator],
+            &policy,
+        ));
+        assert!(can_read_event_for_pubkey(
+            &board_private_syllabus,
+            &pk,
+            &[CommunityRole::BoardAdmin],
+            &policy,
+        ));
+
+        // 8. HIGH-2: ALL `kind:30023` writes strictly restricted to Owner | BoardAdmin | Educator!
+        let plain_30023 = mk_event(
+            KIND_CLASSROOM_LESSON,
+            vec![vec!["-"], vec!["d", "lesson-write-test"]],
+            "Lesson content",
+        );
+        for denied in [
+            CommunityRole::Tourist,
+            CommunityRole::ProbationMember,
+            CommunityRole::Neighbor,
+            CommunityRole::ProgramMember,
+            CommunityRole::VerifiedMerchant,
+            CommunityRole::Moderator,
+        ] {
+            assert_eq!(
+                check_community_event_write(&plain_30023, &[denied], &policy, "t-k30023-deny")
+                    .unwrap_err()
+                    .code,
+                ErrorCode::RelayChannelAclDenied,
+                "{denied:?} must be denied kind:30023 write"
+            );
+        }
+        for allowed in [
+            CommunityRole::Educator,
+            CommunityRole::BoardAdmin,
+            CommunityRole::Owner,
+        ] {
+            assert!(
+                check_community_event_write(&plain_30023, &[allowed], &policy, "t-k30023-ok")
+                    .is_ok(),
+                "{allowed:?} must be allowed kind:30023 write"
             );
         }
     }

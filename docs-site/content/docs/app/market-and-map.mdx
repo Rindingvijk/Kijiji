@@ -1,0 +1,54 @@
+---
+title: Local Market & Merchant Map
+description: NIP-99 kind 30402 classifieds, 12 canonical categories, Decision A5 merchant quotas, DM payment requests, and ADR-0007 privacy-first Local Merchant Map.
+---
+
+import StatusBadge from '../../../src/components/StatusBadge.astro';
+
+<StatusBadge kind="implemented" label="Implemented · commerce.rs & map_tiles.rs" />
+
+The **Market** tab combines neighborhood peer-to-peer listings, Verified Merchant catalogs, time-limited shop discounts, and an embedded Local Merchant Map — with zero custodial escrow and zero external map redirects.
+
+## `NIP-99` Classified Listings (`kind:30402` / `kind:30403`)
+
+Implemented in `crates/core-protocol-engine/src/commerce.rs`:
+
+- **Mandatory `listing_type` Discriminator:** Every `kind:30402` event carries `["listing_type", ...]` set to `verified_merchant_discount`, `verified_merchant`, or `member_p2p`. Peer listings cannot imitate Verified Merchant styling and reject reserved words (`verified`, `official`, `steward`, `admin`, `moderator`) in discount tags.
+- **12 Canonical Default Categories (`MARKET_LISTING_CATEGORIES`):** `Food & Groceries`, `Fresh Produce`, `Clothing & Shoes`, `Goods`, `Home & Living`, `Electronics`, `Tools & Hardware`, `Services`, `Crafts`, `Health & Beauty`, `Bikes & Transport`, `Other` (plus up to `20` community custom categories of `2..=32` chars).
+- **Listing Enums & Validation Bounds:**
+  - Payment preference: `pay_at_pickup` | `instant_bitcoin` | `both`
+  - Fulfillment mode: `pickup` | `local_delivery` | `pickup_or_delivery`
+  - Stock & status: `single_item` | `in_stock`; `available` | `reserved` | `sold`
+  - Price: `1..=100_000_000` sats (`1 sat` to `1 BTC`); title `1..=80` chars; description `0..=500` chars; up to `4` EXIF-stripped Blossom photos; up to `5` tags; P2P expiry `1..=365 d` (default `30 d`); exact single `NIP-70` `["-"]` tag.
+  - Parameterized replaceability keyed on `(pubkey, 30402, d)` ordered by `(created_at DESC, id ASC)`.
+
+## Decision A5: Merchant Anti-Spam Quotas
+
+To keep Townsquare and Market high-signal:
+
+| Limit | Canonical Value |
+| :--- | :--- |
+| `MERCHANT_MAX_ACTIVE_DISCOUNTS` | `3` concurrent discount campaigns per shop |
+| `MERCHANT_BROADCAST_MAX_PER_24H` | `1` Townsquare promotional broadcast per `24 h` (tracked in volatile `ClockPort` state so replacing the same `d`-tag cannot bypass) |
+| `MERCHANT_DISCOUNT_MAX_EXPIRY_SECONDS` | `30 days` (`NIP-40` `expiration` tag required) |
+
+## Interoperable `NIP-17` DM Payment Requests
+
+Members buying peer-to-peer can request or pay directly inside E2EE DMs using a structured 3-line format (`Payment request: ...`, optional `Note: ...`, `lightning:<bolt11>`). Both Rust (`bech32 = "0.11"`) and Dart (`dm_payment_request_parser.dart`) verify the BIP-173 Bech32 polymod checksum and cross-check the HRP satoshi amount (`WALLET_PAYMENT_TARGET_MISMATCH`) before showing the Pay confirmation sheet.
+
+## Local Merchant Map (`ADR-0007`)
+
+`LocalMerchantMapSheet` (`apps/client_flutter/lib/presentation/screens/local_merchant_map_sheet.dart`) embeds pure-FOSS `flutter_map` (`BSD-3-Clause`) + `latlong2` (`Apache-2.0`) directly inside the app with `0` Android/iOS location permissions and `0` external browser redirects.
+
+### Hard Privacy Separation
+
+- **Nostr Events Stay Coordinate-Free:** `kind:0`, `1`, `30402`, `31922..31925`, and `1059` reject raw coordinates unconditionally (`ZERO_GPS_VIOLATION`).
+- **Opt-In Storefronts Table:** Only active `NIP-43` `VerifiedMerchant` owners can manage their shop pin via `PUT`/`DELETE /api/v1/merchants/me/storefront` (`verified_merchant_storefronts`, `public_shop_lat_e5`/`lon_e5` 5-decimal fixed-point `~1.1 m`, `publish_public_pin` and `osm_sync_consent` default `false`). Coordinates outside `PCA_MAP_BBOX` fail with HTTP `400 MAP_TILE_OUT_OF_BOUNDS` (never clamped). Revoking the merchant role automatically hides the pin.
+- **Authenticated Directory Endpoint:** `GET /api/v1/map/merchants` (`NIP-98`, active members + `Tourist`) returns `MapMerchantsResponseDto` (`tile_proxy_enabled`, `bbox`, `merchants` — **never** a server-supplied `tile_url_template` per `SEC-ADR07-01`), visually distinguishing community-verified shops from optional regional BTCMap entries (`verified_by_community: false`).
+
+### Relay Tile Proxy Limits (`map_tiles.rs`)
+
+- **Zoom & Bounds:** Strictly `z = 10..=17` within `PCA_MAP_BBOX` (`<= 1.0° × 1.0°`, `+1`-tile viewport edge buffer). Out-of-bbox requests return `404` with zero upstream traffic.
+- **Caching & Single-Flight:** `50 MiB` default LRU (`10..=256 MiB`, `4_096` files max, `14 d` default TTL, `>= 7 d` OSM floor) on the relay + `25 MiB` / `7 d` native device cache; max `64` concurrent distinct in-flight keys; `<= 2 req/s` upstream token bucket; `<= 256 KiB` tile cap; strict 8-byte PNG magic check (`\x89PNG\r\n\x1a\n`).
+- **Web Companion Fallback:** When the local tile proxy is disabled on Web (`kIsWeb`), the sheet renders a clean directory list fallback with `0` cross-origin tile fetches.
+- **Current Implementation Note:** In `services/relay-server/src/main.rs`, `map_tiles` currently boots with `UnavailableTileUpstream` (`502` fail-closed) until the live outbound `hyper` `TileUpstreamPort` adapter is wired in.

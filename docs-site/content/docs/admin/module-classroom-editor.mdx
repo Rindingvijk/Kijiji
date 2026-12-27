@@ -1,0 +1,43 @@
+---
+title: "Module 3: Classroom & Progress"
+description: DOM-safe Markdown course authoring, same-origin PDF sanitization upload, Shared Course Library import, and volatile-RAM E2EE Student Progress viewer.
+---
+
+import StatusBadge from '../../../src/components/StatusBadge.astro';
+
+<StatusBadge kind="implemented" label="Live · Classroom Studio (Sprint I-2 Drip & Prereqs Planned)" />
+
+**Access:** `Owner`, `BoardAdmin`, and `Educator`. (`Moderator` and all non-educator roles receive `403`.)
+
+Module 3 (Course & Lesson Studio, **LIVE** in `apps/admin_web/` & `services/relay-server/src/admin_api/classroom.rs`) replaces external LMS spreadsheets with an offline-first Nostr Classroom authoring desk that keeps **zero shared community `nsec` keys** on the server — every lesson (`kind:30023`) and curriculum (`kind:30004`) is signed individually by an allowlisted Educator or Owner via `NIP-07`, `NIP-46`, or 1-tap Phone Signing (`srq_`). *(Fase B / `Sprint I-2` enhancements — including unlock/drip scheduling and lesson prerequisite gating — remain planned.)*
+
+## Safe Markdown & Quiz Authoring
+
+- **DOM-Only Previewer (`SEC-ADR06-04`):** Preview renders strictly via DOM text nodes (`document.createTextNode` and explicit element creation) — zero `innerHTML`.
+- **Fail-Closed Content Hygiene (`crates/core-protocol-engine/src/classroom.rs`):** Rejects **all** raw HTML tags (`<...>`), non-allowlisted URI schemes (`javascript:`, `data:`, `vbscript:`), and external non-local-Blossom Markdown image trackers (`CLASSROOM_RAW_HTML_REJECTED`).
+- **Embedded Self-Check Quizzes (`quiz_schema_v1`):** Validated structurally before publishing (`CLASSROOM_QUIZ_SCHEMA_INVALID` on malformed definitions, enforcing the canonical **`20`-question** per-quiz cap). Evaluated 100% client-side on learner phones.
+- **Unpublished Drafts (`kind:30024`):** Strictly gated from non-educators and `Tourist` sessions (`CLASSROOM_DRAFT_LEAK_BLOCKED`).
+
+## Same-Origin Media Upload & Jailed PDF Sanitization
+
+To keep `{$PCA_MEDIA_HOST}` free of wildcard CORS headers, Module 3 uploads Classroom PDFs and audio through a same-origin relay endpoint:
+
+1. Educator uploads via `POST /api/v1/admin/classroom/media` (`NIP-98` authenticated, Caddy route-scoped `request_body { max_size 16MB }`).
+2. PDFs (`<= 15 MiB`, `<= 200` pages) are piped through the jailed `--network=none` pure-Rust `lopdf` `services/pdf-sanitizer-worker` (48-syscall `seccomp-bpf`) which rejects active JavaScript, `OpenAction`, `Launch`, `EmbeddedFile`, and `XFA` objects fail-closed (`BLOSSOM_MIME_REJECTED`).
+3. Sanitized blobs persist to the community Blossom store as `Class A` (for shareable courses) or `Class B-1` (for local-private cohort courses) and return content-addressed `SHA-256` `imeta` (`NIP-92`) metadata.
+4. Opt-in `["kijiji_library", "public_opt_in"]` is **fail-closed rejected** if any referenced lesson or attachment is `Class B-1` or `NIP-70` private.
+
+## Shared Kijiji Course Library Importer
+
+Educators can import public courses from other communities in two distinct modes (tracked in `classroom_import_provenance`):
+
+- **Mode A — 1:1 Live Mirror (`View only`):** Preserves upstream signatures read-only. During import, the local relay downloads upstream Class A attachments via Tier-1 SSRF-pinned HTTPS (`0` redirects, `<= 15 MiB`), runs `pdf-sanitizer-worker` in **verify-only mode** (preserving exact upstream `SHA-256`), and mirrors them to the local Blossom host so **learners never leak their IP to the origin community**.
+- **Mode B — Fork & Adapt (`Fork`):** Creates locally editable/translatable copies signed by the local Educator with immutable Decision A4 provenance tags (`derived_from`, `upstream_event_id`, `upstream_created_at`).
+
+## Volatile-RAM E2EE Student Progress Viewer
+
+Learners submit private quiz scores and homework strictly as `NIP-17`/`NIP-59` gift-wrapped `kind:1059` events addressed only to verified local `Educator`/`Owner` pubkeys (`MAX_COURSE_EDUCATORS_FANOUT = 10`).
+
+- Module 3 fetches only events addressed to the signed-in Educator (`can_read_event_for_pubkey`).
+- Decryption occurs **strictly in volatile browser RAM** via `NIP-07`/`NIP-46`.
+- **Zero** `IndexedDB` or `localStorage` persistence; RAM state is wiped immediately on lock, sign-out, or `pagehide`.

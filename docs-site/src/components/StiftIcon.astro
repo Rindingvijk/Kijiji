@@ -1,0 +1,92 @@
+---
+import fs from 'node:fs';
+import path from 'node:path';
+
+interface Props {
+  name: string;
+  size?: number | string;
+  class?: string;
+  label?: string;
+}
+
+interface ParsedCircle {
+  cx: string;
+  cy: string;
+  r: string;
+}
+
+interface ParsedStiftIcon {
+  viewBox: string;
+  paths: string[];
+  circles: ParsedCircle[];
+}
+
+const ICON_CACHE = new Map<string, ParsedStiftIcon>();
+const VALID_ICON_NAME = /^[a-z0-9-]+$/;
+
+function loadStiftIcon(iconName: string): ParsedStiftIcon {
+  if (!VALID_ICON_NAME.test(iconName)) {
+    throw new Error(`Invalid StiftIcon name "${iconName}".`);
+  }
+
+  const cached = ICON_CACHE.get(iconName);
+  if (cached) return cached;
+
+  const iconPath = path.resolve(process.cwd(), '..', 'design', 'icons', 'svg-stift', `${iconName}.svg`);
+  if (!fs.existsSync(iconPath)) {
+    throw new Error(`StiftIcon "${iconName}" not found at ${iconPath}.`);
+  }
+
+  const raw = fs.readFileSync(iconPath, 'utf-8');
+  const viewBox = raw.match(/viewBox="([^"]+)"/)?.[1] ?? '0 0 48 48';
+
+  const paths: string[] = [];
+  for (const match of raw.matchAll(/<path\b[^>]*\bd="([^"]+)"[^>]*\/?>/g)) {
+    paths.push(match[1]);
+  }
+
+  const circles: ParsedCircle[] = [];
+  for (const match of raw.matchAll(/<circle\b([^>]*)\/?>/g)) {
+    const attrs = match[1];
+    const cx = attrs.match(/\bcx="([^"]+)"/)?.[1];
+    const cy = attrs.match(/\bcy="([^"]+)"/)?.[1];
+    const r = attrs.match(/\br="([^"]+)"/)?.[1];
+    if (cx && cy && r) {
+      circles.push({ cx, cy, r });
+    }
+  }
+
+  const parsed: ParsedStiftIcon = { viewBox, paths, circles };
+  ICON_CACHE.set(iconName, parsed);
+  return parsed;
+}
+
+const { name, size = 20, class: className = '', label } = Astro.props;
+const icon = loadStiftIcon(name);
+const isDecorative = !label;
+---
+
+<svg
+  xmlns="http://www.w3.org/2000/svg"
+  viewBox={icon.viewBox}
+  width={size}
+  height={size}
+  fill="currentColor"
+  fill-rule="nonzero"
+  class:list={['stift-icon', className]}
+  role={isDecorative ? undefined : 'img'}
+  aria-label={isDecorative ? undefined : label}
+  aria-hidden={isDecorative ? 'true' : undefined}
+  focusable="false"
+>
+  {icon.paths.map((d) => <path d={d} />)}
+  {icon.circles.map((c) => <circle cx={c.cx} cy={c.cy} r={c.r} />)}
+</svg>
+
+<style>
+  .stift-icon {
+    display: inline-block;
+    flex-shrink: 0;
+    vertical-align: middle;
+  }
+</style>

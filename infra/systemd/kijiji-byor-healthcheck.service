@@ -1,0 +1,28 @@
+# Kijiji BYOR Sovereign Node — Periodic Healthcheck Service
+# Install on Debian/Ubuntu host:
+#   sudo install -m 0750 infra/scripts/kijiji-byor-healthcheck.sh /usr/local/sbin/kijiji-byor-healthcheck.sh
+#   sudo install -m 0644 infra/systemd/kijiji-byor-healthcheck.{service,timer} /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now kijiji-byor-healthcheck.timer
+# Optional `/etc/kijiji-byor/ops.env` (chmod 0600 root:root):
+#   PCA_RELAY_HOST=relay.community.example
+#   KIJIJI_ALERT_WEBHOOK_URL=https://alerts.community.example/webhook
+
+[Unit]
+Description=Kijiji BYOR Healthcheck (Docker, Disk, Backup Freshness, HTTPS NIP-11 & Admin)
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/kijiji-byor/ops.env
+ExecStart=/usr/local/sbin/kijiji-byor-healthcheck.sh
+Nice=10
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+StandardOutput=journal
+StandardError=journal

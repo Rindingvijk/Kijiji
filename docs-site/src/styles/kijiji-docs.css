@@ -1,0 +1,313 @@
+@import '../../../design/tokens.css';
+
+/*
+ * Kijiji Technical Wiki Theme (Starlight Override)
+ * Default: Warm Paper (#F7F1E8) light reading canvas
+ * Dark Mode: Deep Espresso (#1E1512) developer canvas
+ * Strict WCAG AAA: NEVER white text on #E5B22D, #F9C53D, or #F7931A.
+ */
+
+:root {
+  --sl-font: var(--kijiji-font-family);
+  --sl-font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --sl-text-h1: clamp(1.95rem, 3.2vw, 2.55rem);
+  --sl-text-h2: clamp(1.4rem, 2.2vw, 1.75rem);
+  --sl-text-h3: 1.2rem;
+  --sl-content-width: 52rem;
+  --sl-sidebar-width: 17.75rem;
+}
+
+/* Light Mode — Warm Daylight Paper (#F7F1E8) + Deep Espresso Ink (#1E1512) */
+:root[data-theme='light'] {
+  --sl-color-bg: var(--kijiji-color-surface-paper);
+  --sl-color-bg-nav: #fdfbf7;
+  --sl-color-bg-sidebar: #fdfbf7;
+  --sl-color-bg-inline-code: #ede4d7;
+  --sl-color-bg-accent: var(--kijiji-color-surface-espresso);
+
+  --sl-color-hairline-light: var(--kijiji-color-hairline-warm);
+  --sl-color-hairline: #dfd2c0;
+  --sl-color-hairline-shade: #d3c2ab;
+
+  --sl-color-white: var(--kijiji-color-ink-primary);
+  --sl-color-gray-1: #261a16;
+  --sl-color-gray-2: #3b2d27;
+  --sl-color-gray-3: var(--kijiji-color-ink-secondary);
+  --sl-color-gray-4: var(--kijiji-color-ink-muted);
+  --sl-color-gray-5: #d9cbb8;
+  --sl-color-gray-6: #efe6d9;
+  --sl-color-gray-7: #fdfbf7;
+  --sl-color-black: #ffffff;
+
+  /* High-contrast accessible link/accent tones on Warm Paper */
+  --sl-color-accent-low: #faeac2;
+  --sl-color-accent: #9a4f00;
+  --sl-color-accent-high: #1e1512;
+  --sl-color-text-accent: #8f4700;
+  --sl-color-text-invert: #f7f1e8;
+
+  /* Semantic callout colors */
+  --sl-color-blue-low: #eefbf9;
+  --sl-color-blue: #0f9f8f;
+  --sl-color-blue-high: #1e1512;
+  --sl-color-orange-low: #fff6e5;
+  --sl-color-orange: #b45309;
+  --sl-color-orange-high: #1e1512;
+  --sl-color-red-low: #fdecec;
+  --sl-color-red: #c62828;
+  --sl-color-red-high: #1e1512;
+  --sl-color-purple-low: #f2ece2;
+  --sl-color-purple: #5d4b43;
+  --sl-color-purple-high: #1e1512;
+}
+
+/* Dark Mode — Deep Espresso (#1E1512) + Warm Paper Ink (#F7F1E8) */
+:root[data-theme='dark'] {
+  --sl-color-bg: var(--kijiji-color-surface-espresso);
+  --sl-color-bg-nav: #17100d;
+  --sl-color-bg-sidebar: #17100d;
+  --sl-color-bg-inline-code: var(--kijiji-color-surface-espresso-elevated);
+  --sl-color-bg-accent: var(--kijiji-color-surface-sun-gold);
+
+  --sl-color-hairline-light: #33251f;
+  --sl-color-hairline: #3b2b24;
+  --sl-color-hairline-shade: #120c0a;
+
+  --sl-color-white: var(--kijiji-color-ink-on-espresso);
+  --sl-color-gray-1: #ede4d7;
+  --sl-color-gray-2: var(--kijiji-color-ink-on-espresso-muted);
+  --sl-color-gray-3: #a89587;
+  --sl-color-gray-4: #7d6b62;
+  --sl-color-gray-5: #3b2b24;
+  --sl-color-gray-6: #261a16;
+  --sl-color-gray-7: #17100d;
+  --sl-color-black: #120c0a;
+
+  --sl-color-accent-low: #3a2716;
+  --sl-color-accent: var(--kijiji-color-accent-bitcoin);
+  --sl-color-accent-high: var(--kijiji-color-surface-sun-gold);
+  --sl-color-text-accent: var(--kijiji-color-surface-sun-gold);
+  --sl-color-text-invert: var(--kijiji-color-ink-primary);
+
+  --sl-color-blue-low: #132a27;
+  --sl-color-blue: #2dd4bf;
+  --sl-color-blue-high: #eefbf9;
+  --sl-color-orange-low: #332210;
+  --sl-color-orange: #f9c53d;
+  --sl-color-orange-high: #fff6e5;
+  --sl-color-red-low: #381616;
+  --sl-color-red: #f87171;
+  --sl-color-red-high: #fdecec;
+  --sl-color-purple-low: #2b211c;
+  --sl-color-purple: #cbbbae;
+  --sl-color-purple-high: #f7f1e8;
+}
+
+/* Site title wordmark typography */
+.site-title {
+  gap: 0.55rem !important;
+  font-weight: 900 !important;
+  letter-spacing: -0.04em !important;
+  font-size: 1.25rem !important;
+  color: var(--sl-color-white) !important;
+}
+
+.site-title img {
+  height: 30px !important;
+  width: 30px !important;
+  border-radius: 8px;
+}
+
+/* Active Sidebar Pill — Strict WCAG AAA */
+:root[data-theme='light'] nav.sidebar a[aria-current='page'],
+:root[data-theme='light'] nav.sidebar a[aria-current='page']:hover {
+  background-color: var(--kijiji-color-surface-sun-gold);
+  color: var(--kijiji-color-ink-primary);
+  font-weight: 800;
+  border-radius: 10px;
+}
+
+:root[data-theme='dark'] nav.sidebar a[aria-current='page'],
+:root[data-theme='dark'] nav.sidebar a[aria-current='page']:hover {
+  background-color: var(--kijiji-color-accent-bitcoin);
+  color: var(--kijiji-color-ink-primary);
+  font-weight: 800;
+  border-radius: 10px;
+}
+
+/* Tabular numerals in tables & specs */
+.sl-markdown-content table,
+.sl-markdown-content code {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Clean Borderless Tables with Warm Surface Contrast */
+.sl-markdown-content table {
+  display: table;
+  width: 100%;
+  border-collapse: collapse;
+  border-radius: 14px;
+  overflow: hidden;
+  font-size: 0.92rem;
+}
+
+@media (max-width: 64rem) {
+  .sl-markdown-content table {
+    display: block;
+    overflow-x: auto;
+    max-width: 100%;
+    -webkit-overflow-scrolling: touch;
+  }
+}
+
+:root[data-theme='light'] .sl-markdown-content table {
+  background-color: #ffffff;
+  box-shadow: var(--kijiji-shadow-card);
+}
+
+:root[data-theme='dark'] .sl-markdown-content table {
+  background-color: #261a16;
+}
+
+.sl-markdown-content th {
+  font-weight: 800;
+  text-align: left;
+  padding: 0.7rem 0.9rem;
+}
+
+.sl-markdown-content td {
+  padding: 0.65rem 0.9rem;
+  vertical-align: top;
+  word-break: normal;
+  overflow-wrap: break-word;
+}
+
+.sl-markdown-content td code {
+  word-break: normal;
+  overflow-wrap: break-word;
+}
+
+/* Crisp Inline Code */
+.sl-markdown-content :not(pre) > code {
+  border-radius: 6px;
+  padding: 0.12rem 0.38rem;
+  font-size: 0.86em;
+  font-weight: 500;
+}
+
+/* Borderless Warm Asides / Callouts */
+.starlight-aside {
+  border-radius: 16px !important;
+  border-inline-start-width: 4px !important;
+}
+
+/* Custom Wiki Navigation Cards (No generic marketing fluff) */
+.wiki-index-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 1rem;
+  margin-block: 1.5rem;
+}
+
+@media (min-width: 42rem) {
+  .wiki-index-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.wiki-index-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding: 1.2rem 1.35rem;
+  border-radius: 18px;
+  text-decoration: none !important;
+  transition: transform 0.2s ease, box-shadow 0.2s ease;
+}
+
+:root[data-theme='light'] .wiki-index-card {
+  background-color: #ffffff;
+  color: var(--kijiji-color-ink-primary);
+  box-shadow: var(--kijiji-shadow-card);
+}
+
+:root[data-theme='dark'] .wiki-index-card {
+  background-color: #261a16;
+  color: var(--kijiji-color-ink-on-espresso);
+}
+
+.wiki-index-card:hover {
+  transform: translateY(-2px);
+}
+
+.wiki-index-card-head {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  font-weight: 800;
+  font-size: 1.04rem;
+}
+
+.wiki-index-card-head svg {
+  flex-shrink: 0;
+}
+
+.wiki-index-card p {
+  margin: 0 !important;
+  font-size: 0.9rem;
+  line-height: 1.5;
+  color: var(--sl-color-gray-3);
+}
+
+/* Status Pill — Minimal, factual, WCAG AAA */
+.kijiji-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.2rem 0.65rem;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 800;
+  letter-spacing: 0.01em;
+  vertical-align: middle;
+}
+
+.kijiji-status--implemented {
+  background-color: var(--kijiji-color-status-positive-tint);
+  color: var(--kijiji-color-ink-primary);
+}
+
+.kijiji-status--planned {
+  background-color: var(--kijiji-color-surface-sun-gold);
+  color: var(--kijiji-color-ink-primary);
+}
+
+.kijiji-status--tier1 {
+  background-color: var(--kijiji-color-status-danger-tint);
+  color: var(--kijiji-color-ink-primary);
+}
+
+.kijiji-status--tier2 {
+  background-color: var(--kijiji-color-status-caution-tint);
+  color: var(--kijiji-color-ink-primary);
+}
+
+.kijiji-status--tier3 {
+  background-color: var(--kijiji-color-surface-cappuccino);
+  color: var(--kijiji-color-ink-primary);
+}
+
+/* Focus rings */
+:focus-visible {
+  outline: 3px solid var(--kijiji-color-accent-bitcoin) !important;
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}

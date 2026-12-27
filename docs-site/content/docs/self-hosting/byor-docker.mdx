@@ -1,0 +1,133 @@
+---
+title: BYOR Docker Compose
+description: Deploy a self-hosted Kijiji Community Relay, Caddy edge proxy, and optional services on a small VPS using SQLite WAL or Managed PostgreSQL.
+---
+
+import StatusBadge from '../../../src/components/StatusBadge.astro';
+
+<StatusBadge kind="implemented" label="Implemented · BYOR & Managed Compose" />
+
+Kijiji supports two production Docker Compose topologies inside `infra/compose/`:
+
+- **Path A — BYOR (`infra/compose/docker-compose.byor.yml`):** Single-community deployment backed by embedded SQLite WAL (`relay.db`) targeting a `1–2 vCPU`, `1–2 GB` RAM VPS (recommended for Pilot communities: `2 vCPU / 4 GB RAM / 40 GB NVMe`).
+- **Path B — Managed (`infra/compose/docker-compose.managed.yml`):** Adds PostgreSQL `16.8` over mandatory TLS `>= 1.2` (`pg_hba.conf` SCRAM-SHA-256), internal Prometheus `/metrics`, OpenTelemetry Collector Stage-2 redaction, and VictoriaLogs (`30d` retention).
+
+## Container Hardening Baseline
+
+Both `relay-server` (`infra/relay/Dockerfile`) and `pdf-sanitizer-worker` (`infra/pdf-sandbox/Dockerfile`) compile as static MUSL binaries (`+crt-static`, `SQLX_OFFLINE=true`) into **`FROM scratch`** images running as `USER 65534:65534` with zero shell, zero `curl`, and zero `wget`.
+
+- `relay-server` uses its native Go-free loopback probe `["/relay-server", "--healthcheck"]` (`interval=30s`, `timeout=5s`, `start-period=10s`, `retries=3`).
+- Always pin immutable `@sha256:` image digests in production `.env` files — never deploy mutable container tags.
+
+## BYOR Service Topology
+
+| Service | Profile | User | RAM / CPU Limit | Networks & Exposure |
+| :--- | :--- | :--- | :--- | :--- |
+| `relay-server` | Default | `65534:65534` | `512m` / `1.0` | `edge_net` (`172.29.0.10`), `scan_net`. Listens on `0.0.0.0:8080` internally only — **no host ports published**. |
+| `caddy` | Default | default | `128m` / `0.5` | `edge_net` (`172.29.0.2`, pinned in `PCA_TRUSTED_PROXY_IP`). Publishes ports `80` and `443`. |
+| `pdf-sanitizer-worker` | `pdf-worker` | `65534:65534` | `256m` / `0.5` | `network_mode: none`, `read_only: true`, `cap_drop: [ALL]`, 48-syscall `infra/seccomp/pdf-worker.json`. Runs on-demand (`0 MB` idle). |
+| `ntfy` | `push` | default | `64m` / `0.25` | `edge_net` (`172.29.0.20`), internal port `2586`. Headless UnifiedPush wakeup bridge (`NTFY_WEB_ROOT=disable`, `NTFY_ENABLE_SIGNUP=false`). |
+| `clamav` | `scan-4gb` | default | `1536m` / `1.0` | `scan_net` (`internal: true`). Enable **only** on nodes with `>= 4 GB` RAM. |
+
+All default services mount read-only root filesystems (`read_only: true`), drop all Linux capabilities (`cap_drop: [ALL]`, with only `NET_BIND_SERVICE` added back to Caddy), enforce `no-new-privileges:true`, and cap Docker `json-file` logs (`max-size: "20m"`, `max-file: "5"`).
+
+## Quickstart: BYOR Deployment
+
+### 1. Prepare DNS
+
+Point two distinct public FQDNs at your server IP (the relay origin and media origin **must** be separate hosts — startup fails closed if they match):
+
+```text
+relay.example.org  ->  A / AAAA  <SERVER_IP>
+media.example.org  ->  A / AAAA  <SERVER_IP>
+# Optional when running --profile push:
+push.example.org   ->  A / AAAA  <SERVER_IP>
+```
+
+### 2. Configure `.env`
+
+Copy the example environment file and populate your community slug, canonical origins, and the community owner's 64-character lowercase hex Nostr public key (`OWNER_PUBKEY` — **never** an `nsec`):
+
+```bash
+cp infra/compose/.env.byor.example infra/compose/.env
+```
+
+Minimal required values in `infra/compose/.env`:
+
+```dotenv
+PCA_RELAY_HOST=relay.example.org
+PCA_MEDIA_HOST=media.example.org
+PCA_CANONICAL_WSS_URL=wss://relay.example.org
+PCA_BLOSSOM_URL=https://media.example.org
+PCA_DATABASE_URL=sqlite:///var/lib/pca/relay.db
+PCA_COMMUNITY_SLUG=my-village
+PCA_COMMUNITY_NAME="My Village"
+PCA_LOCAL_CURRENCY=KES
+OWNER_PUBKEY=<64_HEX_OWNER_PUBKEY>
+
+# Mandatory fail-closed invariants (must remain true)
+REQUIRE_RELAY_MEMBERSHIP=true
+NIP42_ENFORCE_READ=true
+NIP42_ENFORCE_WRITE=true
+REJECT_LEGACY_NIP04=true
+PCA_RATE_LIMITER_ENABLED=true
+
+# Pin immutable @sha256: digests in production
+PCA_RELAY_IMAGE=ghcr.io/example/pca-relay-server@sha256:<DIGEST>
+PCA_CADDY_IMAGE=caddy@sha256:<DIGEST>
+```
+
+### 3. Build or Pull Images and Start
+
+```bash
+docker compose \
+  -f infra/compose/docker-compose.byor.yml \
+  --env-file infra/compose/.env \
+  up -d
+```
+
+To enable the optional UnifiedPush wakeup bridge (`ntfy`):
+
+```bash
+docker compose \
+  -f infra/compose/docker-compose.byor.yml \
+  --env-file infra/compose/.env \
+  --profile push \
+  up -d
+```
+
+To enable Community LNURL / NIP-57 zaps, add the override file (`infra/compose/.env.lnurl` holds optional secrets/domains):
+
+```bash
+docker compose \
+  -f infra/compose/docker-compose.byor.yml \
+  -f infra/compose/docker-compose.lnurl.override.yml \
+  --env-file infra/compose/.env \
+  up -d
+```
+
+### 4. Verify Readiness and Issue the First Invite
+
+Check container health (Caddy intentionally blocks `/readyz` and `/healthz` from public HTTP traffic with `404`; probe inside the container):
+
+```bash
+docker compose -f infra/compose/docker-compose.byor.yml exec relay-server /relay-server --healthcheck
+```
+
+Bootstrap `OWNER_PUBKEY` and mint your first admission invite code via the built-in CLI:
+
+```bash
+docker compose -f infra/compose/docker-compose.byor.yml exec relay-server \
+  /relay-server --issue-invite --role neighbor --max-uses 5 --ttl-seconds 86400
+```
+
+The command prints JSON containing `invite_code` (`inv_<32hex>`), `code_sha256`, `expires_at_unix`, and `invite_uri` (`nostr+community://relay.example.org?invite=inv_...`). Only the SHA-256 hash is stored in `admission_invites`.
+
+## Managed Stack Differences (`docker-compose.managed.yml`)
+
+Use `docker-compose.managed.yml` when operating multi-node or high-observability deployments:
+
+- **PostgreSQL `16.8` (`db_net`, internal):** Custom entrypoint copies TLS certificates into a `0700` `tmpfs` directory (`/tmp/pg-tls`) and enforces `ssl=on`, `ssl_min_protocol_version=TLSv1.2`, and `pg_hba.conf` (`hostnossl` reject; `hostssl ... scram-sha-256`).
+- **Separate Metrics Listener (`ops_net`):** `relay-server` binds Prometheus metrics exclusively to `172.28.0.10:9090` (`PCA_METRICS_ALLOW_PRIVATE_BIND=true`) — never exposed on the primary router.
+- **Stage-2 Redaction Pipeline:** `otel-collector` (`memory_limiter` 192 MiB) runs OTTL scrubbing across all 16 R3.3 redaction classes plus ADR-0007 map/OAuth keys before forwarding to VictoriaLogs (`30d` retention).
+- **Loopback Prometheus UI:** Published strictly to `127.0.0.1:9091:9090` with `infra/compose/alerts/slo_rules.yml` loaded.

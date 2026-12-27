@@ -19,7 +19,9 @@ use relay_server::{
         parse_feature_flags_env_config, parse_lnurl_env_config, parse_metrics_bind_addr,
         parse_trusted_proxy_ip, RelayServerConfig,
     },
-    ws_transport::{build_metrics_router, build_router, RelayAppState},
+    ws_transport::{
+        build_metrics_router, build_router, parse_blossom_storage_env_config, RelayAppState,
+    },
 };
 use std::env;
 use std::io::Write;
@@ -32,6 +34,8 @@ use zeroize::Zeroizing;
 const DEFAULT_BIND_PORT: u16 = 8080;
 const HEALTHCHECK_TIMEOUT: Duration = Duration::from_secs(2);
 const HEALTHCHECK_MAX_RESPONSE_BYTES: usize = 4_096;
+const BLOSSOM_GC_INITIAL_DELAY: Duration = Duration::from_secs(120);
+const BLOSSOM_GC_INTERVAL: Duration = Duration::from_secs(21_600);
 
 struct SystemClock;
 impl ClockPort for SystemClock {
@@ -121,8 +125,12 @@ fn is_http_200_status_line(raw: &[u8]) -> bool {
 
 /// Spawns a shared graceful-shutdown signal watcher handling `SIGINT`/`Ctrl-C` and Unix `SIGTERM`
 /// (Linux PID 1 container stop) without introducing external crates (`OPS-P5S1-07`).
-fn spawn_shutdown_signal() -> tokio::sync::watch::Receiver<bool> {
+fn spawn_shutdown_signal() -> (
+    tokio::sync::watch::Sender<bool>,
+    tokio::sync::watch::Receiver<bool>,
+) {
     let (tx, rx) = tokio::sync::watch::channel(false);
+    let signal_tx = tx.clone();
     tokio::spawn(async move {
         let ctrl_c = async {
             let _ = tokio::signal::ctrl_c().await;
@@ -146,9 +154,9 @@ fn spawn_shutdown_signal() -> tokio::sync::watch::Receiver<bool> {
             () = ctrl_c => {}
             () = terminate => {}
         }
-        let _ = tx.send(true);
+        let _ = signal_tx.send(true);
     });
-    rx
+    (tx, rx)
 }
 
 async fn wait_for_shutdown(mut rx: tokio::sync::watch::Receiver<bool>) {
@@ -156,6 +164,63 @@ async fn wait_for_shutdown(mut rx: tokio::sync::watch::Receiver<bool>) {
         return;
     }
     let _ = rx.wait_for(|&signaled| signaled).await;
+}
+
+/// Executes one deterministic Blossom GC cycle (90d Class B-2 Hard-TTL + 24h/7d Orphan GC),
+/// logging strictly zero-PII numeric counts or static error codes (`FA1`).
+async fn run_blossom_gc_cycle(state: &RelayAppState) {
+    let b2_res = state.run_class_b2_hard_ttl_gc("blossom-gc-b2").await;
+    let orphan_res = state.run_orphan_blob_gc("blossom-gc-orphan").await;
+    match (b2_res, orphan_res) {
+        (Ok(class_b2_deleted), Ok(orphan_deleted)) => {
+            let payload = serde_json::json!({
+                "level": "INFO",
+                "module_boundary": "relay-server::blossom_gc",
+                "trace_id": "blossom-gc",
+                "class_b2_deleted": class_b2_deleted,
+                "orphan_deleted": orphan_deleted,
+            });
+            let _ = writeln!(std::io::stderr(), "{payload}");
+        }
+        (b2, orphan) => {
+            if let Err(err) = b2 {
+                state
+                    .metrics
+                    .record_error("relay-server::blossom_gc", err.code);
+                emit_boot_error(err.code, "scheduled class B-2 hard-TTL GC failed");
+            }
+            if let Err(err) = orphan {
+                state
+                    .metrics
+                    .record_error("relay-server::blossom_gc", err.code);
+                emit_boot_error(err.code, "scheduled Blossom orphan GC failed");
+            }
+        }
+    }
+}
+
+/// Spawns the shutdown-aware background Blossom GC task (`120 s` initial boot delay, `6 h` =
+/// `21_600 s` cadence, zero panics, zero PII/secrets — `FA1`).
+fn spawn_blossom_gc_task(
+    state: Arc<RelayAppState>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        tokio::select! {
+            () = wait_for_shutdown(shutdown_rx.clone()) => return,
+            () = tokio::time::sleep(BLOSSOM_GC_INITIAL_DELAY) => {}
+        }
+        let mut ticker = tokio::time::interval(BLOSSOM_GC_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                () = wait_for_shutdown(shutdown_rx.clone()) => break,
+                _ = ticker.tick() => {
+                    run_blossom_gc_cycle(&state).await;
+                }
+            }
+        }
+    })
 }
 
 /// Pure-Tokio lightweight HTTP/1.1 `GET /readyz` probe (`<= 4 KiB` status line, `2s` timeout).
@@ -404,6 +469,19 @@ async fn main() -> ExitCode {
         }
     };
 
+    // FA1: Fail closed pre-DB & pre-bind on invalid PCA_BLOSSOM_* storage circuit-breaker env vars
+    let blossom_storage_cfg =
+        match parse_blossom_storage_env_config(get_env_fail_closed, Some(&db_url), "boot") {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                emit_boot_error(
+                    e.code,
+                    "invalid PCA_BLOSSOM_* storage circuit-breaker configuration (fail-closed pre-bind exit)",
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+
     // ADR-0007 Slice 1 + §9 Amendment 1: Fail closed pre-DB & pre-bind on invalid FF_MAP_* / PCA_MAP_BBOX / PCA_TILE_*
     let map_config = match RelayMapConfig::from_env_lookup(get_env_fail_closed, "boot") {
         Ok(cfg) => cfg,
@@ -502,6 +580,7 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    state.set_blossom_storage_circuit_breaker(blossom_storage_cfg);
 
     let Ok(listener) = tokio::net::TcpListener::bind(bind_addr).await else {
         pool.close().await;
@@ -509,9 +588,12 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
 
-    let shutdown_rx = spawn_shutdown_signal();
+    let (shutdown_tx, shutdown_rx) = spawn_shutdown_signal();
+    let mut gc_task = spawn_blossom_gc_task(state.clone(), shutdown_rx.clone());
     let serve_result = if let Some(m_addr) = metrics_bind_addr {
         let Ok(metrics_listener) = tokio::net::TcpListener::bind(m_addr).await else {
+            let _ = shutdown_tx.send(true);
+            gc_task.abort();
             pool.close().await;
             emit_boot_error(
                 ErrorCode::RelayUnreachable,
@@ -539,6 +621,18 @@ async fn main() -> ExitCode {
         .await
     };
 
+    // Signal background tasks immediately even if `axum::serve` exited early with an error (`CR-FA-10`).
+    let _ = shutdown_tx.send(true);
+    if tokio::time::timeout(Duration::from_secs(2), &mut gc_task)
+        .await
+        .is_err()
+    {
+        gc_task.abort();
+        emit_boot_error(
+            ErrorCode::RelayUnreachable,
+            "background Blossom GC task timed out during shutdown",
+        );
+    }
     pool.close().await;
     if serve_result.is_err() {
         emit_boot_error(ErrorCode::RelayUnreachable, "Axum server exited with error");
@@ -785,5 +879,64 @@ mod tests {
         assert!(enabled_cfg.tile_proxy_enabled);
         assert!(enabled_cfg.bbox.is_some());
         assert!(build_boot_tile_upstream(&enabled_cfg, false, "t-boot-on").is_ok());
+    }
+
+    #[test]
+    fn fa1_blossom_storage_env_parser_defaults_and_fails_closed() {
+        let defaults = parse_blossom_storage_env_config(|_| None, None, "t-def").unwrap();
+        assert_eq!(defaults.circuit_breaker_pct, 95);
+        assert_eq!(defaults.max_blossom_bytes, 2 * 1024 * 1024 * 1024);
+        assert_eq!(defaults.data_dir_max_bytes, None);
+
+        let custom = parse_blossom_storage_env_config(
+            |k| match k {
+                "PCA_BLOSSOM_DISK_CIRCUIT_BREAKER_PCT" => Some("80".to_string()),
+                "PCA_BLOSSOM_MAX_BYTES" => Some("1048576".to_string()),
+                "PCA_DATA_DIR_MAX_BYTES" => Some("2097152".to_string()),
+                _ => None,
+            },
+            Some("sqlite:///var/lib/pca/relay.db?mode=rwc"),
+            "t-custom",
+        )
+        .unwrap();
+        assert_eq!(custom.circuit_breaker_pct, 80);
+        assert_eq!(custom.max_blossom_bytes, 1_048_576);
+        assert_eq!(custom.data_dir_max_bytes, Some(2_097_152));
+        assert!(custom.sqlite_file_path.is_some());
+
+        for bad_pct in ["49", "100", "0", "abc", "", "\u{FFFD}"] {
+            assert_eq!(
+                parse_blossom_storage_env_config(
+                    |k| (k == "PCA_BLOSSOM_DISK_CIRCUIT_BREAKER_PCT").then(|| bad_pct.to_string()),
+                    None,
+                    "t-bad-pct"
+                )
+                .unwrap_err()
+                .code,
+                ErrorCode::RelayFailClosedMisconfigured
+            );
+        }
+        for bad_bytes in ["0", "512", "nope", "", "\u{FFFD}"] {
+            assert_eq!(
+                parse_blossom_storage_env_config(
+                    |k| (k == "PCA_BLOSSOM_MAX_BYTES").then(|| bad_bytes.to_string()),
+                    None,
+                    "t-bad-max"
+                )
+                .unwrap_err()
+                .code,
+                ErrorCode::RelayFailClosedMisconfigured
+            );
+            assert_eq!(
+                parse_blossom_storage_env_config(
+                    |k| (k == "PCA_DATA_DIR_MAX_BYTES").then(|| bad_bytes.to_string()),
+                    None,
+                    "t-bad-dir"
+                )
+                .unwrap_err()
+                .code,
+                ErrorCode::RelayFailClosedMisconfigured
+            );
+        }
     }
 }

@@ -30,6 +30,11 @@ moodboard/
 design/_moodboard/
 design/app-icon/export/
 
+# Local Astro docs portal build & dependencies (only ~588 KiB source tracked)
+docs-site/node_modules/
+docs-site/dist/
+docs-site/.astro/
+
 # OS / Editor clutter
 .DS_Store
 Thumbs.db

@@ -655,6 +655,20 @@ pub(super) async fn admin_profile_media_upload_handler(
     let size_u64 = sanitized.bytes.len() as u64;
     let sha256 = sha256_hex(&sanitized.bytes);
 
+    // FA1: Fail-closed `>= 95%` Blossom storage & optional data-dir circuit breaker
+    if let Err(err) = state
+        .check_blossom_disk_headroom(size_u64, "admin-profile-media-headroom")
+        .await
+    {
+        state.metrics.record_error(MODULE_BOUNDARY, err.code);
+        let status = if err.code == ErrorCode::BlossomQuotaExceeded {
+            StatusCode::INSUFFICIENT_STORAGE
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        };
+        return admin_json_err(status, err.code.as_str());
+    }
+
     let now = state.clock.now_unix();
     let _write_guard = state.audit_log_write_lock.lock().await;
     let mut tx = match state.pool.begin_write_tx().await {

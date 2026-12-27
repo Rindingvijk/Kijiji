@@ -1,0 +1,89 @@
+---
+title: Nostr NIPs & Event Kinds
+description: Authoritative reference of all 27 mandatory NIP-11 NIPs, companion standards, Blossom BUDs, and every Nostr event kind supported or banned by Kijiji.
+---
+
+import StatusBadge from '../../../src/components/StatusBadge.astro';
+
+<StatusBadge kind="implemented" label="Implemented · core-types & core-protocol-engine" />
+
+`CircularEconomyNip11V1` requires every compliant Kijiji Community Relay to advertise 27 core NIPs in `REQUIRED_SUPPORTED_NIPS` (`crates/core-types/src/constants.rs`), plus client/companion standards and Blossom BUDs.
+
+## Supported Standards (NIPs & Blossom BUDs)
+
+| Standard | Scope | Kijiji Role & Constraints |
+| :--- | :--- | :--- |
+| **NIP-01** | Mandatory (`NIP-11`) | Base event schema, BIP-340 Schnorr signing, parameterized replaceability `(pubkey, kind, d)`, `kind:0`, `kind:1`. |
+| **NIP-02** | International | Public follow lists (`kind:3`) strictly on `PublicInternational` (`NIP-65`); local contacts never publish to `kind:3`. |
+| **NIP-04** | **HARD BANNED** | `kind:4` and `NIP-04` encryption unconditionally rejected across DMs, `NIP-46`, and `NIP-47` (`RELAY_NIP04_FORBIDDEN`). |
+| **NIP-05** | Optional | `GET /.well-known/nostr.json?name=<handle>`. Default `false`; uniform `200 {"names":{}}` prevents roster dumps. |
+| **NIP-07** | Web / `/admin/` | Browser extension signing for Web Companion (`OQ-EXP-04`) and passwordless `/admin/` + Sovereign Exit signing. |
+| **NIP-09** | Mandatory (`NIP-11`) | `kind:5` author own-post deletion (`author_pubkey == caller_pubkey`). |
+| **NIP-10** | Mandatory (`NIP-11`) | `e`/`p` threading on `kind:1` with strict same-scope enforcement (`scope_firewall.rs`). |
+| **NIP-11** | Mandatory (`NIP-11`) | `CircularEconomyNip11V1` (`version: "1.0"`): 7-field non-PII Directory Card, `BoardPolicySummary`, `CommunityLnurlProfileV1`. |
+| **NIP-17** | Mandatory (`NIP-11`) | E2EE 1-on-1 DMs, DM payment requests, Private E2EE Groups (`3..=25`), and Classroom Homework/Progress via `NIP-44` + `NIP-59`. |
+| **NIP-18** | Social | `kind:6` 1-tap same-scope repost (`RELAY_SCOPE_LEAK_BLOCKED` on cross-scope). |
+| **NIP-22** | Mandatory (`NIP-11`) | `kind:1111` comments on non-`kind:1` events (zappable). |
+| **NIP-23** | Mandatory (`NIP-11`) | `kind:30023` Classroom lessons & official `community-news`; `kind:30024` educator drafts (never exposed to learners). |
+| **NIP-25** | Mandatory (`NIP-11`) | `kind:7` reactions / Likes (same-scope enforced; `NIP-70` locally). |
+| **NIP-29** | Mandatory (`NIP-11`) | Relay channels (`kind:9..12`, `kind:39000..39003`), role-gated rooms (`#program-mothers`, `#merchants`, `#board-private`), member `group-<slug>` rooms. |
+| **NIP-40** | Mandatory (`NIP-11`) | Expiration timestamps for Verified Merchant discounts (`<= 30 d`) and P2P listings (`1..=365 d`). |
+| **NIP-42** | Mandatory (`NIP-11`) | `kind:22242` client-relay auth enforced on both `REQ` and `EVENT` (`±300 s` skew). |
+| **NIP-43** | Mandatory (`NIP-11`) | Closed community membership roster (`kind:13534`), join claims (`kind:28934`), and 11 `CommunityRole` variants. |
+| **NIP-44** | Mandatory (`NIP-11`) | Sole permitted AEAD encryption scheme across DMs, `NIP-78` progress, `NIP-46` signing, and `NIP-47` NWC. |
+| **NIP-46** | Companion / `/admin/` | Remote mobile signer (`NIP-44`-only, `SIGNER_RELAY_URL_MISMATCH` guard, mobile Spend PIN on Tier-1 mutations). |
+| **NIP-47** | Optional Wallet | External NWC (`nostr+walletconnect://`), **`NIP-44`-only** (`NIP-04` rejected), never stored in browser `IndexedDB`. |
+| **NIP-49** | Backup Kit | Canonical 91-byte `ncryptsec1...` (`XChaCha20-Poly1305`, `scrypt` `log_n` `16..=18`, NFKC passphrase `>= 8` chars). |
+| **NIP-50** | Mandatory (`NIP-11`) | Authenticated relay-local search supplementing deterministic offline client indexing (`p95 <= 50 ms`). |
+| **NIP-51** | Mandatory (`NIP-11`) | `kind:30004` Classroom curricula, `kind:10000` local mutes, community-scoped `NIP-70` Market favorites. |
+| **NIP-52** | Mandatory (`NIP-11`) | Local Calendar Events (`31922`/`31923`), Official Calendars (`31924`), and RSVPs (`31925`, blocked from AI egress). |
+| **NIP-53** | Reserved (R1.1) | Optional future live community audio rooms. |
+| **NIP-55** | Optional Android | Local Android external signer bridge. |
+| **NIP-56** | Mandatory (`NIP-11`) | `kind:1984` confidential reports across 8 categories via double-ephemeral `NIP-59` steward fan-out (`<= 25` stewards). |
+| **NIP-57** | Mandatory (`NIP-11`) | Lightning Zaps (`kind:9734` requests, `kind:9735` receipts) with 7-point cryptographic relay verifier. |
+| **NIP-58** | Mandatory (`NIP-11`) | Badges (`30009`/`8`/`30008`) for Verified Merchants, Classroom certificates, and `14 d`-matured Builder Stamps. |
+| **NIP-59** | Mandatory (`NIP-11`) | Gift Wrap (`kind:1059` outer ephemeral wrap + `kind:13` seal + `kind:14`/`1984` rumor), single `p`-tag enforced. |
+| **NIP-65** | Mandatory (`NIP-11`) | `kind:10002` public outbox relay list (`3–5` public relays; local community URLs hard-blocked). |
+| **NIP-70** | Mandatory (`NIP-11`) | `["-"]` protected-event marker required on all `LocalCommunity` events; blocked from `PublicRelayPool`. |
+| **NIP-78** | Mandatory (`NIP-11`) | `kind:30078` self-encrypted `NIP-44` learner progress and client-signed Owner Sovereign Exit manifest. |
+| **NIP-86** | Mandatory (`NIP-11`) | Relay management RPC (`Owner`/`BoardAdmin`/`Moderator`, Spend PIN gated on companion). |
+| **NIP-92** | Mandatory (`NIP-11`) | `imeta` tags binding content-addressed `SHA-256` Blossom blobs to lessons and posts. |
+| **NIP-98** | Mandatory (`NIP-11`) | `kind:27235` HTTP auth (`±60 s`, exact origin+path `u`, body SHA-256, `120 s` replay cache, `<= 4 KiB` header). |
+| **NIP-99** | Mandatory (`NIP-11`) | `kind:30402` active & `kind:30403` draft/archive Market classifieds (`member_p2p`, `verified_merchant`, `verified_merchant_discount`). |
+| **BUD-01..11** | Embedded Blossom | Content-addressed `SHA-256` blobs (`kind:24242` auth). `BUD-04` mirroring strictly `Class A` only; `BUD-09` `< 15 m` hide / `< 24 h` purge. |
+
+## Complete Event Kind Matrix
+
+| Kind | Standard | Zappable | Local Scope Rules & Purpose |
+| :--- | :--- | :--- | :--- |
+| `0` | NIP-01 | Yes | Scope-separated Personal & Shop profile metadata (`lud16: null` while `LockedUnbacked`) |
+| `1` | NIP-01/10 | Yes | Townsquare notes & replies (`NIP-70` `["-"]` locally) |
+| `3` | NIP-02 | No | Public International follow list (`PublicRelayPool` only) |
+| `4` | NIP-04 | **Banned** | Unconditionally rejected (`RELAY_NIP04_FORBIDDEN`) |
+| `5` | NIP-09 | No | Author own-post deletion request |
+| `6` | NIP-18 | No | Same-scope 1-tap repost |
+| `7` | NIP-25 | No | Same-scope reaction / Like |
+| `8` | NIP-58 | No | Badge award (Verified Merchant, Classroom cert, Builder Stamp) |
+| `9..12` | NIP-29 | `11` only | Community group chat messages (`kind:9` strictly community-only) |
+| `13` / `14` | NIP-59/17 | No | Inner seal (`13`) and DM / Private Group / Homework rumor (`14`) |
+| `1059` | NIP-59 | No | Outer ephemeral Gift Wrap (single `p`-tag, `can_read_event_for_pubkey`) |
+| `1111` | NIP-22 | Yes | Comments on non-`kind:1` events |
+| `1984` | NIP-56 | No | Double-ephemeral confidential steward report rumor |
+| `9734` | NIP-57 | — | Lightning Zap Request (`["-"]` + exact 2-element `["relays", wss]` locally) |
+| `9735` | NIP-57 | — | Lightning Zap Receipt (7-point verifier, inherits target `channel_scope`) |
+| `10000` | NIP-51 | No | Local mute list |
+| `10002` | NIP-65 | No | Public International outbox relay list |
+| `13534` | NIP-43 | No | Closed community membership & role roster (denied to `Tourist`) |
+| `22242` | NIP-42 | No | Ephemeral relay WebSocket auth (never persisted) |
+| `24242` | BUD-11 | No | Ephemeral Blossom upload/fetch/delete auth |
+| `27235` | NIP-98 | No | Ephemeral HTTP request auth (never persisted) |
+| `28934` | NIP-43 | No | Community admission join/claim event |
+| `30004` | NIP-51 | No | Ordered Classroom curriculum (`allowed_roles`, drip unlock, library opt-in) |
+| `30008` / `30009` | NIP-58 | No | Profile badge display (`30008`) & badge definition (`30009`) |
+| `30023` | NIP-23 | Yes | Published Classroom lessons & official `community-news` |
+| `30024` | NIP-23 | No | Unpublished Educator lesson drafts (`CLASSROOM_DRAFT_LEAK_BLOCKED`) |
+| `30078` | NIP-78 | No | Self-encrypted `NIP-44` learner progress & Owner Sovereign Exit manifest |
+| `30402` / `30403` | NIP-99 | `30402` only | Active (`30402`) and draft/archive (`30403`) Market listings |
+| `31922` / `31923` | NIP-52 | Yes | Date-based (`31922`) & time-based (`31923`) Community Calendar Events |
+| `31924` / `31925` | NIP-52 | No | Official Community Calendar (`31924`) & Event RSVPs (`31925`, denied to `Tourist` & AI) |
+| `39000..39003` | NIP-29 | No | Addressable group metadata, admins, members, roles (`d`-tag ACL filtered) |

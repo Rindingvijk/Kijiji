@@ -1,0 +1,94 @@
+---
+title: Local Build, Test & Releases
+description: Exact just, cargo, flutter, governance, storage-parity, SRI/CSP, and reproducible FOSS APK verification commands from the justfile.
+---
+
+import StatusBadge from '../../../src/components/StatusBadge.astro';
+
+<StatusBadge kind="implemented" label="Implemented · justfile & scripts/" />
+
+All workspace verification runs offline (`SQLX_OFFLINE="true"`). Use the committed `justfile` recipes from the repository root so local runs match CI gates identically.
+
+## Core Rust & FFI Commands
+
+```bash
+# Build app-runtime C-ABI library with deterministic test harness
+just build-ffi-test-dylib
+
+# Run all workspace Rust tests offline (including test-ffi-harness)
+just test-rust
+
+# Strict Clippy (-D warnings, zero stdout/stderr/dbg_macro)
+just lint-rust
+
+# Prove services/relay-server has 0 lopdf dependencies (SEC-P3-03)
+just check-zero-lopdf
+
+# Verify opt-in TLS/Spark feature builds without banned crates (0 reqwest/openssl-sys/aws-lc)
+just check-live-tls-offline
+just check-spark-bitcoin-only
+
+# Verify exact 17 prod C-ABI exports & 0 test exports on PE32+/ELF/Mach-O symbol tables
+just check-prod-ffi-exports
+```
+
+## Flutter & Offline Web Companion Commands
+
+```bash
+# Static Dart analysis (--fatal-infos)
+just lint-flutter
+
+# Build test FFI dylib + run Flutter widget/unit tests offline
+just test-flutter
+
+# Run Flutter tests only (once dylib is built)
+just test-flutter-only
+
+# Build offline Web Companion (/app/) with zero external CDN fonts/resources
+just build-web-offline
+
+# Build Web Companion + verify SHA-384 SRI hashes and strict CSP profile
+just verify-web-build-sri
+```
+
+## Governance, Storage Parity & Reproducible APK Gates
+
+```bash
+# Run Tier 1–3 hook tests and all governance script self-tests
+just test-hooks
+just check-governance
+
+# Stage 6 dual-storage parity drill (SQLite WAL <-> PostgreSQL 16+ & Sovereign Exit round-trip)
+just test-storage-parity
+
+# Stage 6 dual-container --network=none reproducible FOSS Android APK build
+just verify-reproducible-apk
+```
+
+## Full Zero-Flake R3 Gate (`just verify-r3-gate`)
+
+Before cutting a release or signing off a major PR, run the full Pillar R3.5 gate:
+
+```bash
+just verify-r3-gate
+```
+
+`verify-r3-gate` executes in sequence:
+1. `just check-governance`
+2. `just lint-rust`
+3. `just check-zero-lopdf`
+4. `just check-prod-ffi-exports`
+5. `just build-ffi-test-dylib`
+6. `just lint-flutter`
+7. **3× `just test-rust`** (proving zero nondeterministic flake)
+8. **3× `just test-flutter-only`** (proving zero UI/async flake)
+
+## Building This Documentation Wiki (`docs-site/`)
+
+```bash
+cd docs-site
+npm install
+npm run check      # astro check (TypeScript + Astro diagnostics)
+npm run build      # lint-docs (source) -> astro build -> generate-llms -> lint-docs (dist)
+npm run dev        # local preview at http://localhost:4322/
+```

@@ -1,0 +1,58 @@
+---
+title: Caddy TLS, CSP & LNURL
+description: Dual-origin Caddy routing, strict path-scoped Content-Security-Policy headers, Blossom isolation, tile proxy rules, and LNURL Modes A, B, and C.
+---
+
+import StatusBadge from '../../../src/components/StatusBadge.astro';
+
+<StatusBadge kind="implemented" label="Implemented · infra/caddy/Caddyfile" />
+
+Kijiji uses `caddy:2.9.1-alpine` as the sole public TLS terminator (`admin off`, `protocols tls1.2 tls1.3`, HSTS `max-age=31536000; includeSubDomains`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, `Permissions-Policy: geolocation=(), microphone=(), camera=(), interest-cohort=()`, and `header -Server`).
+
+## Dual-Origin Architecture
+
+User-uploaded media and executable web surfaces **never** share an origin:
+
+| Origin | Env Var | Allowed Routes | Hard-Blocked (`404`) |
+| :--- | :--- | :--- | :--- |
+| **Primary Relay & App** | `PCA_RELAY_HOST` (e.g. `relay.example.org`) | `/`, `/ws`, `/.well-known/nostr.json`, `/.well-known/lnurlp/*`, `/api/v1/*`, `/app/*`, `/tiles/{z}/{x}/{y}.png` | `/health*`, `/healthz*`, `/readyz*`, `/metrics*`, `/blossom*`, and all unmapped paths |
+| **Isolated Blossom Media** | `PCA_MEDIA_HOST` (e.g. `media.example.org`) | `/blossom/upload`, `/blossom/*`, BUD-01 `/<64hex>` rewrite -> `/blossom/<64hex>` (`max_size 16MB`) | `/`, `/ws*`, `/api*`, `/tiles*`, `/app*`, `/health*`, `/readyz*`, `/metrics*`, `/.well-known/*` *(and planned `/admin*`)* |
+| **Optional Push Bridge** | `PCA_NTFY_HOST` (e.g. `push.example.org`) | Proxies to `ntfy:2586` (uncomment Section 3 in `Caddyfile` when `--profile push` is active) | Static CSP `default-src 'none'; frame-ancestors 'none'` |
+
+:::note
+Authenticated BUD-11 `GET` and `DELETE` requests must target `/blossom/<sha256>` directly (not the bare `/<sha256>` rewrite) so the signed Nostr `u` tag matches `relay-server`'s verification check.
+:::
+
+## Content-Security-Policy (CSP) Profiles
+
+| Surface | Status | Policy Summary |
+| :--- | :--- | :--- |
+| `{$PCA_RELAY_HOST}` default | Live | `default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self' wss:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'` |
+| `{$PCA_RELAY_HOST}/app/*` | Live | Same baseline plus `img-src 'self' data: https:` and `frame-src https://www.youtube-nocookie.com` for privacy-enhanced Classroom video embeds |
+| `{$PCA_MEDIA_HOST}` | Live | `default-src 'none'; sandbox` (forces neutral execution isolation for all served blobs; PDFs also emit `Content-Disposition: attachment`) |
+| `{$PCA_RELAY_HOST}/admin/*` | Planned (`ADR-0006` §4.3) | `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' https://{$PCA_MEDIA_HOST} data:; connect-src 'self' wss://{$PCA_RELAY_HOST}; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'` — zero `'wasm-unsafe-eval'`, zero `'unsafe-inline'`, SHA-384 SRI verified |
+
+### Access-Log OAuth Hygiene (`SEC-ADR07-02`)
+
+`Caddyfile` configures `log_skip` on `/admin/osm-callback*` and filters JSON access logs by deleting `request>uri_query` and replacing `/admin/osm-callback?...` with `/admin/osm-callback?<REDACTED_OAUTH_CALLBACK>` so OAuth authorization codes never reach disk logs.
+
+## Privacy-First `/tiles/*` Proxy Rules (`ADR-0007`)
+
+When `FF_MAP_TILE_PROXY_ENABLED=true`, Caddy enforces strict edge hygiene before forwarding to `relay-server:8080`:
+
+- Non-`GET`/`HEAD` requests return `405`.
+- Any non-empty query string returns `400` (prevents cache-busting DoS).
+- Path must strictly match `^/tiles/(1[0-7])/(0|[1-9][0-9]{0,5})/(0|[1-9][0-9]{0,5})\.png$`.
+- Strips `Cookie` and `Authorization` headers upstream (`header_up -Cookie`, `header_up -Authorization`) and adds `Cross-Origin-Resource-Policy: same-origin`.
+
+## Community LNURL & NIP-57 Modes
+
+Base Compose files omit `PCA_LNURL_*` variables. Attach `infra/compose/docker-compose.lnurl.override.yml` and populate gitignored `infra/compose/.env.lnurl` to enable one of three modes:
+
+| Mode | `PCA_LNURL_MODE` Value | Who Serves `/.well-known/lnurlp/{handle}` | `PCA_LNURL_ZAP_PUBLISHER_PUBKEY` |
+| :--- | :--- | :--- | :--- |
+| **Mode A** | `mode_a` (`self_hosted_community_lnurl`) | This community relay directly (`allowsNostr: true`, `commentAllowed: 140`) | **Required** (64-hex, `!= OWNER_PUBKEY`) |
+| **Mode B** | `mode_b` (`breez_managed_custom_domain`) | External Breez-managed custom domain | **Forbidden** (even empty string fails closed) |
+| **Mode C** | `mode_c` (`shared_fallback_domain`) | Shared fallback domain | **Forbidden** (even empty string fails closed) |
+
+**Strict mode trigger:** Setting *any* single `PCA_LNURL_*` variable activates full strict validation across `PCA_LNURL_MODE`, `PCA_LNURL_DOMAIN` (public lowercase FQDN, no `.onion`/`.local`/punycode/IP), `PCA_LNURL_NOSTR_PUBKEY`, and sendable sat bounds.

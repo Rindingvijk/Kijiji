@@ -1,0 +1,47 @@
+---
+title: Error Codes & Redaction
+description: Complete 103-code DomainError taxonomy (crates/core-types/src/error.rs) and the 16 Pillar R3.3 pre-egress redaction classes (crates/core-redaction).
+---
+
+import StatusBadge from '../../../src/components/StatusBadge.astro';
+
+<StatusBadge kind="implemented" label="Implemented · core-types & core-redaction" />
+
+Every failure crossing a bounded-context seam returns a sanitized `DomainError { code, module_boundary, trace_id, safe_detail }` (`crates/core-types/src/error.rs`) containing one of **103 stable `SCREAMING_SNAKE_CASE` codes** and zero raw PII, secrets, or stack traces.
+
+## Canonical `ErrorCode` Taxonomy (103 Codes)
+
+| Domain | Canonical Wire Codes |
+| :--- | :--- |
+| **Relay & Transport (10)** | `RELAY_AUTH_CHALLENGE_FAILED`, `RELAY_MEMBERSHIP_DENIED`, `RELAY_SCOPE_LEAK_BLOCKED`, `RELAY_KIND_UNSUPPORTED`, `RELAY_NIP04_FORBIDDEN`, `RELAY_RATE_LIMITED`, `RELAY_MIGRATING`, `RELAY_NIP11_NON_COMPLIANT`, `RELAY_FAIL_CLOSED_MISCONFIGURED`, `RELAY_UNREACHABLE` |
+| **Identity, Custody & Admission (18)** | `KEYSTORE_UNAVAILABLE`, `SIGNER_EXTERNAL_TIMEOUT`, `SIGNER_EXTERNAL_REJECTED`, `SIGNER_RELAY_URL_MISMATCH`, `PIN_LOCKED_COOLDOWN`, `ADMISSION_INVITE_INVALID` *(uniform wire error)*, `ADMISSION_RATE_LIMITED`, `ADMISSION_INVITE_EXPIRED` *(audit-only)*, `ADMISSION_INVITE_REVOKED` *(audit-only)*, `ADMISSION_INVITE_REPLAYED` *(audit-only)*, `ADMISSION_INVITE_QUOTA_EXHAUSTED` *(audit-only)*, `ADMISSION_INVITE_MALFORMED` *(audit-only)*, `ADMISSION_WOT_QUOTA_EXCEEDED`, `VOUCHER_IN_PROBATION`, `VOUCHER_ACCOUNTABILITY_PAUSED`, `DIRECTORY_SIGNATURE_INVALID`, `DIRECTORY_PII_SCHEMA_VIOLATION`, `ZERO_GPS_VIOLATION` |
+| **Wallet, Rates & Merchant Staff (29)** | `WALLET_BACKUP_REQUIRED`, `WALLET_INSUFFICIENT_BALANCE`, `WALLET_INVOICE_EXPIRED`, `WALLET_INVOICE_MALFORMED`, `WALLET_PAYMENT_TARGET_MISMATCH`, `WALLET_PAYOUT_TARGET_RECENTLY_CHANGED`, `WALLET_PLAINTEXT_HTTP_LNURL_BLOCKED`, `WALLET_LNURL_SSRF_BLOCKED`, `WALLET_DUPLICATE_PAYMENT_GUARD`, `WALLET_PENDING_VERIFICATION`, `WALLET_DUST_EXIT_WARNING`, `WALLET_RECOVERY_BUNDLE_SYNC_FAILED`, `WALLET_SSP_UNREACHABLE`, `WALLET_ZAP_RECEIPT_INVALID`, `WALLET_NWC_UNAVAILABLE`, `EXCHANGE_RATE_STALE`, `EXCHANGE_RATE_SUPPRESSED_24H`, `EXCHANGE_RATE_DIVERGENCE_GUARD`, `EXCHANGE_RATE_UNAVAILABLE`, `MERCHANT_POS_SPEND_FORBIDDEN`, `MERCHANT_POS_PAYOUT_EDIT_FORBIDDEN`, `MERCHANT_POS_DISCOUNT_FORBIDDEN`, `MERCHANT_MANAGER_SPEND_FORBIDDEN`, `MERCHANT_MANAGER_PAYOUT_EDIT_FORBIDDEN`, `MERCHANT_MANAGER_STAFF_MGMT_FORBIDDEN`, `MERCHANT_DELEGATION_REVOKED`, `MERCHANT_PAIRING_CODE_EXPIRED`, `MERCHANT_PAIRING_CODE_REPLAYED`, `WALLET_ONCHAIN_ADDRESS_INVALID`, `WALLET_ONCHAIN_DUST_BELOW_MIN` |
+| **Blossom Media & Moderation (15)** | `BLOSSOM_HASH_MISMATCH`, `BLOSSOM_MIME_REJECTED`, `BLOSSOM_EXIF_STRIP_FAILED`, `BLOSSOM_QUOTA_EXCEEDED`, `BLOSSOM_PRIVATE_MIRROR_BLOCKED`, `BLOSSOM_CLASS_B2_PLAINTEXT_BLOCKED`, `BLOSSOM_HASH_DENYLISTED`, `BLOSSOM_SSRF_BLOCKED`, `BLOSSOM_ORIGIN_INSECURE`, `BLOSSOM_DELETE_TOKEN_INVALID`, `MODERATION_SCAN_QUARANTINED`, `MODERATION_SCAN_MATCH_BLOCKED`, `MODERATION_SCAN_UNAVAILABLE`, `MODERATION_AUDIT_CHAIN_BROKEN`, `MODERATION_LAST_OWNER_BLOCKED` |
+| **Market & Classroom (13)** | `MARKETPLACE_LISTING_TYPE_INVALID`, `MARKETPLACE_DISCOUNT_EXPIRED`, `MARKETPLACE_EXPIRY_OUT_OF_BOUNDS`, `CLASSROOM_UNTRUSTED_EDUCATOR`, `CLASSROOM_CURRICULUM_MISSING_LESSON`, `CLASSROOM_UPSTREAM_UPDATED`, `CLASSROOM_DRAFT_LEAK_BLOCKED`, `CLASSROOM_RAW_HTML_REJECTED`, `RELAY_NEWS_WRITE_DENIED`, `RELAY_CHANNEL_ACL_DENIED`, `CLASSROOM_HOMEWORK_RECIPIENT_INVALID`, `CLASSROOM_QUIZ_SCHEMA_INVALID`, `CLASSROOM_DRIP_LOCKED` |
+| **Push, Telemetry & Provisioning (9)** | `PUSH_OS_PERMISSION_DENIED`, `PUSH_REGISTRATION_UNAVAILABLE`, `PUSH_PAYLOAD_PII_VIOLATION`, `PUSH_RATE_LIMITED`, `PUSH_SSRF_BLOCKED`, `TELEMETRY_REDACTION_BREACH`, `PROVISION_TENANT_SLUG_TAKEN`, `PROVISION_RATE_LIMITED`, `EXPORT_BUNDLE_INTEGRITY_FAILED` |
+| **AI, Handles & Receipts (8)** | `AI_PRIVACY_FIREWALL_BLOCKED`, `AI_PROVIDER_UNAVAILABLE`, `TOOLS_SANDBOX_BRIDGE_DENIED`, `HANDLE_FORMAT_INVALID`, `HANDLE_RESERVED_OR_IMPERSONATION`, `HANDLE_ALREADY_TAKEN`, `PROFILE_METADATA_INVALID`, `RECEIPT_PII_VIOLATION` |
+
+## 16 Pillar R3.3 Pre-Egress Redaction Classes (`crates/core-redaction`)
+
+All telemetry records pass through **two synchronized scrubbing stages**: Stage 1 in Tier-1 Rust (`crates/core-redaction`, linear-time ReDoS-immune, replaces leaks with `<REDACTED_R3_3>`) and Stage 2 in Managed `infra/compose/otel-collector.yaml` OTTL. If a leak ever slips past a boundary into `RedactionGate`, it trips `pca_telemetry_redaction_halt = 1` (`TELEMETRY_REDACTION_BREACH`, P0 alert).
+
+| # | Enum Variant (`RedactionClass`) | Scrubbed Patterns & Keys |
+| :--- | :--- | :--- |
+| `1` | `Bip39MnemonicOrSeed` | 12/24-word BIP-39 phrases, `mnemonic`, `seed_phrase`, `wallet_seed` |
+| `2` | `SparkKeyShareOrRecoveryBundle` | `spark_key`, `spark_share`, `recovery_bundle` |
+| `3` | `NostrSecretOrPin` | `nsec1...`, `ncryptsec1...`, raw 64-hex private keys, `spend_pin`, `passphrase`, `master_storage_key`, OSM OAuth tokens/codes/verifiers (`osm_access_token`, `pca_osm_token_encryption_key_hex`, `token_ciphertext_b64`) |
+| `4` | `Nip42OrNip98Auth` | `kind:22242`, `kind:27235`, `kind:24242`, `x-nostr-auth`, `nip42_challenge` |
+| `5` | `Bolt11OrPreimageOrMemo` | `lnbc`/`lntb`/`lnbcrt` invoices, preimages, payment memos, `zap_comment`, `kind_9734`/`9735` |
+| `6` | `LnurlSecret` | `lnurl1...`, `lnurl_callback`, `lnurl_secret` |
+| `7` | `InviteOrPosPairingCode` | `inv_`, `pair_`, `del_`, `pos_`, `xfer_`, `pqr_`, `pop_`, `adm_` capability tokens & `pos_display_url` |
+| `8` | `PushDeviceToken` | `push_token`, `device_token`, `fcm_token`, `apns_token`, `unifiedpush_endpoint` |
+| `9` | `GpsOrFineGeohash` | `lat`/`lon`/`lng`, `geohash`, `public_shop_lat_e5`/`lon_e5` |
+| `10` | `MediaExifMetadata` | `exif`, `iptc`, `xmp_meta`, `gps_ifd` |
+| `11` | `Nip17OrNip59Dm` | `dm_body`, `dm_ciphertext`, `nip17`, `nip59_payload`, `homework_body` |
+| `12` | `Nip78LearnerProgress` | `nip78`, `learner_progress` |
+| `13` | `Nip56ReporterOrHmacKey` | `reporter_pubkey`, `report_note`, `blind_hmac_secret`, `hmac_bucket_key` |
+| `14` | `MemberPersonalPii` | `legal_name`, `email`, `phone`, `home_address`, `baby_dob`, `national_id`, `lud16`, `nip05`, `profile_about` |
+| `15` | `IpAddress` | Embedded IPv4/IPv6 addresses, `client_ip`, `remote_ip`, `source_ip` |
+| `16` | `Nip47NwcSecret` | `nostr+walletconnect://`, `nwc_uri`, `nwc_secret`, `nip47` |
+
+*(Additionally, `REDACTED_OAUTH_CALLBACK_URI = "/admin/osm-callback?<REDACTED_OAUTH_CALLBACK>"` scrubs OAuth callback URIs across both Stage-1 Rust and Stage-2 Caddy/OTel filters.)*

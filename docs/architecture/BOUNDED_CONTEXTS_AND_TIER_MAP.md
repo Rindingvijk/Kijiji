@@ -2,7 +2,7 @@
 
 - **Document Status:** `Accepted (Phase 3 Baseline + Phase 5 Slice 5.2 + ADR-0006 Kijiji Extension + ADR-0007 Community Merchant Map Extension)`
 - **Owner Role:** `architect` (Exclusive Write Path: `docs/architecture/BOUNDED_CONTEXTS_AND_TIER_MAP.md`)
-- **Last Updated:** `2026-12-26` *(Human-approved Sprint G Tier-1 `.gitattributes` LF/SRI classification sync per `ADR-0006` §14 Amendment 7; follows `design/` asset Tier-1/Tier-3 sync & `ADR-0007` Accepted Community Merchant Map)*
+- **Last Updated:** `2026-12-27` *(Fase A repo status & official `getkijiji.com` brand sync: `13` active workspace crates, `2` services, migrations `0001..0007`, LIVE `apps/admin_web/`, `auth_nip98.rs`, `admin_api/`, `map_tiles.rs`, `map_merchants.rs` OSM sync, Web Companion CSP `ADR-0006 §9.2`, and explicit `Planned v1.1/v1.2+` labels; ALL §4 Tier 1/2/3 globs preserved verbatim)*
 - **Policy Compliance:**
   - **Phase 5 Accepted-ADR Scope:** Authoritative structural blueprint & Blast-Radius Tier 1–3 map governing Phase 4+ code, `.agents/hooks/guard.mjs`, and `bugfix-triage` path enforcement (`0` code/manifests edited by this spec).
   - **Paired `Accepted` ADRs:** [`ADR-0002`](../adr/ADR-0002-client-platform-and-shared-core.md), [`ADR-0003`](../adr/ADR-0003-non-custodial-wallet-and-nostr-protocol-stack.md), [`ADR-0004`](../adr/ADR-0004-community-relay-and-blossom-stack.md), [`ADR-0005`](../adr/ADR-0005-supporting-services-push-scanning-and-cicd.md), [`ADR-0006`](../adr/ADR-0006-kijiji-neutral-platform-presence-admin-and-classroom.md), and [`ADR-0007`](../adr/ADR-0007-community-merchant-map-and-osm-btcmap-integration.md) (all `Status: Accepted`).
@@ -123,98 +123,108 @@ Project_Communty_App/
 ├── .ci/                                    # [Tier 1] Portable OCI security, lint & test gates
 │   ├── security/                           # [Tier 1] SAST, secret scan, cargo-deny, DAG lint, feature-flag check
 │   └── reproducible-apk/                   # [Tier 1] Hermetic --network=none reproducible FOSS APK builder
-├── crates/                                 # Shared Rust Cargo Workspace (Client + Relay + Services; **/Cargo.toml = Tier 1)
-│   ├── core-types/                         # [Tier 1] Canonical constants (§0.3, HOMEWORK_*, ADR-0006, ADR-0007), ErrorCode enum, schemas
-│   ├── core-ports/                         # [Tier 1] 12 Domain Ports + sub-ports (LnurlHttpClientPort, ReceiptPrinterPort, TileUpstreamPort, OsmPublisherPort, BtcMapSyncPort) + 4 Determinism Ports
-│   ├── core-protocol-engine/               # [Tier 1] Zero-I/O pure protocol, ACL (incl. Tourist), firewall, quiz, calc, ESC/POS, receipt zero-PII, Mercator bbox (`map_bounds.rs`), OSM XML (`osm_xml.rs`) & SSRF (`ssrf.rs`)
-│   ├── core-redaction/                     # [Tier 1] 16-class Pillar R3.3 scrubber (incl. pqr_/pop_/adm_/pos_, ADR-0007 15 OSM/storefront keys & `/admin/osm-callback` URI) & Halt-on-Leak breaker
-│   ├── core-custody/                       # [Tier 1] Separated key derivation, BIP-39, NIP-49, NIP-46/55, zeroize
-│   ├── adapter-wallet-spark/               # [Tier 1] breez-sdk-spark behind WalletPaymentPort + L1 + NWC (Bitcoin-only)
-│   ├── adapter-merchant-delegation/        # [Tier 1] Decision A1 shop_manager & cashier_pos delegation
-│   ├── adapter-admission/                  # [Tier 1] NIP-43 / 90s physical QR invites, PoP, WoT vouching, Lobby, Zero-GPS
-│   ├── adapter-moderation/                 # [Tier 1] Multi-Steward fan-out, double-ephemeral NIP-59, audit chain
-│   ├── adapter-relay-policy/               # [Tier 1 — Reserved Glob] NIP-42 ±300s, NIP-29 h+d-tag ACL, NIP-70, NIP-99/52/23 gates
-│   ├── adapter-blossom-security/           # [Tier 1] EXIF strip, MIME pre-check, Class B-1/B-2 E2EE, delete_token_hash, SSRF, PDF worker RPC
-│   ├── adapter-push-allowlist/             # [Tier 1] Exact 3-field INT-02 blind wakeup allowlist & UnifiedPush outbound SSRF guard
-│   ├── adapter-ai-firewall/                # [Tier 1 — Reserved Glob] R1.1 / Milestone 3 AI Privacy Firewall & pre-egress scrubber bridge
-│   ├── tools-sandbox/                      # [Tier 1 — R1.1 Reserved] Board-signed https-only URL & zero-bridge sandbox guard (DAG-02 isolated)
-│   ├── adapter-relay-sync/                 # [Tier 2] Dual-scope WS pools, subscribe-before-backfill, reconnect
-│   ├── adapter-blossom-cache/              # [Tier 2] Offline blob cache, HTTP Range resume, Orphan & 90d Hard-TTL GC
-│   ├── adapter-classroom-sync/             # [Tier 2 — Reserved Glob] Shared Kijiji Course Library pull-mirror, local Blossom copy & Fork/Adapt
-│   ├── adapter-directory-cache/            # [Tier 2] NIP-11 / Directory ETag fetch & offline snapshot
-│   ├── adapter-exchange-rates/             # [Tier 2] Multi-source median rate cache & CB failover
-│   ├── adapter-push-coalesce/              # [Tier 2] 30d token TTL store & 60s burst coalescing
-│   ├── adapter-local-index/                # [Tier 2] Deterministic client-side SQLite search (partitioned by community_relay_url) & WalletContacts
-│   ├── adapter-receipt-printer/            # [Tier 2 — Planned New] Optional OS-paired Classic BT SPP transport behind ReceiptPrinterPort
-│   ├── adapter-ai-assistant/               # [Tier 2 — Reserved Glob] Opt-in read-only HTTP LAN Ollama/MCP adapter (DAG-02 isolated, 0 reqwest)
-│   ├── test-doubles/                       # [Tier 2] VirtualClock, SeededRng, InMemoryFakeRelay, DeterministicMockWalletRail, MockPushBridgeAdapter, MockMediaScanAdapter, MockReceiptPrinterAdapter, MockAiUpstreamClient, MockClassroomLibrarySource, MockTileUpstreamClient, MockOsmPublisherAdapter, MockBtcMapSyncAdapter
-│   └── app-runtime/                        # Single flutter_rust_bridge v2 / 17-export C-ABI FFI facade (Mobile/Desktop/Web)
-│       ├── src/lib.rs                      # [Tier 1] FFI entrypoint & exported security boundary
-│       ├── src/ffi_cabi.rs                 # [Tier 1] Localized C-ABI FFI marshal (sole `unsafe` module in workspace)
-│       ├── src/security/                   # [Tier 1] Session RAM zeroization, PIN/Backup gate bridge
-│       └── src/queries/                    # [Tier 2] Read-only projection/query DTO handlers
-├── migrations/                             # [Tier 1] Expand-and-contract embedded `include_str!` SQLite & PostgreSQL migrations (`0001`–`0005`, incl. ADR-0007 `0004_merchant_storefronts.sql` / `000{4,5}_*`)
-│   ├── client_sqlite/                      # [Tier 1] Local device persistence schema migrations
-│   ├── relay_sqlite/                       # [Tier 1] BYOR / Start9 / Umbrel single-node SQLite WAL migrations (incl. `0004_merchant_storefronts.sql` / `000{4,5}_*` + drill-only `.down.sql`)
-│   └── relay_postgres/                     # [Tier 1] Managed multi-tenant PostgreSQL migrations (incl. `0004_merchant_storefronts.sql` / `000{4,5}_*` + drill-only `.down.sql`)
-├── services/                               # Lightweight Self-Hostable Rust Server Binaries
-│   ├── relay-server/                       # Axum Community Relay + Embedded Blossom + Admin API + Map Tile/Merchant Proxy + `--backup` (BYOR & Managed parity; ZERO lopdf)
-│   │   ├── src/db.rs                       # [Tier 1] Dual SQLite/PostgreSQL pool, dialect rewriter, `include_str!` migrations & fail-closed DB TLS gate
-│   │   ├── src/auth_nip98.rs               # [Tier 1 — Planned New] Extracted NIP-98 verification & 120s replay cache (shared by admin_api & ws_transport)
-│   │   ├── src/admin_api/                  # [Tier 1 — Planned New] Passwordless NIP-07/46/98 `/api/v1/admin/*`, hashed RAM sessions, per-module RBAC & ADR-0007 OSM OAuth2 PKCE/publish
-│   │   ├── src/startup_preflight.rs        # [Tier 1] 7-point fail-closed boot gate, 16 `FF_*` kill switches (`9` live + `4` ADR-0006 + `3` ADR-0007), `PCA_AI_ALLOWED_UPSTREAMS`, `PCA_MAP_BBOX` & `PCA_OSM_*`
-│   │   ├── src/tombstone_ledger.rs         # [Tier 1] Immutable Backup Purge Tombstone Ledger
-│   │   ├── src/sovereign_export.rs         # [Tier 1] 1-click Sovereign Exit Export (exports `verified_merchant_storefronts`, excludes `osm_oauth_credentials`) & client-signed `kind:30078` import verifier
-│   │   ├── src/live_revocation.rs          # [Tier 1] Active WS subscription CLOSED teardown on role/subtree revoke
-│   │   ├── src/map_tiles.rs                # [Tier 2 — Planned New, ADR-0007] BBox-bounded `/tiles/{z}/{x}/{y}.png` `ClockPort` LRU & single-flight tile proxy (top-level or `ws_transport/map_tiles.rs`)
-│   │   ├── src/map_merchants.rs            # [Tier 2 — Planned New, ADR-0007] `GET /api/v1/map/merchants`, merchant storefront endpoints & daily BTCMap cache sync (top-level or `ws_transport/map_merchants.rs`)
-│   │   └── src/ws_transport/               # [Tier 2] Axum WS loop, CGNAT-safe rate-limiter, sqlx eventstore, same-origin POS branding route & `ws_transport/{map_tiles.rs,map_merchants.rs}` wiring
-│   ├── pdf-sanitizer-worker/               # [Tier 1] Jailed `--network=none` `FROM scratch` pure-Rust `lopdf` static rewriter (`~0.65 MB`, 48-syscall seccomp, `noexec,nosuid` tmpfs Unix socket, `256 MB`, `30 s`, `1`-job semaphore)
-│   ├── push-bridge/                        # [Tier 2] Zero-content nostr-listener -> UnifiedPush / FCM / APNs (enforces Tier-1 adapter-push-allowlist)
-│   ├── scan-worker/                        # [Tier 1/2] Async INT-06 worker -> local ClamAV (1.0–1.4 GB RAM) + Meta PDQ HMA
-│   └── rate-aggregator/                    # [Tier 2] MIT Rust BTC/fiat median aggregator (external Yadio.io + CoinGecko APIs)
+├── crates/                                 # Shared Rust Cargo Workspace (13 active crates + tests/neg_suites; **/Cargo.toml = Tier 1)
+│   ├── core-types/                         # [Tier 1 · LIVE] Canonical constants (§0.3, HOMEWORK_*, ADR-0006, ADR-0007), ErrorCode enum, schemas
+│   ├── core-ports/                         # [Tier 1 · LIVE] 12 Domain Ports + sub-ports (LnurlHttpClientPort, ReceiptPrinterPort, TileUpstreamPort, OsmPublisherPort, BtcMapSyncPort) + 4 Determinism Ports
+│   ├── core-protocol-engine/               # [Tier 1 · LIVE] Zero-I/O pure protocol, ACL (incl. Tourist), firewall, quiz, calc, ESC/POS, receipt zero-PII, Mercator bbox (`map_bounds.rs`), OSM XML (`osm_xml.rs`) & SSRF (`ssrf.rs`)
+│   ├── core-redaction/                     # [Tier 1 · LIVE] 16-class Pillar R3.3 scrubber (incl. pqr_/pop_/adm_/pos_, ADR-0007 15 OSM/storefront keys & `/admin/osm-callback` URI) & Halt-on-Leak breaker
+│   ├── core-custody/                       # [Tier 1 · LIVE] Separated key derivation, BIP-39, NIP-49, NIP-46/55, zeroize
+│   ├── adapter-wallet-spark/               # [Tier 1 · LIVE] breez-sdk-spark behind WalletPaymentPort + L1 + NWC (Bitcoin-only)
+│   ├── adapter-merchant-delegation/        # [Tier 1 · LIVE] Decision A1 shop_manager & cashier_pos delegation
+│   ├── adapter-admission/                  # [Tier 1 · LIVE] NIP-43 / 90s physical QR invites, PoP, WoT vouching, Lobby, Zero-GPS
+│   ├── adapter-moderation/                 # [Tier 1 — Planned v1.1/v1.2+ Reserved Glob] Multi-Steward fan-out, double-ephemeral NIP-59, audit chain
+│   ├── adapter-relay-policy/               # [Tier 1 — Planned v1.1/v1.2+ Reserved Glob] NIP-42 ±300s, NIP-29 h+d-tag ACL, NIP-70, NIP-99/52/23 gates
+│   ├── adapter-blossom-security/           # [Tier 1 · LIVE] EXIF strip, MIME pre-check, Class B-1/B-2 E2EE, delete_token_hash, SSRF, PDF worker RPC
+│   ├── adapter-push-allowlist/             # [Tier 1 · LIVE] Exact 3-field INT-02 blind wakeup allowlist & UnifiedPush outbound SSRF guard
+│   ├── adapter-ai-firewall/                # [Tier 1 — Planned v1.1/v1.2+ Reserved Glob] R1.1 AI Privacy Firewall & pre-egress scrubber bridge
+│   ├── tools-sandbox/                      # [Tier 1 — Planned v1.1/v1.2+ Reserved] Board-signed https-only URL & zero-bridge sandbox guard (DAG-02 isolated)
+│   ├── adapter-relay-sync/                 # [Tier 2 · LIVE] Dual-scope WS pools, subscribe-before-backfill, reconnect
+│   ├── adapter-blossom-cache/              # [Tier 2 — Planned v1.1/v1.2+ Reserved Glob] Offline blob cache, HTTP Range resume, Orphan & 90d Hard-TTL GC
+│   ├── adapter-classroom-sync/             # [Tier 2 — Planned v1.1/v1.2+ Reserved Glob] Shared Kijiji Course Library pull-mirror, local Blossom copy & Fork/Adapt
+│   ├── adapter-directory-cache/            # [Tier 2 — Planned v1.1/v1.2+ Reserved Glob] NIP-11 / Directory ETag fetch & offline snapshot
+│   ├── adapter-exchange-rates/             # [Tier 2 — Planned v1.1/v1.2+ Reserved Glob] Multi-source median rate cache & CB failover
+│   ├── adapter-push-coalesce/              # [Tier 2 — Planned v1.1/v1.2+ Reserved Glob] 30d token TTL store & 60s burst coalescing
+│   ├── adapter-local-index/                # [Tier 2 — Planned v1.1/v1.2+ Reserved Glob] Deterministic client-side SQLite search (partitioned by community_relay_url) & WalletContacts
+│   ├── adapter-receipt-printer/            # [Tier 2 — Planned v1.1/v1.2+] Optional OS-paired Classic BT SPP transport behind ReceiptPrinterPort
+│   ├── adapter-ai-assistant/               # [Tier 2 — Planned v1.1/v1.2+ Reserved Glob] Opt-in read-only HTTP LAN Ollama/MCP adapter (DAG-02 isolated, 0 reqwest)
+│   ├── test-doubles/                       # [Tier 2 · LIVE] VirtualClock, SeededRng, InMemoryFakeRelay, DeterministicMockWalletRail, MockPushBridgeAdapter, MockMediaScanAdapter, MockReceiptPrinterAdapter, MockAiUpstreamClient, MockClassroomLibrarySource, MockTileUpstreamClient, MockOsmPublisherAdapter, MockBtcMapSyncAdapter
+│   └── app-runtime/                        # [LIVE] Single 17-export C-ABI FFI facade (Mobile/Desktop/Web)
+│       ├── src/lib.rs                      # [Tier 1 · LIVE] FFI entrypoint & exported security boundary
+│       ├── src/ffi_cabi.rs                 # [Tier 1 · LIVE] Localized C-ABI FFI marshal (sole `unsafe` module in workspace)
+│       ├── src/security/                   # [Tier 1 · LIVE] Session RAM zeroization, PIN/Backup gate bridge
+│       └── src/queries/                    # [Tier 2 · LIVE] Read-only projection/query DTO handlers
+├── migrations/                             # [Tier 1 · LIVE] Expand-and-contract embedded `include_str!` SQLite & PostgreSQL migrations (`0001`–`0007`)
+│   ├── client_sqlite/                      # [Tier 1 · LIVE] Local device persistence schema migrations (`0001_init.sql`)
+│   ├── relay_sqlite/                       # [Tier 1 · LIVE] BYOR single-node SQLite WAL migrations (`0001`..`0007` + drill-only `.down.sql`)
+│   └── relay_postgres/                     # [Tier 1 · LIVE] Managed multi-tenant PostgreSQL migrations (`0001`..`0007` + drill-only `.down.sql`)
+├── services/                               # Lightweight Self-Hostable Rust Server Binaries (2 active services: relay-server & pdf-sanitizer-worker)
+│   ├── relay-server/                       # [LIVE] Axum Community Relay + Embedded Blossom + Admin API + Map Tile/OSM Proxy (BYOR & Managed parity; ZERO lopdf)
+│   │   ├── src/db.rs                       # [Tier 1 · LIVE] Dual SQLite/PostgreSQL pool, dialect rewriter, `include_str!` migrations (`0001`..`0007`) & fail-closed DB TLS gate
+│   │   ├── src/auth_nip98.rs               # [Tier 1 · LIVE] Extracted NIP-98 verification & 120s replay cache (shared by admin_api & ws_transport)
+│   │   ├── src/admin_api/                  # [Tier 1 · LIVE] Passwordless NIP-07/46/98 `/api/v1/admin/*`, hashed RAM sessions, per-module RBAC (Profile, Townsquare, Chats, Merchants, Classroom, Avatars, Phone Signing `srq_`/`gsq_`)
+│   │   ├── src/startup_preflight.rs        # [Tier 1 · LIVE] 7-point fail-closed boot gate, `FF_*` kill switches, `PCA_AI_ALLOWED_UPSTREAMS`, `PCA_MAP_BBOX` & `PCA_OSM_*`
+│   │   ├── src/tombstone_ledger.rs         # [Tier 1 · LIVE] Immutable Backup Purge Tombstone Ledger
+│   │   ├── src/sovereign_export.rs         # [Tier 1 · LIVE] 1-click Sovereign Exit Export (exports `verified_merchant_storefronts`, excludes `osm_oauth_credentials`) & client-signed `kind:30078` import verifier
+│   │   ├── src/live_revocation.rs          # [Tier 1 · LIVE] Active WS subscription CLOSED teardown on role/subtree revoke
+│   │   ├── src/map_tiles.rs                # [Tier 2 · LIVE, ADR-0007] BBox-bounded `/tiles/{z}/{x}/{y}.png` `ClockPort` LRU & `PinnedHttpsTileUpstream` single-flight tile proxy
+│   │   ├── src/map_merchants.rs            # [Tier 2 · LIVE, ADR-0007] `GET /api/v1/map/merchants`, merchant storefront endpoints & live pure OSM Overpass sync (`PinnedHttpsOsmOverpassSync`)
+│   │   └── src/ws_transport/               # [Tier 2 · LIVE] Axum WS loop, CGNAT-safe rate-limiter, sqlx eventstore, same-origin POS branding route & map/admin wiring
+│   ├── pdf-sanitizer-worker/               # [Tier 1 · LIVE] Jailed `--network=none` `FROM scratch` pure-Rust `lopdf` static rewriter (`~0.65 MB`, 48-syscall seccomp, `noexec,nosuid` tmpfs Unix socket, `256 MB`, `30 s`, `1`-job semaphore)
+│   ├── push-bridge/                        # [Tier 2 — Planned v1.1/v1.2+] Zero-content nostr-listener -> UnifiedPush / FCM / APNs (enforces Tier-1 adapter-push-allowlist)
+│   ├── scan-worker/                        # [Tier 1/2 — Planned v1.1/v1.2+] Async INT-06 worker -> local ClamAV (1.0–1.4 GB RAM) + Meta PDQ HMA
+│   └── rate-aggregator/                    # [Tier 2 — Planned v1.1/v1.2+] MIT Rust BTC/fiat median aggregator (external Yadio.io + CoinGecko APIs)
 ├── apps/
-│   ├── admin_web/                          # [Tier 1 — Planned New, ALL Tier 1] Zero-extra-RAM static `/admin/` SPA baked into `pca-edge-caddy@sha256:` (NIP-07/46/98, volatile RAM E2EE decrypt, DOM-only previewer, SRI/CSP)
-│   └── client_flutter/                     # Single Neutral Kijiji Flutter UI Shell (**/pubspec.yaml & pubspec.lock = Tier 1, incl. ADR-0007 `flutter_map` + `latlong2`)
-│       ├── android/app/build.gradle.kts    # [Tier 1] Neutral `org.kijiji.community` sideload ID (store release gated on final domain lock) & FOSS flavor
-│       ├── android/app/src/main/AndroidManifest.xml # [Tier 1] Zero-GPS permissions (0 BLUETOOTH_SCAN / 0 location perms preserved under ADR-0007)
-│       ├── android/app/src/main/res/xml/network_security_config.xml # [Tier 1] Cleartext traffic deny policy
-│       ├── android/**/security/            # [Tier 1] Keystore/StrongBox, FLAG_SECURE, Biometric, FOSS flavor config
-│       ├── ios/**                          # [Tier 1] iOS bundle ID, entitlements, Secure Enclave/Keychain, Biometric, screenshot shield
+│   ├── admin_web/                          # [Tier 1 · LIVE, ALL Tier 1] Zero-extra-RAM static `/admin/` Operations Desk SPA baked into `pca-edge-caddy@sha256:` (NIP-07/46/98, volatile RAM E2EE decrypt, DOM-only previewer, SRI/CSP)
+│   └── client_flutter/                     # [LIVE] Single Neutral Kijiji Flutter UI Shell (**/pubspec.yaml & pubspec.lock = Tier 1, incl. ADR-0007 `flutter_map` + `latlong2`)
+│       ├── android/app/build.gradle.kts    # [Tier 1 · LIVE] Neutral `org.kijiji.community` sideload ID & FOSS flavor
+│       ├── android/app/src/main/AndroidManifest.xml # [Tier 1 · LIVE] Zero-GPS permissions (0 BLUETOOTH_SCAN / 0 location perms preserved under ADR-0007)
+│       ├── android/app/src/main/res/xml/network_security_config.xml # [Tier 1 · LIVE] Cleartext traffic deny policy
+│       ├── android/**/security/            # [Tier 1 · LIVE] Keystore/StrongBox, FLAG_SECURE, Biometric, FOSS flavor config
+│       ├── ios/**                          # [Tier 1 — Planned v1.1/v1.2+] iOS bundle ID, entitlements, Secure Enclave/Keychain, Biometric, screenshot shield
 │       ├── linux/**/security/              # [Tier 1] Linux libsecret / OS Keychain security glue
 │       ├── macos/**/security/              # [Tier 1] macOS Keychain security glue (lowercase path)
 │       ├── macos/**/Security/              # [Tier 1] macOS Keychain / Entitlements security glue (Apple casing)
 │       ├── windows/**/security/            # [Tier 1] Windows Credential Manager security glue
-│       ├── web/                            # [Tier 1] Web Companion shell (`/app/`): SHA-384 SRI + strict CSP (`img-src 'self' data:` unchanged under ADR-0007)
-│       ├── lib/core/security/              # [Tier 1] Backup Gate guard, Spend PIN lock, Web companion guard
-│       ├── lib/application/                # [Tier 2] Replaceable AppRuntimeFacade, controllers, partitioned outbox, POS branding client & ADR-0007 map services
-│       │   ├── map/                        # [Tier 2 — Planned New, ADR-0007] Local-only tile URL builder, bounded on-device LRU cache, `OfflineTransparentTileProvider` & map merchants client (`lib/application/{map/**,map_tile_service.dart,map_merchants_client.dart,community_models.dart}`)
-│       │   └── receipt_printer/            # [Tier 2 — Planned New] Optional OS-paired Classic BT SPP client adapter behind ReceiptPrinterPort
-│       ├── lib/features/workshop/          # [Tier 2 — R1.1 Reserved] Workshop Tools Hub & non-clickable plain-text AI UI (DAG-02 isolated)
-│       ├── lib/presentation/               # [Tier 3] Neutral Kijiji 6-tab dock, 90s QR, Tourist prompt, WCAG-AAA POS screen, Classroom badges & ADR-0007 `screens/local_merchant_map_sheet.dart` (`flutter_map` + `latlong2`, 0 GPS, 0 external redirects)
-│       ├── l10n/                           # [Tier 3] en / fr / sw / ur (Urdu RTL) neutral Kijiji ARB translation catalogs
-│       └── assets/                         # [Tier 3] Flutter runtime branding, illustrations & stickers bundle
+│       ├── web/                            # [Tier 1 · LIVE] Web Companion shell (`/app/`): SHA-384 SRI + strict CSP (`img-src 'self' data:` unchanged + narrow `frame-src https://www.youtube-nocookie.com` click-to-play video per `ADR-0006 §9.2`; `/admin/` & Blossom frame-free)
+│       ├── lib/core/security/              # [Tier 1 · LIVE] Backup Gate guard, Spend PIN lock, Web companion guard
+│       ├── lib/application/                # [Tier 2 · LIVE] Replaceable AppRuntimeFacade, controllers, partitioned outbox, POS branding client & ADR-0007 map services
+│       │   ├── map/                        # [Tier 2 · LIVE, ADR-0007] Local-only tile URL builder, bounded on-device LRU cache, `OfflineTransparentTileProvider` & map merchants client (`lib/application/{map/**,map_tile_service.dart,map_merchants_client.dart,community_models.dart}`)
+│       │   └── receipt_printer/            # [Tier 2 · LIVE Seam] Optional OS-paired Classic BT SPP client adapter behind ReceiptPrinterPort
+│       ├── lib/features/workshop/          # [Tier 2 — Planned v1.1/v1.2+ Placeholder] Workshop Tools Hub & non-clickable plain-text AI UI (DAG-02 isolated)
+│       ├── lib/presentation/               # [Tier 3 · LIVE] Neutral Kijiji 7-tab dock, 90s QR, Tourist prompt, WCAG-AAA POS screen, Classroom badges & ADR-0007 `screens/local_merchant_map_sheet.dart` (`flutter_map` + `latlong2`, 0 GPS, 0 external redirects)
+│       ├── l10n/                           # [Tier 3 · LIVE] en / fr / sw / ur (Urdu RTL) neutral Kijiji ARB translation catalogs
+│       └── assets/                         # [Tier 3 · LIVE] Flutter runtime branding, illustrations & stickers bundle
 ├── infra/                                  # Portable OCI Compose, Start9/Umbrel, OTel + VictoriaLogs & BYOR stdout/journald <= 100 MB
-│   ├── caddy/                              # [Tier 1] `pca-edge-caddy` Dockerfile, ACME TLS, path-scoped `/app/` + `/admin/` CSP/SRI, `/tiles/{z}/{x}/{y}.png` strict regex & query guard, `/admin/osm-callback` log redaction & isolated media origin (`404` on `/tiles/*`)
-│   ├── pdf-sandbox/                        # [Tier 1] Jailed pdf-sanitizer-worker container & cgroup confinement manifests
-│   ├── seccomp/                            # [Tier 1] 48-syscall seccomp-bpf allowlists for pdf-sanitizer-worker & hardened workers
-│   ├── start9/                             # [Tier 1 — Planned New] Official Start9 (`.s9pk`) manifest & subcontainer confinement
-│   ├── umbrel/                             # [Tier 1 — Planned New] Official Umbrel (`umbrel-app.yml` + `docker-compose.yml`) confinement
-│   └── compose/                            # [Tier 2] Non-secret BYOR / Managed OCI Compose & VictoriaLogs/Prometheus wiring
-│       └── otel-collector.yaml             # [Tier 1 — Evaluated BEFORE Tier-2 `infra/compose/**`] Stage-2 16-class R3.3 OTTL scrubber (incl. ADR-0007 15 OSM/storefront keys & `/admin/osm-callback` URI)
-├── design/                                 # Canonical open-source Kijiji brand, token, icon, illustration & sticker assets
+│   ├── caddy/                              # [Tier 1 · LIVE] `pca-edge-caddy` Dockerfile, ACME TLS, path-scoped `/app/` (`ADR-0006 §9.2` CSP) + `/admin/` CSP/SRI, `/tiles/{z}/{x}/{y}.png` strict regex & query guard, `/admin/osm-callback` log redaction & isolated media origin (`404` on `/tiles/*`)
+│   ├── pdf-sandbox/                        # [Tier 1 · LIVE] Jailed pdf-sanitizer-worker container & cgroup confinement manifests
+│   ├── seccomp/                            # [Tier 1 · LIVE] 48-syscall seccomp-bpf allowlists for pdf-sanitizer-worker & hardened workers
+│   ├── start9/                             # [Tier 1 — Planned v1.1/v1.2+] Official Start9 (`.s9pk`) manifest & subcontainer confinement
+│   ├── umbrel/                             # [Tier 1 — Planned v1.1/v1.2+] Official Umbrel (`umbrel-app.yml` + `docker-compose.yml`) confinement
+│   └── compose/                            # [Tier 2 · LIVE] Non-secret BYOR / Managed OCI Compose & VictoriaLogs/Prometheus wiring
+│       └── otel-collector.yaml             # [Tier 1 · LIVE — Evaluated BEFORE Tier-2 `infra/compose/**`] Stage-2 16-class R3.3 OTTL scrubber (incl. ADR-0007 15 OSM/storefront keys & `/admin/osm-callback` URI)
+├── design/                                 # [LIVE] Canonical open-source Kijiji brand, token, icon, illustration & sticker assets
 │   ├── tools/                              # [Tier 1 — Evaluated BEFORE Tier-3 `design/**`] Top-level executable brand/token build scripts (`build-tokens.ps1`, etc., matching `docs-site/scripts/**`)
 │   ├── **/tools/                           # [Tier 1 — Evaluated BEFORE Tier-3 `design/**`] Nested executable asset build/export scripts (`icons/tools/export-flutter.ps1`, `build.ps1`, `marker.js`, etc., matching `docs-site/scripts/**`)
-│   ├── tokens.{json,css}, logo/, ...       # [Tier 3] Static open-source assets (`README.md`, `tokens.json`, `tokens.css`, `logo/`, `app-icon/definitief/`, `icons/svg-lijn/`, `icons/svg-stift/`, `illustrations/`, `stickers/`)
+│   ├── tokens.{json,css}, logo/, ...       # [Tier 3 · LIVE] Static open-source assets (`README.md`, `tokens.json`, `tokens.css`, `logo/`, `app-icon/definitief/`, `icons/svg-lijn/`, `icons/svg-stift/`, `illustrations/`, `stickers/`)
 │   └── _moodboard/                         # [.gitignore] Local non-repo inspiration, watermarks & scratch — never committed
-├── docs-site/                              # [Planned New] Hermetic FOSS AI-First Documentation Portal (`docs.<kijiji_domain>`)
-│   ├── scripts/                            # [Tier 1] Offline build, reproducible `/llms.txt` + `/llms-full.txt` generator & anti-poisoning lint
-│   └── content/                            # [Tier 3] Non-secret public Markdown documentation source
+├── docs-site/                              # [LIVE] Hermetic FOSS AI-First Documentation Portal (`https://docs.getkijiji.com`)
+│   ├── scripts/                            # [Tier 1 · LIVE] Offline build, reproducible `/llms.txt` + `/llms-full.txt` generator & anti-poisoning lint
+│   └── content/                            # [Tier 3 · LIVE] Non-secret public Markdown documentation source
 ├── tests/
-│   ├── neg_suites/                         # [Tier 1] Canonical NEG-01..NEG-24 deterministic security test suites (incl. ADR-0007 `NEG-24A..E`)
-│   └── fixtures/                           # [Tier 3] Seeded synthetic test fixtures (0 real PII)
+│   ├── neg_suites/                         # [Tier 1 · LIVE] Canonical NEG-01..NEG-24 deterministic security test suites (incl. ADR-0007 `NEG-24A..E`)
+│   └── fixtures/                           # [Tier 3 · LIVE] Seeded synthetic test fixtures (0 real PII)
 └── docs/                                   # Specs, ADRs (`ADR-0001`–`ADR-0007`), Threat Model, QA Strategy, Ops Runbooks, Reviews
 ```
+
+### 3.1 Live Repository Inventory vs. `Planned v1.1/v1.2+` Reserved Paths (`master`, `2026-12-27`)
+
+| Component Group | Status on `master` | Exact Active / Reserved Paths |
+|---|---|---|
+| **Active Rust Workspace Crates (`13`)** | **LIVE** | `crates/{core-types,core-ports,core-redaction,core-protocol-engine,core-custody,adapter-admission,adapter-wallet-spark,adapter-merchant-delegation,adapter-push-allowlist,adapter-blossom-security,adapter-relay-sync,app-runtime,test-doubles}` (+ `tests/neg_suites`) |
+| **Active Server Binaries (`2`)** | **LIVE** | `services/relay-server/` (incl. `auth_nip98.rs`, `admin_api/`, `map_tiles.rs`, `map_merchants.rs` OSM Overpass sync) & `services/pdf-sanitizer-worker/` |
+| **Dual-Engine Migrations (`7`)** | **LIVE** | `migrations/relay_{sqlite,postgres}/0001..0007` + `migrations/client_sqlite/0001_init.sql` |
+| **Admin SPA & Flutter Client** | **LIVE** | `apps/admin_web/` (Operations Desk `/admin/`), `apps/client_flutter/` (Android `org.kijiji.community`, Web Companion `/app/` with `ADR-0006 §9.2` CSP), `docs-site/` (`https://docs.getkijiji.com`) |
+| **Deferred Appliances, Workers, iOS & AI Crates** | **`Planned v1.1/v1.2+`** | `apps/client_flutter/ios/**`, `infra/start9/**`, `infra/umbrel/**`, `services/{push-bridge,scan-worker,rate-aggregator}/**`, `crates/{adapter-ai-firewall,adapter-ai-assistant,tools-sandbox,adapter-moderation,adapter-relay-policy,adapter-blossom-cache,adapter-classroom-sync,adapter-directory-cache,adapter-exchange-rates,adapter-push-coalesce,adapter-local-index,adapter-receipt-printer}/**` *(all §4 Tier 1/2/3 glob rules remain active & fail-closed)* |
 
 ---
 
@@ -265,3 +275,6 @@ Once Phase 3 ADRs are `Accepted` and Phase 4 stands up the Walking Skeleton, eve
 - **Phase 5 Sprint G `.gitattributes` LF/SRI Tier-1 Sync (`2026-12-26`):**
   - **`architect` Author Status:** **`UPDATED_FOR_SPRINT_G_GITATTRIBUTES_TIER1`** *(Root `.gitattributes` pinning LF line endings for `apps/admin_web/**` & `scripts/**` explicitly classified as Tier 1 in §3 & §4 alongside `ADR-0006` §14 Amendment 7; all `BC-01`–`BC-09` & `QA-P3-03` default-deny rules preserved.)*
   - **Human Operator HITL Approval:** **Ramon Korpel — `APPROVED` (`2026-12-26`)** *(Sprint G Tier-1 HITL).*
+- **Phase 5 Fase A Repo Inventory & `getkijiji.com` Sync (`2026-12-27`):**
+  - **Scope:** Synchronized §3 repo blueprint & §3.1 inventory table to `master` (`13` active crates, `2` services, migrations `0001..0007`, LIVE `apps/admin_web/`, `auth_nip98.rs`, `admin_api/`, `map_tiles.rs`, `map_merchants.rs` pure OSM Overpass sync, `ADR-0006 §9.2` Web Companion CSP, `docs-site/` on `https://docs.getkijiji.com`, and explicit `Planned v1.1/v1.2+` labels for `ios/`, `start9/`, `umbrel/`, `push-bridge`, `scan-worker`, `rate-aggregator`, and `adapter-ai-*`). **ALL §4 Blast-Radius Tier 1/2/3 globs preserved verbatim.**
+  - **Human Operator HITL Approval:** **Ramon Korpel — `APPROVED` (`2026-12-27`, Kijiji v1.0 Master Roadmap Fase A / Lane FA3).**

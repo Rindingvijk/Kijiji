@@ -38,7 +38,9 @@ use core_protocol_engine::{
     moderation_and_blossom::sha256_hex,
 };
 use core_redaction::contains_gps_pattern;
-use core_types::{ErrorCode, NostrEventEnvelope, QuizSchemaV1};
+use core_types::{
+    ErrorCode, NostrEventEnvelope, QuizSchemaV1, CLASSROOM_QUIZ_MAX_QUESTIONS,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
@@ -53,7 +55,7 @@ pub const ADMIN_SIGN_REQUEST_TTL_SECONDS: i64 = 600;
 pub const MAX_PENDING_SIGN_REQUESTS_PER_PUBKEY: i64 = 16;
 
 const MAX_CLASSROOM_EVENT_TAGS: usize = 128;
-const MAX_QUIZ_QUESTIONS: usize = 50;
+const MAX_QUIZ_QUESTIONS: usize = CLASSROOM_QUIZ_MAX_QUESTIONS;
 
 fn is_valid_sign_req_id(req_id: &str) -> bool {
     let Some(hex_part) = req_id.strip_prefix("srq_") else {
@@ -295,6 +297,14 @@ fn validate_classroom_draft_tags_and_content(
             "h" => {
                 // SEC-SF-01: Classroom events are community-wide role-gated (`["role", ...]`),
                 // NEVER channel-scoped (`["h", ...]`), blocking any Educator/Owner channel injection!
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    ErrorCode::RelayChannelAclDenied.as_str(),
+                ));
+            }
+            k if kind == KIND_CLASSROOM_SYLLABUS && k.eq_ignore_ascii_case("expiration") => {
+                // HIGH-3 / CR-FA-06: Reject NIP-40 `expiration` on `kind:30004` syllabi fail-closed
+                // so active course ACL policies cannot silently expire in DB out-of-sync with RAM index!
                 return Err((
                     StatusCode::BAD_REQUEST,
                     ErrorCode::RelayChannelAclDenied.as_str(),
@@ -934,11 +944,20 @@ pub(super) async fn admin_classroom_publish_handler(
         drop(_write_guard);
         return admin_json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE");
     }
+
+    if req.event.kind == KIND_CLASSROOM_SYLLABUS {
+        if let Err(err) = state
+            .refresh_classroom_lesson_acl_index_locked("admin-classroom-publish")
+            .await
+        {
+            drop(_write_guard);
+            state.metrics.record_error(MODULE_BOUNDARY, err.code);
+            return admin_json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE");
+        }
+    }
     drop(_write_guard);
 
-    state
-        .subscriptions
-        .broadcast_authorized_event(&state.config.community_slug, &req.event, None);
+    state.broadcast_authorized_event_with_classroom_acl(&req.event, None);
 
     admin_json_ok(
         StatusCode::OK,
@@ -1371,12 +1390,21 @@ pub(super) async fn admin_classroom_sign_request_complete_handler(
         drop(_write_guard);
         return admin_json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE");
     }
+
+    if req.signed_event.kind == KIND_CLASSROOM_SYLLABUS {
+        if let Err(err) = state
+            .refresh_classroom_lesson_acl_index_locked("admin-classroom-phone-sign")
+            .await
+        {
+            drop(_write_guard);
+            state.metrics.record_error(MODULE_BOUNDARY, err.code);
+            return admin_json_err(StatusCode::SERVICE_UNAVAILABLE, "RELAY_UNREACHABLE");
+        }
+    }
     drop(_write_guard);
 
-    // 7. Broadcast live to matching active WS subscribers (classroom events are never channel-scoped)
-    state
-        .subscriptions
-        .broadcast_authorized_event(&state.config.community_slug, &req.signed_event, None);
+    // 7. Broadcast live to matching active WS subscribers with per-course `kind:30023` ACL enforcement
+    state.broadcast_authorized_event_with_classroom_acl(&req.signed_event, None);
 
     admin_json_ok(
         StatusCode::OK,
@@ -1634,6 +1662,20 @@ pub(super) async fn admin_classroom_cover_upload_handler(
     };
     let size_u64 = sanitized.bytes.len() as u64;
     let sha256 = sha256_hex(&sanitized.bytes);
+
+    // FA1: Fail-closed `>= 95%` Blossom storage & optional data-dir circuit breaker
+    if let Err(err) = state
+        .check_blossom_disk_headroom(size_u64, "admin-classroom-cover-headroom")
+        .await
+    {
+        state.metrics.record_error(MODULE_BOUNDARY, err.code);
+        let status = if err.code == ErrorCode::BlossomQuotaExceeded {
+            StatusCode::INSUFFICIENT_STORAGE
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        };
+        return admin_json_err(status, err.code.as_str());
+    }
 
     let now = state.clock.now_unix();
     let _write_guard = state.audit_log_write_lock.lock().await;
@@ -1941,4 +1983,51 @@ pub(super) async fn admin_classroom_cover_get_handler(
     );
 
     (StatusCode::OK, resp_headers, payload).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fa1_classroom_quiz_validator_enforces_canonical_max_20_questions() {
+        assert_eq!(MAX_QUIZ_QUESTIONS, 20);
+        assert_eq!(CLASSROOM_QUIZ_MAX_QUESTIONS, 20);
+
+        let build_quiz = |count: usize| -> String {
+            let questions: Vec<_> = (1..=count)
+                .map(|i| {
+                    serde_json::json!({
+                        "id": format!("q{i}"),
+                        "prompt_plain_text": format!("Question {i}?"),
+                        "choices": [
+                            { "id": "a", "text_plain_text": "Yes" },
+                            { "id": "b", "text_plain_text": "No" }
+                        ],
+                        "correct_choice_id": "a"
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "schema_version": "1",
+                "quiz_id": "fa1-cap-check",
+                "pass_threshold_pct": 80,
+                "questions": questions
+            })
+            .to_string()
+        };
+
+        assert!(
+            validate_quiz_json_strict(&build_quiz(CLASSROOM_QUIZ_MAX_QUESTIONS)).is_ok(),
+            "20 questions MUST pass"
+        );
+        assert_eq!(
+            validate_quiz_json_strict(&build_quiz(CLASSROOM_QUIZ_MAX_QUESTIONS + 1)),
+            Err((
+                StatusCode::BAD_REQUEST,
+                ErrorCode::ClassroomQuizSchemaInvalid.as_str(),
+            )),
+            "21 questions MUST fail closed"
+        );
+    }
 }

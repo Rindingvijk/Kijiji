@@ -1,0 +1,40 @@
+---
+title: "Module 4: Opt-In LAN AI & MCP"
+description: Strictly opt-in read-only HTTP LAN AI and MCP integration controls for stewards, SSRF allowlist validation, and Privacy Firewall guarantees.
+---
+
+import StatusBadge from '../../../src/components/StatusBadge.astro';
+
+<StatusBadge kind="planned" label="Planned · Milestone 3 (Disabled by Default)" />
+
+**Access:** `Owner` and `BoardAdmin` only (`Educator`, `Moderator`, and all member roles receive `403`).
+
+Module 4 enables community stewards to connect an opt-in local LAN LLM (such as a self-hosted Ollama/vLLM node on the community's own network) or an allowlisted HTTPS endpoint for read-only operational drafting and Q&A — without ever exposing member secrets, DMs, or wallet data.
+
+## Hard Safety Defaults (`ADR-0006` §4.3 #3)
+
+- **Off by Default:** Controlled by `FF_ADMIN_AI_INTEGRATIONS_ENABLED` (default **`false`**).
+- **Zero `reqwest` & Offline R3 Builds:** Implemented behind an opt-in Cargo feature using pure-Rust `hyper`/`tokio` (`0` `reqwest` per `deny.toml`), paired with deterministic offline `MockAiUpstreamClient` for CI and R3 replay tests.
+- **Read-Only HTTP MCP Only:** Strictly read-only HTTP MCP tool invocations:
+  - **`0` `stdio` subprocess execution** inside `relay-server`.
+  - **`0` autonomous write or mutation MCP tools** (AI can draft text or summarize public community state, never modify roles, publish events, or move funds).
+
+## Fail-Closed Boot Allowlist (`PCA_AI_ALLOWED_UPSTREAMS`)
+
+When `FF_ADMIN_AI_INTEGRATIONS_ENABLED=true`, `startup_preflight.rs` validates `PCA_AI_ALLOWED_UPSTREAMS` at boot and exits with `RELAY_FAIL_CLOSED_MISCONFIGURED` if empty or malformed.
+
+The allowlist guard unconditionally blocks:
+
+- **Cloud metadata & special-use ranges:** `169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254`, `::ffff:169.254.169.254`, `0.0.0.0/8`, `::/128`, and multicast addresses.
+- **Internal infrastructure ports:** `relay-server`, `/metrics`, `postgres`, `clamd`, and Caddy admin/internal ports.
+- **Insecure non-LAN transport:** Enforces **`https://`-only** for all non-LAN upstreams, post-DNS dial-time IP pinning, `max_redirects = 0`, `<= 256 KiB` response size cap, and `<= 30 s` total timeout.
+
+## Privacy Firewall & Output Rendering
+
+Every outbound request passes through three mandatory layers before leaving `relay-server`:
+
+1. **Typed `AiContextRef` Allowlist:** Only explicitly sanitized Classroom lessons, public Community News/Events, and Verified Merchant profiles may be attached.
+2. **Tier-1 `crates/adapter-ai-firewall` + 16-Class `core-redaction`:** Fails closed with `AI_PRIVACY_FIREWALL_BLOCKED` on any raw DM, seed, wallet balance, private channel, homework submission, or PII leak.
+3. **Plain-Text Output & Disclosure (`SEC-EXP-03`):** Responses render strictly as non-clickable plain text with explicit UI disclosure of the inference destination. Optional managed AI proxies enforce zero cross-tenant prompt or KV caching.
+
+For developers building the companion member-facing **Workshop AI** feature in Flutter, see [Building Workshop AI](/developers/workshop-ai/).

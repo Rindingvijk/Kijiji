@@ -1,0 +1,27 @@
+# Kijiji BYOR Sovereign Node — Daily Atomic SQLite Backup Service
+# Install on Debian/Ubuntu host:
+#   sudo install -m 0750 infra/scripts/kijiji-byor-backup.sh /usr/local/sbin/kijiji-byor-backup.sh
+#   sudo install -m 0644 infra/systemd/kijiji-byor-backup.{service,timer} /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now kijiji-byor-backup.timer
+
+[Unit]
+Description=Kijiji BYOR Atomic SQLite Backup
+After=docker.service network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/kijiji-byor/ops.env
+ExecStart=/usr/local/sbin/kijiji-byor-backup.sh
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+StandardOutput=journal
+StandardError=journal

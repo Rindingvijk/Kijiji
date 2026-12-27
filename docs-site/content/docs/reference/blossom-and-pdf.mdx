@@ -1,0 +1,45 @@
+---
+title: Blossom Media & PDF Sanitizer
+description: Hybrid Blossom storage classes (A, B-1, B-2), byte limits, EXIF stripping, zero-correlation deletion tokens, and the jailed 48-syscall pdf-sanitizer-worker.
+---
+
+import StatusBadge from '../../../src/components/StatusBadge.astro';
+
+<StatusBadge kind="implemented" label="Implemented · adapter-blossom-security & pdf-sanitizer-worker" />
+
+User-uploaded media is served exclusively from a dedicated, isolated media origin (`PCA_MEDIA_HOST != PCA_RELAY_HOST`) emitting `X-Content-Type-Options: nosniff` and `Content-Security-Policy: default-src 'none'; sandbox`.
+
+## Three Hybrid Storage Classes (Decision A3)
+
+| Class | Code | Auth on `GET` | `BUD-04` Mirroring | Typical Content & Privacy Guarantees |
+| :--- | :--- | :--- | :--- | :--- |
+| **Class A** | `"A"` | Public (when `CLEAN`) | Allowed | Public Classroom previews, Educator shared library assets, EXIF-stripped Verified Merchant avatars/covers (`<= 512 KiB`), explicit International uploads. |
+| **Class B-1** | `"B-1"` | **Mandatory `BUD-11`** (`401` unauth; denied to `Tourist`) | **Blocked** (`BLOSSOM_PRIVATE_MIRROR_BLOCKED`) | Community-private photos, Market thumbnails, local-only Classroom audio/PDFs. Emits `Cache-Control: private, no-store`. |
+| **Class B-2** | `"B-2"` | **Mandatory `BUD-11`** (`401` unauth; denied to `Tourist`) | **Blocked** (`BLOSSOM_PRIVATE_MIRROR_BLOCKED`) | Client-side `NIP-44`/AEAD encrypted blobs (DMs, `NIP-56` reports, Classroom Homework). Strictly `application/octet-stream` (plaintext headers `%PDF-`, JPEG, PNG, `<svg`, `<!DOCTYPE`, `OggS` fail with `BLOSSOM_CLASS_B2_PLAINTEXT_BLOCKED`). **`uploader_pubkey: null`** (`SEC-P2-002`); deleted via constant-time `SHA256(X-Delete-Token) == delete_token_hash`; `90 d` hard server GC backstop (`HOMEWORK_CLASS_B2_HARD_TTL_DAYS = 90`). |
+
+### Anti-Oracle Response Rules
+
+- Unauthenticated `GET /blossom/{sha256}` for missing, Class B-1, Class B-2, quarantined, or denylisted blobs returns a **uniform `401 RELAY_AUTH_CHALLENGE_FAILED`** (zero existence or class oracle).
+- Authenticated requests return `410 BLOSSOM_HASH_DENYLISTED` for permanently denylisted hashes and `403 MODERATION_SCAN_QUARANTINED` for held blobs.
+
+## Canonical Media & Homework Limits (`crates/core-types/src/constants.rs`)
+
+| Constant | Limit | Scope |
+| :--- | :--- | :--- |
+| `MEDIA_IMAGE_MAX_BYTES` | `5 MiB` | General images (`image/jpeg`, `image/png`, `image/webp`; Flutter picker targets `<= 2 MiB` EXIF-stripped) |
+| `MEDIA_AUDIO_MAX_BYTES` | `15 MiB` | Classroom audio (`audio/ogg`, `audio/mpeg`, `audio/mp4`; `<= 32 kbps`) |
+| `MEDIA_PDF_MAX_BYTES` | `15 MiB` | Educator-only Classroom PDFs (`application/pdf`, served with `Content-Disposition: attachment`) |
+| `PDF_MAX_PAGES` | `200` pages | Maximum page count enforced by `pdf-sanitizer-worker` |
+| `HOMEWORK_PHOTO_TARGET_BYTES` / `MAX` | `2 MiB` / `5 MiB` | Class B-2 encrypted homework images |
+| `HOMEWORK_AUDIO_MAX_BYTES` | `5 MiB` | Class B-2 encrypted homework voice notes (`~20 min` at `<= 32 kbps`) |
+| Merchant POS avatar/cover | `512 KiB` | Raster-only (`jpeg`/`png`/`webp`), EXIF-stripped |
+
+## EXIF Stripping & Jailed PDF Sanitizer
+
+1. **Structural Image Metadata Stripping (`crates/adapter-blossom-security`):** Uses `img-parts` to strip `EXIF`, `IPTC`, `XMP`, GPS IFD segments, and trailing bytes before hashing (`BLOSSOM_EXIF_STRIP_FAILED` on corrupt metadata). Contains zero `lopdf` dependencies.
+2. **Jailed `FROM scratch` PDF Worker (`services/pdf-sanitizer-worker`):**
+   - `services/relay-server` is verified by `just check-zero-lopdf` to carry **zero** `lopdf` dependencies (`SEC-P3-03`).
+   - All PDF parsing executes inside an isolated pure-Rust `lopdf` static binary (`USER 65534:65534`, `network_mode: none`, `read_only: true`, `cap_drop: [ALL]`, `256m` RAM cap, `tmpfs /tmp:64m,noexec,nosuid`).
+   - Enforces `infra/seccomp/pdf-worker.json`: default-deny `SCMP_ACT_ERRNO` on `x86_64` and `aarch64` permitting strictly **48 allowlisted syscalls** and zero network/socket syscalls.
+   - Reads at most `MEDIA_PDF_MAX_BYTES + 1` bytes on stdin; rejects oversized files (`BLOSSOM_QUOTA_EXCEEDED`), `> 200` pages, or hostile objects (embedded JS, `OpenAction`, `Launch`, `EmbeddedFile`, `XFA`) with `BLOSSOM_MIME_REJECTED` and `0` stdout bytes.
+3. **Optional Malware Scanning (`clamav`):** Enable `--profile scan-4gb` on BYOR nodes **only with `>= 4 GB` RAM** (mandatory in Managed `scan` profile). On scanner outage, trip `FF_INT06_STRICT_QUARANTINE=true` to hold new Class A/B-1 uploads in `QUARANTINED` until restored.

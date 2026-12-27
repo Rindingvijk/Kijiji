@@ -1,0 +1,65 @@
+---
+title: Kijiji Technical Wiki
+description: Self-hosting runbooks, Kijiji app internals, Admin Dashboard (/admin/), Workshop AI developer guide, and Nostr/Spark/Blossom reference.
+tableOfContents: false
+---
+
+import StiftIcon from '../../src/components/StiftIcon.astro';
+
+Technical documentation for operators self-hosting a Kijiji community node, stewards running the `/admin/` dashboard, and developers extending the Flutter client, Rust core, or Workshop AI layer.
+
+All technical specifications on this portal are derived directly from the open-source `Project_Communty_App` repository (`infra/`, `services/`, `crates/`, `apps/client_flutter/`, `migrations/`, and `docs/adr/ADR-0001` through `ADR-0007`).
+
+<div class="wiki-index-grid">
+  <a class="wiki-index-card" href="/overview/architecture/">
+    <span class="wiki-index-card-head">
+      <StiftIcon name="house" size={20} />
+      <span>Overview &amp; Architecture</span>
+    </span>
+    <p>System topology, dual-origin edge design, and what is currently implemented vs. planned for Release 1.1.</p>
+  </a>
+
+  <a class="wiki-index-card" href="/self-hosting/byor-docker/">
+    <span class="wiki-index-card-head">
+      <StiftIcon name="relay" size={20} />
+      <span>Self-Hosting</span>
+    </span>
+    <p>BYOR Docker Compose, preflight checks, Caddy TLS/CSP, LNURL, Start9/Umbrel packaging, backups, and 1-Click Sovereign Exit.</p>
+  </a>
+
+  <a class="wiki-index-card" href="/app/shell-and-design/">
+    <span class="wiki-index-card-head">
+      <StiftIcon name="phone" size={20} />
+      <span>The Kijiji App</span>
+    </span>
+    <p>7-tab shell, self-custody Spark wallet, Local Market (kind 30402), Merchant Map, 2nd-screen POS, Classroom, and presence flows.</p>
+  </a>
+
+  <a class="wiki-index-card" href="/admin/auth-and-rbac/">
+    <span class="wiki-index-card-head">
+      <StiftIcon name="user-shield" size={20} />
+      <span>Admin Dashboard (/admin/)</span>
+    </span>
+    <p>Passwordless NIP-07/NIP-46 auth, RBAC matrix, member invite trees, Classroom editor, and opt-in LAN AI/MCP.</p>
+  </a>
+
+  <a class="wiki-index-card" href="/developers/workshop-ai/">
+    <span class="wiki-index-card-head">
+      <StiftIcon name="wrench" size={20} />
+      <span>Developers &amp; Workshop AI</span>
+    </span>
+    <p>Rust workspace &amp; FFI seam, Tier 1–3 governance, Workshop AI isolation (DAG-02 / SEC-EXP-03), and local build commands.</p>
+  </a>
+
+  <a class="wiki-index-card" href="/reference/nostr-nips-and-kinds/">
+    <span class="wiki-index-card-head">
+      <StiftIcon name="book" size={20} />
+      <span>Protocol &amp; Reference</span>
+    </span>
+    <p>Relays, Nostr NIPs &amp; event kinds, Blossom storage classes, all server feature flags, error codes, and redaction classes.</p>
+  </a>
+</div>
+
+## Machine-Readable Mirrors
+
+Every page on this site is also published as plain Markdown (`/<slug>.md`) alongside deterministic offline exports at [`/llms.txt`](/llms.txt) and [`/llms-full.txt`](/llms-full.txt). See [AI & LLM Mirrors](/reference/llms-mirrors/) for build reproducibility and anti-poisoning lint rules.

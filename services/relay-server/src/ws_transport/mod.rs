@@ -54,12 +54,12 @@ use core_custody::{is_canonical_lower_hex, verify_nostr_event_signature};
 use core_ports::{ClockPort, EntropyPort, TelemetryAndRedactionPort, TileUpstreamPort};
 use core_protocol_engine::{
     channel_acl::{
-        can_read_channel, can_read_event_for_pubkey, check_community_event_write,
-        check_event_channel_writes, check_governance_kind_write, check_news_and_calendar_write,
-        extract_event_channel_scopes, is_valid_member_group_slug, ChannelAclPolicy,
-        KIND_NIP59_GIFT_WRAP,
+        can_read_channel, can_read_event_for_pubkey_with_classroom_acl,
+        check_community_event_write, check_event_channel_writes, check_governance_kind_write,
+        check_news_and_calendar_write, extract_event_channel_scopes, is_valid_member_group_slug,
+        ChannelAclPolicy, KIND_NIP59_GIFT_WRAP,
     },
-    classroom::reject_raw_html_or_script,
+    classroom::{reject_raw_html_or_script, KIND_CLASSROOM_LESSON, KIND_CLASSROOM_SYLLABUS},
     commerce::{validate_market_listing_30402, validate_nip99_marketplace_event},
     directory_and_gps::enforce_zero_gps_on_event,
     handles_and_profiles::{
@@ -94,8 +94,10 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::{Postgres, QueryBuilder, Sqlite};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr};
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
     Arc, Mutex, RwLock,
@@ -106,6 +108,253 @@ use zeroize::Zeroizing;
 
 /// Hard WS frame size ceiling (`64 KiB`, `SEC-P4S1-09`).
 const MAX_WS_FRAME_BYTES: usize = 64 * 1024;
+/// Default Blossom storage quota (`2 GiB`, configurable via `PCA_BLOSSOM_MAX_BYTES`).
+pub const DEFAULT_BLOSSOM_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Default Blossom storage/disk circuit-breaker threshold (`95%`, configurable `50..=99`).
+pub const DEFAULT_BLOSSOM_DISK_CIRCUIT_BREAKER_PCT: u8 = 95;
+/// Allowed bounds for `PCA_BLOSSOM_DISK_CIRCUIT_BREAKER_PCT`.
+pub const MIN_BLOSSOM_DISK_CIRCUIT_BREAKER_PCT: u8 = 50;
+pub const MAX_BLOSSOM_DISK_CIRCUIT_BREAKER_PCT: u8 = 99;
+/// Minimum configurable byte ceiling for `PCA_BLOSSOM_MAX_BYTES` / `PCA_DATA_DIR_MAX_BYTES`.
+const MIN_CONFIGURED_STORAGE_MAX_BYTES: u64 = 1_024;
+/// Grace period before deleting unreferenced Class `B-1` blobs (`7 days` = `604_800 s`).
+const BLOSSOM_ORPHAN_B1_GRACE_SECONDS: i64 = 7 * 86_400;
+/// Grace period before deleting unreferenced `QUARANTINED` blobs (`24 hours` = `86_400 s`).
+const BLOSSOM_ORPHAN_QUARANTINED_GRACE_SECONDS: i64 = 86_400;
+/// Bounded traversal cap for safe-Rust optional `PCA_DATA_DIR_MAX_BYTES` measurement.
+const MAX_DATA_DIR_WALK_ENTRIES: usize = 100_000;
+
+/// Pure-safe-Rust (`FROM scratch` & dual SQLite/PostgreSQL compatible) Blossom storage and optional
+/// data-dir disk-usage circuit-breaker configuration (`FA1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlossomStorageCircuitBreakerConfig {
+    /// Logical ceiling on `SUM(size_bytes)` across `blossom_blobs` (`PCA_BLOSSOM_MAX_BYTES`).
+    pub max_blossom_bytes: u64,
+    /// Fail-closed percentage threshold (`50..=99`, default `95` -> rejects uploads at `>= 95%`).
+    pub circuit_breaker_pct: u8,
+    /// Optional ceiling on safe-Rust measured SQLite DB + WAL/SHM + tile-cache bytes
+    /// (`PCA_DATA_DIR_MAX_BYTES`).
+    pub data_dir_max_bytes: Option<u64>,
+    /// Optional local SQLite file path derived from `PCA_DATABASE_URL` (never echoed in errors).
+    pub sqlite_file_path: Option<PathBuf>,
+}
+
+impl Default for BlossomStorageCircuitBreakerConfig {
+    fn default() -> Self {
+        Self {
+            max_blossom_bytes: DEFAULT_BLOSSOM_MAX_BYTES,
+            circuit_breaker_pct: DEFAULT_BLOSSOM_DISK_CIRCUIT_BREAKER_PCT,
+            data_dir_max_bytes: None,
+            sqlite_file_path: None,
+        }
+    }
+}
+
+/// Extracts a local filesystem path from a `sqlite:` URL (`None` for `:memory:` or PostgreSQL).
+#[must_use]
+fn extract_sqlite_file_path_from_url(db_url: &str) -> Option<PathBuf> {
+    let trimmed = db_url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if lower.starts_with("sqlite://") {
+        &trimmed[9..]
+    } else if lower.starts_with("sqlite:") {
+        &trimmed[7..]
+    } else {
+        return None;
+    };
+    let path_only = rest.split_once('?').map_or(rest, |(p, _)| p).trim();
+    if path_only.is_empty() || path_only.eq_ignore_ascii_case(":memory:") {
+        return None;
+    }
+    Some(PathBuf::from(path_only))
+}
+
+/// Parses `PCA_BLOSSOM_DISK_CIRCUIT_BREAKER_PCT`, `PCA_BLOSSOM_MAX_BYTES`, and optional
+/// `PCA_DATA_DIR_MAX_BYTES` fail-closed pre-DB/pre-bind (`0` raw env value echoes).
+pub fn parse_blossom_storage_env_config<F>(
+    mut env_lookup: F,
+    db_url: Option<&str>,
+    trace_id: &str,
+) -> Result<BlossomStorageCircuitBreakerConfig, DomainError>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let circuit_breaker_pct = match env_lookup("PCA_BLOSSOM_DISK_CIRCUIT_BREAKER_PCT") {
+        None => DEFAULT_BLOSSOM_DISK_CIRCUIT_BREAKER_PCT,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            let parsed = trimmed.parse::<u8>().map_err(|_| {
+                DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    "relay-server::blossom",
+                    trace_id,
+                )
+                .with_detail("PCA_BLOSSOM_DISK_CIRCUIT_BREAKER_PCT must be an integer in 50..=99")
+            })?;
+            if !(MIN_BLOSSOM_DISK_CIRCUIT_BREAKER_PCT..=MAX_BLOSSOM_DISK_CIRCUIT_BREAKER_PCT)
+                .contains(&parsed)
+            {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    "relay-server::blossom",
+                    trace_id,
+                )
+                .with_detail("PCA_BLOSSOM_DISK_CIRCUIT_BREAKER_PCT out of 50..=99 range"));
+            }
+            parsed
+        }
+    };
+
+    let max_blossom_bytes = match env_lookup("PCA_BLOSSOM_MAX_BYTES") {
+        None => DEFAULT_BLOSSOM_MAX_BYTES,
+        Some(raw) => {
+            let parsed = raw.trim().parse::<u64>().map_err(|_| {
+                DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    "relay-server::blossom",
+                    trace_id,
+                )
+                .with_detail("PCA_BLOSSOM_MAX_BYTES must be a positive integer >= 1024")
+            })?;
+            if parsed < MIN_CONFIGURED_STORAGE_MAX_BYTES {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    "relay-server::blossom",
+                    trace_id,
+                )
+                .with_detail("PCA_BLOSSOM_MAX_BYTES below minimum 1024 bytes"));
+            }
+            parsed
+        }
+    };
+
+    let data_dir_max_bytes = match env_lookup("PCA_DATA_DIR_MAX_BYTES") {
+        None => None,
+        Some(raw) => {
+            let parsed = raw.trim().parse::<u64>().map_err(|_| {
+                DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    "relay-server::blossom",
+                    trace_id,
+                )
+                .with_detail("PCA_DATA_DIR_MAX_BYTES must be a positive integer >= 1024")
+            })?;
+            if parsed < MIN_CONFIGURED_STORAGE_MAX_BYTES {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    "relay-server::blossom",
+                    trace_id,
+                )
+                .with_detail("PCA_DATA_DIR_MAX_BYTES below minimum 1024 bytes"));
+            }
+            Some(parsed)
+        }
+    };
+
+    let sqlite_file_path = db_url.and_then(extract_sqlite_file_path_from_url);
+
+    Ok(BlossomStorageCircuitBreakerConfig {
+        max_blossom_bytes,
+        circuit_breaker_pct,
+        data_dir_max_bytes,
+        sqlite_file_path,
+    })
+}
+
+/// Returns `true` when `projected_bytes >= max_bytes * threshold_pct / 100` using overflow-free
+/// `u128` arithmetic (or fail-closed when `max_bytes == 0`).
+#[must_use]
+fn storage_usage_trips_circuit_breaker(
+    current_bytes: u64,
+    incoming_bytes: u64,
+    max_bytes: u64,
+    threshold_pct: u8,
+) -> bool {
+    if max_bytes == 0 || threshold_pct == 0 {
+        return true;
+    }
+    let projected = u128::from(current_bytes).saturating_add(u128::from(incoming_bytes));
+    let lhs = projected.saturating_mul(100);
+    let rhs = u128::from(max_bytes).saturating_mul(u128::from(threshold_pct));
+    lhs >= rhs
+}
+
+/// Pure-safe-Rust measurement of SQLite DB (+ `-wal`/`-shm` sidecars) and tile-cache directory
+/// regular files (`0` `unsafe`, `0` symlink traversal, `FROM scratch` & cross-platform safe).
+fn measure_local_data_bytes_safe(
+    sqlite_file: Option<&FsPath>,
+    tile_cache_dir: Option<&FsPath>,
+) -> u64 {
+    let mut total: u64 = 0;
+
+    if let Some(db_path) = sqlite_file {
+        if let Ok(meta) = std::fs::symlink_metadata(db_path) {
+            if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = OsString::from(db_path.as_os_str());
+            sidecar.push(suffix);
+            if let Ok(meta) = std::fs::symlink_metadata(PathBuf::from(sidecar)) {
+                if meta.is_file() {
+                    total = total.saturating_add(meta.len());
+                }
+            }
+        }
+    }
+
+    if let Some(cache_dir) = tile_cache_dir.filter(|p| !p.as_os_str().is_empty()) {
+        let mut stack = vec![cache_dir.to_path_buf()];
+        let mut visited: usize = 0;
+        while let Some(dir) = stack.pop() {
+            if visited >= MAX_DATA_DIR_WALK_ENTRIES {
+                break;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                visited = visited.saturating_add(1);
+                if visited >= MAX_DATA_DIR_WALK_ENTRIES {
+                    break;
+                }
+                let path = entry.path();
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                if meta.is_file() {
+                    total = total.saturating_add(meta.len());
+                } else if meta.is_dir() {
+                    stack.push(path);
+                }
+            }
+        }
+    }
+
+    total
+}
+
+/// Hydrated in-memory ACL index for `kind:30023` Classroom lessons derived strictly from the latest
+/// deduplicated active `kind:30004` courses authored by currently active, non-banned
+/// `Owner | BoardAdmin | Educator` members (`FA1`, `HIGH-1`, `CR-FA-02`).
+#[derive(Debug, Default, Clone)]
+struct ClassroomLessonAclIndex {
+    /// Fail-closed latch set on refresh error so no stale ACLs can ever be served.
+    poisoned_fail_closed: bool,
+    /// Authoritative `"30023:<lowercase_pubkey>:<d_slug>"` -> union of allowed roles across courses.
+    /// Steward (`Owner | BoardAdmin`) courses may reference any lesson pubkey; non-Steward
+    /// `Educator` courses may ONLY reference their own lesson pubkey (`a_pk == course_author_pk`).
+    by_lesson_coord: HashMap<String, Vec<CommunityRole>>,
+    /// Zero-`a`-tag fallback strictly for Steward (`Owner | BoardAdmin`) courses with 0 `a`-tags.
+    by_steward_course_slug: HashMap<String, Vec<CommunityRole>>,
+    /// Zero-`a`-tag fallback strictly for non-Steward `Educator` courses with 0 `a`-tags,
+    /// author-bound to `(course_author_pubkey, course_slug)`.
+    by_educator_course_slug: HashMap<(String, String), Vec<CommunityRole>>,
+}
 /// Bounded per-socket outbound frame buffer preventing slow-consumer OOM on 1 GB BYOR nodes.
 const WS_OUTBOUND_CHANNEL_CAPACITY: usize = 64;
 /// Cap on simultaneous unauthenticated sockets pending `NIP-42` `AUTH`.
@@ -875,6 +1124,10 @@ pub struct RelayAppState {
     /// ClockPort-driven rolling 24h counter of accepted non-steward NIP-29 community group
     /// creations per pubkey (`SEC-D-02`, max `3` / `86_400 s`).
     member_group_creates_24h: Mutex<HashMap<String, Vec<i64>>>,
+    /// Hydrated `kind:30023` Classroom lesson ACL index derived from latest `kind:30004` courses (`FA1`).
+    classroom_lesson_acl_index: RwLock<ClassroomLessonAclIndex>,
+    /// Pure-safe-Rust Blossom storage quota & optional data-dir `>= 95%` circuit breaker (`FA1`).
+    blossom_storage_limits: RwLock<BlossomStorageCircuitBreakerConfig>,
 }
 
 impl RelayAppState {
@@ -1081,6 +1334,8 @@ impl RelayAppState {
             homework_quota_tracker: Mutex::new(HashMap::new()),
             merchant_promo_broadcasts_24h: Mutex::new(HashMap::new()),
             member_group_creates_24h: Mutex::new(HashMap::new()),
+            classroom_lesson_acl_index: RwLock::new(ClassroomLessonAclIndex::default()),
+            blossom_storage_limits: RwLock::new(BlossomStorageCircuitBreakerConfig::default()),
         });
 
         // Hydrate live dynamic `community_map_config` singleton from DB if present (`ADR-0007` §9.2)
@@ -1176,6 +1431,12 @@ impl RelayAppState {
         state
             .refresh_community_groups_and_member_acls(trace_id)
             .await?;
+        {
+            let _write_guard = state.audit_log_write_lock.lock().await;
+            state
+                .refresh_classroom_lesson_acl_index_locked(trace_id)
+                .await?;
+        }
         Ok(state)
     }
 
@@ -1877,6 +2138,8 @@ impl RelayAppState {
         if is_banned || !is_admin_dashboard_eligible(roles) {
             self.admin_api.evict_sessions_for_pubkey(pubkey_hex64);
         }
+        self.refresh_classroom_lesson_acl_index_locked(trace_id)
+            .await?;
         drop(_write_guard);
         Ok(())
     }
@@ -1969,6 +2232,8 @@ impl RelayAppState {
         if is_banned || !is_admin_dashboard_eligible(new_roles) {
             self.admin_api.evict_sessions_for_pubkey(pubkey_hex64);
         }
+        self.refresh_classroom_lesson_acl_index_locked(trace_id)
+            .await?;
         drop(_write_guard);
         Ok(closed)
     }
@@ -2851,6 +3116,540 @@ impl RelayAppState {
                 guard.remove(pubkey);
             }
         }
+    }
+
+    fn poison_classroom_lesson_acl_index_fail_closed(&self) {
+        let mut guard = self
+            .classroom_lesson_acl_index
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = ClassroomLessonAclIndex {
+            poisoned_fail_closed: true,
+            ..ClassroomLessonAclIndex::default()
+        };
+    }
+
+    /// Hydrates or refreshes the in-memory `kind:30023` Classroom lesson ACL index from the latest
+    /// non-expired `kind:30004` courses authored strictly by currently active, non-banned
+    /// `Owner | BoardAdmin | Educator` members (`FA1`, `HIGH-1`, `CR-FA-02`, `CR-FA-03`).
+    ///
+    /// **Locking invariant:** Callers MUST hold `self.audit_log_write_lock` across the preceding DB
+    /// commit and this call. `self.classroom_lesson_acl_index` (`std::sync::RwLock`) is NEVER held
+    /// across any `.await` point. On any error, the index is poisoned fail-closed so stale ACLs can
+    /// never survive.
+    pub(crate) async fn refresh_classroom_lesson_acl_index_locked(
+        &self,
+        trace_id: &str,
+    ) -> Result<(), DomainError> {
+        let now = self.clock.now_unix();
+        let make_err = || {
+            self.poison_classroom_lesson_acl_index_fail_closed();
+            DomainError::new(
+                ErrorCode::RelayUnreachable,
+                "relay-server::ws_transport",
+                trace_id,
+            )
+        };
+
+        // 1. Load active, non-banned `Owner | BoardAdmin | Educator` authors from `community_members`
+        let member_rows = self
+            .pool
+            .fetch_all(
+                "SELECT pubkey_hex64, roles_json FROM community_members WHERE is_banned = 0",
+                &[],
+            )
+            .await
+            .map_err(|_| make_err())?;
+
+        // Map `lowercase_pubkey -> is_steward` (`Owner | BoardAdmin`) for active classroom authors only
+        let mut active_classroom_authors: HashMap<String, bool> = HashMap::new();
+        for row in member_rows {
+            let (Ok(pk), Ok(roles_json)) = (
+                row.try_get_string("pubkey_hex64"),
+                row.try_get_string("roles_json"),
+            ) else {
+                continue;
+            };
+            let Ok(roles) = serde_json::from_str::<Vec<CommunityRole>>(&roles_json) else {
+                continue;
+            };
+            let is_steward = roles
+                .iter()
+                .any(|r| matches!(r, CommunityRole::Owner | CommunityRole::BoardAdmin));
+            let is_educator = roles.contains(&CommunityRole::Educator);
+            if is_steward || is_educator {
+                active_classroom_authors.insert(pk.to_ascii_lowercase(), is_steward);
+            }
+        }
+
+        // 2. Load non-expired `kind:30004` courses ordered deterministically
+        let rows = self
+            .pool
+            .fetch_all(
+                "SELECT id, pubkey, created_at, tags_json \
+                 FROM nostr_events \
+                 WHERE kind = 30004 AND (expiration_unix IS NULL OR expiration_unix > ?1) \
+                 ORDER BY created_at DESC, id ASC",
+                &[BindParam::I64(now)],
+            )
+            .await
+            .map_err(|_| make_err())?;
+
+        struct WinningCourse {
+            id: String,
+            created_at: i64,
+            is_steward: bool,
+            tags: Vec<Vec<String>>,
+        }
+        let mut latest_by_key: HashMap<(String, String), WinningCourse> = HashMap::new();
+        for row in rows {
+            let (Ok(id), Ok(pubkey), Ok(created_at), Ok(tags_json)) = (
+                row.try_get_string("id"),
+                row.try_get_string("pubkey"),
+                row.try_get_i64("created_at"),
+                row.try_get_string("tags_json"),
+            ) else {
+                continue;
+            };
+            let pk_lower = pubkey.to_ascii_lowercase();
+            let Some(&is_steward) = active_classroom_authors.get(&pk_lower) else {
+                continue;
+            };
+            let Ok(tags) = serde_json::from_str::<Vec<Vec<String>>>(&tags_json) else {
+                continue;
+            };
+            // Reject ambiguous multi-`d`-tag `kind:30004` rows fail-closed
+            let d_tags: Vec<&str> = tags
+                .iter()
+                .filter(|t| t.first().map(String::as_str) == Some("d"))
+                .filter_map(|t| t.get(1).map(|v| v.trim()))
+                .filter(|s| !s.is_empty())
+                .collect();
+            if d_tags.len() != 1 {
+                continue;
+            }
+            let d_slug = d_tags[0].to_string();
+            let key = (pk_lower, d_slug);
+            let should_replace = match latest_by_key.get(&key) {
+                None => true,
+                Some(prev) => {
+                    created_at > prev.created_at || (created_at == prev.created_at && id < prev.id)
+                }
+            };
+            if should_replace {
+                latest_by_key.insert(
+                    key,
+                    WinningCourse {
+                        id,
+                        created_at,
+                        is_steward,
+                        tags,
+                    },
+                );
+            }
+        }
+
+        let mut next_index = ClassroomLessonAclIndex::default();
+        for ((author_pk_lower, course_slug), course) in latest_by_key {
+            let mut course_roles: Vec<CommunityRole> = Vec::new();
+            for tag in &course.tags {
+                if tag.len() >= 2 && tag[0] == "role" {
+                    if let Some(role) = CommunityRole::from_tag_str(tag[1].trim()) {
+                        if !course_roles.contains(&role) {
+                            course_roles.push(role);
+                        }
+                    }
+                }
+            }
+
+            // Detect whether this course lists >= 1 `a`-tag (`CR-FA-02`: authoritative `a`-tags!).
+            let has_any_a_tag = course
+                .tags
+                .iter()
+                .any(|t| t.len() >= 2 && t[0] == "a" && !t[1].trim().is_empty());
+
+            if has_any_a_tag {
+                for tag in &course.tags {
+                    if tag.len() >= 2 && tag[0] == "a" {
+                        let mut parts = tag[1].splitn(3, ':');
+                        if let (Some("30023"), Some(pk), Some(lesson_d)) =
+                            (parts.next(), parts.next(), parts.next())
+                        {
+                            let clean_pk = pk.trim().to_ascii_lowercase();
+                            let clean_d = lesson_d.trim();
+                            if !is_canonical_hex64(&clean_pk) || clean_d.is_empty() {
+                                continue;
+                            }
+                            // HIGH-1: Non-Steward Educator may ONLY authorize lessons authored by
+                            // themselves (`a_tag_pubkey == course_author_pubkey`)!
+                            if !course.is_steward && clean_pk != author_pk_lower {
+                                continue;
+                            }
+                            let coord = format!("30023:{clean_pk}:{clean_d}");
+                            let coord_entry =
+                                next_index.by_lesson_coord.entry(coord).or_default();
+                            for &r in &course_roles {
+                                if !coord_entry.contains(&r) {
+                                    coord_entry.push(r);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if course.is_steward {
+                // Zero-`a`-tag Steward course fallback
+                let slug_entry = next_index
+                    .by_steward_course_slug
+                    .entry(course_slug)
+                    .or_default();
+                for &r in &course_roles {
+                    if !slug_entry.contains(&r) {
+                        slug_entry.push(r);
+                    }
+                }
+            } else {
+                // Zero-`a`-tag non-Steward Educator course fallback strictly bound to `(author, slug)`
+                let slug_entry = next_index
+                    .by_educator_course_slug
+                    .entry((author_pk_lower, course_slug))
+                    .or_default();
+                for &r in &course_roles {
+                    if !slug_entry.contains(&r) {
+                        slug_entry.push(r);
+                    }
+                }
+            }
+        }
+
+        let mut guard = self
+            .classroom_lesson_acl_index
+            .write()
+            .map_err(|_| make_err())?;
+        *guard = next_index;
+        Ok(())
+    }
+
+    /// Resolves the union of `allowed_roles` from all latest active `kind:30004` courses
+    /// authorizing a `kind:30023` lesson via authoritative `a`-tag (`30023:<pk>:<d>`) or
+    /// zero-`a`-tag course fallback (author-bound for non-Steward Educators).
+    /// Returns `Some(vec![])` fail-closed if the index is poisoned or errored.
+    #[must_use]
+    pub(crate) fn resolve_classroom_lesson_allowed_roles(
+        &self,
+        event: &NostrEventEnvelope,
+    ) -> Option<Vec<CommunityRole>> {
+        if event.kind != KIND_CLASSROOM_LESSON {
+            return None;
+        }
+        let Ok(index) = self.classroom_lesson_acl_index.read() else {
+            return Some(Vec::new());
+        };
+        if index.poisoned_fail_closed {
+            return Some(Vec::new());
+        }
+        let ev_pk_lower = event.pubkey.to_ascii_lowercase();
+        let mut matched_any = false;
+        let mut merged: Vec<CommunityRole> = Vec::new();
+
+        if let Some(d_slug) = event
+            .first_tag_value("d")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let coord = format!("30023:{ev_pk_lower}:{d_slug}");
+            if let Some(roles) = index.by_lesson_coord.get(&coord) {
+                matched_any = true;
+                for &r in roles {
+                    if !merged.contains(&r) {
+                        merged.push(r);
+                    }
+                }
+            }
+        }
+
+        for slug in event
+            .tag_values("course")
+            .into_iter()
+            .chain(event.tag_values("course_slug"))
+        {
+            let clean = slug.trim();
+            if !clean.is_empty() {
+                if let Some(roles) = index.by_steward_course_slug.get(clean) {
+                    matched_any = true;
+                    for &r in roles {
+                        if !merged.contains(&r) {
+                            merged.push(r);
+                        }
+                    }
+                }
+                if let Some(roles) = index
+                    .by_educator_course_slug
+                    .get(&(ev_pk_lower.clone(), clean.to_string()))
+                {
+                    matched_any = true;
+                    for &r in roles {
+                        if !merged.contains(&r) {
+                            merged.push(r);
+                        }
+                    }
+                }
+            }
+        }
+
+        matched_any.then_some(merged)
+    }
+
+    /// Broadcasts a newly accepted event atomically inside `LiveSubscriptionRegistry::inner`
+    /// while enforcing `can_read_event_for_pubkey_with_classroom_acl` (`FA1`, `MED-1`).
+    pub(crate) fn broadcast_authorized_event_with_classroom_acl(
+        &self,
+        event: &NostrEventEnvelope,
+        effective_channel_scope: Option<&str>,
+    ) -> usize {
+        let lesson_allowed = self.resolve_classroom_lesson_allowed_roles(event);
+        self.subscriptions
+            .broadcast_authorized_event_with_classroom_acl(
+                &self.config.community_slug,
+                event,
+                effective_channel_scope,
+                lesson_allowed.as_deref(),
+            )
+    }
+
+    /// Configures Blossom storage quota & optional local data-dir `>= 95%` circuit-breaker bounds (`FA1`).
+    pub fn set_blossom_storage_circuit_breaker(&self, cfg: BlossomStorageCircuitBreakerConfig) {
+        if let Ok(mut guard) = self.blossom_storage_limits.write() {
+            *guard = cfg;
+        }
+    }
+
+    /// Fail-closed Blossom storage / disk-usage circuit-breaker (`>= 95%` default, `FA1`).
+    /// Checks:
+    /// 1. `SUM(size_bytes)` across `blossom_blobs` + `incoming_bytes` against `max_blossom_bytes`
+    ///    (`PCA_BLOSSOM_MAX_BYTES`, default `2 GiB`, works identically on SQLite + PostgreSQL + `FROM scratch`).
+    /// 2. Optional safe-Rust local disk ceiling (`PCA_DATA_DIR_MAX_BYTES`) over SQLite DB (+WAL/SHM)
+    ///    and tile-cache directory regular files (`0` `unsafe`, `0` external binaries).
+    pub async fn check_blossom_disk_headroom(
+        &self,
+        incoming_bytes: u64,
+        trace_id: &str,
+    ) -> Result<(), DomainError> {
+        let limits = self
+            .blossom_storage_limits
+            .read()
+            .map(|g| g.clone())
+            .map_err(|_| {
+                DomainError::new(
+                    ErrorCode::BlossomQuotaExceeded,
+                    "relay-server::blossom",
+                    trace_id,
+                )
+            })?;
+
+        let total_stored_i64 = self
+            .pool
+            .fetch_scalar_i64(
+                "SELECT CAST(COALESCE(SUM(size_bytes), 0) AS BIGINT) FROM blossom_blobs",
+                &[],
+            )
+            .await
+            .map_err(|_| {
+                DomainError::new(
+                    ErrorCode::RelayUnreachable,
+                    "relay-server::blossom",
+                    trace_id,
+                )
+            })?;
+        let total_stored = u64::try_from(total_stored_i64).map_err(|_| {
+            DomainError::new(
+                ErrorCode::BlossomQuotaExceeded,
+                "relay-server::blossom",
+                trace_id,
+            )
+        })?;
+
+        if storage_usage_trips_circuit_breaker(
+            total_stored,
+            incoming_bytes,
+            limits.max_blossom_bytes,
+            limits.circuit_breaker_pct,
+        ) {
+            return Err(DomainError::new(
+                ErrorCode::BlossomQuotaExceeded,
+                "relay-server::blossom",
+                trace_id,
+            )
+            .with_detail("Blossom storage circuit-breaker threshold reached"));
+        }
+
+        if let Some(data_dir_max) = limits.data_dir_max_bytes {
+            let measured = measure_local_data_bytes_safe(
+                limits.sqlite_file_path.as_deref(),
+                self.map_config.tile_cache_dir.as_deref(),
+            );
+            if storage_usage_trips_circuit_breaker(
+                measured,
+                incoming_bytes,
+                data_dir_max,
+                limits.circuit_breaker_pct,
+            ) {
+                return Err(DomainError::new(
+                    ErrorCode::BlossomQuotaExceeded,
+                    "relay-server::blossom",
+                    trace_id,
+                )
+                .with_detail("Relay local data-dir disk circuit-breaker threshold reached"));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Runs deterministic Blossom orphan garbage collection (`CR-FA-05`: two-phase read-first
+    /// scan + short serialized `begin_write_tx()` with atomic re-check to prevent SQLite
+    /// `SQLITE_BUSY` read->write upgrade failures and avoid long write-lock stalls):
+    /// - Deletes unreferenced Class `B-1` blobs older than `7 days` (`604_800 s`)
+    /// - Deletes unreferenced `QUARANTINED` Class `B-1` blobs older than `24 hours` (`86_400 s`)
+    /// - NEVER touches Class `A` (permanent Classroom/Profile assets)
+    /// - NEVER touches Class `B-2` (opaque E2EE homework governed strictly by `90d` `run_class_b2_hard_ttl_gc`)
+    /// - Preserves any blob whose `sha256` appears in any active non-expired `nostr_events.content` /
+    ///   `tags_json` or in `community_profile_config` (`avatar_image_url` / `banner_image_url`).
+    pub async fn run_orphan_blob_gc(&self, trace_id: &str) -> Result<u64, DomainError> {
+        let now = self.clock.now_unix();
+        let quarantined_cutoff = now.saturating_sub(BLOSSOM_ORPHAN_QUARANTINED_GRACE_SECONDS);
+        let b1_cutoff = now.saturating_sub(BLOSSOM_ORPHAN_B1_GRACE_SECONDS);
+        let gc_err = || {
+            DomainError::new(
+                ErrorCode::BlossomQuotaExceeded,
+                "relay-server::blossom_gc",
+                trace_id,
+            )
+        };
+
+        // Phase 1: Read-only candidate scan outside any write lock / write transaction
+        let candidates = self
+            .pool
+            .fetch_all(
+                "SELECT sha256 FROM blossom_blobs \
+                 WHERE storage_class = 'B-1' \
+                   AND ( \
+                     (scan_status = 'QUARANTINED' AND created_at_unix <= ?1) \
+                     OR (scan_status != 'QUARANTINED' AND created_at_unix <= ?2) \
+                   )",
+                &[BindParam::I64(quarantined_cutoff), BindParam::I64(b1_cutoff)],
+            )
+            .await
+            .map_err(|_| gc_err())?;
+
+        let mut confirmed_unreferenced: Vec<String> = Vec::new();
+        for row in candidates {
+            let sha = row.try_get_string("sha256").map_err(|_| gc_err())?;
+            let norm_sha = sha.to_ascii_lowercase();
+            if !is_canonical_lower_hex(&norm_sha, 64) {
+                continue;
+            }
+            let like_pat = format!("%{norm_sha}%");
+
+            let referenced_in_events = self
+                .pool
+                .fetch_optional(
+                    "SELECT 1 FROM nostr_events \
+                     WHERE (expiration_unix IS NULL OR expiration_unix > ?1) \
+                       AND (LOWER(content) LIKE ?2 OR LOWER(tags_json) LIKE ?2) \
+                     LIMIT 1",
+                    &[BindParam::I64(now), BindParam::Text(&like_pat)],
+                )
+                .await
+                .map_err(|_| gc_err())?
+                .is_some();
+            if referenced_in_events {
+                continue;
+            }
+
+            let referenced_in_profile = self
+                .pool
+                .fetch_optional(
+                    "SELECT 1 FROM community_profile_config \
+                     WHERE LOWER(COALESCE(avatar_image_url, '')) LIKE ?1 \
+                        OR LOWER(COALESCE(banner_image_url, '')) LIKE ?1 \
+                     LIMIT 1",
+                    &[BindParam::Text(&like_pat)],
+                )
+                .await
+                .map_err(|_| gc_err())?
+                .is_some();
+            if referenced_in_profile {
+                continue;
+            }
+
+            confirmed_unreferenced.push(sha);
+        }
+
+        if confirmed_unreferenced.is_empty() {
+            return Ok(0);
+        }
+
+        // Phase 2: Short serialized `begin_write_tx()` with atomic re-check before DELETE
+        let _write_guard = self.audit_log_write_lock.lock().await;
+        let mut tx = self.pool.begin_write_tx().await.map_err(|_| gc_err())?;
+        let mut deleted_count: u64 = 0;
+
+        for sha in &confirmed_unreferenced {
+            let norm_sha = sha.to_ascii_lowercase();
+            let like_pat = format!("%{norm_sha}%");
+            let referenced_in_events = tx
+                .fetch_optional(
+                    "SELECT 1 FROM nostr_events \
+                     WHERE (expiration_unix IS NULL OR expiration_unix > ?1) \
+                       AND (LOWER(content) LIKE ?2 OR LOWER(tags_json) LIKE ?2) \
+                     LIMIT 1",
+                    &[BindParam::I64(now), BindParam::Text(&like_pat)],
+                )
+                .await
+                .map_err(|_| gc_err())?
+                .is_some();
+            if referenced_in_events {
+                continue;
+            }
+
+            let referenced_in_profile = tx
+                .fetch_optional(
+                    "SELECT 1 FROM community_profile_config \
+                     WHERE LOWER(COALESCE(avatar_image_url, '')) LIKE ?1 \
+                        OR LOWER(COALESCE(banner_image_url, '')) LIKE ?1 \
+                     LIMIT 1",
+                    &[BindParam::Text(&like_pat)],
+                )
+                .await
+                .map_err(|_| gc_err())?
+                .is_some();
+            if referenced_in_profile {
+                continue;
+            }
+
+            let affected = tx
+                .execute(
+                    "DELETE FROM blossom_blobs \
+                     WHERE sha256 = ?1 \
+                       AND storage_class = 'B-1' \
+                       AND ( \
+                         (scan_status = 'QUARANTINED' AND created_at_unix <= ?2) \
+                         OR (scan_status != 'QUARANTINED' AND created_at_unix <= ?3) \
+                       )",
+                    &[
+                        BindParam::Text(sha),
+                        BindParam::I64(quarantined_cutoff),
+                        BindParam::I64(b1_cutoff),
+                    ],
+                )
+                .await
+                .map_err(|_| gc_err())?;
+            deleted_count = deleted_count.saturating_add(affected);
+        }
+
+        tx.commit().await.map_err(|_| gc_err())?;
+        drop(_write_guard);
+        Ok(deleted_count)
     }
 
     /// Runs deterministic server-side `90d` Class B-2 Hard-TTL GC inside a single atomic
@@ -4310,7 +5109,14 @@ async fn handle_ws_connection(
                     {
                         continue;
                     }
-                    if !can_read_event_for_pubkey(&ev, pubkey, &roles, &policy) {
+                    let lesson_allowed = state.resolve_classroom_lesson_allowed_roles(&ev);
+                    if !can_read_event_for_pubkey_with_classroom_acl(
+                        &ev,
+                        pubkey,
+                        &roles,
+                        &policy,
+                        lesson_allowed.as_deref(),
+                    ) {
                         continue;
                     }
                     if !is_group_meta_30078 {
@@ -4352,17 +5158,40 @@ async fn handle_ws_connection(
                             continue;
                         }
                     }
+                    // FA1 / MED-1: Resolve live Classroom course ACL and enforce atomically inside
+                    // `LiveSubscriptionRegistry::send_backfill_frame_if_alive_with_classroom_acl`.
+                    let live_lesson_allowed = state.resolve_classroom_lesson_allowed_roles(ev);
+                    if ev.kind == KIND_CLASSROOM_LESSON {
+                        let still_allowed = state.subscriptions.get_member_acl(pubkey).is_some_and(
+                            |(live_roles, live_policy)| {
+                                can_read_event_for_pubkey_with_classroom_acl(
+                                    ev,
+                                    pubkey,
+                                    &live_roles,
+                                    &live_policy,
+                                    live_lesson_allowed.as_deref(),
+                                )
+                            },
+                        );
+                        if !still_allowed {
+                            continue;
+                        }
+                    }
                     let frame = serde_json::json!(["EVENT", sub_id, ev]).to_string();
-                    if !state.subscriptions.send_backfill_frame_if_alive(
-                        &state.config.community_slug,
-                        pubkey,
-                        conn_id,
-                        sub_id,
-                        sub_gen,
-                        Some(ev),
-                        eff_scope.as_deref(),
-                        frame,
-                    ) {
+                    if !state
+                        .subscriptions
+                        .send_backfill_frame_if_alive_with_classroom_acl(
+                            &state.config.community_slug,
+                            pubkey,
+                            conn_id,
+                            sub_id,
+                            sub_gen,
+                            Some(ev),
+                            eff_scope.as_deref(),
+                            live_lesson_allowed.as_deref(),
+                            frame,
+                        )
+                    {
                         still_alive = false;
                         break;
                     }
@@ -4853,6 +5682,21 @@ async fn handle_ws_connection(
                     continue;
                 }
 
+                // Parameterized Replaceable Classroom syllabi (`kind:30004`) & lessons (`kind:30023`)
+                // (`HIGH-3`, `CR-FA-03`, `CR-FA-06`: serialized under `audit_log_write_lock`, rejects
+                // multi-`d`-tag & NIP-40 `expiration` on `kind:30004`, atomic refresh before broadcast).
+                if matches!(ev.kind, KIND_CLASSROOM_SYLLABUS | KIND_CLASSROOM_LESSON) {
+                    handle_parameterized_replaceable_classroom_event(
+                        &state,
+                        &ev,
+                        authed_pk,
+                        expiration_unix,
+                        &tx,
+                    )
+                    .await;
+                    continue;
+                }
+
                 let Ok(tags_json) = serde_json::to_string(&ev.tags) else {
                     let _ = tx.try_send(
                         serde_json::json!([
@@ -4911,12 +5755,9 @@ async fn handle_ws_connection(
 
                 let _ = tx.try_send(serde_json::json!(["OK", ev.id, true, ""]).to_string());
 
-                // Atomic lock-protected broadcast enforcing `can_read_event_for_pubkey` + inherited scope (`SEC-P4S1-04`, `SEC-P4S5-01`)
-                state.subscriptions.broadcast_authorized_event(
-                    &state.config.community_slug,
-                    &ev,
-                    scope.as_deref(),
-                );
+                // Atomic lock-protected broadcast enforcing `can_read_event_for_pubkey_with_classroom_acl`
+                // + inherited scope (`FA1`, `MED-1`, `SEC-P4S1-04`, `SEC-P4S5-01`)
+                state.broadcast_authorized_event_with_classroom_acl(&ev, scope.as_deref());
             }
             _ => {}
         }
@@ -4931,6 +5772,254 @@ async fn handle_ws_connection(
     {
         writer_task.abort();
     }
+}
+
+/// Atomically handles incoming WS `kind:30004` Classroom syllabi and `kind:30023` lessons
+/// (`HIGH-3`, `CR-FA-03`, `CR-FA-06`):
+/// 1. Rejects NIP-40 `expiration` tags on `kind:30004` fail-closed (matching `SEC-D-02` on `kind:30078`).
+/// 2. Enforces strictly ONE non-empty `["d", "<slug>"]` tag (rejects multi-`d`-tag smuggling).
+/// 3. Acquires `audit_log_write_lock`, re-verifies live `Owner | BoardAdmin | Educator` standing,
+///    and applies parameterized replaceable `(pubkey, kind, d-tag)` monotonic delete-on-replace
+///    inside `begin_write_tx()`.
+/// 4. For `kind:30004`, refreshes `ClassroomLessonAclIndex` STILL holding `audit_log_write_lock`
+///    and fails closed (zero broadcast, `OK false`) if refresh fails.
+async fn handle_parameterized_replaceable_classroom_event(
+    state: &Arc<RelayAppState>,
+    ev: &NostrEventEnvelope,
+    authed_pk: &str,
+    expiration_unix: Option<i64>,
+    tx: &mpsc::Sender<String>,
+) {
+    if ev.kind == KIND_CLASSROOM_SYLLABUS
+        && (expiration_unix.is_some()
+            || ev.tags.iter().any(|t| {
+                t.first()
+                    .is_some_and(|k| k.eq_ignore_ascii_case("expiration"))
+            }))
+    {
+        state
+            .metrics
+            .record_error("relay-server::ws_transport", ErrorCode::RelayChannelAclDenied);
+        let _ = tx.try_send(
+            serde_json::json!([
+                "OK",
+                ev.id,
+                false,
+                format!("blocked: {}", ErrorCode::RelayChannelAclDenied.as_str())
+            ])
+            .to_string(),
+        );
+        return;
+    }
+
+    let d_tags: Vec<&Vec<String>> = ev
+        .tags
+        .iter()
+        .filter(|t| t.first().map(String::as_str) == Some("d"))
+        .collect();
+    let d_val_opt = if d_tags.len() == 1 {
+        d_tags[0]
+            .get(1)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let Some(d_val) = d_val_opt else {
+        state
+            .metrics
+            .record_error("relay-server::ws_transport", ErrorCode::RelayChannelAclDenied);
+        let _ = tx.try_send(
+            serde_json::json!([
+                "OK",
+                ev.id,
+                false,
+                format!("blocked: {}", ErrorCode::RelayChannelAclDenied.as_str())
+            ])
+            .to_string(),
+        );
+        return;
+    };
+
+    let Ok(tags_json) = serde_json::to_string(&ev.tags) else {
+        send_ws_unreachable(state, tx, &ev.id);
+        return;
+    };
+    let scope = extract_event_channel_scopes(ev)
+        .first()
+        .map(|s| (*s).to_string());
+    let effective_expiration = if ev.kind == KIND_CLASSROOM_SYLLABUS {
+        None
+    } else {
+        expiration_unix
+    };
+
+    let _write_guard = state.audit_log_write_lock.lock().await;
+
+    let still_classroom_author = state
+        .subscriptions
+        .get_member_acl(authed_pk)
+        .is_some_and(|(live_roles, _)| {
+            live_roles.iter().any(|r| {
+                matches!(
+                    r,
+                    CommunityRole::Owner | CommunityRole::BoardAdmin | CommunityRole::Educator
+                )
+            })
+        });
+    if !still_classroom_author {
+        drop(_write_guard);
+        state
+            .metrics
+            .record_error("relay-server::ws_transport", ErrorCode::RelayChannelAclDenied);
+        let _ = tx.try_send(
+            serde_json::json!([
+                "OK",
+                ev.id,
+                false,
+                format!("blocked: {}", ErrorCode::RelayChannelAclDenied.as_str())
+            ])
+            .to_string(),
+        );
+        return;
+    }
+
+    let Ok(mut tx_db) = state.pool.begin_write_tx().await else {
+        drop(_write_guard);
+        send_ws_unreachable(state, tx, &ev.id);
+        return;
+    };
+
+    let existing_rows = match tx_db
+        .fetch_all(
+            "SELECT id, created_at, tags_json FROM nostr_events WHERE kind = ?1 AND pubkey = ?2",
+            &[
+                BindParam::I32(i32::from(ev.kind)),
+                BindParam::Text(authed_pk),
+            ],
+        )
+        .await
+    {
+        Ok(rows) => rows,
+        Err(_) => {
+            let _ = tx_db.rollback().await;
+            drop(_write_guard);
+            send_ws_unreachable(state, tx, &ev.id);
+            return;
+        }
+    };
+
+    let mut matching_rows: Vec<(String, i64)> = Vec::new();
+    for row in existing_rows {
+        let Ok(row_tags_json) = row.try_get_string("tags_json") else {
+            continue;
+        };
+        let Ok(row_tags) = serde_json::from_str::<Vec<Vec<String>>>(&row_tags_json) else {
+            continue;
+        };
+        let matches_d = row_tags
+            .iter()
+            .any(|t| t.len() >= 2 && t[0] == "d" && t[1].trim() == d_val);
+        if matches_d {
+            let (Ok(rid), Ok(rts)) = (row.try_get_string("id"), row.try_get_i64("created_at"))
+            else {
+                continue;
+            };
+            matching_rows.push((rid, rts));
+        }
+    }
+
+    if !matching_rows.is_empty() {
+        let mut best_ts = matching_rows[0].1;
+        let mut best_id = matching_rows[0].0.as_str();
+        for (rid, rts) in matching_rows.iter().skip(1) {
+            if *rts > best_ts || (*rts == best_ts && rid.as_str() < best_id) {
+                best_ts = *rts;
+                best_id = rid.as_str();
+            }
+        }
+        let is_newer =
+            ev.created_at > best_ts || (ev.created_at == best_ts && ev.id.as_str() < best_id);
+        if !is_newer {
+            let _ = tx_db.rollback().await;
+            drop(_write_guard);
+            let _ = tx.try_send(
+                serde_json::json!([
+                    "OK",
+                    ev.id,
+                    false,
+                    "duplicate: stale replaceable classroom event ignored"
+                ])
+                .to_string(),
+            );
+            return;
+        }
+        for (old_id, _) in &matching_rows {
+            if tx_db
+                .execute(
+                    "DELETE FROM nostr_events WHERE kind = ?1 AND pubkey = ?2 AND id = ?3",
+                    &[
+                        BindParam::I32(i32::from(ev.kind)),
+                        BindParam::Text(authed_pk),
+                        BindParam::Text(old_id),
+                    ],
+                )
+                .await
+                .is_err()
+            {
+                let _ = tx_db.rollback().await;
+                drop(_write_guard);
+                send_ws_unreachable(state, tx, &ev.id);
+                return;
+            }
+        }
+    }
+
+    let inserted = tx_db
+        .execute(
+            "INSERT INTO nostr_events \
+             (id, pubkey, created_at, kind, tags_json, content, sig, channel_scope, expiration_unix) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            &[
+                BindParam::Text(&ev.id),
+                BindParam::Text(&ev.pubkey),
+                BindParam::I64(ev.created_at),
+                BindParam::I32(i32::from(ev.kind)),
+                BindParam::Text(&tags_json),
+                BindParam::Text(&ev.content),
+                BindParam::Text(&ev.sig),
+                BindParam::OptText(scope.as_deref()),
+                BindParam::OptI64(effective_expiration),
+            ],
+        )
+        .await;
+    if inserted.is_err() {
+        let _ = tx_db.rollback().await;
+        drop(_write_guard);
+        send_ws_unreachable(state, tx, &ev.id);
+        return;
+    }
+
+    if tx_db.commit().await.is_err() {
+        drop(_write_guard);
+        send_ws_unreachable(state, tx, &ev.id);
+        return;
+    }
+
+    if ev.kind == KIND_CLASSROOM_SYLLABUS
+        && state
+            .refresh_classroom_lesson_acl_index_locked("ws-event-syllabus")
+            .await
+            .is_err()
+    {
+        drop(_write_guard);
+        send_ws_unreachable(state, tx, &ev.id);
+        return;
+    }
+    drop(_write_guard);
+
+    let _ = tx.try_send(serde_json::json!(["OK", ev.id, true, ""]).to_string());
+    state.broadcast_authorized_event_with_classroom_acl(ev, scope.as_deref());
 }
 
 /// Atomically handles incoming `kind:30078` NIP-29 community group metadata events
@@ -5708,6 +6797,20 @@ async fn blossom_upload_handler(
             )
             .into_response();
         }
+    }
+
+    // FA1: Fail-closed `>= 95%` Blossom storage & optional data-dir circuit breaker
+    if let Err(err) = state
+        .check_blossom_disk_headroom(size_u64, "blossom-put-headroom")
+        .await
+    {
+        let status = if err.code == ErrorCode::BlossomQuotaExceeded {
+            StatusCode::INSUFFICIENT_STORAGE
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        };
+        return recorded_auth_err(&state, "relay-server::blossom", status, err.code)
+            .into_response();
     }
 
     let now = state.clock.now_unix();
@@ -11659,6 +12762,1364 @@ mod tests {
             "Steward archival MUST survive Steward ban + full relay restart"
         );
         assert!(rebooted.is_community_group_archived(&open_slug));
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn fa1_kind30023_classroom_lesson_acl_blocks_leaks_on_req_and_live_broadcast_and_revokes_on_course_update() {
+        use core_custody::SeparatedKeyVault;
+        use tokio_tungstenite::{connect_async, tungstenite::Message as TungsteniteMsg};
+
+        let clock = Arc::new(VirtualClock::new(1_701_500_000));
+        let rng = Arc::new(SeededDeterministicRng::new(77_101));
+        let owner = SeparatedKeyVault::generate_new(rng.as_ref(), "111111", "t-fa1-own").unwrap();
+        let educator = SeparatedKeyVault::generate_new(rng.as_ref(), "222222", "t-fa1-ed").unwrap();
+        let prog_member =
+            SeparatedKeyVault::generate_new(rng.as_ref(), "333333", "t-fa1-pm").unwrap();
+        let neighbor = SeparatedKeyVault::generate_new(rng.as_ref(), "444444", "t-fa1-nb").unwrap();
+        let tourist = SeparatedKeyVault::generate_new(rng.as_ref(), "555555", "t-fa1-tr").unwrap();
+
+        let cfg = RelayServerConfig {
+            community_slug: "fa1-classroom-acl".to_string(),
+            boot: RelayBootConfig {
+                require_relay_membership: true,
+                nip42_enforce_read: true,
+                nip42_enforce_write: true,
+                reject_legacy_nip04: true,
+                canonical_wss_url: "wss://relay.fa1acl.example".to_string(),
+                rate_limiter_enabled: true,
+                owner_pubkey_hex64: owner.nostr_pubkey_hex64().to_string(),
+            },
+            blossom_url: "https://media.fa1acl.example".to_string(),
+            max_connections_per_pubkey: 5,
+            events_per_minute_per_pubkey: 200,
+            pre_auth_timeout_secs: 15,
+            enforce_blossom_host_header: false,
+            allow_shop_manager_in_merchants: true,
+            directory_card: DirectoryCard7Fields {
+                name: "FA1 Classroom Hub".to_string(),
+                welcome_summary: "Classroom ACL verification.".to_string(),
+                approx_member_count: 5,
+                verified_merchant_count: 1,
+                supported_languages: vec!["en".to_string()],
+                local_currency: "KES".to_string(),
+                public_classroom_preview_refs: vec![],
+            },
+            lnurl_profile: None,
+            lnurl_min_sendable_msats: DEFAULT_LNURL_MIN_SENDABLE_MSATS,
+            lnurl_max_sendable_msats: DEFAULT_LNURL_MAX_SENDABLE_MSATS,
+            platform_lnurl_nostr_pubkey: None,
+        };
+
+        let pool = init_sqlite_pool("sqlite::memory:").await.unwrap();
+        let state = RelayAppState::try_new(
+            pool.clone(),
+            cfg.clone(),
+            clock.clone(),
+            rng.clone(),
+            "t-fa1-boot",
+        )
+        .await
+        .unwrap();
+
+        for (vault, role) in [
+            (&educator, CommunityRole::Educator),
+            (&prog_member, CommunityRole::ProgramMember),
+            (&neighbor, CommunityRole::Neighbor),
+            (&tourist, CommunityRole::Tourist),
+        ] {
+            state
+                .upsert_member(
+                    vault.nostr_pubkey_hex64(),
+                    &[role],
+                    &[],
+                    false,
+                    "t-fa1-admit",
+                )
+                .await
+                .unwrap();
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(state.clone());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        type TestWs = tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >;
+
+        async fn ws_auth(url: &str, vault: &SeparatedKeyVault, now_ts: i64) -> TestWs {
+            let (mut ws, _) = connect_async(url).await.unwrap();
+            let auth_frame = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let parsed: Vec<Value> = serde_json::from_str(&auth_frame).unwrap();
+            assert_eq!(parsed[0], "AUTH");
+            let challenge = parsed[1].as_str().unwrap();
+            let auth_ev = vault
+                .sign_nostr_event(
+                    now_ts,
+                    22242,
+                    vec![
+                        vec!["relay".to_string(), "wss://relay.fa1acl.example".to_string()],
+                        vec!["challenge".to_string(), challenge.to_string()],
+                    ],
+                    String::new(),
+                    "t-fa1-auth",
+                )
+                .unwrap();
+            ws.send(TungsteniteMsg::Text(
+                serde_json::json!(["AUTH", auth_ev]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+            let ok_frame = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let ok_json: Vec<Value> = serde_json::from_str(&ok_frame).unwrap();
+            assert_eq!(ok_json[0], "OK");
+            assert_eq!(ok_json[2], true);
+            ws
+        }
+
+        async fn next_json_frame(ws: &mut TestWs) -> Vec<Value> {
+            let txt = tokio::time::timeout(Duration::from_secs(2), ws.next())
+                .await
+                .expect("timed out waiting for WS frame")
+                .unwrap()
+                .unwrap()
+                .into_text()
+                .unwrap();
+            serde_json::from_str(&txt).unwrap()
+        }
+
+        async fn collect_req_ids(ws: &mut TestWs, sub_id: &str) -> Vec<String> {
+            ws.send(TungsteniteMsg::Text(
+                serde_json::json!(["REQ", sub_id, { "kinds": [30023] }])
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let mut ids = Vec::new();
+            loop {
+                let frame = next_json_frame(ws).await;
+                if frame[0] == "EOSE" && frame[1] == sub_id {
+                    break;
+                }
+                if frame[0] == "EVENT" && frame[1] == sub_id {
+                    ids.push(frame[2]["id"].as_str().unwrap().to_string());
+                }
+            }
+            ws.send(TungsteniteMsg::Text(
+                serde_json::json!(["CLOSE", sub_id]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+            ids
+        }
+
+        let ws_url = format!("ws://{addr}/ws");
+        let now = clock.now_unix();
+        let mut ws_ed = ws_auth(&ws_url, &educator, now).await;
+        let mut ws_pm = ws_auth(&ws_url, &prog_member, now).await;
+        let mut ws_nb = ws_auth(&ws_url, &neighbor, now).await;
+        let mut ws_tr = ws_auth(&ws_url, &tourist, now).await;
+
+        let ed_pk = educator.nostr_pubkey_hex64();
+
+        // 1. Publish two courses via WS:
+        //    - `mothers-cohort`: strictly `program_member` only
+        //    - `visitors-tour`: Visitors Welcome (`tourist` + `neighbor`)
+        let course_mothers = educator
+            .sign_nostr_event(
+                now,
+                30004,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["d".to_string(), "mothers-cohort".to_string()],
+                    vec!["role".to_string(), "program_member".to_string()],
+                    vec!["a".to_string(), format!("30023:{ed_pk}:mothers-l1")],
+                ],
+                "Mothers Cohort Syllabus".to_string(),
+                "t-fa1-c-mom",
+            )
+            .unwrap();
+        let course_tour = educator
+            .sign_nostr_event(
+                now,
+                30004,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["d".to_string(), "visitors-tour".to_string()],
+                    vec!["role".to_string(), "tourist".to_string()],
+                    vec!["role".to_string(), "neighbor".to_string()],
+                    vec!["a".to_string(), format!("30023:{ed_pk}:tour-l1")],
+                ],
+                "Visitors Tour Syllabus".to_string(),
+                "t-fa1-c-tour",
+            )
+            .unwrap();
+        for ev in [&course_mothers, &course_tour] {
+            ws_ed
+                .send(TungsteniteMsg::Text(
+                    serde_json::json!(["EVENT", ev]).to_string().into(),
+                ))
+                .await
+                .unwrap();
+            let ok = next_json_frame(&mut ws_ed).await;
+            assert_eq!(ok[2], true, "course publish must succeed: {ok:?}");
+        }
+
+        // Open persistent live subscriptions for `kind:30023` on all 4 peers before publishing lessons
+        for ws in [&mut ws_ed, &mut ws_pm, &mut ws_nb, &mut ws_tr] {
+            ws.send(TungsteniteMsg::Text(
+                serde_json::json!(["REQ", "live-30023", { "kinds": [30023] }])
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let eose = next_json_frame(ws).await;
+            assert_eq!(eose[0], "EOSE");
+        }
+
+        // 2. Publish `program_member`-only lesson (`mothers-l1`) -> ONLY Educator & ProgramMember receive it live!
+        let lesson_mothers = educator
+            .sign_nostr_event(
+                now + 1,
+                30023,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["d".to_string(), "mothers-l1".to_string()],
+                    vec!["course".to_string(), "mothers-cohort".to_string()],
+                    vec!["title".to_string(), "Cohort Private Lesson".to_string()],
+                ],
+                "Strictly for program_member cohort.".to_string(),
+                "t-fa1-l-mom",
+            )
+            .unwrap();
+        ws_ed
+            .send(TungsteniteMsg::Text(
+                serde_json::json!(["EVENT", lesson_mothers]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        // Educator receives both OK and live EVENT
+        let ed_f1 = next_json_frame(&mut ws_ed).await;
+        let ed_f2 = next_json_frame(&mut ws_ed).await;
+        let ed_got_ok = (ed_f1[0] == "OK" && ed_f1[2] == true)
+            || (ed_f2[0] == "OK" && ed_f2[2] == true);
+        let ed_got_ev = (ed_f1[0] == "EVENT" && ed_f1[2]["id"] == lesson_mothers.id)
+            || (ed_f2[0] == "EVENT" && ed_f2[2]["id"] == lesson_mothers.id);
+        assert!(ed_got_ok && ed_got_ev);
+
+        // ProgramMember receives `lesson_mothers` live!
+        let pm_live = next_json_frame(&mut ws_pm).await;
+        assert_eq!(pm_live[0], "EVENT");
+        assert_eq!(pm_live[2]["id"], lesson_mothers.id);
+
+        // 3. Publish `visitors-tour` lesson (`tour-l1`) -> Tourist, Neighbor, Educator receive it live!
+        //    (Crucially, Tourist & Neighbor MUST NOT have received `lesson_mothers` before `tour-l1`!)
+        let lesson_tour_v1 = educator
+            .sign_nostr_event(
+                now + 2,
+                30023,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["d".to_string(), "tour-l1".to_string()],
+                    vec!["course".to_string(), "visitors-tour".to_string()],
+                    vec!["title".to_string(), "Welcome Tour".to_string()],
+                ],
+                "Welcome visitors!".to_string(),
+                "t-fa1-l-tour1",
+            )
+            .unwrap();
+        ws_ed
+            .send(TungsteniteMsg::Text(
+                serde_json::json!(["EVENT", lesson_tour_v1]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        let _ = next_json_frame(&mut ws_ed).await;
+        let _ = next_json_frame(&mut ws_ed).await;
+
+        let tr_live = next_json_frame(&mut ws_tr).await;
+        assert_eq!(tr_live[0], "EVENT");
+        assert_eq!(
+            tr_live[2]["id"], lesson_tour_v1.id,
+            "Tourist must receive ONLY tour-l1 (NEVER mothers-l1!)"
+        );
+
+        let nb_live = next_json_frame(&mut ws_nb).await;
+        assert_eq!(nb_live[0], "EVENT");
+        assert_eq!(
+            nb_live[2]["id"], lesson_tour_v1.id,
+            "Neighbor must receive ONLY tour-l1 (NEVER mothers-l1!)"
+        );
+
+        // 4. Verify raw WS `REQ {"kinds":[30023]}` backfill isolation across all 4 roles
+        assert_eq!(
+            collect_req_ids(&mut ws_tr, "bf-tr-1").await,
+            vec![lesson_tour_v1.id.clone()]
+        );
+        assert_eq!(
+            collect_req_ids(&mut ws_nb, "bf-nb-1").await,
+            vec![lesson_tour_v1.id.clone()]
+        );
+        assert_eq!(
+            collect_req_ids(&mut ws_pm, "bf-pm-1").await,
+            vec![lesson_mothers.id.clone()]
+        );
+        let ed_ids = collect_req_ids(&mut ws_ed, "bf-ed-1").await;
+        assert_eq!(ed_ids.len(), 2);
+        assert!(ed_ids.contains(&lesson_mothers.id));
+        assert!(ed_ids.contains(&lesson_tour_v1.id));
+
+        // 5. Update `visitors-tour` course to REMOVE `tourist` (now `neighbor` only, listing both `tour-l1` and `tour-l2`) ->
+        //    Tourist access MUST be revoked immediately on BOTH backfill AND live broadcast!
+        let course_tour_v2 = educator
+            .sign_nostr_event(
+                now + 10,
+                30004,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["d".to_string(), "visitors-tour".to_string()],
+                    vec!["role".to_string(), "neighbor".to_string()],
+                    vec!["a".to_string(), format!("30023:{ed_pk}:tour-l1")],
+                    vec!["a".to_string(), format!("30023:{ed_pk}:tour-l2")],
+                ],
+                "Neighbors-only Tour Syllabus".to_string(),
+                "t-fa1-c-tour-v2",
+            )
+            .unwrap();
+        ws_ed
+            .send(TungsteniteMsg::Text(
+                serde_json::json!(["EVENT", course_tour_v2]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        let ok_v2 = next_json_frame(&mut ws_ed).await;
+        assert_eq!(ok_v2[2], true);
+
+        // Backfill after course update: Tourist sees 0 lessons; Neighbor still sees tour-l1!
+        assert!(
+            collect_req_ids(&mut ws_tr, "bf-tr-2").await.is_empty(),
+            "Tourist MUST be immediately revoked from tour-l1 once removed from course"
+        );
+        assert_eq!(
+            collect_req_ids(&mut ws_nb, "bf-nb-2").await,
+            vec![lesson_tour_v1.id.clone()]
+        );
+
+        // Live broadcast after course update: publish updated tour-l2 -> Neighbor receives live, Tourist does NOT!
+        let lesson_tour_v2 = educator
+            .sign_nostr_event(
+                now + 11,
+                30023,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["d".to_string(), "tour-l2".to_string()],
+                    vec!["course".to_string(), "visitors-tour".to_string()],
+                    vec!["title".to_string(), "Neighbors-only follow-up".to_string()],
+                ],
+                "Neighbors only now.".to_string(),
+                "t-fa1-l-tour2",
+            )
+            .unwrap();
+        ws_ed
+            .send(TungsteniteMsg::Text(
+                serde_json::json!(["EVENT", lesson_tour_v2]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        let _ = next_json_frame(&mut ws_ed).await;
+        let _ = next_json_frame(&mut ws_ed).await;
+
+        let nb_live_v2 = next_json_frame(&mut ws_nb).await;
+        assert_eq!(nb_live_v2[0], "EVENT");
+        assert_eq!(nb_live_v2[2]["id"], lesson_tour_v2.id);
+
+        // Tourist's open `"live-30023"` MUST receive ZERO live broadcast frames for `lesson_tour_v2`!
+        let tr_no_leak = tokio::time::timeout(Duration::from_millis(120), ws_tr.next()).await;
+        assert!(
+            tr_no_leak.is_err(),
+            "Tourist must NOT receive live broadcast for revoked course lesson, got: {tr_no_leak:?}"
+        );
+
+        // 6. Full relay reboot over same SQLite DB MUST re-hydrate `ClassroomLessonAclIndex` accurately
+        let rebooted = RelayAppState::try_new(pool, cfg, clock, rng, "t-fa1-reboot")
+            .await
+            .unwrap();
+        assert_eq!(
+            rebooted.resolve_classroom_lesson_allowed_roles(&lesson_mothers),
+            Some(vec![CommunityRole::ProgramMember])
+        );
+        assert_eq!(
+            rebooted.resolve_classroom_lesson_allowed_roles(&lesson_tour_v1),
+            Some(vec![CommunityRole::Neighbor])
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn fa1_orphan_blob_gc_prunes_unreferenced_old_b1_and_quarantined_while_preserving_referenced_and_class_a_b2() {
+        use core_custody::SeparatedKeyVault;
+
+        let clock = Arc::new(VirtualClock::new(1_750_000_000));
+        let rng = Arc::new(SeededDeterministicRng::new(88_202));
+        let owner = SeparatedKeyVault::generate_new(rng.as_ref(), "111111", "t-gc-own").unwrap();
+        let cfg = RelayServerConfig {
+            community_slug: "fa1-orphan-gc".to_string(),
+            boot: RelayBootConfig {
+                require_relay_membership: true,
+                nip42_enforce_read: true,
+                nip42_enforce_write: true,
+                reject_legacy_nip04: true,
+                canonical_wss_url: "wss://relay.fa1gc.example".to_string(),
+                rate_limiter_enabled: true,
+                owner_pubkey_hex64: owner.nostr_pubkey_hex64().to_string(),
+            },
+            blossom_url: "https://media.fa1gc.example".to_string(),
+            max_connections_per_pubkey: 5,
+            events_per_minute_per_pubkey: 100,
+            pre_auth_timeout_secs: 15,
+            enforce_blossom_host_header: false,
+            allow_shop_manager_in_merchants: true,
+            directory_card: DirectoryCard7Fields {
+                name: "FA1 GC Hub".to_string(),
+                welcome_summary: "Blossom GC test.".to_string(),
+                approx_member_count: 1,
+                verified_merchant_count: 0,
+                supported_languages: vec!["en".to_string()],
+                local_currency: "KES".to_string(),
+                public_classroom_preview_refs: vec![],
+            },
+            lnurl_profile: None,
+            lnurl_min_sendable_msats: DEFAULT_LNURL_MIN_SENDABLE_MSATS,
+            lnurl_max_sendable_msats: DEFAULT_LNURL_MAX_SENDABLE_MSATS,
+            platform_lnurl_nostr_pubkey: None,
+        };
+
+        let pool = init_sqlite_pool("sqlite::memory:").await.unwrap();
+        let state = RelayAppState::try_new(pool, cfg, clock.clone(), rng, "t-gc-boot")
+            .await
+            .unwrap();
+        let now = clock.now_unix();
+        let owner_pk = owner.nostr_pubkey_hex64();
+
+        let sha_b1_orphan_old = "a".repeat(64);
+        let sha_b1_orphan_fresh = "b".repeat(64);
+        let sha_b1_quar_old = "c".repeat(64);
+        let sha_b1_quar_fresh = "d".repeat(64);
+        let sha_b1_ref_kind0 = "e".repeat(64);
+        let sha_b1_ref_kind1 = "f".repeat(64);
+        let sha_b1_ref_expired = "1".repeat(64);
+        let sha_b1_ref_prof_avatar = "2".repeat(64);
+        let sha_b1_ref_prof_banner = "3".repeat(64);
+        let sha_class_a_old = "4".repeat(64);
+        let sha_class_b2_old = "5".repeat(64);
+
+        let blobs: [(&str, &str, &str, i64); 11] = [
+            (&sha_b1_orphan_old, "B-1", "CLEAN", now - 7 * 86_400 - 1),
+            (&sha_b1_orphan_fresh, "B-1", "CLEAN", now - 6 * 86_400),
+            (&sha_b1_quar_old, "B-1", "QUARANTINED", now - 86_400 - 1),
+            (&sha_b1_quar_fresh, "B-1", "QUARANTINED", now - 23 * 3_600),
+            (&sha_b1_ref_kind0, "B-1", "CLEAN", now - 30 * 86_400),
+            (&sha_b1_ref_kind1, "B-1", "CLEAN", now - 30 * 86_400),
+            (&sha_b1_ref_expired, "B-1", "CLEAN", now - 30 * 86_400),
+            (&sha_b1_ref_prof_avatar, "B-1", "CLEAN", now - 30 * 86_400),
+            (&sha_b1_ref_prof_banner, "B-1", "CLEAN", now - 30 * 86_400),
+            (&sha_class_a_old, "A", "CLEAN", now - 30 * 86_400),
+            (&sha_class_b2_old, "B-2", "CLEAN", now - 30 * 86_400),
+        ];
+        for (sha, class, scan, ts) in blobs {
+            let uploader = if class == "B-2" { None } else { Some(owner_pk) };
+            state
+                .pool
+                .execute(
+                    "INSERT INTO blossom_blobs \
+                     (sha256, storage_class, mime, size_bytes, uploader_pubkey, delete_token_hash, scan_status, created_at_unix, payload) \
+                     VALUES (?1, ?2, 'image/jpeg', 16, ?3, NULL, ?4, ?5, ?6)",
+                    &[
+                        BindParam::Text(sha),
+                        BindParam::Text(class),
+                        BindParam::OptText(uploader),
+                        BindParam::Text(scan),
+                        BindParam::I64(ts),
+                        BindParam::Bytes(b"0123456789abcdef"),
+                    ],
+                )
+                .await
+                .unwrap();
+        }
+
+        // Reference `sha_b1_ref_kind0` in active `kind:0` content
+        let k0_content = format!(r#"{{"picture":"https://media.fa1gc.example/blossom/{sha_b1_ref_kind0}"}}"#);
+        state
+            .pool
+            .execute(
+                "INSERT INTO nostr_events (id, pubkey, created_at, kind, tags_json, content, sig, channel_scope, expiration_unix) \
+                 VALUES (?1, ?2, ?3, 0, '[[\"-\"]]', ?4, ?5, NULL, NULL)",
+                &[
+                    BindParam::Text(&"10".repeat(32)),
+                    BindParam::Text(owner_pk),
+                    BindParam::I64(now - 10),
+                    BindParam::Text(&k0_content),
+                    BindParam::Text(&"aa".repeat(64)),
+                ],
+            )
+            .await
+            .unwrap();
+
+        // Reference `sha_b1_ref_kind1` in active `kind:1` tags_json
+        let k1_tags = format!(r#"[["-"],["h","general"],["imeta","url https://media.fa1gc.example/blossom/{sha_b1_ref_kind1}"]]"#);
+        state
+            .pool
+            .execute(
+                "INSERT INTO nostr_events (id, pubkey, created_at, kind, tags_json, content, sig, channel_scope, expiration_unix) \
+                 VALUES (?1, ?2, ?3, 1, ?4, 'Photo post', ?5, 'general', NULL)",
+                &[
+                    BindParam::Text(&"20".repeat(32)),
+                    BindParam::Text(owner_pk),
+                    BindParam::I64(now - 10),
+                    BindParam::Text(&k1_tags),
+                    BindParam::Text(&"bb".repeat(64)),
+                ],
+            )
+            .await
+            .unwrap();
+
+        // Reference `sha_b1_ref_expired` ONLY inside an EXPIRED event (`expiration_unix <= now`) -> MUST STILL BE GC'd!
+        let exp_content = format!("Expired photo https://media.fa1gc.example/blossom/{sha_b1_ref_expired}");
+        state
+            .pool
+            .execute(
+                "INSERT INTO nostr_events (id, pubkey, created_at, kind, tags_json, content, sig, channel_scope, expiration_unix) \
+                 VALUES (?1, ?2, ?3, 1, '[[\"-\"]]', ?4, ?5, 'general', ?6)",
+                &[
+                    BindParam::Text(&"30".repeat(32)),
+                    BindParam::Text(owner_pk),
+                    BindParam::I64(now - 100),
+                    BindParam::Text(&exp_content),
+                    BindParam::Text(&"cc".repeat(64)),
+                    BindParam::I64(now - 1),
+                ],
+            )
+            .await
+            .unwrap();
+
+        // Reference `sha_b1_ref_prof_avatar` & `sha_b1_ref_prof_banner` in `community_profile_config`
+        let avatar_url = format!("https://media.fa1gc.example/blossom/{sha_b1_ref_prof_avatar}");
+        let banner_url = format!("https://media.fa1gc.example/blossom/{sha_b1_ref_prof_banner}");
+        state
+            .pool
+            .execute(
+                "INSERT INTO community_profile_config \
+                 (id, display_name, description, welcome_message, contact, default_language, default_currency, \
+                  tourist_can_post_general, market_categories_json, avatar_image_url, banner_image_url, \
+                  pinned_announcement_ids_json, updated_by_pubkey, updated_at_unix) \
+                 VALUES (1, 'FA1 Hub', '', '', '', 'en', 'KES', 0, '[]', ?1, ?2, '[]', ?3, ?4)",
+                &[
+                    BindParam::Text(&avatar_url),
+                    BindParam::Text(&banner_url),
+                    BindParam::Text(owner_pk),
+                    BindParam::I64(now),
+                ],
+            )
+            .await
+            .unwrap();
+
+        let deleted = state.run_orphan_blob_gc("t-fa1-orphan-gc").await.unwrap();
+        assert_eq!(
+            deleted, 3,
+            "must delete exactly >7d unreferenced B-1, >24h QUARANTINED B-1, and expired-event-only B-1"
+        );
+
+        let exists = |sha: String| {
+            let pool = state.pool.clone();
+            async move {
+                pool.fetch_optional(
+                    "SELECT 1 FROM blossom_blobs WHERE sha256 = ?1 LIMIT 1",
+                    &[BindParam::Text(&sha)],
+                )
+                .await
+                .unwrap()
+                .is_some()
+            }
+        };
+
+        for gone in [&sha_b1_orphan_old, &sha_b1_quar_old, &sha_b1_ref_expired] {
+            assert!(!exists(gone.clone()).await, "expected {gone} to be deleted");
+        }
+        for kept in [
+            &sha_b1_orphan_fresh,
+            &sha_b1_quar_fresh,
+            &sha_b1_ref_kind0,
+            &sha_b1_ref_kind1,
+            &sha_b1_ref_prof_avatar,
+            &sha_b1_ref_prof_banner,
+            &sha_class_a_old,
+            &sha_class_b2_old,
+        ] {
+            assert!(exists(kept.clone()).await, "expected {kept} to be preserved");
+        }
+
+        // Advance clock by 60 days so `sha_class_b2_old` crosses 90d -> Class B-2 Hard-TTL GC cleans it up!
+        clock.advance_seconds(60 * 86_400 + 1);
+        assert_eq!(state.run_class_b2_hard_ttl_gc("t-fa1-b2-90d").await.unwrap(), 1);
+        assert!(!exists(sha_class_b2_old).await);
+        // Class A MUST still remain untouched!
+        assert!(exists(sha_class_a_old).await);
+    }
+
+    #[tokio::test]
+    async fn fa1_blossom_95pct_storage_and_data_dir_circuit_breaker_rejects_uploads_with_507() {
+        use axum::body::Body;
+        use axum::http::{Method, Request};
+        use core_custody::SeparatedKeyVault;
+        use tower::ServiceExt;
+
+        let clock = Arc::new(VirtualClock::new(1_760_000_000));
+        let rng = Arc::new(SeededDeterministicRng::new(99_303));
+        let owner = SeparatedKeyVault::generate_new(rng.as_ref(), "111111", "t-cb-own").unwrap();
+        let alice = SeparatedKeyVault::generate_new(rng.as_ref(), "222222", "t-cb-ali").unwrap();
+
+        let cfg = RelayServerConfig {
+            community_slug: "fa1-cb-test".to_string(),
+            boot: RelayBootConfig {
+                require_relay_membership: true,
+                nip42_enforce_read: true,
+                nip42_enforce_write: true,
+                reject_legacy_nip04: true,
+                canonical_wss_url: "wss://relay.fa1cb.example".to_string(),
+                rate_limiter_enabled: true,
+                owner_pubkey_hex64: owner.nostr_pubkey_hex64().to_string(),
+            },
+            blossom_url: "https://media.fa1cb.example".to_string(),
+            max_connections_per_pubkey: 5,
+            events_per_minute_per_pubkey: 100,
+            pre_auth_timeout_secs: 15,
+            enforce_blossom_host_header: false,
+            allow_shop_manager_in_merchants: true,
+            directory_card: DirectoryCard7Fields {
+                name: "FA1 CB Hub".to_string(),
+                welcome_summary: "Blossom 95% circuit breaker test.".to_string(),
+                approx_member_count: 2,
+                verified_merchant_count: 0,
+                supported_languages: vec!["en".to_string()],
+                local_currency: "KES".to_string(),
+                public_classroom_preview_refs: vec![],
+            },
+            lnurl_profile: None,
+            lnurl_min_sendable_msats: DEFAULT_LNURL_MIN_SENDABLE_MSATS,
+            lnurl_max_sendable_msats: DEFAULT_LNURL_MAX_SENDABLE_MSATS,
+            platform_lnurl_nostr_pubkey: None,
+        };
+
+        let pool = init_sqlite_pool("sqlite::memory:").await.unwrap();
+        let state = RelayAppState::try_new(pool, cfg, clock.clone(), rng, "t-cb-boot")
+            .await
+            .unwrap();
+        state
+            .upsert_member(
+                alice.nostr_pubkey_hex64(),
+                &[CommunityRole::Neighbor],
+                &[],
+                false,
+                "t-cb-ali",
+            )
+            .await
+            .unwrap();
+
+        // Tight 100-byte Blossom ceiling at 95% threshold (tripped at >= 95 bytes!)
+        state.set_blossom_storage_circuit_breaker(BlossomStorageCircuitBreakerConfig {
+            max_blossom_bytes: 100,
+            circuit_breaker_pct: 95,
+            data_dir_max_bytes: None,
+            sqlite_file_path: None,
+        });
+
+        let app = build_router(state.clone());
+        let make_jpg = |seed: u8| -> Vec<u8> {
+            vec![
+                0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01,
+                0x11, 0x00, 0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, seed,
+                0xFF, 0xD9,
+            ]
+        };
+        let sign_blossom_put = |v: &SeparatedKeyVault, sha: &str, nonce: &str| -> String {
+            let ev = v
+                .sign_nostr_event(
+                    clock.now_unix(),
+                    27235,
+                    vec![
+                        vec!["method".to_string(), "PUT".to_string()],
+                        vec![
+                            "u".to_string(),
+                            "https://media.fa1cb.example/blossom/upload".to_string(),
+                        ],
+                        vec!["payload".to_string(), sha.to_string()],
+                        vec!["nonce".to_string(), nonce.to_string()],
+                    ],
+                    String::new(),
+                    "t-cb-nip98",
+                )
+                .unwrap();
+            serde_json::to_string(&ev).unwrap()
+        };
+
+        // 3 uploads × 28 bytes = 84 bytes (< 95% of 100) -> all 201 Created!
+        for seed in [0x01u8, 0x02, 0x03] {
+            let jpg = make_jpg(seed);
+            assert_eq!(jpg.len(), 28);
+            let sha = sha256_hex(&jpg);
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::PUT)
+                        .uri("/blossom/upload")
+                        .header(header::CONTENT_TYPE, "image/jpeg")
+                        .header("x-blossom-class", "B-1")
+                        .header("x-nostr-auth", sign_blossom_put(&alice, &sha, &format!("n{seed}")))
+                        .body(Body::from(jpg))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::CREATED);
+        }
+
+        // 4th upload pushes usage to 84 + 28 = 112 >= 95 bytes -> MUST fail closed with 507 Insufficient Storage!
+        let jpg_4 = make_jpg(0x04);
+        let sha_4 = sha256_hex(&jpg_4);
+        let resp_4 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/blossom/upload")
+                    .header(header::CONTENT_TYPE, "image/jpeg")
+                    .header("x-blossom-class", "B-1")
+                    .header("x-nostr-auth", sign_blossom_put(&alice, &sha_4, "n4"))
+                    .body(Body::from(jpg_4))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_4.status(), StatusCode::INSUFFICIENT_STORAGE);
+
+        // Classroom cover-upload MUST also enforce the exact same 95% headroom circuit breaker (`507`)!
+        let cover_jpg = make_jpg(0x05);
+        let cover_sha = sha256_hex(&cover_jpg);
+        let admin_nip98_ev = owner
+            .sign_nostr_event(
+                clock.now_unix(),
+                27235,
+                vec![
+                    vec!["method".to_string(), "POST".to_string()],
+                    vec![
+                        "u".to_string(),
+                        "https://relay.fa1cb.example/api/v1/admin/classroom/cover-upload"
+                            .to_string(),
+                    ],
+                    vec!["payload".to_string(), cover_sha],
+                    vec!["nonce".to_string(), "n-cover".to_string()],
+                ],
+                String::new(),
+                "t-cb-admin-nip98",
+            )
+            .unwrap();
+        let b64_encode = |input: &[u8]| -> String {
+            const TBL: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::new();
+            for chunk in input.chunks(3) {
+                let b0 = chunk[0];
+                let b1 = *chunk.get(1).unwrap_or(&0);
+                let b2 = *chunk.get(2).unwrap_or(&0);
+                let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+                out.push(TBL[((n >> 18) & 0x3f) as usize] as char);
+                out.push(TBL[((n >> 12) & 0x3f) as usize] as char);
+                out.push(if chunk.len() > 1 {
+                    TBL[((n >> 6) & 0x3f) as usize] as char
+                } else {
+                    '='
+                });
+                out.push(if chunk.len() > 2 {
+                    TBL[(n & 0x3f) as usize] as char
+                } else {
+                    '='
+                });
+            }
+            out
+        };
+        let auth_hdr = format!(
+            "Nostr {}",
+            b64_encode(&serde_json::to_vec(&admin_nip98_ev).unwrap())
+        );
+        let cover_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/admin/classroom/cover-upload")
+                    .header(header::CONTENT_TYPE, "image/jpeg")
+                    .header(header::AUTHORIZATION, auth_hdr)
+                    .header("origin", "https://relay.fa1cb.example")
+                    .header("sec-fetch-site", "same-origin")
+                    .body(Body::from(cover_jpg))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cover_resp.status(), StatusCode::INSUFFICIENT_STORAGE);
+
+        // Profile media-upload MUST also enforce the exact same 95% headroom circuit breaker (`507`)!
+        let prof_jpg = make_jpg(0x06);
+        let prof_sha = sha256_hex(&prof_jpg);
+        let prof_nip98_ev = owner
+            .sign_nostr_event(
+                clock.now_unix(),
+                27235,
+                vec![
+                    vec!["method".to_string(), "POST".to_string()],
+                    vec![
+                        "u".to_string(),
+                        "https://relay.fa1cb.example/api/v1/admin/profile/media-upload".to_string(),
+                    ],
+                    vec!["payload".to_string(), prof_sha],
+                    vec!["nonce".to_string(), "n-prof".to_string()],
+                ],
+                String::new(),
+                "t-cb-prof-nip98",
+            )
+            .unwrap();
+        let prof_auth_hdr = format!(
+            "Nostr {}",
+            b64_encode(&serde_json::to_vec(&prof_nip98_ev).unwrap())
+        );
+        let prof_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/admin/profile/media-upload")
+                    .header(header::CONTENT_TYPE, "image/jpeg")
+                    .header(header::AUTHORIZATION, prof_auth_hdr)
+                    .header("origin", "https://relay.fa1cb.example")
+                    .header("sec-fetch-site", "same-origin")
+                    .body(Body::from(prof_jpg))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(prof_resp.status(), StatusCode::INSUFFICIENT_STORAGE);
+
+        // Verify optional safe-Rust local `data_dir_max_bytes` ceiling trips when file size >= 95%
+        let tmp_file = std::env::temp_dir().join("pca_fa1_cb_sqlite_size_test.db");
+        std::fs::write(&tmp_file, vec![0u8; 96]).unwrap();
+        state.set_blossom_storage_circuit_breaker(BlossomStorageCircuitBreakerConfig {
+            max_blossom_bytes: 1_000_000,
+            circuit_breaker_pct: 95,
+            data_dir_max_bytes: Some(100),
+            sqlite_file_path: Some(tmp_file.clone()),
+        });
+        let dir_err = state
+            .check_blossom_disk_headroom(1, "t-cb-datadir")
+            .await
+            .unwrap_err();
+        assert_eq!(dir_err.code, ErrorCode::BlossomQuotaExceeded);
+        let _ = std::fs::remove_file(&tmp_file);
+    }
+
+    #[tokio::test]
+    async fn fa1_remediation_high1_high2_high3_cr_fa02_classroom_acl_security_proofs() {
+        use core_custody::SeparatedKeyVault;
+        use tokio_tungstenite::{connect_async, tungstenite::Message as TungsteniteMsg};
+
+        let clock = Arc::new(VirtualClock::new(1_770_000_000));
+        let rng = Arc::new(SeededDeterministicRng::new(55_404));
+        let owner = SeparatedKeyVault::generate_new(rng.as_ref(), "111111", "t-rem-own").unwrap();
+        let educator = SeparatedKeyVault::generate_new(rng.as_ref(), "222222", "t-rem-ed").unwrap();
+        let neighbor = SeparatedKeyVault::generate_new(rng.as_ref(), "333333", "t-rem-nb").unwrap();
+        let probation =
+            SeparatedKeyVault::generate_new(rng.as_ref(), "444444", "t-rem-pb").unwrap();
+        let tourist = SeparatedKeyVault::generate_new(rng.as_ref(), "555555", "t-rem-tr").unwrap();
+
+        let cfg = RelayServerConfig {
+            community_slug: "fa1-remediation".to_string(),
+            boot: RelayBootConfig {
+                require_relay_membership: true,
+                nip42_enforce_read: true,
+                nip42_enforce_write: true,
+                reject_legacy_nip04: true,
+                canonical_wss_url: "wss://relay.fa1rem.example".to_string(),
+                rate_limiter_enabled: true,
+                owner_pubkey_hex64: owner.nostr_pubkey_hex64().to_string(),
+            },
+            blossom_url: "https://media.fa1rem.example".to_string(),
+            max_connections_per_pubkey: 5,
+            events_per_minute_per_pubkey: 200,
+            pre_auth_timeout_secs: 15,
+            enforce_blossom_host_header: false,
+            allow_shop_manager_in_merchants: true,
+            directory_card: DirectoryCard7Fields {
+                name: "FA1 Remediation Hub".to_string(),
+                welcome_summary: "Security remediation proofs.".to_string(),
+                approx_member_count: 5,
+                verified_merchant_count: 0,
+                supported_languages: vec!["en".to_string()],
+                local_currency: "KES".to_string(),
+                public_classroom_preview_refs: vec![],
+            },
+            lnurl_profile: None,
+            lnurl_min_sendable_msats: DEFAULT_LNURL_MIN_SENDABLE_MSATS,
+            lnurl_max_sendable_msats: DEFAULT_LNURL_MAX_SENDABLE_MSATS,
+            platform_lnurl_nostr_pubkey: None,
+        };
+
+        let pool = init_sqlite_pool("sqlite::memory:").await.unwrap();
+        let state = RelayAppState::try_new(
+            pool.clone(),
+            cfg,
+            clock.clone(),
+            rng,
+            "t-rem-boot",
+        )
+        .await
+        .unwrap();
+
+        for (vault, role) in [
+            (&educator, CommunityRole::Educator),
+            (&neighbor, CommunityRole::Neighbor),
+            (&probation, CommunityRole::ProbationMember),
+            (&tourist, CommunityRole::Tourist),
+        ] {
+            state
+                .upsert_member(
+                    vault.nostr_pubkey_hex64(),
+                    &[role],
+                    &[],
+                    false,
+                    "t-rem-admit",
+                )
+                .await
+                .unwrap();
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(state.clone());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        type TestWs = tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >;
+
+        async fn ws_auth(url: &str, vault: &SeparatedKeyVault, now_ts: i64) -> TestWs {
+            let (mut ws, _) = connect_async(url).await.unwrap();
+            let auth_frame = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let parsed: Vec<Value> = serde_json::from_str(&auth_frame).unwrap();
+            let challenge = parsed[1].as_str().unwrap();
+            let auth_ev = vault
+                .sign_nostr_event(
+                    now_ts,
+                    22242,
+                    vec![
+                        vec!["relay".to_string(), "wss://relay.fa1rem.example".to_string()],
+                        vec!["challenge".to_string(), challenge.to_string()],
+                    ],
+                    String::new(),
+                    "t-rem-auth",
+                )
+                .unwrap();
+            ws.send(TungsteniteMsg::Text(
+                serde_json::json!(["AUTH", auth_ev]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+            let ok_frame = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let ok_json: Vec<Value> = serde_json::from_str(&ok_frame).unwrap();
+            assert_eq!(ok_json[2], true);
+            ws
+        }
+
+        async fn next_json_frame(ws: &mut TestWs) -> Vec<Value> {
+            let txt = tokio::time::timeout(Duration::from_secs(2), ws.next())
+                .await
+                .expect("timed out waiting for WS frame")
+                .unwrap()
+                .unwrap()
+                .into_text()
+                .unwrap();
+            serde_json::from_str(&txt).unwrap()
+        }
+
+        async fn collect_req_30023(ws: &mut TestWs, sub_id: &str) -> Vec<String> {
+            ws.send(TungsteniteMsg::Text(
+                serde_json::json!(["REQ", sub_id, { "kinds": [30023] }])
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let mut ids = Vec::new();
+            loop {
+                let frame = next_json_frame(ws).await;
+                if frame[0] == "EOSE" && frame[1] == sub_id {
+                    break;
+                }
+                if frame[0] == "EVENT" && frame[1] == sub_id {
+                    ids.push(frame[2]["id"].as_str().unwrap().to_string());
+                }
+            }
+            ws.send(TungsteniteMsg::Text(
+                serde_json::json!(["CLOSE", sub_id]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+            ids
+        }
+
+        let ws_url = format!("ws://{addr}/ws");
+        let now = clock.now_unix();
+        let mut ws_own = ws_auth(&ws_url, &owner, now).await;
+        let mut ws_ed = ws_auth(&ws_url, &educator, now).await;
+        let mut ws_nb = ws_auth(&ws_url, &neighbor, now).await;
+        let mut ws_pb = ws_auth(&ws_url, &probation, now).await;
+        let mut ws_tr = ws_auth(&ws_url, &tourist, now).await;
+
+        let own_pk = owner.nostr_pubkey_hex64();
+        let ed_pk = educator.nostr_pubkey_hex64();
+
+        // --- Proof (iii) HIGH-2: Non-Educator (`Neighbor` & `ProbationMember`) WS `EVENT` `kind:30023` REJECTED! ---
+        for (ws_peer, vault, label) in [
+            (&mut ws_nb, &neighbor, "neighbor"),
+            (&mut ws_pb, &probation, "probation"),
+        ] {
+            let rogue_lesson = vault
+                .sign_nostr_event(
+                    now,
+                    30023,
+                    vec![
+                        vec!["-".to_string()],
+                        vec!["d".to_string(), format!("rogue-{label}")],
+                        vec!["role".to_string(), "tourist".to_string()],
+                    ],
+                    "Unauthorized kind:30023".to_string(),
+                    "t-rem-h2",
+                )
+                .unwrap();
+            ws_peer
+                .send(TungsteniteMsg::Text(
+                    serde_json::json!(["EVENT", rogue_lesson]).to_string().into(),
+                ))
+                .await
+                .unwrap();
+            let res = next_json_frame(ws_peer).await;
+            assert_eq!(res[2], false, "{label} MUST be blocked from kind:30023 WS write");
+            assert!(res[3].as_str().unwrap().contains("RELAY_CHANNEL_ACL_DENIED"));
+        }
+
+        // --- Proof (iv) HIGH-3 / CR-FA-06: WS `kind:30004` rejects NIP-40 `expiration` AND multi-`d`-tag ---
+        let expiring_course = educator
+            .sign_nostr_event(
+                now,
+                30004,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["d".to_string(), "exp-course".to_string()],
+                    vec!["role".to_string(), "neighbor".to_string()],
+                    vec!["expiration".to_string(), (now + 3600).to_string()],
+                ],
+                "Expiring course forbidden".to_string(),
+                "t-rem-exp",
+            )
+            .unwrap();
+        ws_ed
+            .send(TungsteniteMsg::Text(
+                serde_json::json!(["EVENT", expiring_course]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        let exp_res = next_json_frame(&mut ws_ed).await;
+        assert_eq!(exp_res[2], false, "kind:30004 with NIP-40 expiration MUST fail closed");
+        assert!(exp_res[3].as_str().unwrap().contains("RELAY_CHANNEL_ACL_DENIED"));
+
+        let multi_d_course = educator
+            .sign_nostr_event(
+                now,
+                30004,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["d".to_string(), "slug-one".to_string()],
+                    vec!["d".to_string(), "slug-two".to_string()],
+                    vec!["role".to_string(), "neighbor".to_string()],
+                ],
+                "Multi-d course forbidden".to_string(),
+                "t-rem-multid",
+            )
+            .unwrap();
+        ws_ed
+            .send(TungsteniteMsg::Text(
+                serde_json::json!(["EVENT", multi_d_course]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        let md_res = next_json_frame(&mut ws_ed).await;
+        assert_eq!(md_res[2], false, "kind:30004 with multiple d-tags MUST fail closed");
+
+        // --- Proof (i) HIGH-1: Cross-author Educator `kind:30004` CANNOT widen Owner's `kind:30023` lesson! ---
+        let owner_secret_course = owner
+            .sign_nostr_event(
+                now,
+                30004,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["d".to_string(), "owner-board-course".to_string()],
+                    vec!["role".to_string(), "program_member".to_string()],
+                    vec!["a".to_string(), format!("30023:{own_pk}:owner-secret-l1")],
+                ],
+                "Owner-restricted course".to_string(),
+                "t-rem-own-c",
+            )
+            .unwrap();
+        let owner_secret_lesson = owner
+            .sign_nostr_event(
+                now + 1,
+                30023,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["d".to_string(), "owner-secret-l1".to_string()],
+                    vec!["course".to_string(), "owner-board-course".to_string()],
+                ],
+                "Owner confidential lesson".to_string(),
+                "t-rem-own-l",
+            )
+            .unwrap();
+        for ev in [&owner_secret_course, &owner_secret_lesson] {
+            ws_own
+                .send(TungsteniteMsg::Text(
+                    serde_json::json!(["EVENT", ev]).to_string().into(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(next_json_frame(&mut ws_own).await[2], true);
+        }
+
+        // Rogue Educator publishes BOTH:
+        // (a) `a`-tag pointing to Owner's lesson `30023:<own_pk>:owner-secret-l1` with `["role", "tourist"]`
+        // (b) zero-`a`-tag syllabus reusing `d = "owner-board-course"` with `["role", "tourist"]`
+        let ed_poison_atag = educator
+            .sign_nostr_event(
+                now + 2,
+                30004,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["d".to_string(), "ed-hijack-atag".to_string()],
+                    vec!["role".to_string(), "tourist".to_string()],
+                    vec!["a".to_string(), format!("30023:{own_pk}:owner-secret-l1")],
+                ],
+                "Cross-author a-tag poison".to_string(),
+                "t-rem-poison-a",
+            )
+            .unwrap();
+        let ed_poison_slug = educator
+            .sign_nostr_event(
+                now + 3,
+                30004,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["d".to_string(), "owner-board-course".to_string()],
+                    vec!["role".to_string(), "tourist".to_string()],
+                ],
+                "Cross-author slug poison".to_string(),
+                "t-rem-poison-s",
+            )
+            .unwrap();
+        for ev in [&ed_poison_atag, &ed_poison_slug] {
+            ws_ed
+                .send(TungsteniteMsg::Text(
+                    serde_json::json!(["EVENT", ev]).to_string().into(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(next_json_frame(&mut ws_ed).await[2], true);
+        }
+        assert!(
+            collect_req_30023(&mut ws_tr, "rem-tr-poison").await.is_empty(),
+            "Tourist MUST NOT read Owner's lesson despite cross-author Educator kind:30004 poisoning!"
+        );
+        assert!(
+            collect_req_30023(&mut ws_nb, "rem-nb-poison").await.is_empty(),
+            "Neighbor MUST NOT read Owner's lesson despite cross-author Educator kind:30004 poisoning!"
+        );
+
+        // --- Proof (v) CR-FA-02 + (iv) HIGH-3 parameterized replaceable: Delisting a lesson's `a`-tag revokes access immediately! ---
+        let ed_course_v1 = educator
+            .sign_nostr_event(
+                now + 10,
+                30004,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["d".to_string(), "ed-series".to_string()],
+                    vec!["role".to_string(), "neighbor".to_string()],
+                    vec!["a".to_string(), format!("30023:{ed_pk}:ed-l1")],
+                    vec!["a".to_string(), format!("30023:{ed_pk}:ed-l2")],
+                ],
+                "Series v1".to_string(),
+                "t-rem-ed-c1",
+            )
+            .unwrap();
+        let ed_l1 = educator
+            .sign_nostr_event(
+                now + 11,
+                30023,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["d".to_string(), "ed-l1".to_string()],
+                    vec!["course".to_string(), "ed-series".to_string()],
+                ],
+                "Lesson 1".to_string(),
+                "t-rem-ed-l1",
+            )
+            .unwrap();
+        let ed_l2 = educator
+            .sign_nostr_event(
+                now + 12,
+                30023,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["d".to_string(), "ed-l2".to_string()],
+                    vec!["course".to_string(), "ed-series".to_string()],
+                ],
+                "Lesson 2".to_string(),
+                "t-rem-ed-l2",
+            )
+            .unwrap();
+        for ev in [&ed_course_v1, &ed_l1, &ed_l2] {
+            ws_ed
+                .send(TungsteniteMsg::Text(
+                    serde_json::json!(["EVENT", ev]).to_string().into(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(next_json_frame(&mut ws_ed).await[2], true);
+        }
+        let nb_before_delist = collect_req_30023(&mut ws_nb, "rem-nb-v1").await;
+        assert_eq!(nb_before_delist.len(), 2);
+        assert!(nb_before_delist.contains(&ed_l1.id));
+        assert!(nb_before_delist.contains(&ed_l2.id));
+
+        // Replace `ed-series` removing `ed-l1` from `a`-tags (keeping only `ed-l2`)
+        let ed_course_v2 = educator
+            .sign_nostr_event(
+                now + 20,
+                30004,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["d".to_string(), "ed-series".to_string()],
+                    vec!["role".to_string(), "neighbor".to_string()],
+                    vec!["a".to_string(), format!("30023:{ed_pk}:ed-l2")],
+                ],
+                "Series v2 (delisted ed-l1)".to_string(),
+                "t-rem-ed-c2",
+            )
+            .unwrap();
+        ws_ed
+            .send(TungsteniteMsg::Text(
+                serde_json::json!(["EVENT", ed_course_v2]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(next_json_frame(&mut ws_ed).await[2], true);
+
+        // Parameterized replaceable proof: stale `ed-series` (older created_at) MUST be rejected & only 1 DB row exists!
+        let ed_course_stale = educator
+            .sign_nostr_event(
+                now + 15,
+                30004,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["d".to_string(), "ed-series".to_string()],
+                    vec!["role".to_string(), "tourist".to_string()],
+                    vec!["a".to_string(), format!("30023:{ed_pk}:ed-l1")],
+                ],
+                "Stale rollback attempt".to_string(),
+                "t-rem-ed-stale",
+            )
+            .unwrap();
+        ws_ed
+            .send(TungsteniteMsg::Text(
+                serde_json::json!(["EVENT", ed_course_stale]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(next_json_frame(&mut ws_ed).await[2], false);
+        let stored_ed_series_rows = state
+            .pool
+            .fetch_scalar_i64(
+                "SELECT COUNT(*) FROM nostr_events WHERE kind = 30004 AND pubkey = ?1 AND tags_json LIKE '%\"ed-series\"%'",
+                &[BindParam::Text(ed_pk)],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            stored_ed_series_rows, 1,
+            "WS kind:30004 replacement MUST delete superseded row"
+        );
+
+        // Delisted `ed-l1` MUST immediately disappear for Neighbor even though `ed-l1` still has `["course","ed-series"]`!
+        let nb_after_delist = collect_req_30023(&mut ws_nb, "rem-nb-v2").await;
+        assert_eq!(
+            nb_after_delist,
+            vec![ed_l2.id.clone()],
+            "Delisted ed-l1 MUST be immediately revoked once removed from authoritative a-tags!"
+        );
+
+        // --- Proof (ii) HIGH-1: Demoting Educator immediately revokes their `kind:30004` ACL authority! ---
+        state
+            .revoke_member_access_live(ed_pk, &[CommunityRole::Neighbor], &[], false, None, "t-rem-demote-ed")
+            .await
+            .unwrap();
+        let nb_after_ed_demote = collect_req_30023(&mut ws_nb, "rem-nb-demote").await;
+        assert!(
+            nb_after_ed_demote.is_empty(),
+            "Neighbor MUST immediately lose access to lessons authorized solely by a demoted Educator!"
+        );
+
+        // Steward (`Owner`) CAN still authorize `ed_l2` cross-author via a Steward `kind:30004` course!
+        let own_adopt_course = owner
+            .sign_nostr_event(
+                now + 30,
+                30004,
+                vec![
+                    vec!["-".to_string()],
+                    vec!["d".to_string(), "board-adopted".to_string()],
+                    vec!["role".to_string(), "neighbor".to_string()],
+                    vec!["a".to_string(), format!("30023:{ed_pk}:ed-l2")],
+                ],
+                "Steward-adopted course".to_string(),
+                "t-rem-own-adopt",
+            )
+            .unwrap();
+        ws_own
+            .send(TungsteniteMsg::Text(
+                serde_json::json!(["EVENT", own_adopt_course]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(next_json_frame(&mut ws_own).await[2], true);
+        assert_eq!(
+            collect_req_30023(&mut ws_nb, "rem-nb-adopted").await,
+            vec![ed_l2.id.clone()],
+            "Active Steward (Owner) course MUST remain able to authorize cross-author lesson via a-tag"
+        );
 
         srv.abort();
     }

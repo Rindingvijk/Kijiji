@@ -1,0 +1,13 @@
+# Kijiji BYOR Sovereign Node — Periodic Healthcheck Timer (Every 15 Minutes)
+[Unit]
+Description=Run Kijiji BYOR Healthcheck Every 15 Minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=15min
+RandomizedDelaySec=30s
+AccuracySec=1min
+Unit=kijiji-byor-healthcheck.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,50 @@
+---
+title: Federated Classroom
+description: Offline-first Nostr LMS with kind 30004 curricula, kind 30023 lessons, View only vs. Fork provenance, audio/PDF attachments, quizzes, and E2EE homework.
+---
+
+import StatusBadge from '../../../src/components/StatusBadge.astro';
+
+<StatusBadge kind="implemented" label="Implemented · Core LMS · Local Mirror Planned" />
+
+**Classroom** is an offline-first Learning Management System built entirely on Nostr events and Blossom media for low-bandwidth community networks.
+
+## Event Model & Access Scopes
+
+| Artifact | Nostr Kind | Access & Signing Rules |
+| :--- | :--- | :--- |
+| **Course / Curriculum** | `kind:30004` (`NIP-51`) | Ordered list of lesson `a`-tags, optional `["role", ...]` fail-closed `allowed_roles`, and optional `unlock_week_offset` drip schedule (`CLASSROOM_DRIP_LOCKED`). |
+| **Published Lesson** | `kind:30023` (`NIP-23`) | Signed by an allowlisted `Educator`, `BoardAdmin`, or `Owner` (`CLASSROOM_UNTRUSTED_EDUCATOR`). Zero shared community `nsec`. |
+| **Unpublished Draft** | `kind:30024` (`NIP-23`) | Strictly restricted to authorized educators (`CLASSROOM_DRAFT_LEAK_BLOCKED`; denied to learners & `Tourist`). |
+| **Per-Course Q&A** | `kind:9` (`NIP-29`) | Dedicated channel inheriting the course's visibility boundary (open vs. cohort-private, `NIP-70` `["-"]`). |
+| **Learner Progress** | `kind:30078` (`NIP-78`) | Self-encrypted with `NIP-44` + `NIP-70` `["-"]` so progress syncs across the learner's devices without leaking publicly. |
+| **Homework & Quiz Results** | `kind:1059` (`NIP-17`/`59`) | End-to-end encrypted directly to verified local `Educator`/`Owner` pubkeys (`MAX_COURSE_EDUCATORS_FANOUT = 10`). |
+| **Completion Certificate** | `kind:30009` / `8` / `30008` (`NIP-58`) | Verifiable badge awarded by allowlisted Educators (`NIP-70` community-scoped by default). |
+
+## Content Hygiene & Offline Media
+
+- **Strict Markdown Validation (`crates/core-protocol-engine/src/classroom.rs`):** Rejects raw HTML tags, unsafe URI schemes (`javascript:`, `data:`, `vbscript:`), and external image trackers (`CLASSROOM_RAW_HTML_REJECTED`).
+- **Audio & Flattened Static PDFs (`NIP-92` `imeta`):**
+  - Compressed audio: `<= 32 kbps`, `<= 15 MiB` (`0.75x`/`1x`/`1.25x`, `-15s/+15s`, offline cache).
+  - Educator-only PDFs: `<= 15 MiB`, `<= 200` pages, flattened by the jailed `services/pdf-sanitizer-worker` (`0` active JS/forms/launch actions).
+  - Every offline download verifies `SHA-256` integrity on both download and local playback.
+- **Self-Check Quizzes (`quiz_schema_v1`):** Evaluated 100% client-side and offline with immediate feedback and unlimited retries.
+
+## Cross-Community Sharing: `View only` vs. `Fork` (Decision A4)
+
+Communities can share open courses (`["kijiji_library", "public_opt_in"]`, fail-closed rejected if any lesson or attachment is Class B-1 or `NIP-70` private) in two modes:
+
+1. **Mode A — Live Mirror (`View only`):** Imports upstream `kind:30004` + `kind:30023` events verbatim, preserving upstream signatures read-only. Per `ADR-0006` §4.4, the local relay mirrors upstream Class A PDF/audio blobs onto the **local Blossom host** (via SSRF-pinned HTTPS and `pdf-sanitizer-worker` verify-only mode) so learners **never leak their IP to the origin community**.
+2. **Mode B — Fork & Adapt (`Fork`):** Local Educators create editable, translatable copies signed by their own key, carrying immutable Decision A4 provenance tags:
+   - `["a", "30023:<origin_pubkey>:<d-slug>", "<origin_relay>", "derived_from"]`
+   - `["upstream_event_id", "<origin_event_id>"]`
+   - `["upstream_created_at", "<origin_created_at_unix>"]`
+   When the origin course updates, Educator Studio deterministically flags `CLASSROOM_UPSTREAM_UPDATED` without disrupting offline learners.
+
+## Zero-Origin-Leakage Homework Guard
+
+Even when a learner takes a `View only` mirrored course originating from Community X:
+
+- Recipient `educator_pubkeys[]` are resolved **strictly from the learner's own active community `NIP-43` Educator roster** — never from untrusted tags inside the imported course.
+- `CoreProtocolEngine` fails closed (`CLASSROOM_HOMEWORK_RECIPIENT_INVALID`) if any recipient sits outside the local verified roster.
+- Homework media attachments upload strictly to **Class B-2 Blossom** (`NIP-44`/AEAD client-encrypted before hashing, `uploader_pubkey: null`, zero-correlation delete token, `90 d` hard server TTL). Origin Community X receives zero learner pubkeys, IPs, scores, or files.

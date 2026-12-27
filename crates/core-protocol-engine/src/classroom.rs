@@ -4,8 +4,8 @@
 
 use core_types::{
     ClassroomRewardStatus, CommunityRole, DomainError, ErrorCode, NostrEventEnvelope,
-    QuizEvaluationResult, QuizQuestionResult, QuizSchemaV1, MAX_COURSE_EDUCATORS_FANOUT,
-    SECONDS_PER_WEEK,
+    QuizEvaluationResult, QuizQuestionResult, QuizSchemaV1, CLASSROOM_QUIZ_MAX_QUESTIONS,
+    MAX_COURSE_EDUCATORS_FANOUT, SECONDS_PER_WEEK,
 };
 use std::collections::BTreeMap;
 
@@ -185,7 +185,11 @@ pub fn evaluate_quiz_v1(
     answers: &BTreeMap<String, String>,
     trace_id: &str,
 ) -> Result<QuizEvaluationResult, DomainError> {
-    if quiz.schema_version != "1" || quiz.questions.is_empty() || quiz.pass_threshold_pct > 100 {
+    if quiz.schema_version != "1"
+        || quiz.questions.is_empty()
+        || quiz.questions.len() > CLASSROOM_QUIZ_MAX_QUESTIONS
+        || quiz.pass_threshold_pct > 100
+    {
         return Err(DomainError::new(
             ErrorCode::ClassroomQuizSchemaInvalid,
             "core-protocol-engine::classroom",
@@ -731,5 +735,52 @@ mod tests {
             compute_course_reward_status(1000, 10, 3, false, false),
             ClassroomRewardStatus::None
         );
+    }
+
+    #[test]
+    fn cr_fa_07_evaluate_quiz_v1_enforces_canonical_max_20_questions() {
+        use core_types::{QuizChoice, QuizQuestion};
+
+        let build_quiz = |count: usize| -> QuizSchemaV1 {
+            QuizSchemaV1 {
+                schema_version: "1".to_string(),
+                quiz_id: "q-cap-test".to_string(),
+                pass_threshold_pct: 80,
+                questions: (1..=count)
+                    .map(|i| QuizQuestion {
+                        id: format!("q{i}"),
+                        prompt_plain_text: format!("Question {i}?"),
+                        choices: vec![
+                            QuizChoice {
+                                id: "a".to_string(),
+                                text_plain_text: "Yes".to_string(),
+                            },
+                            QuizChoice {
+                                id: "b".to_string(),
+                                text_plain_text: "No".to_string(),
+                            },
+                        ],
+                        correct_choice_id: "a".to_string(),
+                        explanation_plain_text: None,
+                    })
+                    .collect(),
+            }
+        };
+
+        let answers: BTreeMap<String, String> = (1..=CLASSROOM_QUIZ_MAX_QUESTIONS)
+            .map(|i| (format!("q{i}"), "a".to_string()))
+            .collect();
+        let ok_res = evaluate_quiz_v1(&build_quiz(CLASSROOM_QUIZ_MAX_QUESTIONS), &answers, "t-20")
+            .unwrap();
+        assert!(ok_res.passed);
+        assert_eq!(ok_res.score_pct, 100);
+
+        let err = evaluate_quiz_v1(
+            &build_quiz(CLASSROOM_QUIZ_MAX_QUESTIONS + 1),
+            &answers,
+            "t-21",
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ClassroomQuizSchemaInvalid);
     }
 }

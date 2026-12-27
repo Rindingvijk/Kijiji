@@ -1,0 +1,12 @@
+# Kijiji BYOR Sovereign Node — Daily Atomic SQLite Backup Timer (03:15 UTC)
+[Unit]
+Description=Run Kijiji BYOR Atomic SQLite Backup Daily at 03:15 UTC
+
+[Timer]
+OnCalendar=*-*-* 03:15:00 UTC
+RandomizedDelaySec=15m
+Persistent=true
+Unit=kijiji-byor-backup.service
+
+[Install]
+WantedBy=timers.target

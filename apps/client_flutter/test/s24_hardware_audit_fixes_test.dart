@@ -3,7 +3,7 @@
 // 2. Android 15 edge-to-edge top status bar icons & bottom 3-button nav bar safe-area insets.
 // 3. Townsquare empty-state copy & CTA when `All` filter is active vs sub-filters/search/saved/following.
 // 4. Home Rate Bento card compact solo height vs 2-column merchant height parity.
-// 5. Version sync (`pubspec.yaml` `0.5.0-beta+2`) & ref-counted `FLAG_SECURE` on `Invite a Neighbor` QR drawer.
+// 5. Version sync (`pubspec.yaml` `0.5.0-beta+12`) & ref-counted `FLAG_SECURE` on `Invite a Neighbor` QR drawer.
 
 import 'dart:io' show File;
 
@@ -759,15 +759,15 @@ void main() {
   });
 
   group('Fix #5 — Version Sync & FLAG_SECURE on Invite a Neighbor QR Drawer', () {
-    test('pubspec.yaml version matches Settings App & About 0.5.0-beta+2', () {
+    test('pubspec.yaml version matches Settings App & About 0.5.0-beta+12', () {
       final File pubspec = File('pubspec.yaml');
       expect(pubspec.existsSync(), isTrue);
       final String content = pubspec.readAsStringSync();
       expect(
-        RegExp(r'^version:\s*0\.5\.0-beta\+2\s*$', multiLine: true)
+        RegExp(r'^version:\s*0\.5\.0-beta\+12\s*$', multiLine: true)
             .hasMatch(content),
         isTrue,
-        reason: 'pubspec.yaml must declare version: 0.5.0-beta+2',
+        reason: 'pubspec.yaml must declare version: 0.5.0-beta+12',
       );
     });
 

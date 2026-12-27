@@ -64,6 +64,25 @@ jobs:
       - name: Run NEG-19 Neutral Kijiji governance auditor self-tests (ADR-0006)
         run: node --test scripts/check_governance_ci.test.mjs
 
+      - name: Verify Admin Web SHA-384 SRI integrity & strict LF hygiene
+        run: node scripts/build_admin_web_sri.mjs --verify-only
+
+      - name: Run Admin Web deterministic smoke test suite (3x zero-flake gate)
+        run: |
+          for run in 1 2 3; do
+            echo "=== Admin Web Smoke Test Run ${run}/3 ==="
+            node --test tests/admin_web_smoke.test.mjs
+          done
+
+      - name: Run ADR-0006 Anti-Poisoning docs-site source lint (guarded, zero-dep)
+        run: |
+          if [ -f docs-site/package.json ] && [ -f docs-site/scripts/lint-docs.mjs ]; then
+            node docs-site/scripts/lint-docs.mjs --source-only
+            if [ -d docs-site/node_modules ]; then
+              (cd docs-site && npx tsc --noEmit)
+            fi
+          fi
+
       - name: Run portable governance, rule-cap, secret, DAG-03, SHA-pin & NEG-19 checks
         env:
           CI_EVENT_NAME: ${{ github.event_name }}

@@ -1,0 +1,58 @@
+---
+title: Townsquare & Presence Flows
+description: Dual-scope NIP-29 channels vs. NIP-65 International feed, NIP-17 E2EE DMs, 90-second physical QR invites, 7-day Visitor PoP, and confidential NIP-56 reports.
+---
+
+import StatusBadge from '../../../src/components/StatusBadge.astro';
+
+<StatusBadge kind="implemented" label="Channels & DMs Live · 90s QR / Visitor Planned" />
+
+**Townsquare** keeps local neighborhood discussions separated from public global Nostr using a hard compile-time and relay-level scope firewall (`crates/core-protocol-engine/src/scope_firewall.rs`).
+
+## Dual-Scope Social Architecture
+
+### 1. Community Side (`NIP-29` Channels + `NIP-70` Scope Firewall)
+
+- **Open Community Channels:** `#general`, `#announcements` (steward-only writes), and `#discounts` (bounded by Decision A5 merchant quotas).
+- **Role-Gated Private Channels:** `#program-mothers` (`program_member` + Educators/Stewards), `#merchants` (`VerifiedMerchant` + `ShopManager` + Stewards), `#board-private` (`Owner` / `BoardAdmin` / `Moderator`), and per-course `#classroom-*`.
+- **Member-Created Groups:** Slugs matching `^group-[a-z0-9][a-z0-9-]{1,31}$` (`<= 3 / 24 h`, denied to `Tourist`).
+- **Anti-Leak Enforcement (`NIP-70`):** Every local note (`kind:1`), group message (`kind:9`), reaction (`kind:7`), repost (`kind:6`), and bookmark (`kind:10000`/`30001`) carries `["-"]`. The transport layer refuses serialization to `PublicRelayPool` (`RELAY_SCOPE_LEAK_BLOCKED`).
+
+### 2. International Side (`NIP-02` / `NIP-65`)
+
+- Standard Nostr follow feed across `3–5` user-chosen public relays (`kind:10002`).
+- Private community relay URLs and local Blossom URLs are blocked from appearing in public `kind:10002` or `kind:3` lists.
+- Posting publicly displays a distinct destination confirmation banner (`"Post Publicly (International)"`).
+
+### 3. Direct Messages & Private Groups (`NIP-17` / `NIP-59` / `NIP-44`)
+
+- 1-on-1 DMs and Private E2EE Groups (`3..=25` participants) use `NIP-17` + `NIP-59` gift wraps (`kind:1059` outer ephemeral wrap -> `kind:13` seal -> `kind:14` rumor) with `NIP-44` AEAD and Class B-2 Blossom encrypted media.
+- Legacy `NIP-04` (`kind:4`) is unconditionally rejected (`RELAY_NIP04_FORBIDDEN`).
+
+## Confidential Moderation Reports (`NIP-56`)
+
+- 8 canonical `ReportCategory` values (`ScamPayment`, `PhysicalSafety`, `IllegalCsam` -> `P0_URGENT`).
+- Wrapped in **double-ephemeral `NIP-59` multi-steward fan-out** (`<= 25` stewards) with **zero real reporter pubkey bytes on the wire** and a volatile 24-hour blind HMAC rate bucket.
+
+## Face-to-Face `90 s` QR Invites & 7-Day Visitor Mode (`ADR-0006` §4.2)
+
+<StatusBadge kind="planned" label="Planned · ADR-0006 §4.2 Spec" />
+
+### `90 s` Ephemeral Physical QR Invites (`FF_PHYSICAL_QR_INVITES_ENABLED`)
+
+1. Eligible inviter (`>= 14 d` post-admission cooldown, `WOT_NEWCOMER_COOLDOWN_DAYS = 14`, max `3 / day` and `15 / month`) requests a single-use 128-bit `pqr_<32hex>` nonce from their relay (max `1` active unconsumed nonce per inviter).
+2. Inviter's device signs a canonical JSON payload (`domain: "kijiji:physical-qr:v1"`) with `expires_at_unix = issued_at_unix + 90` and renders a live `90 s` countdown bar (turning `#C62828` at `<= 15 s`).
+3. Newcomer submits a claimant-signed `NIP-43` claim proof binding `(claimant_pubkey, relay_nonce, canonical_wss_url)` (defeating pubkey substitution).
+4. Relay enforces bidirectional server clock check (`server_now >= issued_at && server_now <= expires_at`, defeating screenshot forwarding), constant-time `nonce_sha256` consumption, and uniform `ADMISSION_INVITE_INVALID` on any failure.
+
+### Settlement-Bound Merchant Proof-of-Presence (`Visitor` vs. `Move`)
+
+Gated by `FF_TOURIST_POP_ADMISSION_ENABLED`. Applies strictly to **Mode A / relay-tracked POS-settled payments** (`>= POP_MIN_SETTLED_SATS`, default `100` sats, `MERCHANT_POP_RECEIPT_TTL_SECONDS = 300`). Mode B/C merchants fall back to the `90 s` physical QR.
+
+- Claimant proves settlement via **either** the Lightning preimage `R` (constant-time `SHA256(R) == payment_hash_sha256`, immediately zeroized, never stored/logged) **or** a relay-verified `kind:9735` zap receipt signed by Community B's pinned `authoritative_lnurl_nostr_pubkey`.
+- Post-payment sheet offers two explicit choices:
+
+| Choice | Resulting Role on Community B | Home Community A State |
+| :--- | :--- | :--- |
+| **Explore as Visitor (7 days)** | Fail-closed `CommunityRole::Tourist` (`7 d` auto-expiry). **Read-only positive allowlist:** `#general`, `#announcements`, `#discounts`, Market `30402/30403`, Verified Merchant `kind:0`, public non-cohort Events, Class A previews, and paying/zapping Verified Merchants. Zero default writes (`tourist_can_post_general = false`); denied `kind:13534`, `30024`, Class B-1/B-2, uploads, handles, RSVPs, and invites. | Untouched & unnotified on Relay A; 1-tap `Return Home` in Settings. |
+| **Move to This Community** | Scans `90 s` physical QR (or Host Direct `NIP-43` invite) for full `ProbationMember` -> `Neighbor` admission. | Authenticated `PUT /api/v1/membership/dormant` marks Home membership `dormant` (retaining role, shop, handles & Classroom progress intact). |

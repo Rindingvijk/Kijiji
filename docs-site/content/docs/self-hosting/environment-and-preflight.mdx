@@ -1,0 +1,58 @@
+---
+title: Environment & Startup Preflight
+description: Fail-closed 7-point boot invariants, database URL validation, trusted proxy pinning, and strict boolean parsing in startup_preflight.rs.
+---
+
+import StatusBadge from '../../../src/components/StatusBadge.astro';
+
+<StatusBadge kind="implemented" label="Implemented · startup_preflight.rs" />
+
+Before binding any TCP socket, `services/relay-server` executes `validate_relay_boot_preflight` (`crates/core-protocol-engine`) and `run_startup_preflight` (`services/relay-server/src/startup_preflight.rs`). If any invariant fails, the process prints a redacted JSON `RELAY_FAIL_CLOSED_MISCONFIGURED` error to stderr — **never echoing raw secrets or DSNs** — and exits non-zero.
+
+## Core 7-Point Boot Invariants
+
+Every community relay must satisfy all seven checks at boot:
+
+1. `REQUIRE_RELAY_MEMBERSHIP` must equal exact `"true"`.
+2. `NIP42_ENFORCE_READ` must equal exact `"true"` (`REQ` requires `NIP-42` `AUTH`).
+3. `NIP42_ENFORCE_WRITE` must equal exact `"true"` (`EVENT` requires `NIP-42` `AUTH`).
+4. `REJECT_LEGACY_NIP04` must equal exact `"true"` (unconditional `kind:4` ban).
+5. `PCA_RATE_LIMITER_ENABLED` must equal exact `"true"`.
+6. `PCA_CANONICAL_WSS_URL` must canonicalize to a valid lowercase `wss://` FQDN (rejects `ws://`, whitespace, control chars, `@`, and backslashes).
+7. `OWNER_PUBKEY` must be a valid 64-character lowercase hex Nostr public key (never `nsec`).
+
+## Additional Mandatory Boot Checks
+
+- **Database URL Policy (`db.rs:validate_database_url_policy`):** Rejects unset/empty URLs, fragments, SQLite in-memory URIs (`:memory:`, `mode=memory`, `vfs=memdb`), PostgreSQL Unix sockets, multi-host strings, `host`/`hostaddr` query overrides, duplicate `sslmode`, and any non-loopback PostgreSQL DSN without explicit `sslmode=require`, `verify-ca`, or `verify-full`. Only `127.0.0.1`, `::1`, and `localhost` allow `sslmode=disable` for local parity drills.
+- **Community Slug (`PCA_COMMUNITY_SLUG`):** Must be `3..=48` characters matching `[a-z0-9-]` with no leading or trailing hyphen.
+- **Distinct Media Origin (`PCA_BLOSSOM_URL`):** Must be a valid `https://` FQDN whose host differs strictly from `PCA_CANONICAL_WSS_URL`.
+- **Anti-Collision & LNURL Bounds:** When any `PCA_LNURL_*` variable is set, strict mode activates across all LNURL fields. `min_sendable_msats` and `max_sendable_msats` must be whole-sat multiples (`% 1000 == 0`) between `1_000` (`1 sat`) and `100_000_000_000` (`1 BTC`). Service keys (`PCA_LNURL_NOSTR_PUBKEY`, `PCA_LNURL_ZAP_PUBLISHER_PUBKEY`, `PCA_PLATFORM_LNURL_NOSTR_PUBKEY`) must never equal `OWNER_PUBKEY`.
+- **NIP-11 Self-Check:** Validates `CircularEconomyNip11V1` (`version: "1.0"`, `relay_auth_mode: "closed_nip42_req_event"`, `nip42_max_skew_seconds: 300`, `blossom_private_class: "hybrid_b1_b2"`, `steward_report_delivery: "multi_steward_fanout_nip59"`) and all 27 `REQUIRED_SUPPORTED_NIPS`.
+- **Bind Address Overlap:** Rejects any configuration where `PCA_METRICS_BIND_ADDR` overlaps `PCA_BIND_ADDR` on the same IP and port (including `0.0.0.0` / `::` wildcards).
+
+## Strict Boolean Parsing
+
+All `FF_*` server kill switches and boolean env vars are parsed strictly as case-insensitive trimmed `"true"` or `"false"`. Values such as `""`, `"1"`, `"0"`, or `"yes"` fail closed at boot.
+
+## Trusted Proxy & Metrics Isolation
+
+| Variable | Default | Rules |
+| :--- | :--- | :--- |
+| `PCA_TRUSTED_PROXY_IP` | Unset (loopback XFF only) | Must be a single loopback, RFC1918, or IPv6 ULA IP (BYOR Compose pins `172.29.0.2`; Managed pins `172.30.0.2`). Rejects CIDR, wildcards, ports, public IPs, link-local, CG-NAT, multicast, and IPv4-mapped IPv6. Reads only the **rightmost `X-Forwarded-For` hop**; ignores `X-Real-IP`. |
+| `PCA_METRICS_BIND_ADDR` | Unset (disabled in BYOR) | Managed default: `172.28.0.10:9090`. Loopback is always permitted; RFC1918/ULA requires `PCA_METRICS_ALLOW_PRIVATE_BIND=true`. Wildcards (`0.0.0.0`, `::`) and public IPs are always rejected. |
+| `PCA_METRICS_ALLOW_PRIVATE_BIND` | `false` | Set to `true` only when scraping `/metrics` over an internal Docker network (`ops_net`). |
+
+## Hardcoded Relay Socket & Rate Limits (`main.rs`)
+
+| Parameter | Live Default |
+| :--- | :--- |
+| `max_connections_per_pubkey` | `5` (preflight bounds: `1..=5`) |
+| `events_per_minute_per_pubkey` | `60` |
+| `pre_auth_timeout_secs` | `15` (preflight bounds: `1..=60`) |
+| `MAX_WS_FRAME_BYTES` | `64 KiB` |
+| `MAX_UNAUTH_SOCKETS` | `100` |
+| `MAX_PRE_AUTH_FRAMES` | `4` |
+| `MAX_SUBSCRIPTIONS_PER_CONNECTION` | `20` |
+| `DEFAULT_REQ_LIMIT` / `MAX_REQ_LIMIT` | `200` / `500` |
+
+See [Feature Flags & Env Reference](/reference/feature-flags-and-env/) for the complete variable table.

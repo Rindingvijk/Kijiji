@@ -1,0 +1,54 @@
+---
+title: Start9 & Umbrel Packaging
+description: Architecture for self-hosted Start9 (.s9pk) and Umbrel packages, zero-Docker-socket PDF confinement, .local/.onion admin origins, and native online backups.
+---
+
+import StatusBadge from '../../../src/components/StatusBadge.astro';
+
+<StatusBadge kind="planned" label="Planned · ADR-0006 §4.6 Spec" />
+
+Start9 (`infra/start9/**`) and Umbrel (`infra/umbrel/**`) packages wrap the **exact same `@sha256:` digest-pinned OCI images** used by BYOR Docker Compose — zero fork of `relay-server`, zero custom database schema, and full parity with 1-Click Sovereign Exit.
+
+:::note
+`infra/start9/**` and `infra/umbrel/**` are classified as **Tier 1 (`HITL_REQUIRED`)** in `docs/architecture/BOUNDED_CONTEXTS_AND_TIER_MAP.md`. Until the official `.s9pk` and Umbrel app manifests ship, home-server operators can run the standard BYOR stack via Docker Compose (`infra/compose/docker-compose.byor.yml`).
+:::
+
+## Core Packaging Constraints (`ADR-0006` §4.6)
+
+### 1. Immutable Edge-Baked Bundle (`pca-edge-caddy`)
+
+Home-node appliances cannot rely on host-path bind mounts into a cloned Git checkout. Both static web surfaces (`/srv/web` for `/app/` and `/srv/admin` for `/admin/`) are baked directly into a single immutable, `@sha256:`-pinned **`pca-edge-caddy`** image (`FROM caddy:2.9.1-alpine`, `0 MB` extra daemon RAM).
+
+### 2. Zero-Docker-Socket PDF Confinement
+
+Standard Start9 and Umbrel security policies prohibit mounting `/var/run/docker.sock` inside app containers. To preserve `services/pdf-sanitizer-worker` isolation identically across BYOR Compose, Start9, and Umbrel:
+
+- `services/pdf-sanitizer-worker` runs as a dedicated `--network=none` jailed sidecar daemon (`FROM scratch`, `~0.65 MB`, `USER 65534:65534`, `read_only: true`, `cap_drop: [ALL]`, `256m` memory cap, `30 s` kill timeout, 48-syscall `infra/seccomp/pdf-worker.json`).
+- `services/relay-server` communicates with the worker strictly over a **shared `noexec,nosuid` `tmpfs` Unix domain socket** guarded by a bounded `1`-job BYOR semaphore.
+- Zero Docker socket access is ever required.
+
+### 3. `.local` & `.onion` Admin Origins (`PCA_ADMIN_EXTRA_ORIGINS`)
+
+Start9 and Umbrel stewards commonly open admin interfaces over mDNS `.local` or Tor `.onion` addresses rather than public clearnet domains.
+
+- Operators can set an optional boot-time `PCA_ADMIN_EXTRA_ORIGINS` list scoped **strictly** to `/admin/` and `/api/v1/admin/*` `NIP-98` origin checks and HSTS-free `.onion` Caddy routing.
+- Boot fails closed on malformed entries, wildcards, or clearnet-bypass attempts.
+- Outbound `ssrf.rs` protections and the canonical clearnet `PCA_CANONICAL_WSS_URL` remain completely unchanged.
+
+### 4. Native `FROM scratch` Online Backup Hook (`--backup`)
+
+Because `relay-server` runs inside a shell-less `FROM scratch` container with no external `sqlite3` CLI, `ADR-0006` §4.6 specifies a native CLI hook:
+
+```bash
+/relay-server --backup /var/lib/pca/backups/relay-snapshot.db
+```
+
+This executes an online SQLite WAL **`VACUUM INTO`** snapshot alongside the append-only Tombstone Ledger export natively inside the static Rust binary, matching Start9 and Umbrel backup lifecycle hooks without downtime.
+
+## Release Verification Parity
+
+All Start9 and Umbrel artifacts follow the same reproducible signing contract defined in `ADR-0005`:
+
+- 7-point fail-closed boot preflight preserved verbatim
+- Bounded `stdout`/`journald <= 100 MB` zero-tax logging
+- Offline/hardware-signed release checksums (`SHA256SUMS.txt` + `.asc` + `.minisig`)

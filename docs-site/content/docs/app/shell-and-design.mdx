@@ -1,0 +1,43 @@
+---
+title: 7-Tab Shell & Design Contract
+description: Unified Flutter app shell architecture, canonical tokens, stift icon pipeline, accessibility invariants, and FOSS vs. Play/Web build flavors.
+---
+
+import StatusBadge from '../../../src/components/StatusBadge.astro';
+
+<StatusBadge kind="implemented" label="Implemented · apps/client_flutter & design/" />
+
+The Kijiji client (`apps/client_flutter/`) targets **Android (FOSS APK + optional Play flavor)**, **iOS**, **Desktop**, and **Offline Web Companion (`/app/`)** from one shared Flutter presentation layer and one shared Rust FFI runtime (`crates/app-runtime`).
+
+## Unified 7-Tab App Shell (`docs/design/DESIGN.md`)
+
+Every primary tab renders inside one consistent shell with zero per-screen style drift:
+
+1. **Adaptive Deep Espresso Header (`#1E1512`):** Curves cleanly (`rounded-t-[28px]`, `-mt-6`) into the overlapping **Warm Paper (`#F7F1E8`)** body sheet. Fixed top row pairs the `#F7931A` community weather glyph + active community or tab title on the left with a `>= 48×48px` `#F7F1E8` notification bell on the right.
+2. **Floating Cappuccino Dock (`#E2D2BE`):** Borderless pill capsule (`h-16`, soft warm elevation `0 8px 24px rgba(30,21,18,0.14)`, zero horizontal overflow down to `320×640`). Active tab rises `-16px` as a circular `#F7931A` Bitcoin Orange medallion with a `#1E1512` Deep Espresso stift icon.
+3. **Consistent Creation FAB (`+`):** Circular `52×52px` `#F7931A` button (`#1E1512` `plus.svg`) on `Market` and `Townsquare`.
+
+| Slot | Tab | Stift Icon | Primary Role |
+| :--- | :--- | :--- | :--- |
+| `1` | **Home** | `house.svg` | Role-adaptive Nostr dashboard (balance + Hide Balance, Agenda, Events, Rate, News, role-scoped `My Shop`) |
+| `2` | **Market** | `market-stall.svg` | Unified search + Deals/Discounts, P2P Products Grid, Verified Merchants, Local Merchant Map |
+| `3` | **Classroom** | `graduation-cap.svg` | Offline-first federated LMS (courses, audio/PDF, quizzes, Q&A, E2EE homework, drip unlock) |
+| `4` | **Townsquare** | `megaphone.svg` | `NIP-29` community channels, `NIP-65` International feed, `NIP-17`/`59` E2EE DMs |
+| `5` | **Workshop** | `wrench.svg` | Isolated community tools & Release 1.1 privacy-first AI helper (`DAG-02` / `SEC-EXP-03`) |
+| `6` | **Wallet** | `bitcoin.svg` | Non-custodial Spark/Lightning wallet, Contacts, History + Counter Receipt, Calculator, POS, Advanced L1 |
+| `7` | **Settings** | `gear.svg` | Profile, 2-Part Backup Kit, Spend PIN, Relays/Communities, Merchant Staff, Language/RTL, Appearance |
+
+## Design & Accessibility Invariants
+
+- **Single Token Source:** `design/tokens.json` -> `design/tools/build-tokens.ps1` -> `design/tokens.css` (kept in lockstep with `apps/client_flutter/lib/presentation/theme.dart` via `-CheckThemeDrift`).
+- **Single Icon Canon:** All 220 filled marker SVGs live in `design/icons/svg-stift/*.svg` (`48×48`, `fill="currentColor"`). `design/icons/tools/export-flutter.ps1` compiles them into `apps/client_flutter/lib/presentation/widgets/stift_icons_data.dart`. `Icons.*` and `CupertinoIcons.*` are blocked by `apps/client_flutter/test/stift_icon_set_test.dart`.
+- **WCAG AAA Ink Hard Rule:** Never place `#FFFFFF` text or icons on `#E5B22D` (Mustard), `#F9C53D` (Sun Gold), or `#F7931A` (Bitcoin Orange). Always use `#1E1512` (Deep Espresso).
+- **Localization & RTL (`apps/client_flutter/l10n/`):** Ships `en`, `fr`, `sw`, and `ur` (Urdu full RTL mirroring with LTR directional isolation on sats/fiat amounts, BOLT11 strings, and `bc1` addresses).
+
+## Build Flavors & Web Companion Security (`ADR-0002`)
+
+| Flavor / Target | Packaging & Security Posture |
+| :--- | :--- |
+| **`foss` Android APK (Primary)** | `--split-per-abi` (`arm64-v8a`, `armeabi-v7a`), `<= 35 MB`, zero GMS/Firebase/MLKit, UnifiedPush blind wakeups, FOSS ZXing QR scanner, package ID `org.kijiji.community`. |
+| **`play` Android Flavor** | Optional FCM blind wakeup behind `PushNotificationPort` (identical 3-field zero-content payload). |
+| **Web Companion (`/app/`)** | Fail-closed `OQ-EXP-04`: signs via `NIP-46` QR pair or `NIP-07` extension only. **Zero** seeds, `nsec`, or `NIP-47` URIs in `IndexedDB`/`localStorage`/Cache API; volatile RAM wiped on sign-out, `300 s` idle lock, or `pagehide`/`beforeunload`; SHA-384 SRI verified. |

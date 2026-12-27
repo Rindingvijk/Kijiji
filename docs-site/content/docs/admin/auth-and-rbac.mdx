@@ -1,0 +1,58 @@
+---
+title: Auth, Sessions & RBAC
+description: Passwordless NIP-07/NIP-46 login, same-origin /admin/ packaging, Tier-1 auth_nip98.rs verification, hashed RAM sessions, and per-module RBAC.
+---
+
+import StatusBadge from '../../../src/components/StatusBadge.astro';
+
+<StatusBadge kind="planned" label="Planned · ADR-0006 §4.3 Spec" />
+
+The Kijiji Community Admin Dashboard (`/admin/`) is designed as an **immutable, edge-baked static SPA** (`apps/admin_web/**`, **Tier 1 `HITL_REQUIRED`**) served strictly same-origin on `https://relay.example.org/admin/` with `~0 MB` extra steady-state server RAM and zero server custody of steward private keys.
+
+## Origin & CSP Hardening
+
+- **Single Canonical Origin:** `/admin/` lives exclusively under `{$PCA_RELAY_HOST}/admin/`. On the isolated media origin `{$PCA_MEDIA_HOST}`, `/admin` and `/admin/*` return `404`.
+- **Tighter CSP than `/app/`:** Zero `'wasm-unsafe-eval'`, zero `'unsafe-inline'`, zero `'unsafe-eval'`, zero wildcard CORS, and build-time **SHA-384 SRI** verified by `scripts/verify_web_sri_and_csp.mjs`:
+
+```text
+default-src 'self';
+script-src 'self';
+style-src 'self';
+img-src 'self' https://media.example.org data:;
+connect-src 'self' wss://relay.example.org;
+object-src 'none';
+base-uri 'none';
+frame-ancestors 'none';
+form-action 'self'
+```
+
+- **Zero DOM-XSS Sinks (`SEC-ADR06-04`):** CI static lint (`scripts/check_governance_ci.mjs`) fails closed on any use of `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`, `eval`, `new Function`, or inline `on*` handlers anywhere under `apps/admin_web/**`. Icons render strictly via safe DOM SVG construction (`createElementNS`) from `design/icons/svg-stift/*.svg`.
+
+## Passwordless Authentication & Session Model
+
+There are **zero passwords, zero email accounts, and zero `nsec` paste inputs**. Stewards authenticate exclusively via **`NIP-07`** browser extension or **`NIP-46`** mobile companion signer (`NIP-44` encryption only; mobile Spend PIN confirmation on Tier-1 mutations).
+
+### Mutating Endpoints (`/api/v1/admin/*` — `POST`/`PUT`/`PATCH`/`DELETE`)
+
+Gated by `FF_ADMIN_API_WRITES_ENABLED` (default `true`):
+
+- Verified via **Tier-1 `services/relay-server/src/auth_nip98.rs`** (extracted out of Tier-2 `ws_transport` to prevent dependency inversion).
+- Requires a fresh single-use **`NIP-98` (`kind:27235`)** header (`±60 s` clock skew, exact origin + path `u` tag, SHA-256 request body binding, `120 s` replay cache).
+- **Zero query parameters** permitted on mutating endpoints.
+- Enforces `Origin` + `Sec-Fetch-Site: same-origin` CSRF verification, `Cache-Control: no-store`, and appends every mutation to the SHA-256 hash-chained `moderation_audit_log`.
+
+### Read-Only Sessions (`adm_<32lowerhex>`)
+
+- Server mints a 128-bit `EntropyPort` bearer token (`adm_<32lowerhex>`) and stores **only its SHA-256 hash** in a bounded RAM map (`MAX_ADMIN_ACTIVE_SESSIONS = 256`, constant-time comparison).
+- Enforces **both** a `300 s` sliding idle timeout and a `900 s` absolute TTL (`ClockPort`).
+- Zeroized immediately on sign-out, expiry, or role-epoch revocation; never persisted to `localStorage` or `IndexedDB`.
+
+## Per-Module RBAC Matrix
+
+| Community Role | Module 1 (Relay / Profile / Export) | Module 2 (Members / Invites / Tree) | Module 3 (Classroom / Library / Progress) | Module 4 (Opt-In AI / MCP) |
+| :--- | :--- | :--- | :--- | :--- |
+| **`Owner`** | Full (incl. client-signed `kind:30078` Sovereign Exit & ownership actions) | Full (incl. Board/Mod management & invite-tree revoke) | Full (own-addressed E2EE `kind:1059`) | Full (when enabled) |
+| **`BoardAdmin`** | Full (except `Owner`-only transfer / last-owner) | Full non-`Owner` (cannot revoke `Owner`) | Full (own-addressed E2EE `kind:1059`) | Full (when enabled) |
+| **`Educator`** | Denied (`403`) | Denied (`403`) | **Allowed** (authoring, Library import, own-addressed E2EE Student Progress & `NIP-58` certs) | Denied (`403`) |
+| **`Moderator`** | Denied (`403`) | **Non-Steward Moderation ONLY** (cannot edit or revoke `Owner`, `BoardAdmin`, or `Moderator`) | Denied (`403`) | Denied (`403`) |
+| **All Other Roles (`VerifiedMerchant`..`Tourist`)** | Denied (`403`) | Denied (`403`) | Denied (`403`) | Denied (`403`) |

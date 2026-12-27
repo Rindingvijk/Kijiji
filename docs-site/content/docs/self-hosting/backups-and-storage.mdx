@@ -1,0 +1,105 @@
+---
+title: Backups & Dual Storage
+description: SQLite WAL and PostgreSQL 16+ schema parity, online backup procedures, pgBackRest archiving, and Tombstone Ledger non-resurrection rules.
+---
+
+import StatusBadge from '../../../src/components/StatusBadge.astro';
+
+<StatusBadge kind="implemented" label="Implemented · Dual SQLite / Postgres + Tombstone Ledger" />
+
+`services/relay-server` embeds forward SQL migrations via `include_str!` (`0` `.sqlx/` macro caches) with strict parity across both storage engines, verified continuously by `just test-storage-parity`.
+
+## Migration Schema Inventory (`migrations/`)
+
+Both `migrations/relay_sqlite/` and `migrations/relay_postgres/` maintain paired forward migrations (plus drill-only `.down.sql` files — **zero** production `migrate down`):
+
+| Migration | Purpose |
+| :--- | :--- |
+| `0001_initial_schema.sql` | Core `nostr_events`, `event_channel_scopes`, `blossom_blobs`, `blossom_denylist`, `community_members`, `moderation_audit_log`, and `backup_tombstone_ledger`. |
+| `0002_handles_profiles_and_zaps.sql` | `community_handles`, `released_handle_cooldowns`, and `zap_receipt_payments` (`kind:9735` idempotency). |
+| `0003_admission_invites.sql` | `admission_invites` (`code_sha256` PK, role allowlist, `max_uses`) and `admission_invite_claims`. |
+| `0004_merchant_storefronts.sql` | `ADR-0007` `verified_merchant_storefronts` (`public_shop_lat_e5`/`lon_e5`, opt-in pin & OSM consent) and `regional_btcmap_merchants`. |
+| `0005_admin_map_config_and_osm_fields.sql` | Singleton `community_map_config` (center, radius lock, tile proxy & pure OSM Overpass sync state) plus OSM fields on `regional_btcmap_merchants`. |
+| `0006_merchant_claims_shop_invites_and_sign_queue.sql` | `admission_invite_shop_links`, `merchant_verification_claims`, and `admin_sign_requests` (`srq_` phone signing queue). |
+| `0007_admin_profile_townsquare_and_chats.sql` | `community_profile_config`, `townsquare_report_signals`, and `admin_governance_sign_requests` (`gsq_` governance signing queue). |
+
+*(All `0001..0007` forward migrations run identically on SQLite WAL and PostgreSQL 16+. Planned `ADR-0006` expansion migrations add `physical_qr_nonces`, `merchant_pop_redemptions`, `admin_invite_codes`, `community_runtime_policy`, and `classroom_import_provenance`.)*
+
+## Recovery Objectives & Retention
+
+From `docs/ops/STAGING_AND_BYOR_DEPLOYMENT_RUNBOOK.md`:
+
+- **RPO:** `<= 15 minutes`
+- **RTO:** `<= 4 hours` (`< 60 minutes` target for single-community restore)
+- **Retention:** `48 h` hourly/15-minute incrementals, `30 d` daily, `90 d` (`13` weeks) weekly
+- **Key separation:** Store the backup encryption key (split-KEK) strictly outside the database and Blossom volumes.
+
+## Path A: BYOR SQLite WAL Online Backup
+
+Never copy a live `relay.db` file with `cp`, and never run an interactive host `sqlite3` write process against the mounted volume. Blossom blobs currently reside atomically inside `blossom_blobs.payload` in `relay.db`.
+
+Run an ephemeral, network-isolated, read-only `sqlite3` container (`keinos/sqlite3` digest-pinned) against the `relay_data` Docker volume:
+
+```bash
+# 1. Create consistent online WAL snapshot into a staging directory
+docker run --rm --network=none --read-only --cap-drop=ALL --user 65534:65534 \
+  -v relay_data:/var/lib/pca:ro \
+  -v /var/backups/kijiji-stage:/stage \
+  keinos/sqlite3@sha256:<DIGEST> \
+  -readonly -cmd ".timeout 10000" /var/lib/pca/relay.db ".backup '/stage/relay.db'"
+
+# 2. Verify snapshot integrity
+docker run --rm --network=none --read-only --cap-drop=ALL --user 65534:65534 \
+  -v /var/backups/kijiji-stage:/stage:ro \
+  keinos/sqlite3@sha256:<DIGEST> \
+  /stage/relay.db "PRAGMA quick_check;"
+
+# 3. Export append-only tombstones & denylist, then upload AEAD-encrypted via restic
+restic -r s3:https://s3.example.org/kijiji-backups backup /var/backups/kijiji-stage
+```
+
+### Turnkey BYOR Ops Scripts & `systemd` Timers (`infra/`)
+
+Self-hosters can automate backups, verified restores, and periodic node healthchecks using the repo's BYOR operations scripts and `systemd` timer units:
+
+- **Operations scripts (`infra/scripts/`):**
+  - `infra/scripts/kijiji-byor-backup.sh` — Performs consistent online SQLite WAL snapshots, integrity checks, and tombstone/denylist exports.
+  - `infra/scripts/kijiji-byor-restore.sh` — Executes the fail-closed restore sequence with tombstone & denylist non-resurrection enforcement before reopening traffic.
+  - `infra/scripts/kijiji-byor-healthcheck.sh` — Probes relay health/readiness and verifies operational invariants on the BYOR host.
+- **Automated `systemd` timers (`infra/systemd/`):**
+  - `infra/systemd/kijiji-byor-backup.service` + `infra/systemd/kijiji-byor-backup.timer`
+  - `infra/systemd/kijiji-byor-healthcheck.service` + `infra/systemd/kijiji-byor-healthcheck.timer`
+
+## Automated Blossom Orphan GC & Storage Circuit-Breaker
+
+`services/relay-server` automatically bounds embedded Blossom disk growth across both SQLite WAL and PostgreSQL deployments:
+
+- **Orphan & Hard-TTL Garbage Collection:**
+  - **Quarantined blobs:** Reclaimed automatically after **`24 h`** (`86,400 s`).
+  - **Unreferenced Class `B-1` blobs:** Reclaimed automatically after a **`7 d`** (`7 × 86,400 s`) grace period.
+  - **Class `B-2` E2EE blobs:** Enforced against the canonical **`90 d`** hard TTL (`HOMEWORK_CLASS_B2_HARD_TTL_DAYS = 90`).
+- **Storage Circuit-Breaker (`507 Insufficient Storage`):** Once Blossom storage usage reaches or exceeds **`>= 95%`** of the configured quota (`PCA_BLOSSOM_DISK_CIRCUIT_BREAKER_PCT`, default `95`, configurable `50..=99` against `PCA_BLOSSOM_MAX_BYTES` [default `2 GiB`] and optional `PCA_DATA_DIR_MAX_BYTES`), new uploads fail closed with **`HTTP 507 Insufficient Storage`** while reads, messaging, Wallet, and Classroom remain online.
+
+## Path B: Managed PostgreSQL 16+ Backup
+
+Managed deployments run PostgreSQL `16.8` with mandatory TLS `>= 1.2` and SCRAM-SHA-256 (`infra/compose/pg_hba.conf`). Configure continuous WAL archiving with **`pgBackRest`**:
+
+- `archive_mode = on`, `archive_timeout = 900` (`15 min` RPO ceiling)
+- `aes-256-cbc` off-host S3 repository
+- `repo1-retention-diff = 30` (daily) and `repo1-retention-full = 13` (weekly)
+
+## Tombstone Ledger Non-Resurrection (`NEG-11`)
+
+When a member deletes content or a steward purges abusive media, `services/relay-server/src/tombstone_ledger.rs` atomically records `(artifact_type IN ('event','blob'), artifact_id, purged_at_unix, reason_code)` in `backup_tombstone_ledger`.
+
+**Mandatory restore sequence (before reopening external Caddy traffic):**
+
+1. Stop Caddy so no clients connect during recovery.
+2. Restore the database snapshot (`relay.db` or `pgBackRest` PITR target).
+3. Union the restored database's tombstones with the **latest off-host `tombstone_ledger.json` and `blossom_denylist.json`**.
+4. Purge any matching rows from `zap_receipt_payments`, `nostr_events`, and `blossom_blobs`.
+5. Assert all four invariants before starting Caddy:
+   - `0` resurrected tombstoned events
+   - `0` resurrected or denylisted Blossom blobs
+   - `0` Class B-2 rows with `uploader_pubkey IS NOT NULL`
+   - `0` persisted ephemeral auth events (`kind IN (22242, 27235)`)

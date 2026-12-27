@@ -1,0 +1,69 @@
+---
+title: 1-Click Sovereign Exit
+description: Cryptographically verified community export and fresh-database import with cross-engine SQLite/PostgreSQL parity and tombstone non-resurrection.
+---
+
+import StatusBadge from '../../../src/components/StatusBadge.astro';
+
+<StatusBadge kind="implemented" label="Implemented · sovereign_export.rs" />
+
+Every Kijiji community can leave a managed host or migrate hardware at any time without losing its history, member governance, handles, or media. The full export/import contract lives in `services/relay-server/src/sovereign_export.rs` and is tested across engines (`Managed PostgreSQL 16 -> Fresh BYOR SQLite WAL`) in `just test-storage-parity`.
+
+## Bundle Structure & Cryptographic Manifest
+
+A `SovereignExportBundle` contains three top-level fields:
+
+```json
+{
+  "payload": { "...": "canonical JSON tables" },
+  "manifest_sha256": "<64-char lowercase hex SHA-256 of payload>",
+  "manifest_event": {
+    "kind": 30078,
+    "content": "sovereign-exit-manifest-v1",
+    "tags": [
+      ["d", "sovereign-export:<community_slug>"],
+      ["manifest_sha256", "<64-char hex>"]
+    ]
+  }
+}
+```
+
+- **Signature binding:** `manifest_event` (`kind:30078`) is BIP-340 Schnorr signed by `OWNER_PUBKEY`, binding the exact `manifest_sha256` to the community slug.
+- **Zero server key custody (`ADR-0006` §4.3):** In the planned `/admin/` Module 1 UI, the Owner signs `manifest_event` client-side in the browser via `NIP-07` or `NIP-46` so the relay never handles the Owner's private key.
+
+## Included vs. Excluded Data
+
+### Included in `SovereignExportPayload`
+
+| Dataset | Details & Integrity Checks |
+| :--- | :--- |
+| `nostr_events` & `event_channel_scopes` | Ordered `(created_at ASC, id ASC)`. Excludes ephemeral `kind:22242`/`27235`, expired `NIP-40` events, and tombstoned event IDs. |
+| `blossom_blobs` | Index + raw payloads (`blossom_blobs_hex`). Excludes tombstoned and denylisted hashes; enforces `uploader_pubkey == null` on Class B-2, exact SHA-256 match, size match, and MIME allowlist. |
+| `blossom_denylist` | Permanently blocked SHA-256 hashes (`denylist_sha256`). |
+| `community_members` | Roles, `enrolled_cohorts`, `pinned_payout_target`, `payout_target_updated_at_unix`, `delegated_shop_pubkey`, timestamps, and `is_banned`. |
+| `community_handles` & `released_handle_cooldowns` | Normalized handles, confusable skeletons, profile slots (`personal` / `shop`), and active cooldown records. |
+| `zap_receipt_payments` | Verified `kind:9735` zap payment rows (excluding tombstoned receipt IDs). |
+| `moderation_audit_log` | Complete SHA-256 hash-chained audit history (`verify_audit_chain`). |
+| `backup_tombstone_ledger` | Append-only purge tombstones guaranteeing non-resurrection on restore/import. |
+
+*(Planned `ADR-0006`/`ADR-0007` schema extensions not yet wired into `sovereign_export.rs`: `verified_merchant_storefronts`, `community_runtime_policy`, and `classroom_import_provenance`.)*
+
+### Explicitly Excluded From Exports
+
+- Ephemeral auth events (`kind:22242`, `kind:27235`) and expired `NIP-40` events
+- Tombstoned events/blobs and denylisted Blossom hashes
+- Transient admission records (`admission_invites`, `admission_invite_claims`, and planned `physical_qr_nonces`, `merchant_pop_redemptions`, `/admin/` RAM bearer sessions)
+- Re-fetchable caches (`regional_btcmap_merchants`, RAM POS display sessions, IP rate limiters, tile cache)
+- Host secrets (TLS private keys, DB passwords, scanner configs, `osm_oauth_credentials`)
+- `NIP-56` reporter pubkeys and all member wallet seeds / `nsec` keys
+
+## Fresh-DB Import Verification (`import_community_bundle_into_fresh_db`)
+
+Before opening the destination database transaction, the importer verifies 100% of the bundle fail-closed:
+
+1. Verifies the Owner's BIP-340 signature on `kind:30078` and recomputes `SHA-256(payload) == manifest_sha256`.
+2. Validates the full SHA-256 `moderation_audit_log` hash chain (`verify_audit_chain`).
+3. Computes the union of any pre-existing target tombstones/denylists with the bundle's tombstones/denylists and purges matching rows so deleted artifacts can **never** resurrect (`NEG-11`).
+4. Verifies every Nostr event's BIP-340 signature, `NIP-04` ban, `NIP-70` local community scope, `NIP-40` expiration, and `kind:9735` inner `kind:9734` relay-tag and scope binding.
+5. Verifies every Blossom blob's SHA-256, byte length, MIME allowlist, and `uploader_pubkey == null` on Class B-2.
+6. Writes the complete verified dataset inside a single serialized dual-engine write transaction.

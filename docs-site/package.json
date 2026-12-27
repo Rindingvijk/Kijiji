@@ -1,0 +1,24 @@
+{
+  "name": "kijiji-docs-site",
+  "type": "module",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "astro dev --port 4322",
+    "check": "astro check",
+    "lint:docs": "node scripts/lint-docs.mjs",
+    "build": "node scripts/lint-docs.mjs --source-only && astro build && node scripts/generate-llms.mjs && node scripts/lint-docs.mjs --dist-only",
+    "preview": "astro preview --port 4322"
+  },
+  "dependencies": {
+    "@astrojs/starlight": "^0.34.3",
+    "@fontsource/jetbrains-mono": "^5.2.5",
+    "@fontsource/public-sans": "^5.2.5",
+    "astro": "^5.7.0"
+  },
+  "devDependencies": {
+    "@astrojs/check": "^0.9.4",
+    "@types/node": "^22.13.10",
+    "typescript": "^5.8.2"
+  }
+}

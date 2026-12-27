@@ -148,3 +148,7 @@ pub const MEMBER_GROUP_CREATE_MAX_PER_24H: usize = 3;
 pub const MEMBER_GROUP_CREATE_WINDOW_SECS: i64 = 86_400;
 pub const MAX_PINNED_TOWNSQUARE_POSTS: usize = 2;
 pub const MAX_TOWNSQUARE_IMAGES: usize = 4;
+
+/// Canonical Classroom `quiz_schema_v1` question ceiling (`ADR-0006` §9.2 & §13.2).
+/// Enforced uniformly across Flutter/Rust client runtime and Relay Admin API.
+pub const CLASSROOM_QUIZ_MAX_QUESTIONS: usize = 20;

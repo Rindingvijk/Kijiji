@@ -16,7 +16,7 @@
 //!    uses bounded `try_send` so slow consumers cannot OOM `$5/mo` BYOR nodes!
 
 use core_protocol_engine::channel_acl::{
-    can_read_channel, can_read_event_for_pubkey, ChannelAclPolicy,
+    can_read_channel, can_read_event_for_pubkey_with_classroom_acl, ChannelAclPolicy,
 };
 use core_types::{CommunityRole, DomainError, ErrorCode, NostrEventEnvelope};
 use std::collections::BTreeMap;
@@ -232,10 +232,10 @@ impl LiveSubscriptionRegistry {
     }
 
     /// Sends a backfill `EVENT` or `EOSE` frame ONLY while holding the lock and confirming `sub_gen`
-    /// is still alive & authorized — enforcing BOTH event tags AND inherited `effective_channel_scope`
-    /// (e.g., `kind: 9735` targeting `#program-mothers` — `SEC-P4S1-05`, `SEC-P4S5-01`)!
+    /// is still alive & authorized — enforcing event tags, per-course `kind:30023` Classroom ACLs
+    /// (`FA1`, `MED-1`), AND inherited `effective_channel_scope` (`SEC-P4S1-05`, `SEC-P4S5-01`)!
     #[allow(clippy::too_many_arguments)]
-    pub fn send_backfill_frame_if_alive(
+    pub fn send_backfill_frame_if_alive_with_classroom_acl(
         &self,
         tenant_id: &str,
         pubkey: &str,
@@ -244,6 +244,7 @@ impl LiveSubscriptionRegistry {
         expected_gen: u64,
         event_opt: Option<&NostrEventEnvelope>,
         effective_channel_scope: Option<&str>,
+        lesson_course_allowed_roles: Option<&[CommunityRole]>,
         frame: String,
     ) -> bool {
         let Ok(guard) = self.inner.lock() else {
@@ -253,7 +254,13 @@ impl LiveSubscriptionRegistry {
             return false;
         };
         if let Some(ev) = event_opt {
-            if !can_read_event_for_pubkey(ev, pubkey, roles, policy) {
+            if !can_read_event_for_pubkey_with_classroom_acl(
+                ev,
+                pubkey,
+                roles,
+                policy,
+                lesson_course_allowed_roles,
+            ) {
                 return false;
             }
         }
@@ -273,6 +280,34 @@ impl LiveSubscriptionRegistry {
             return false;
         };
         sub.tx.try_send(frame).is_ok()
+    }
+
+    /// Sends a backfill `EVENT` or `EOSE` frame ONLY while holding the lock and confirming `sub_gen`
+    /// is still alive & authorized — enforcing BOTH event tags AND inherited `effective_channel_scope`
+    /// (e.g., `kind: 9735` targeting `#program-mothers` — `SEC-P4S1-05`, `SEC-P4S5-01`)!
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_backfill_frame_if_alive(
+        &self,
+        tenant_id: &str,
+        pubkey: &str,
+        conn_id: u64,
+        sub_id: &str,
+        expected_gen: u64,
+        event_opt: Option<&NostrEventEnvelope>,
+        effective_channel_scope: Option<&str>,
+        frame: String,
+    ) -> bool {
+        self.send_backfill_frame_if_alive_with_classroom_acl(
+            tenant_id,
+            pubkey,
+            conn_id,
+            sub_id,
+            expected_gen,
+            event_opt,
+            effective_channel_scope,
+            None,
+            frame,
+        )
     }
 
     /// Unregisters a single `CLOSE`d subscription.
@@ -306,14 +341,15 @@ impl LiveSubscriptionRegistry {
     }
 
     /// Broadcasts a newly accepted event atomically inside the SAME lock that owns `member_acls`
-    /// and `by_member`, enforcing `can_read_event_for_pubkey` (`kind:1059` recipient isolation +
-    /// `h`/`d`/`cohort` ACLs) AND inherited `effective_channel_scope` (e.g., `kind: 9735` targeting
-    /// `#program-mothers` — `SEC-P4S1-04`, `SEC-P4S1-05`, `SEC-P4S1-09`, `SEC-P4S5-01`).
-    pub fn broadcast_authorized_event(
+    /// and `by_member`, enforcing `can_read_event_for_pubkey_with_classroom_acl` (`kind:1059`
+    /// recipient isolation + `kind:30023` course ACLs + `h`/`d`/`cohort` ACLs) AND inherited
+    /// `effective_channel_scope` (`FA1`, `MED-1`, `SEC-P4S1-04`, `SEC-P4S1-05`, `SEC-P4S5-01`).
+    pub fn broadcast_authorized_event_with_classroom_acl(
         &self,
         tenant_id: &str,
         event: &NostrEventEnvelope,
         effective_channel_scope: Option<&str>,
+        lesson_course_allowed_roles: Option<&[CommunityRole]>,
     ) -> usize {
         let mut delivered = 0usize;
         let mut event_scopes =
@@ -335,7 +371,13 @@ impl LiveSubscriptionRegistry {
             let Some((roles, policy)) = guard.member_acls.get(pubkey) else {
                 continue;
             };
-            if !can_read_event_for_pubkey(event, pubkey, roles, policy) {
+            if !can_read_event_for_pubkey_with_classroom_acl(
+                event,
+                pubkey,
+                roles,
+                policy,
+                lesson_course_allowed_roles,
+            ) {
                 continue;
             }
             if let Some(scope) = effective_channel_scope {
@@ -365,6 +407,24 @@ impl LiveSubscriptionRegistry {
             }
         }
         delivered
+    }
+
+    /// Broadcasts a newly accepted event atomically inside the SAME lock that owns `member_acls`
+    /// and `by_member`, enforcing `can_read_event_for_pubkey` (`kind:1059` recipient isolation +
+    /// `h`/`d`/`cohort` ACLs) AND inherited `effective_channel_scope` (e.g., `kind: 9735` targeting
+    /// `#program-mothers` — `SEC-P4S1-04`, `SEC-P4S1-05`, `SEC-P4S1-09`, `SEC-P4S5-01`).
+    pub fn broadcast_authorized_event(
+        &self,
+        tenant_id: &str,
+        event: &NostrEventEnvelope,
+        effective_channel_scope: Option<&str>,
+    ) -> usize {
+        self.broadcast_authorized_event_with_classroom_acl(
+            tenant_id,
+            event,
+            effective_channel_scope,
+            None,
+        )
     }
 
     /// Returns total active subscriptions currently registered.

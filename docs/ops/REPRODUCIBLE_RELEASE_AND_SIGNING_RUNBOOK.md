@@ -2,9 +2,9 @@
 
 - **Document Status:** `Phase 5 Slice 5.4d Operational Runbook & Live Reproducibility Evidence — Unanimous 4/4 Independent Gate PASS (Air-Gapped RC Hardware Signing Ceremony Pending Q5)`
 - **Owner Role:** `deploy-ops` *(Exclusive Write Path: `docs/ops/**`; `author != verifier` enforced)*
-- **Date (UTC):** `2026-12-15`
-- **Human Operator Approved Tier-1 HITL Scope (`2026-12-15`, Ramon Korpel):**
-  - Canonical Android `applicationId`: **`org.bitcoinbabies.community`** (`foss` sovereign flavor).
+- **Date (UTC):** `2026-12-27` *(updated from `2026-12-15` Slice 5.4d baseline for neutral Kijiji `org.kijiji.community` + `getkijiji.com` branding per `ADR-0006` & Fase A)*
+- **Human Operator Approved Tier-1 HITL Scope (`2026-12-15` & `2026-12-27`, Ramon Korpel):**
+  - Canonical Android `applicationId`: **`org.kijiji.community`** (`foss` sovereign flavor; official neutral Kijiji brand domain **`getkijiji.com`**; supersedes the pre-`ADR-0006` Slice 5.4d package ID).
   - Live unsigned `--network=none` dual-container reproducible APK verification executed in Slice 5.4d (`GC5-09`); air-gapped / hardware-backed release signing ceremony (`Q5`) executed by the Human maintainer strictly at Release Candidate cut.
 - **Accepted ADRs & Security Invariants Honored (`0` deviations):**
   - [`ADR-0002`](../adr/ADR-0002-client-platform-and-shared-core.md) *(Flutter + Shared Rust Core, `foss` vs. `play` flavors, `<= 35 MB` split-ABI budget, Hardware Keystore / `FLAG_SECURE`, Web SRI + strict CSP)*
@@ -43,7 +43,7 @@ The Tier-1 hermetic container builder (`.ci/reproducible-apk/Dockerfile`, target
 ### 1.2 Sovereign `foss` Android Flavor Security Contract (`ADR-0002` §4)
 
 Every `foss` release APK built under `apps/client_flutter/android/` MUST enforce all six invariants below:
-1. **Canonical Application ID:** `org.bitcoinbabies.community` (distinct from any debug/test suffix).
+1. **Canonical Application ID:** `org.kijiji.community` (neutral Kijiji platform package ID on `getkijiji.com`; distinct from any debug/test suffix).
 2. **Zero Proprietary Google Blobs (`SEC-EXP-04`):** Strictly `0` `com.google.android.gms.*`, `com.google.firebase.*`, `com.google.mlkit.*`, or Play Core classes; uses FOSS ZXing QR scanning and FOSS UnifiedPush (with `100%` app functionality when push is disabled).
 3. **Key Custody & Anti-Extraction Manifest Hardening:** `android:allowBackup="false"`, `android:fullBackupContent="false"`, `android:usesCleartextTraffic="false"`, hardware-backed Android Keystore / StrongBox (`flutter_secure_storage`), and **`WindowManager.LayoutParams.FLAG_SECURE`** enforced on seed backup, recovery, and Spend PIN screens.
 4. **Unsigned Output Strictly Enforced in Builder:** `signingConfig = null` on the hermetic `foss` unsigned release build so the container emits `foss-arm64-v8a-unsigned.apk` and `foss-armeabi-v7a-unsigned.apk` with **`0` signature blocks**.
@@ -172,13 +172,13 @@ KS_PASS_FILE="/mnt/offline-vault/ks.pass"   # chmod 400 offline file — NEVER p
 # Verify 16 KiB `.so` page alignment & sign BOTH ABIs with v2 + v3 ONLY (`--v1-signing-enabled false`)
 for abi in arm64-v8a armeabi-v7a; do
   unsigned="foss-${abi}-unsigned.apk"
-  signed="org.bitcoinbabies.community-${RELEASE_TAG}-foss-${abi}.apk"
+  signed="org.kijiji.community-${RELEASE_TAG}-foss-${abi}.apk"
 
   # Unsigned APKs emitted by `.ci/reproducible-apk/build_reproducible_apk.sh` are already
   # 16 KiB `.so` page-aligned (`zipalign -P 16 -f 4`). Verify directly before signing;
   # NEVER run `zipalign -p 4` (which downgrades 16 KiB page alignment to 4 KiB)!
   # If ever re-aligning an unaligned APK, use strictly:
-  #   aligned="org.bitcoinbabies.community-${RELEASE_TAG}-foss-${abi}-aligned.apk"
+  #   aligned="org.kijiji.community-${RELEASE_TAG}-foss-${abi}-aligned.apk"
   #   zipalign -P 16 -f -v 4 "${unsigned}" "${aligned}" && zipalign -c -P 16 4 "${aligned}"
   zipalign -c -P 16 4 "${unsigned}"
 
@@ -209,8 +209,8 @@ Combine every release artifact into one sorted canonical manifest covering signe
 ```bash
 {
   # 1. Signed FOSS Android APKs (v2+v3)
-  sha256sum "org.bitcoinbabies.community-${RELEASE_TAG}-foss-arm64-v8a.apk"
-  sha256sum "org.bitcoinbabies.community-${RELEASE_TAG}-foss-armeabi-v7a.apk"
+  sha256sum "org.kijiji.community-${RELEASE_TAG}-foss-arm64-v8a.apk"
+  sha256sum "org.kijiji.community-${RELEASE_TAG}-foss-armeabi-v7a.apk"
 
   # 2. Unsigned Reproducible FOSS APKs (third-party --network=none diff reference)
   sha256sum "foss-arm64-v8a-unsigned.apk"
@@ -260,9 +260,9 @@ minisign -Vm SHA256SUMS.txt \
 
 1. **Nostr Release Event (`kind:30063`, Zapstore & Sovereign Relay Compatible):**
    On the offline/hardware signer holding the pinned **Project Release `npub`** (never an individual community `owner_pubkey` and never stored in CI), sign a Nostr `kind:30063` release event containing:
-   - `["d", "org.bitcoinbabies.community"]`
+   - `["d", "org.kijiji.community"]`
    - `["version", "<RELEASE_TAG>"]`
-   - `["i", "org.bitcoinbabies.community"]`
+   - `["i", "org.kijiji.community"]`
    - `["x", "<ARM64_SIGNED_APK_SHA256>"]` and `["x", "<ARMV7_SIGNED_APK_SHA256>"]`
    - `["c", "<PINNED_APK_SIGNING_CERT_SHA256>"]`
    - `["r", "<DIRECT_RELEASE_HTTPS_URL>"]` and `["r", "<COMMUNITY_RELAY_MIRROR_URL>"]`
@@ -290,7 +290,7 @@ minisign -Vm SHA256SUMS.txt \
 |---|---|---|---|
 | **Direct Releases** *(GitHub / Forgejo Releases)* | Signed `foss` split-ABI APKs (`arm64-v8a`, `armeabi-v7a`) + unsigned APKs + `SHA256SUMS.txt` + `.asc` + `.minisig` + Web SRI tarball + Desktop binaries | OpenPGP fingerprint + `minisign` pubkey + APK v2/v3 cert SHA-256 | Upload signed artifacts strictly **after** local verification of `.asc`, `.minisig`, `sha256sum -c`, and `apksigner verify`. Never attach CI-built unsigned APKs as user-facing installers without clear `-unsigned` naming. |
 | **Community Relay Mirror** | Signed `foss` APKs + `SHA256SUMS.txt` + `.asc` + `.minisig` | Same pinned OpenPGP / `minisign` / APK cert SHA-256 + signed `kind:30063` event | Mirror verified release artifacts onto community-hosted Class A Blossom or static HTTPS `/releases/` origin so local African/Kenyan/Burundian/Pakistani communities can install over low-bandwidth local links without GitHub dependency. |
-| **Obtainium** | Tracks Direct Releases (`foss` split-ABI APKs) | Pinned APK signing certificate SHA-256 + matching `org.bitcoinbabies.community` | Publish canonical Obtainium JSON config pinning `org.bitcoinbabies.community` and matching regex `org\.bitcoinbabies\.community-.*-foss-(arm64-v8a\|armeabi-v7a)\.apk$` (never matching `-unsigned.apk`). |
+| **Obtainium** | Tracks Direct Releases (`foss` split-ABI APKs) | Pinned APK signing certificate SHA-256 + matching `org.kijiji.community` | Publish canonical Obtainium JSON config pinning `org.kijiji.community` and matching regex `org\.kijiji\.community-.*-foss-(arm64-v8a\|armeabi-v7a)\.apk$` (never matching `-unsigned.apk`). |
 | **Zapstore** | Signed `foss` APKs via Nostr `kind:30063` release event | Pinned Project Release `npub` + APK v2/v3 signing certificate SHA-256 | Publish signed `kind:30063` event (§3.5) to Zapstore relays & community relays; verify Zapstore client displays verified Release `npub` and exact SHA-256 hash. |
 | **F-Droid** | `foss` flavor (`dependenciesInfo = false`, `0` GMS/FCM) | F-Droid clean-room reproducible build verifier (`Binaries:` matching upstream signed APK) | Submit/update F-Droid metadata referencing exact release tag commit, `foss` flavor, and upstream signed APK URL so F-Droid verifies bit-for-bit reproducibility against our signed binary. |
 | **Google Play Store** *(Future `play` Convenience Channel)* | `play` flavor (identical Rust Core + optional blind FCM receiver behind `PushNotificationPort`) | Play App Signing / distinct `play` release track | Never replace `foss` APKs with `play` builds on sovereign channels; keep `foss` 100% GMS-free forever. |
@@ -310,7 +310,7 @@ sha256sum --ignore-missing -c SHA256SUMS.txt
 
 # 3. Verify Android APK v2+v3 signature & pinned certificate fingerprint (v1 MUST be false)
 apksigner verify --verbose --print-certs --min-sdk-version 24 \
-  "org.bitcoinbabies.community-${RELEASE_TAG}-foss-arm64-v8a.apk"
+  "org.kijiji.community-${RELEASE_TAG}-foss-arm64-v8a.apk"
 ```
 
 ### 4.3 Release Key Compromise, Rotation & Emergency Revocation Playbook
@@ -322,7 +322,7 @@ Because signing keys are physically isolated across distinct cryptographic roles
 | **OpenPGP Release Key** | Attacker could sign forged `SHA256SUMS.txt.asc` manifests (cannot forge `minisign`, Nostr `npub`, or Android APK signature). | 1. Publish pre-generated OpenPGP revocation certificate (`gpg --import revocation.asc` -> push to keyservers, Git repo `KEYS.md`, and website).<br>2. Publish emergency notice signed by intact **`minisign`** key AND pinned **Nostr Release `npub`**.<br>3. Generate new hardware-backed OpenPGP key, cross-sign with `minisign` + Nostr `npub`, and re-sign active `SHA256SUMS.txt`. |
 | **`minisign` Release Key** | Attacker could sign forged `SHA256SUMS.txt.minisig` files (cannot forge OpenPGP, Nostr `npub`, or APK signature). | 1. Publish signed revocation advisory via intact **OpenPGP** key AND **Nostr Release `npub`**.<br>2. Rotate `<PROJECT_RELEASE_MINISIGN_PUBKEY>` across Direct Releases, Community Relay Mirrors, and verification docs; re-sign active `SHA256SUMS.txt`. |
 | **Nostr Release `npub`** | Attacker could publish forged `kind:30063` release announcements on Zapstore/Nostr (cannot forge APK signature or OpenPGP/`minisign`). | 1. Publish immediate revocation & new Release `npub` attestation signed by **OpenPGP + `minisign`** across website, Git releases, and Community Owner `#announcements`.<br>2. Coordinate with Zapstore maintainers to revoke/re-pin the compromised `npub` before publishing the next release event. |
-| **Android APK Signing Key** *(Highest Severity)* | Attacker could sign trojanized updates installable over `org.bitcoinbabies.community` if users skip `SHA256SUMS.txt` verification. | 1. Immediately halt all release promotions and broadcast a `P0` warning signed by **OpenPGP + `minisign` + Nostr Release `npub`** instructing communities to verify `SHA256SUMS.txt` and pause unverified APK updates.<br>2. **If APK v3 signing key rotation is feasible (uncompromised original lineage / Android 9+):** generate a new offline hardware-backed signing key and issue a v3 `apksigner rotate` lineage certificate.<br>3. **If full key exfiltration occurred:** immediately notify F-Droid, Zapstore, and Obtainium maintainers; cut an emergency security release with a clean Human-approved migration plan (backup BIP-39 Bitcoin seed + Nostr `nsec` via Decision A2 export -> clean install verified new signing cert -> restore keys) so zero member funds or identities are lost. |
+| **Android APK Signing Key** *(Highest Severity)* | Attacker could sign trojanized updates installable over `org.kijiji.community` if users skip `SHA256SUMS.txt` verification. | 1. Immediately halt all release promotions and broadcast a `P0` warning signed by **OpenPGP + `minisign` + Nostr Release `npub`** instructing communities to verify `SHA256SUMS.txt` and pause unverified APK updates.<br>2. **If APK v3 signing key rotation is feasible (uncompromised original lineage / Android 9+):** generate a new offline hardware-backed signing key and issue a v3 `apksigner rotate` lineage certificate.<br>3. **If full key exfiltration occurred:** immediately notify F-Droid, Zapstore, and Obtainium maintainers; cut an emergency security release with a clean Human-approved migration plan (backup BIP-39 Bitcoin seed + Nostr `nsec` via Decision A2 export -> clean install verified new signing cert -> restore keys) so zero member funds or identities are lost. |
 | **OCI `Cosign` Key** | Attacker could sign rogue OCI image tags (cannot alter `@sha256:` digests pinned in `SHA256SUMS.txt`). | 1. Revoke `Cosign` public key in release docs & verification policies via OpenPGP + `minisign` + Nostr advisory.<br>2. Rotate to a new hardware-backed `Cosign` key and re-sign verified `@sha256:` image digests. |
 
 ---
@@ -332,7 +332,7 @@ Because signing keys are physically isolated across distinct cryptographic roles
 > [!IMPORTANT]
 > **Status:** **`LIVE UNSIGNED --network=none DUAL-CONTAINER VERIFICATION PASSED — UNANIMOUS 4/4 INDEPENDENT GATE PASS (2026-12-15)`** — Recorded verbatim from the clean-room live run (`Exit 0`, total dual-run duration **`6m 03s`**, **`0` lingering containers**, `0` Critical/High/Medium open findings; `SEC-P5S4D-05` [Low] tracked for next Dockerfile/RC cut). Maintainer air-gapped / hardware signing ceremony pending Release Candidate cut (`Q5`).
 
-- **Verification Date (UTC):** `2026-12-15`
+- **Verification Date (UTC):** `2026-12-15` *(historical Slice 5.4d baseline cut prior to the `ADR-0006` neutral `org.kijiji.community` / `getkijiji.com` rename; the Release Candidate `--network=none` refresh & `Q5` air-gapped signing ceremony target `org.kijiji.community` on `getkijiji.com`)*
 - **Verified Base Git Commit:** `2e4666b`
 - **Pinned `SOURCE_DATE_EPOCH`:** `1797372880`
 - **Pinned Builder Image:** `pca-reproducible-apk:slice54d` (`sha256:d808b197a66db1c401deb0f01b8273b909ef80b3453270701b75f91af2b8efce`) built from `rust:1.100.1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc` (Flutter `3.50.2`, Android `cmdline-tools;24.0` / SDK `36` / Build-Tools `36.0.0` / NDK `28.2.13676358`, Gradle `9.5.0`)

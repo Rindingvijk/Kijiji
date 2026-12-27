@@ -1,0 +1,57 @@
+---
+title: Self-Custody Spark Wallet
+description: breez-sdk-spark Bitcoin-only hardening, separated key custody, Decision A2 3-word backup quiz gate, Spend PIN, NIP-49 backup kit, LNURL, and NIP-57 zaps.
+---
+
+import StatusBadge from '../../../src/components/StatusBadge.astro';
+
+<StatusBadge kind="implemented" label="Implemented · core-custody & adapter-wallet-spark" />
+
+Every Kijiji member controls a non-custodial Bitcoin wallet backed by `breez-sdk-spark` (`0.29.0`, MIT) behind the vendor-neutral `WalletPaymentPort` trait — preserving future portability to Ark, LDK, or Cashu without touching core app logic.
+
+## Separated Key Custody (`crates/core-custody`)
+
+- **Independent Entropy Streams (Decision D5):** `SeparatedKeyVault::generate_new` generates three independent secrets from `EntropyPort`: (1) a 12-word English BIP-39 Bitcoin wallet mnemonic, (2) an independent 256-bit secp256k1 Nostr signing key, and (3) a 16-byte Spend PIN salt.
+- **Personal vs. Shop Vault Isolation:** `ProfileSlot::Personal` and `ProfileSlot::Shop` operate as two completely separate vaults (`shop_pubkey != personal_pubkey`) with independent seeds, PINs, and backup states.
+- **Encrypted Client Storage:** Pure-Rust RFC 5869 HKDF-SHA256 (`salt = "kijiji:client-storage:v1"`) derives four domain-separated 32-byte subkeys for `vault_personal`, `vault_shop`, `app_state`, and `merchant_payout_pins`.
+
+## Decision A2: Hard Wallet-Activation Backup Gate
+
+New vaults boot in `WalletBackupState::LockedUnbacked`.
+
+- **Both Receive and Send fail closed** with `WALLET_BACKUP_REQUIRED` (Receive QR, BOLT11, LNURL-pay activation, incoming Zaps, L1 Deposit, POS, Lightning/Spark Send, L1 Withdraw, BYO `lud16`).
+- While locked, `kind:0` publishes `lud16: null` and `/.well-known/lnurlp/{handle}` excludes the reserved handle (`RESERVED_PENDING_BACKUP`, `7 d` TTL).
+- The vault transitions to `Active` **only** after passing the interactive **3-word confirmation quiz** (`WALLET_BACKUP_QUIZ_WORDS = 3`, three distinct indices in `0..12`).
+
+## Two-Part Sovereign Backup Kit & Spend PIN
+
+1. **Part 1 — 12-Word BIP-39 Seed:** Shown strictly behind `FLAG_SECURE` / screenshot protection with clipboard copying disabled.
+2. **Part 2 — `NIP-49` Encrypted Nostr Key (`ncryptsec1...`):** Canonical 91-byte Bech32 format (`version=0x02`, `XChaCha20-Poly1305`, `scrypt` `log_n` `16..=18`, NFKC passphrase `>= 8` chars, `key_security=0x01` AAD, zero wallet seed bytes). `require_two_part_backup_before_wipe` blocks device wipe until both parts are confirmed.
+3. **Spend PIN (`scrypt` `log_n = 14`, `16 MiB` prod):**
+   - Auto-locks after `300 s` (`SPEND_PIN_AUTOLOCK_SECONDS`).
+   - `5` max failed attempts with escalating cooldown `[30, 60, 120, 300, 900]` seconds (`PIN_LOCKED_COOLDOWN`).
+   - Hydrated vaults always boot locked (`pin_session: None`) and check `unlocked_at <= now_unix < expires_at` against backward clock drift.
+
+## Bitcoin-Only Spark Hardening (`live_spark.rs`)
+
+`crates/adapter-wallet-spark/src/live_spark.rs` is the **sole module** in the entire workspace allowed to import `breez_sdk_spark` (gated behind opt-in `--features live-spark-sdk` with `default-features = false, features = ["sqlite"]`). `scripts/check_spark_bitcoin_only.mjs` audits the dependency graph and verifies all seven hard-locked config fields:
+
+| Config Field (`build_bitcoin_only_spark_config`) | Locked Value |
+| :--- | :--- |
+| `config.lnurl_domain` | `None` |
+| `config.stable_balance_config` | `None` |
+| `config.cross_chain_config` | `None` |
+| `config.token_optimization_config.auto_enabled` | `false` |
+| `config.use_default_external_input_parsers` | `false` |
+| `config.external_input_parsers` | `None` |
+| `config.real_time_sync_server_url` | `None` |
+
+Runtime boundary guards (`reject_non_bitcoin_prepare_response`, `reject_non_bitcoin_payment`) reject any token identifier, swap/conversion estimate, or non-Bitcoin payment method. Bare `--features live-spark-sdk` hard-locks `Regtest`; `Mainnet` requires `--features live-spark-mainnet` plus runtime `PCA_BREEZ_API_KEY` (falling back cleanly to `NIP-44`-only `NIP-47` NWC if unset).
+
+## Payment Safety, On-Chain L1 & Zaps
+
+- **Idempotency & Crash Recovery:** Every payment hashes its application `idempotency_key` to UUID v5. A `120 s` duplicate guard (`WALLET_DUPLICATE_PAYMENT_GUARD`) prevents double-pays, and mid-flight drops persist as `PENDING_VERIFICATION` across app restarts until reconciled (`SETTLED` or `DEFINITELY_FAILED`).
+- **On-Chain L1 Withdrawals:** Enforces `L1_DUST_MIN_SATS = 546` (`WALLET_ONCHAIN_DUST_BELOW_MIN`), strict network address prefix checks (`bc1`/`1`/`3` on Mainnet, `bcrt1q`/`bcrt1p` on Regtest), mandatory Spend PIN, and emits `WALLET_DUST_EXIT_WARNING` if estimated exit fees exceed `20%` (`2_000` bps).
+- **Lightning Addresses (`lud16`) & Anti-Swap:** On quiz activation, both Personal and Shop vaults provision a permanent default address first, with optional Community LNURL aliases (Mode A / B / C) running simultaneously on the same Spark wallet. Changing a Verified Shop's payout target requires Shop Spend PIN and displays a **72-hour customer warning** (`WALLET_PAYOUT_TARGET_RECENTLY_CHANGED`).
+- **Quick-Zap & `NIP-57`:** Single-tap `⚡` sends `21` sats (default, PIN-less up to `1_000` sats cap when no 72h warning is active; configurable up to `5_000` sats). Relay validates every `kind:9735` zap receipt via a 7-point cryptographic check (`WALLET_ZAP_RECEIPT_INVALID`).
+- **Fiat Rate Guards:** Exchange rates warn amber after `60 min` (`EXCHANGE_RATE_STALE`), suppress fiat display after `24 h` (`EXCHANGE_RATE_SUPPRESSED_24H`), and hold prior median if sources diverge `> 5%` (`500` bps).

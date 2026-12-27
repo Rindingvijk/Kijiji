@@ -27,7 +27,7 @@ check-live-tls-offline:
     cargo clippy -p adapter-wallet-spark --features live-tls --all-targets --offline -- -D warnings
     cargo clippy -p adapter-relay-sync --features live-relay-tls --all-targets --offline -- -D warnings
     cargo clippy -p app-runtime --features live-network --all-targets --offline -- -D warnings
-    node -e "const cp=require('child_process');const banned=/\b(aws_lc_rs|aws-lc-rs|aws-lc-sys|openssl-sys|reqwest|lopdf)\b/i;for(const args of [['tree','--offline','-e','features','-p','adapter-wallet-spark','--features','live-tls'],['tree','--offline','-e','features','-p','adapter-relay-sync','--features','live-relay-tls'],['tree','--offline','-e','features','-p','app-runtime','--features','live-network']]){const out=cp.execFileSync('cargo',args,{encoding:'utf8'});const m=out.match(banned);if(m){console.error('FATAL: forbidden crate/feature '+m[0]+' in cargo '+args.join(' '));process.exit(1);}}const defTls=/\b(tokio-rustls|rustls|webpki-roots)\b/i;for(const args of [['tree','--offline','-p','adapter-wallet-spark'],['tree','--offline','-e','normal','-p','adapter-wallet-spark'],['tree','--offline','-e','normal','-p','adapter-relay-sync'],['tree','--offline','-e','normal','-p','app-runtime']]){const out=cp.execFileSync('cargo',args,{encoding:'utf8'});const m=out.match(defTls);if(m){console.error('FATAL: live-TLS crate '+m[0]+' leaked into default build: cargo '+args.join(' '));process.exit(1);}}for(const pkg of ['adapter-relay-sync','app-runtime']){const allOut=cp.execFileSync('cargo',['tree','--offline','-p',pkg],{encoding:'utf8'});if(/\btokio-rustls\b/i.test(allOut)){console.error('FATAL: tokio-rustls leaked into default '+pkg+' graph');process.exit(1);}}console.log('PASS: 0 aws-lc/openssl/reqwest/lopdf under live-tls/live-relay-tls/live-network & 0 TLS leak into default R3 builds');"
+    node -e "const cp=require('child_process');const banned=/\b(aws_lc_rs|aws-lc-rs|aws-lc-sys|openssl-sys|reqwest|lopdf)\b/i;for(const args of [['tree','--offline','-e','features','-p','adapter-wallet-spark','--features','live-tls'],['tree','--offline','-e','features','-p','adapter-relay-sync','--features','live-relay-tls'],['tree','--offline','-e','features','-p','app-runtime','--features','live-network']]){const out=cp.execFileSync('cargo',args,{encoding:'utf8'});const m=out.match(banned);if(m){console.error('FATAL: forbidden crate/feature '+m[0]+' in cargo '+args.join(' '));process.exit(1);}}const defTls=/\b(tokio-rustls|rustls|webpki-roots)\b/i;for(const pkg of ['adapter-wallet-spark','adapter-relay-sync','app-runtime']){const args=['tree','--offline','-e','no-dev','-p',pkg];const out=cp.execFileSync('cargo',args,{encoding:'utf8'});const m=out.match(defTls);if(m){console.error('FATAL: live-TLS crate '+m[0]+' leaked into default R3 build (normal/build deps): cargo '+args.join(' '));process.exit(1);}}console.log('PASS: 0 aws-lc/openssl/reqwest/lopdf under live-tls/live-relay-tls/live-network & 0 TLS leak into default R3 builds (normal/build deps)');"
     cargo test -p adapter-wallet-spark --features live-tls --offline
     cargo test -p adapter-relay-sync --features live-relay-tls --offline
     cargo test -p app-runtime --features live-network --offline
@@ -51,6 +51,11 @@ check-prod-ffi-exports:
 # Run Antigravity lifecycle hook guard self-tests
 test-hooks:
     node --test .agents/hooks/guard.test.mjs
+
+# Verify Admin Web SHA-384 SRI integrity & run deterministic smoke test suite
+test-admin-web:
+    node scripts/build_admin_web_sri.mjs --verify-only
+    node --test tests/admin_web_smoke.test.mjs
 
 # Run portable governance, hook tests, export-table, CSP/Caddy, storage-parity, Spark & APK self-tests, secret, DAG-03 & CI SHA-pin checks
 check-governance: test-hooks

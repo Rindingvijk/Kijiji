@@ -1,0 +1,34 @@
+---
+title: Implementation Status
+description: Transparent matrix distinguishing features currently implemented in code on master from accepted upcoming milestones (Fase B/C and v1.1/v1.2+).
+---
+
+import StatusBadge from '../../../src/components/StatusBadge.astro';
+
+This wiki documents both **live code** in `Project_Communty_App` (**Kijiji**, official brand domain **`getkijiji.com`**, documentation portal at **`https://docs.getkijiji.com`**) and **accepted architectural contracts** (`ADR-0006`, `ADR-0007`, `FEATURE_EXPANSION_ROADMAP.md`) scheduled for upcoming slices. Use the matrix below before deploying or extending a subsystem.
+
+## Feature & Subsystem Matrix
+
+| Subsystem | Status | Codebase Location / Reference | Notes |
+| :--- | :--- | :--- | :--- |
+| **Community Relay (`relay-server`)** | <StatusBadge kind="implemented" /> | `services/relay-server/`, `migrations/relay_{sqlite,postgres}/0001..0007` | Closed `NIP-42`/`NIP-43`, `NIP-29` ACLs, live WS revocation, dual SQLite WAL / PostgreSQL 16+ parity (`7` migrations), 7-point boot preflight. |
+| **BYOR & Managed Docker Compose** | <StatusBadge kind="implemented" /> | `infra/compose/docker-compose.{byor,managed,lnurl.override}.yml` | `FROM scratch` static MUSL containers, Caddy dual-origin TLS/CSP, optional `ntfy`, ClamAV, OTel + VictoriaLogs + Prometheus. |
+| **Relay Admission & CLI Invites** | <StatusBadge kind="implemented" /> | `services/relay-server/src/admission.rs` | `--issue-invite`, `POST /api/v1/admission/redeem`, Steward invite API, shop-linked invites (`0006`), SHA-256 hashed `inv_<32hex>` codes. |
+| **1-Click Sovereign Exit Core** | <StatusBadge kind="implemented" /> | `services/relay-server/src/sovereign_export.rs` | Full bundle export & fresh-DB verified import (`kind:30078` manifest, cross-engine SQLite/PG parity, tombstone non-resurrection). |
+| **Blossom Storage & Jailed PDF Worker** | <StatusBadge kind="implemented" /> | `crates/adapter-blossom-security/`, `services/pdf-sanitizer-worker/` | Classes `A`/`B-1`/`B-2`, EXIF stripping, `FROM scratch` pure-Rust `lopdf` sanitizer with 48-syscall `seccomp`. |
+| **Flutter Client & Rust C-ABI FFI** | <StatusBadge kind="implemented" /> | `apps/client_flutter/`, `crates/app-runtime/src/ffi_cabi.rs` | 17 locked production C-ABI exports (`0` test exports), neutral Android `org.kijiji.community`, 7-tab architecture, `en`/`fr`/`sw`/`ur` RTL, offline web companion bundle (`/app/`). |
+| **Self-Custody Spark Wallet & Zaps** | <StatusBadge kind="implemented" /> | `crates/core-custody/`, `crates/adapter-wallet-spark/` | `breez-sdk-spark 0.29.0` Bitcoin-only lock (currently `Network::Regtest`; Spark Mainnet Go-Live `GC5-10` remains **`HOLD`**), Decision A2 3-word quiz gate, Scrypt Spend PIN, `NIP-49`, LNURL Modes A/B/C, 7-point `NIP-57`. |
+| **Local Market (`30402`) & 2nd-Screen POS** | <StatusBadge kind="implemented" /> | `crates/core-protocol-engine/src/commerce.rs`, `crates/adapter-merchant-delegation/` | 12 categories, 3-tier staff delegation (`pair_`/`del_`), `?pos_display=pos_<32hex>` read-only countertop display. |
+| **Local Merchant Map & OSM/Tile Proxy (`ADR-0007`)** | <StatusBadge kind="implemented" label="Live · Relay + UI" /> | `services/relay-server/src/{map_tiles,map_merchants}.rs`, `local_merchant_map_sheet.dart` | Live `PinnedHttpsTileUpstream` (Mercator BBox-bounded `/tiles/{z}/{x}/{y}.png` proxy + LRU cache), live `PinnedHttpsOsmOverpassSync` (pure OpenStreetMap Overpass sync + radius lock + hybrid merchant claims), and `flutter_map` UI (`0` GPS permissions). |
+| **Admin Dashboard "Operations Desk" SPA (`/admin/`)** | <StatusBadge kind="implemented" label="Live · Operations Desk" /> | `apps/admin_web/`, `services/relay-server/src/{auth_nip98.rs,admin_api/}` | Immutable zero-`innerHTML` Tier-1 SPA served same-origin on `/admin/` (strict CSP `img-src 'self' data:`), `NIP-07`/`46`/`98` + `adm_` RAM sessions, Profile, Townsquare, Chats, Merchants Inspector Drawer, Classroom Studio, same-origin `kind:0` avatars, and 1-tap Phone Signing (`srq_`/`gsq_`). |
+| **Federated Classroom & Private Progress** | <StatusBadge kind="implemented" label="Implemented · Core LMS" /> | `crates/core-protocol-engine/src/classroom.rs`, `apps/client_flutter/`, `services/relay-server/src/admin_api/classroom.rs` | `kind:30004`/`30023`/`30024`, Decision A4 provenance, audio/PDF playback, click-to-play video, quizzes, `NIP-17`/`59` E2EE homework, `NIP-78` progress, Blossom covers & Classroom Studio authoring. |
+| **90s Physical QR & 7-Day Visitor PoP** | <StatusBadge kind="planned" label="Planned · ADR-0006" /> | Spec in `docs/adr/ADR-0006` §4.2 | Ephemeral `pqr_<32hex>` nonces, settlement-bound `pop_<32hex>` claims, fail-closed `CommunityRole::Tourist`. |
+| **Start9 (`.s9pk`) & Umbrel Manifests** | <StatusBadge kind="planned" label="Planned · v1.1/v1.2+" /> | Spec in `docs/adr/ADR-0006` §4.6 | `infra/start9/**`, `infra/umbrel/**`, native `--backup <path>` SQLite `VACUUM INTO`, Unix-socket PDF worker daemon. |
+| **Workshop Live AI & MCP (`Module 4`)** | <StatusBadge kind="planned" label="Planned · Release 1.1" /> | Placeholder in `lib/features/workshop/workshop_placeholder.dart`; Spec in `ADR-0006` §4.3 | `DAG-02`/`SEC-EXP-03` client isolation placeholder is live; `adapter-ai-firewall`, `PCA_AI_ALLOWED_UPSTREAMS`, and read-only HTTP MCP arrive in Release 1.1+. |
+| **Bluetooth ESC/POS Receipt Printer** | <StatusBadge kind="implemented" label="Core + Seam Ready" /> | `crates/core-protocol-engine/src/receipt.rs`, `receipt_printer_service.dart` | Tier-1 ESC/POS formatter & `ReceiptPiiViolation` guard implemented; gated behind client-side `FF_RECEIPT_PRINTER_ENABLED` (default `false`). |
+
+## Official Domain & Upcoming Milestones
+
+- **Official Kijiji Brand Domain (`getkijiji.com`):** Documentation lives at **`https://docs.getkijiji.com`**, and the default `@getkijiji.com` Lightning Address + `NIP-05` fallback service is scheduled for **Fase C**. Each independent community (such as Pilot #1 *Bitcoin Babies*) continues hosting its own relay and media origins on its own domain.
+- **Fase B — `Sprint I-2` Complete Course Creator Studio:** Full end-to-end Classroom authoring, rich lesson block workflows, quiz builder, and media publishing refinements inside `/admin/`.
+- **Fase C — `GC5-10` Spark Mainnet Go-Live (`HOLD`):** Production Spark Mainnet cutover remains strictly **`HOLD`** pending completion of the `24–72 h` remote BYOR soak (`GC5-07`), live Regtest -> Mainnet Spark readiness (`GC5-05`), `@getkijiji.com` fallback domain services, `Q5` air-gapped hardware release signing (`GC5-09`), and explicit Human Operator sign-off.

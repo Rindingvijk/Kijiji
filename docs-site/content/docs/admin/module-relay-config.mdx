@@ -1,0 +1,46 @@
+---
+title: "Module 1: Relay & Profile Config"
+description: Managing community NIP-11 metadata, runtime policy caps, LNURL mode, OSM storefront publishing, and client-signed Sovereign Exit exports.
+---
+
+import StatusBadge from '../../../src/components/StatusBadge.astro';
+
+<StatusBadge kind="planned" label="Planned · ADR-0006 §4.3 & ADR-0007" />
+
+**Access:** `Owner` (full) and `BoardAdmin` (full except `Owner`-only transfer and last-owner protection `MODERATION_LAST_OWNER_BLOCKED`).
+
+Module 1 centralizes community-level identity, runtime policy parameters, map integration controls, and sovereign data portability.
+
+## Managed Surfaces
+
+### 1. Community Profile (`kind:0`) & 7-Field `NIP-11` Directory Card
+
+- Edits the community's non-PII `DirectoryCard7Fields` (`community_name`, `community_slug`, `welcome_summary`, `local_currency`, etc.) validated against `validate_directory_card` and `CircularEconomyNip11V1`.
+- Rejects personal contact details or raw coordinates (`DIRECTORY_PII_SCHEMA_VIOLATION` / `ZERO_GPS_VIOLATION`).
+
+### 2. Runtime Policy (`community_runtime_policy`)
+
+Configures per-community operational guardrails stored in `community_runtime_policy` (`policy_key`, `policy_json`, `updated_by_pubkey`, `updated_at_unix`):
+
+| Policy Group | Configurable Bounds |
+| :--- | :--- |
+| **Physical QR Invite Caps** | `MAX_MEMBER_QR_INVITES_PER_DAY` (default `3`, range `0..=20`), `MAX_MEMBER_QR_INVITES_PER_MONTH` (default `15`, range `0..=100`) |
+| **Visitor (`Tourist`) Policy** | `TOURIST_SESSION_TTL_DAYS` (default `7`), `POP_MIN_SETTLED_SATS` (default `100`), `tourist_can_post_general` (default `false`) |
+| **Merchant Anti-Spam (Decision A5)** | Active discounts per shop (default `3`), Townsquare broadcasts per `24 h` (default `1`), max discount expiry (`30 d`) |
+| **LNURL Profile** | Inspect active Mode A / B / C configuration and verified `/.well-known/lnurlp/` readiness |
+
+### 3. Local Merchant Map & OSM OAuth Connection (`ADR-0007`)
+
+When `FF_MAP_OSM_PUBLISH_ENABLED=true`, `Owner` and `BoardAdmin` manage the single community OpenStreetMap connection:
+
+- Initiates OAuth 2.0 + PKCE (`S256`, `write_api read_prefs` scope only, `<= 16` pending RAM states, `300 s` TTL).
+- Static `/admin/osm-callback` immediately scrubs the browser URL via `history.replaceState` and posts `{code, state}` to `POST /api/v1/admin/map/osm/exchange`.
+- Access tokens are encrypted at rest in `osm_oauth_credentials` using AEAD with AAD bound to `community_slug` (never exposed back to browsers and never exported in Sovereign Exit bundles).
+- Disconnecting invokes `DELETE /api/v1/admin/map/osm/connection` (local purge + best-effort `POST /oauth2/revoke`).
+- Stewards can also approve/publish opted-in Verified Merchant storefronts via `POST /api/v1/admin/map/merchants/{shop_pubkey}/publish-osm` (`currency:XBT=yes`, `payment:lightning=yes`).
+
+### 4. 1-Click Sovereign Exit Export (`Owner` Only)
+
+- Requests the deterministic `SovereignExportPayload` and `manifest_sha256` from `relay-server`.
+- Signs the `kind:30078` `manifest_event` **strictly client-side in the Owner's browser** via `NIP-07` or `NIP-46` (zero server custody of `OWNER_PUBKEY`'s private key).
+- Downloads the verifiable bundle ready for `import_community_bundle_into_fresh_db` on any BYOR, Start9, Umbrel, or Managed node.

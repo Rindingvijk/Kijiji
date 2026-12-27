@@ -9368,6 +9368,31 @@ mod tests {
         let own_pk = rt
             .provision_native_account(rng.as_ref(), "1234", "t-sg-k9-prov")
             .unwrap();
+        {
+            let mut cg = rt.communities.lock().unwrap();
+            let comm = crate::queries::CommunityStateDto {
+                community_id: "hub-sg-k9".to_string(),
+                name: "Group Media Hub".to_string(),
+                relay_url: "wss://relay.sg-k9.org".to_string(),
+                blossom_url: "https://media.sg-k9.org".to_string(),
+                lnurl_domain: "sg-k9.org".to_string(),
+                address_rail_mode: core_types::CommunityLnurlMode::SelfHostedCommunityLnurl,
+                relay_pubkey: None,
+                authoritative_lnurl_nostr_pubkey: None,
+                fiat_currency: "KES".to_string(),
+                city_weather_code: crate::queries::CityWeatherCode::Sunny,
+                role: CommunityRole::Neighbor,
+                p2p_listing_expiry_days: core_types::DEFAULT_MARKET_P2P_EXPIRY_DAYS,
+                market_categories: core_protocol_engine::commerce::default_market_listing_categories(),
+                welcome_message: None,
+                default_language: None,
+                tourist_can_post_general: false,
+                avatar_image_url: None,
+                banner_image_url: None,
+            };
+            cg.active_community_id = comm.community_id.clone();
+            cg.joined = vec![comm];
+        }
         set_active_role(&rt, CommunityRole::Neighbor);
         let peer_a = "aa".repeat(32);
         let peer_b = "bb".repeat(32);

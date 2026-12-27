@@ -3506,3 +3506,80 @@ test("Sprint I-1B Round 2 Remediation: CR-I1-01, CR-I1-02, CR-I1-04, CR-I1-05/06
   const pollSecretWipes = [...appJs.matchAll(/if \(state\.qrChallenge\) state\.qrChallenge\.poll_secret = null;/g)];
   assert.ok(pollSecretWipes.length >= 3, "All 3 QR expiry paths must wipe state.qrChallenge.poll_secret (SEC-I1-A2)");
 });
+
+test("Fase A / FA2: Classroom Quiz Builder enforces CLASSROOM_QUIZ_MAX_QUESTIONS = 20 parity", () => {
+  const sandbox = loadScriptInSandbox("js/app.js");
+  const N = sandbox.KijijiAdminNormalizers;
+  const appJs = fs.readFileSync(path.join(ADMIN_WEB_DIR, "js", "app.js"), "utf8");
+
+  assert.equal(N.CLASSROOM_QUIZ_MAX_QUESTIONS, 20);
+
+  function makeQuestions(count) {
+    const out = [];
+    for (let i = 1; i <= count; i += 1) {
+      out.push({
+        id: `q${i}`,
+        prompt_plain_text: `Question ${i}: What is a satoshi?`,
+        choices: [
+          { id: "a", text_plain_text: "One hundred-millionth of a bitcoin" },
+          { id: "b", text_plain_text: "One thousandth of a bitcoin" },
+        ],
+        correct_choice_id: "a",
+      });
+    }
+    return out;
+  }
+
+  // Exactly 20 questions passes cleanly
+  const quiz20 = N.buildQuizSchemaV1({
+    quizId: "bitcoin-basics-quiz",
+    passThresholdPct: 80,
+    questions: makeQuestions(20),
+  });
+  assert.equal(quiz20.schema_version, "1");
+  assert.equal(quiz20.questions.length, 20);
+
+  // 21 questions fails cleanly with a clear user-friendly error
+  assert.throws(
+    () =>
+      N.buildQuizSchemaV1({
+        quizId: "bitcoin-basics-quiz",
+        passThresholdPct: 80,
+        questions: makeQuestions(21),
+      }),
+    /at most 20 questions/i,
+  );
+
+  // buildLessonEventDraft with attachQuiz=true also rejects 21 questions
+  assert.throws(
+    () =>
+      N.buildLessonEventDraft({
+        slug: "lesson-quiz-cap",
+        title: "Lesson Quiz Cap",
+        courseSlug: "bitcoin-101",
+        content: "Short lesson body.",
+        attachQuiz: true,
+        passThresholdPct: 80,
+        questions: makeQuestions(21),
+      }),
+    /at most 20 questions/i,
+  );
+
+  // UI disables & guards Add Question at 20 and shows exact helper text
+  assert.ok(
+    appJs.includes("const atQuestionCap = d.questions.length >= CLASSROOM_QUIZ_MAX_QUESTIONS;"),
+    "Quiz Builder must compute atQuestionCap against CLASSROOM_QUIZ_MAX_QUESTIONS",
+  );
+  assert.ok(
+    appJs.includes("disabled: atQuestionCap,"),
+    "Add Question button must be disabled when atQuestionCap is true",
+  );
+  assert.ok(
+    appJs.includes("if (d.questions.length >= CLASSROOM_QUIZ_MAX_QUESTIONS) return;"),
+    "Add Question click handler must guard against exceeding CLASSROOM_QUIZ_MAX_QUESTIONS",
+  );
+  assert.ok(
+    appJs.includes('text: "Up to 20 questions per lesson quiz"'),
+    "Quiz Builder must render helper text 'Up to 20 questions per lesson quiz'",
+  );
+});

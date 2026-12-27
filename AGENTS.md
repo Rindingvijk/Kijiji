@@ -1,6 +1,6 @@
 # Project_Communty_App — Agent Operating Rules
 
-You are operating inside `Project_Communty_App`, a greenfield community application currently in **Phase 5 (Deployment & Operations Readiness)** (Phases 0–4 & `ADR-0001`..`ADR-0006` Accepted & Signed Off, baseline commit `08f84a6`).
+You are operating inside `Project_Communty_App` (**Kijiji**, official neutral brand domain `getkijiji.com`), a community application currently in **Phase 5 (Deployment & Operations Readiness)** on `master` (Phases 0–4, `ADR-0001`..`ADR-0007`, and `ADR-0006 §16` Amendment 9 Accepted & Signed Off; Phase 4 baseline `08f84a6`).
 
 ## Non-Negotiable Invariants
 
@@ -20,6 +20,6 @@ You are operating inside `Project_Communty_App`, a greenfield community applicat
 ## Key Reference Documents
 
 - `docs/FOUNDATIONAL_PLAN.md` & `docs/planning/PHASE_4_GATE_CHECKLIST.md` — Phased roadmap & Phase 4 gate sign-off.
-- `docs/architecture/BOUNDED_CONTEXTS_AND_TIER_MAP.md` & `docs/adr/` — Bounded contexts, Tier 1–3 map & `ADR-0001`–`ADR-0006`.
+- `docs/architecture/BOUNDED_CONTEXTS_AND_TIER_MAP.md` & `docs/adr/` — Bounded contexts, Tier 1–3 map & `ADR-0001`–`ADR-0007` (incl. `ADR-0006 §16` Amendment 9).
 - `docs/AUTOMATED_BUGFIX_PREREQUISITES.md` — R3 8-pillar deterministic verification prerequisites.
 - `docs/workflow/ROLE_MATRIX.md`, `docs/workflow/COORDINATION_AND_GATES.md` & `docs/workflow/ANTIGRAVITY_ARCHITECTURE.md` — Governance & hooks.
