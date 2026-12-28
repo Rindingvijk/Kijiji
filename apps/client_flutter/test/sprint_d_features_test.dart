@@ -31,6 +31,38 @@ import 'package:project_communty_app/presentation/theme.dart';
 import 'package:project_communty_app/presentation/widgets/blossom_image.dart';
 import 'package:project_communty_app/presentation/widgets/stift_icon.dart';
 
+int _sprintDSandboxCounter = 0;
+
+/// Allocates a repo-local test sandbox under `../../target/m21-test-sandboxes/`
+/// instead of `Directory.systemTemp` (`/tmp` is rejected fail-closed by Rust
+/// `FORBIDDEN_ROOT_PREFIXES` on Linux CI).
+Directory _allocateSprintDTestSandboxDir(String label) {
+  final Directory workspaceTarget = Directory('../../target').existsSync()
+      ? Directory('../../target')
+      : Directory('target');
+  workspaceTarget.createSync(recursive: true);
+  final String canonicalTarget = workspaceTarget.resolveSymbolicLinksSync();
+  final String uniqueId =
+      '${label}_${DateTime.now().microsecondsSinceEpoch}_${pid}_${_sprintDSandboxCounter++}';
+  final Directory sandbox = Directory(
+    '$canonicalTarget${Platform.pathSeparator}'
+    'm21-test-sandboxes${Platform.pathSeparator}$uniqueId',
+  );
+  sandbox.createSync(recursive: true);
+  final Directory canonicalSandbox =
+      Directory(sandbox.resolveSymbolicLinksSync());
+  addTearDown(() {
+    if (canonicalSandbox.existsSync()) {
+      try {
+        canonicalSandbox.deleteSync(recursive: true);
+      } on FileSystemException {
+        // Best-effort cleanup if host OS retains transient handle briefly.
+      }
+    }
+  });
+  return canonicalSandbox;
+}
+
 /// Test double whose getters/methods throw `StateError('RustFfiRuntimeFacade has been disposed')`
 /// immediately after [markDisposedForTest], reproducing the 200ms sheet-dismiss race (`#1`).
 class _StrictDisposingResetFacade extends FakeAppRuntimeFacade {
@@ -1122,12 +1154,7 @@ void main() {
       'CR-SD-B01: RustFfiRuntimeFacade Option 1 Dual-Upload dispatches BOTH Public & Community B-1 Blossom and forwards picture_url + public_picture_url (Shop & opt-out stay strictly B-1 only)',
       () async {
         final Directory tmpDir =
-            Directory.systemTemp.createTempSync('kijiji_crsdb01_');
-        addTearDown(() {
-          if (tmpDir.existsSync()) {
-            tmpDir.deleteSync(recursive: true);
-          }
-        });
+            _allocateSprintDTestSandboxDir('kijiji_crsdb01');
 
         final RustFfiRuntimeFacade facade =
             RustFfiRuntimeFacade.openVirtualForTest(
@@ -1720,12 +1747,7 @@ void main() {
 
         // Seed Class B-1 community Blossom RAM cache (`_blossomImageCache`) to directly observe `_teardownRevokedCommunityCaches()`!
         final Directory tmpDir =
-            Directory.systemTemp.createTempSync('kijiji_crsddelta_');
-        addTearDown(() {
-          if (tmpDir.existsSync()) {
-            tmpDir.deleteSync(recursive: true);
-          }
-        });
+            _allocateSprintDTestSandboxDir('kijiji_crsddelta');
         final String cachedSha = sha256Hex(_kValid1x1Png);
         final File cachedImgFile = File('${tmpDir.path}/$cachedSha.png');
         cachedImgFile.writeAsBytesSync(_kValid1x1Png, flush: true);

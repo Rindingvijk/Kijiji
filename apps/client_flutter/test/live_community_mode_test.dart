@@ -2,7 +2,7 @@
 // Auto-Sync Regression Tests (Option A — Flutter Side).
 
 import 'dart:convert' show jsonDecode, jsonEncode, utf8;
-import 'dart:io' show Directory, File;
+import 'dart:io' show Directory, File, FileSystemException, Platform, pid;
 import 'dart:typed_data';
 
 import 'package:flutter/services.dart' show MethodCall, MethodChannel;
@@ -23,6 +23,38 @@ class _RecordingScreenSecurityTransport implements ScreenSecurityTransport {
   Future<void> setFlagSecure(bool enabled) async {
     calls.add(enabled);
   }
+}
+
+int _liveTestSandboxCounter = 0;
+
+/// Allocates a repo-local test sandbox under `../../target/m21-test-sandboxes/`
+/// instead of `Directory.systemTemp` (`/tmp` is rejected fail-closed by Rust
+/// `FORBIDDEN_ROOT_PREFIXES` on Linux CI).
+Directory _allocateLiveTestSandboxDir(String label) {
+  final Directory workspaceTarget = Directory('../../target').existsSync()
+      ? Directory('../../target')
+      : Directory('target');
+  workspaceTarget.createSync(recursive: true);
+  final String canonicalTarget = workspaceTarget.resolveSymbolicLinksSync();
+  final String uniqueId =
+      '${label}_${DateTime.now().microsecondsSinceEpoch}_${pid}_${_liveTestSandboxCounter++}';
+  final Directory sandbox = Directory(
+    '$canonicalTarget${Platform.pathSeparator}'
+    'm21-test-sandboxes${Platform.pathSeparator}$uniqueId',
+  );
+  sandbox.createSync(recursive: true);
+  final Directory canonicalSandbox =
+      Directory(sandbox.resolveSymbolicLinksSync());
+  addTearDown(() {
+    if (canonicalSandbox.existsSync()) {
+      try {
+        canonicalSandbox.deleteSync(recursive: true);
+      } on FileSystemException {
+        // Best-effort cleanup if host OS retains transient handle briefly.
+      }
+    }
+  });
+  return canonicalSandbox;
 }
 
 void _assertNoMockupCopy(WidgetTester tester, String stage) {
@@ -1083,12 +1115,7 @@ void main() {
         'RustFfiRuntimeFacade emits zero Unix timestamps and stages/cleans up Blossom profile photo uploads',
         () async {
       final Directory tmpDir =
-          Directory.systemTemp.createTempSync('kijiji_batch1_live_');
-      addTearDown(() {
-        if (tmpDir.existsSync()) {
-          tmpDir.deleteSync(recursive: true);
-        }
-      });
+          _allocateLiveTestSandboxDir('kijiji_batch1_live');
 
       final RustFfiRuntimeFacade facade =
           RustFfiRuntimeFacade.openVirtualForTest(
@@ -1204,12 +1231,7 @@ void main() {
         'QA-B1-03 / SEC-B1-04: RustFfiRuntimeFacade.uploadAndSaveOwnProfilePhoto fails closed on off-origin, plaintext http://, or non-SHA256 upload responses, preserves local preview, and cleans up staged file',
         () async {
       final Directory tmpDir =
-          Directory.systemTemp.createTempSync('kijiji_qab103_neg_');
-      addTearDown(() {
-        if (tmpDir.existsSync()) {
-          tmpDir.deleteSync(recursive: true);
-        }
-      });
+          _allocateLiveTestSandboxDir('kijiji_qab103_neg');
 
       final RustFfiRuntimeFacade facade =
           RustFfiRuntimeFacade.openVirtualForTest(

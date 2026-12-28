@@ -31509,10 +31509,14 @@ mod tests {
 
         let clock = Arc::new(VirtualClock::new(1_710_000_000));
         let rng = Arc::new(SeededDeterministicRng::new(0x56_00_07));
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "pca_sprint_g_test_{}",
-            std::process::id()
-        ));
+        let tmp_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("target")
+            .join("pca-test-sandboxes")
+            .join(format!("pca_sprint_g_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let db_path = tmp_dir.join("vault.db");
@@ -31892,7 +31896,14 @@ mod tests {
     fn sprint_g_r2_remediation_cross_comm_race_outbox_k3_multirole_and_owner_pk() {
         let clock = Arc::new(VirtualClock::new(1_736_000_000));
         let rng = Arc::new(SeededDeterministicRng::new(0x5A17_6002));
-        let tmp_dir = std::env::temp_dir().join("pca_sprint_g_r2_remediation");
+        let tmp_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("target")
+            .join("pca-test-sandboxes")
+            .join(format!("pca_sprint_g_r2_remediation_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let db_path = tmp_dir.join("vault.db");
@@ -33448,11 +33459,14 @@ mod tests {
         let entropy_port: Arc<dyn EntropyPort> = rng.clone();
         let rt = AppRuntime::new_with_entropy(false, clock_port, entropy_port)
             .with_network_transport(Arc::clone(&transport) as Arc<dyn LiveNetworkTransport>);
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "pca_fb3_classroom_{}_{}",
-            std::process::id(),
-            t0
-        ));
+        let tmp_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("target")
+            .join("pca-test-sandboxes")
+            .join(format!("pca_fb3_classroom_{}_{}", std::process::id(), t0));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let db_path = tmp_dir.join("vault.db");
@@ -33907,10 +33921,14 @@ mod tests {
     fn fase_c_quote_fee_cap_l1_dust_exit_and_sqlite_idempotency_cold_restart() {
         let clock = Arc::new(VirtualClock::new(1_750_000_000));
         let rng = Arc::new(SeededDeterministicRng::new(9801));
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "kijiji_fase_c_idem_{}",
-            std::process::id()
-        ));
+        let tmp_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("target")
+            .join("pca-test-sandboxes")
+            .join(format!("kijiji_fase_c_idem_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let db_path = tmp_dir.join("kijiji.db");

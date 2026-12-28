@@ -1331,6 +1331,7 @@ struct LiveSparkGuardState {
 
 #[cfg(any(test, feature = "live-spark-sdk"))]
 impl LiveSparkGuardState {
+    #[cfg(test)]
     fn new(slot: ProfileSlot, backup_state: WalletBackupState) -> Self {
         Self {
             backup_state,

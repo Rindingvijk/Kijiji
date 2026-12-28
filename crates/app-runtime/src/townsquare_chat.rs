@@ -8041,7 +8041,14 @@ mod tests {
         let msk_hex = "a1".repeat(32);
 
         let uniq = format!("pca_s10_persist_{}", std::process::id());
-        let root_dir = std::env::temp_dir().join(uniq);
+        let root_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("target")
+            .join("pca-test-sandboxes")
+            .join(uniq);
         let _ = std::fs::remove_dir_all(&root_dir);
         std::fs::create_dir_all(&root_dir).unwrap();
         let db_path = root_dir.join("runtime.db");
@@ -8866,7 +8873,14 @@ mod tests {
             .with_network_transport(transport.clone());
 
         let uniq = format!("pca_s106_bud02_{}", std::process::id());
-        let root_dir = std::env::temp_dir().join(uniq);
+        let root_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("target")
+            .join("pca-test-sandboxes")
+            .join(uniq);
         let _ = std::fs::remove_dir_all(&root_dir);
         let staging_dir = root_dir.join(MEDIA_STAGING_DIR_NAME);
         std::fs::create_dir_all(&staging_dir).unwrap();
@@ -9437,7 +9451,14 @@ mod tests {
         let rt = AppRuntime::new_with_entropy(false, clock, rng.clone())
             .with_network_transport(transport.clone());
 
-        let tmp = std::env::temp_dir().join(format!("pca_sg_blossom_{}", std::process::id()));
+        let tmp = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("target")
+            .join("pca-test-sandboxes")
+            .join(format!("pca_sg_blossom_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let staging = tmp.join("media_staging");
         std::fs::create_dir_all(&staging).unwrap();

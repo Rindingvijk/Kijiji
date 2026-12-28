@@ -3353,7 +3353,14 @@ mod tests {
         let msk_hex = "c3".repeat(32);
 
         let uniq = format!("pca_s11_settings_{}", std::process::id());
-        let root_dir = std::env::temp_dir().join(uniq);
+        let root_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("target")
+            .join("pca-test-sandboxes")
+            .join(uniq);
         let _ = std::fs::remove_dir_all(&root_dir);
         std::fs::create_dir_all(&root_dir).unwrap();
         let db_path = root_dir.join("runtime.db");
@@ -3963,7 +3970,14 @@ mod tests {
         let msk_hex = "d4".repeat(32);
 
         let uniq = format!("pca_s11_two_comm_leave_{}", std::process::id());
-        let root_dir = std::env::temp_dir().join(uniq);
+        let root_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("target")
+            .join("pca-test-sandboxes")
+            .join(uniq);
         let _ = std::fs::remove_dir_all(&root_dir);
         std::fs::create_dir_all(&root_dir).unwrap();
         let db_path = root_dir.join("runtime.db");
@@ -4264,7 +4278,14 @@ mod tests {
         let msk_hex = "e5".repeat(32);
 
         let uniq = format!("pca_sec_sa_01_reset_fd_{}", std::process::id());
-        let root_dir = std::env::temp_dir().join(uniq);
+        let root_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("target")
+            .join("pca-test-sandboxes")
+            .join(uniq);
         let _ = std::fs::remove_dir_all(&root_dir);
         std::fs::create_dir_all(&root_dir).unwrap();
         let db_path = root_dir.join("kijiji_vault.db");
@@ -4527,7 +4548,14 @@ mod tests {
         });
 
         let uniq = format!("pca_sprint_e_map_persist_{}", std::process::id());
-        let root_dir = std::env::temp_dir().join(uniq);
+        let root_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("target")
+            .join("pca-test-sandboxes")
+            .join(uniq);
         let _ = std::fs::remove_dir_all(&root_dir);
         std::fs::create_dir_all(&root_dir).unwrap();
         let db_path = root_dir.join("kijiji_vault.db");
