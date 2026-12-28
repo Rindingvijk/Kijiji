@@ -55,6 +55,7 @@ class EmptyStateStickerView extends StatelessWidget {
     this.onCtaPressed,
     this.ctaKey,
     this.imageSize = 172.0,
+    this.compact = false,
   });
 
   final String assetPath;
@@ -64,11 +65,15 @@ class EmptyStateStickerView extends StatelessWidget {
   final VoidCallback? onCtaPressed;
   final Key? ctaKey;
   final double imageSize;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
+      padding: EdgeInsets.symmetric(
+        horizontal: 24,
+        vertical: compact ? 6 : 20,
+      ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: <Widget>[
@@ -93,32 +98,32 @@ class EmptyStateStickerView extends StatelessWidget {
               semanticLabel: title,
             ),
           ),
-          const SizedBox(height: 16),
+          SizedBox(height: compact ? 8 : 16),
           Text(
             title,
             textAlign: TextAlign.center,
-            style: const TextStyle(
-              fontSize: 19,
+            style: TextStyle(
+              fontSize: compact ? 17 : 19,
               fontWeight: FontWeight.w800,
               color: KijijiTokens.inkPrimary,
               height: 1.25,
             ),
           ),
-          const SizedBox(height: 8),
+          SizedBox(height: compact ? 4 : 8),
           ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 320),
             child: Text(
               subtitle,
               textAlign: TextAlign.center,
-              style: const TextStyle(
-                fontSize: 13.5,
-                height: 1.45,
+              style: TextStyle(
+                fontSize: compact ? 12.5 : 13.5,
+                height: compact ? 1.35 : 1.45,
                 color: KijijiTokens.inkSecondary,
               ),
             ),
           ),
           if (ctaLabel != null && onCtaPressed != null) ...<Widget>[
-            const SizedBox(height: 18),
+            SizedBox(height: compact ? 10 : 18),
             FilledButton(
               key: ctaKey,
               onPressed: onCtaPressed,
@@ -126,10 +131,10 @@ class EmptyStateStickerView extends StatelessWidget {
                 backgroundColor: KijijiTokens.surfaceEspresso,
                 foregroundColor: const Color(0xFFFFFFFF),
                 shape: const StadiumBorder(),
-                minimumSize: const Size(140, 48),
-                padding: const EdgeInsets.symmetric(
+                minimumSize: Size(140, compact ? 44 : 48),
+                padding: EdgeInsets.symmetric(
                   horizontal: 22,
-                  vertical: 12,
+                  vertical: compact ? 10 : 12,
                 ),
               ),
               child: Text(

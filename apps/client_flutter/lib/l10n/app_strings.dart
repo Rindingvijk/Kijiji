@@ -342,6 +342,49 @@ class AppStrings {
       AppLanguage.sw: 'Bitcoin On-Chain',
       AppLanguage.ur: 'آن چین بٹ کوائن',
     },
+    'receive_rail_onchain': <AppLanguage, String>{
+      AppLanguage.en: 'On-Chain',
+      AppLanguage.fr: 'On-Chain',
+      AppLanguage.sw: 'On-Chain',
+      AppLanguage.ur: 'آن چین',
+    },
+    'receive_spark_title': <AppLanguage, String>{
+      AppLanguage.en: 'Spark Address',
+      AppLanguage.fr: 'Adresse Spark',
+      AppLanguage.sw: 'Anwani ya Spark',
+      AppLanguage.ur: 'اسپارک پتہ',
+    },
+    'receive_spark_fee_note': <AppLanguage, String>{
+      AppLanguage.en: 'Instant · 0 sats fee between Spark & Kijiji wallets.',
+      AppLanguage.fr:
+          'Instantané · 0 sat de frais entre portefeuilles Spark et Kijiji.',
+      AppLanguage.sw:
+          'Papo hapo · ada ya sats 0 kati ya pochi za Spark na Kijiji.',
+      AppLanguage.ur:
+          'فوری · اسپارک اور کیجیجی والٹس کے درمیان 0 سیٹس فیس۔',
+    },
+    'copy_spark_address': <AppLanguage, String>{
+      AppLanguage.en: 'Copy Spark Address',
+      AppLanguage.fr: 'Copier l’adresse Spark',
+      AppLanguage.sw: 'Nakili Anwani ya Spark',
+      AppLanguage.ur: 'اسپارک پتہ کاپی کریں',
+    },
+    'spark_address_copied': <AppLanguage, String>{
+      AppLanguage.en: 'Spark Address Copied',
+      AppLanguage.fr: 'Adresse Spark copiée',
+      AppLanguage.sw: 'Anwani ya Spark Imenakiliwa',
+      AppLanguage.ur: 'اسپارک پتہ کاپی ہو گیا',
+    },
+    'receive_spark_unavailable': <AppLanguage, String>{
+      AppLanguage.en:
+          'Spark receive address unavailable until live wallet connects.',
+      AppLanguage.fr:
+          'Adresse Spark indisponible tant que le portefeuille n’est pas connecté.',
+      AppLanguage.sw:
+          'Anwani ya Spark haipatikani hadi pochi iunganishwe.',
+      AppLanguage.ur:
+          'لائیو والٹ منسلک ہونے تک اسپارک وصولی پتہ دستیاب نہیں ہے۔',
+    },
     'fee_summary_amount': <AppLanguage, String>{
       AppLanguage.en: 'Amount',
       AppLanguage.fr: 'Montant',

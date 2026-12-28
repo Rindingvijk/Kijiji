@@ -142,7 +142,7 @@ class WalletTabBody extends StatelessWidget {
       },
       child: ListView(
         physics: const AlwaysScrollableScrollPhysics(),
-        padding: const EdgeInsetsDirectional.fromSTEB(16, 16, 16, 116),
+        padding: const EdgeInsetsDirectional.fromSTEB(16, 10, 16, 116),
         children: <Widget>[
           // 3 Unmistakable Non-Color-Dependent Wallet Network Badges (`DC-FC3-01`)
           Align(
@@ -153,7 +153,7 @@ class WalletTabBody extends StatelessWidget {
               language: language,
             ),
           ),
-          const SizedBox(height: 10),
+          const SizedBox(height: 6),
 
           // Honest Amber SSP Outage Banner (`DC-FC3-02` — strictly gated on unlocked live Spark!)
           if (showOutageBanner) ...<Widget>[
@@ -550,7 +550,7 @@ class WalletTabBody extends StatelessWidget {
                 ),
             ],
           ),
-          const SizedBox(height: 14),
+          const SizedBox(height: 8),
         ],
 
         Text(
@@ -562,7 +562,7 @@ class WalletTabBody extends StatelessWidget {
             color: KijijiTokens.inkMuted,
           ),
         ),
-        const SizedBox(height: 8),
+        const SizedBox(height: 2),
 
         if (activities.isEmpty)
           EmptyStateStickerView(
@@ -578,7 +578,8 @@ class WalletTabBody extends StatelessWidget {
             onCtaPressed: snapshot.isWalletUnlocked
                 ? onOpenReceive
                 : onGoToBackupKit,
-            imageSize: 152,
+            imageSize: 108,
+            compact: true,
           )
         else
           ...activities.map((WalletActivityItem tx) {

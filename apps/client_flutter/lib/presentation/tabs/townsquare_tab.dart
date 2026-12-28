@@ -1227,6 +1227,117 @@ class TownsquareTabBody extends StatelessWidget {
     );
   }
 
+  /// Single-pass `O(n)` Markdown heading parser (`#`..`######`, zero regex
+  /// backtracking — `SEC-POLISH-01` / `NB-1`).
+  static String? _parseLinearMarkdownHeading(String line) {
+    final String left = line.trimLeft();
+    int hashes = 0;
+    while (hashes < left.length &&
+        hashes < 7 &&
+        left.codeUnitAt(hashes) == 0x23) {
+      hashes++;
+    }
+    if (hashes < 1 || hashes > 6 || hashes >= left.length) {
+      return null;
+    }
+    if (left.substring(hashes, hashes + 1).trim().isNotEmpty) {
+      return null;
+    }
+    String content = left.substring(hashes + 1).trim();
+    int end = content.length;
+    while (end > 0 && content.codeUnitAt(end - 1) == 0x23) {
+      end--;
+    }
+    if (end != content.length) {
+      content = content.substring(0, end).trimRight();
+    }
+    return content.isEmpty ? null : content;
+  }
+
+  /// Single-pass `O(n)` Markdown bullet normalizer (`- `, `* `, `+ ` -> `• `).
+  static String? _formatLinearMarkdownBullet(String line) {
+    final String left = line.trimLeft();
+    if (left.length < 2) {
+      return null;
+    }
+    final int marker = left.codeUnitAt(0);
+    if ((marker == 0x2D || marker == 0x2A || marker == 0x2B) &&
+        left.substring(1, 2).trim().isEmpty) {
+      return '• ${left.substring(2).trimLeft()}';
+    }
+    return null;
+  }
+
+  /// Extracts a missing article headline from a leading Markdown `#`/`##`
+  /// heading line (removing that line from the body so it is not duplicated)
+  /// and cleans raw Markdown heading hashes (`#`/`##`/`###`) and `- `/`+ `
+  /// bullets into readable plain text in strict linear `O(n)` time (`SEC-POLISH-01`).
+  static ({String? headline, String body}) formatArticleHeadlineAndBody({
+    required String? explicitHeadline,
+    required String rawBody,
+  }) {
+    String? headline = explicitHeadline?.trim();
+    if (headline != null && headline.isEmpty) {
+      headline = null;
+    }
+
+    final List<String> rawLines = rawBody
+        .replaceAll('\r\n', '\n')
+        .replaceAll('\r', '\n')
+        .replaceAll('\u2028', '\n')
+        .replaceAll('\u2029', '\n')
+        .split('\n');
+    int startIdx = 0;
+
+    if (headline == null) {
+      while (startIdx < rawLines.length && rawLines[startIdx].trim().isEmpty) {
+        startIdx++;
+      }
+      if (startIdx < rawLines.length) {
+        final String? extracted =
+            _parseLinearMarkdownHeading(rawLines[startIdx]);
+        if (extracted != null) {
+          headline = extracted;
+          startIdx++;
+          while (startIdx < rawLines.length &&
+              rawLines[startIdx].trim().isEmpty) {
+            startIdx++;
+          }
+        }
+      }
+    }
+
+    final List<String> formattedLines = <String>[];
+    bool previousBlank = false;
+    for (int i = startIdx; i < rawLines.length; i++) {
+      final String line = rawLines[i];
+      if (line.trim().isEmpty) {
+        if (formattedLines.isNotEmpty && !previousBlank) {
+          formattedLines.add('');
+          previousBlank = true;
+        }
+        continue;
+      }
+      previousBlank = false;
+      final String? headingText = _parseLinearMarkdownHeading(line);
+      if (headingText != null) {
+        formattedLines.add(headingText);
+        continue;
+      }
+      final String? bulletText = _formatLinearMarkdownBullet(line);
+      if (bulletText != null) {
+        formattedLines.add(bulletText.trimRight());
+      } else {
+        formattedLines.add(line.trimRight());
+      }
+    }
+
+    return (
+      headline: headline,
+      body: formattedLines.join('\n').trim(),
+    );
+  }
+
   Widget _buildPostCard(BuildContext context, TownsquarePostItem post) {
     final bool isSaved = _isSavedPost(post);
     final bool isGoing = post.isGoing || rsvpEventIds.contains(post.id);
@@ -1286,12 +1397,21 @@ class TownsquareTabBody extends StatelessWidget {
     final Set<String> renderedImageUrls = directExternalImages
         .map((SanitizedExternalUrl u) => u.url)
         .toSet();
-    final String displayBody = post.isInternational
+    final String rawDisplayBody = post.isInternational
         ? ExternalMediaLinkSanitizer.formatReadablePostBody(
             post.body,
             renderedImageUrls: renderedImageUrls,
           )
         : post.body;
+    final ({String? headline, String body}) articleFormatted =
+        post.kind == TownsquarePostKind.article
+            ? formatArticleHeadlineAndBody(
+                explicitHeadline: post.articleHeadline,
+                rawBody: rawDisplayBody,
+              )
+            : (headline: post.articleHeadline, body: rawDisplayBody);
+    final String? articleHeadline = articleFormatted.headline;
+    final String displayBody = articleFormatted.body;
 
     // Compact Pinned Official Announcement banner-card so pinned notices stay calm
     // above the fold without pushing regular feed posts off-screen!
@@ -1815,15 +1935,19 @@ class TownsquareTabBody extends StatelessWidget {
                             color: KijijiTokens.accentBitcoinInk,
                           ),
                         ),
-                        const SizedBox(height: 3),
-                        Text(
-                          post.articleHeadline ?? '',
-                          style: const TextStyle(
-                            fontSize: 15,
-                            fontWeight: FontWeight.w800,
-                            color: KijijiTokens.inkPrimary,
+                        if (articleHeadline != null &&
+                            articleHeadline.isNotEmpty) ...<Widget>[
+                          const SizedBox(height: 3),
+                          Text(
+                            articleHeadline,
+                            key: Key('article_headline_${post.id}'),
+                            style: const TextStyle(
+                              fontSize: 15,
+                              fontWeight: FontWeight.w800,
+                              color: KijijiTokens.inkPrimary,
+                            ),
                           ),
-                        ),
+                        ],
                       ],
                     ),
                   ),

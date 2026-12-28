@@ -181,9 +181,11 @@ class _DmPickerPeer {
   final String subtitle;
 }
 
+enum _ReceiveRailTab { lightning, spark, onChain }
+
 class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   late bool _isSatsPrimary;
-  late bool _receiveOnChainTab;
+  late _ReceiveRailTab _receiveTab;
   bool _receiveAmountKeypadActive = false;
   late String _rawInput;
   late final TextEditingController _recipientController;
@@ -202,6 +204,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   bool _showRecipientEditor = false;
   bool _hideSwitchCard = false;
   bool _copiedPrimary = false;
+  bool _copiedSparkAddress = false;
   bool _copiedDisplayLink = false;
   bool _copiedLud16 = false;
 
@@ -231,6 +234,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   bool _confirmedShopWallet = false;
   String? _resolvedOnChainAddress;
   String? _onChainAddressError;
+  String? _resolvedSparkAddress;
+  String? _sparkAddressError;
 
   // Fase C Pre-Broadcast Fee Quote & >20% L1 Cooperative-Exit Warning (`DC-FC3-03`, `DC-FC3-04`)
   PaymentQuoteModel? _activeQuote;
@@ -421,6 +426,30 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
     }
   }
 
+  void _ensureSparkReceiveAddressLoaded() {
+    if (_resolvedSparkAddress != null || _sparkAddressError != null) {
+      return;
+    }
+    try {
+      final ReceiveAddressResult res = widget.facade.createReceiveAddress(
+        slot: widget.walletSlot,
+        rail: 'spark',
+      );
+      final String? trimmed = res.address?.trim();
+      if (res.success && trimmed != null && trimmed.isNotEmpty) {
+        _resolvedSparkAddress = trimmed;
+      } else {
+        _sparkAddressError = res.errorCode != null
+            ? friendlyWalletErrorMessage(_lang, res.errorCode, res.message)
+            : (res.message.trim().isNotEmpty
+                ? res.message.trim()
+                : AppStrings.t(_lang, 'receive_spark_unavailable'));
+      }
+    } on Object {
+      _sparkAddressError = AppStrings.t(_lang, 'receive_spark_unavailable');
+    }
+  }
+
   @override
   void initState() {
     super.initState();
@@ -431,8 +460,11 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
     _hasSheetSensitiveLock = true;
     _sheetSecurityController!.acquireSensitiveLock().ignore();
     _isSatsPrimary = _isSatsOnlyLocked;
-    _receiveOnChainTab = widget.mode == BitcoinAmountSheetMode.receive &&
-        widget.initialOnChainTab;
+    _receiveTab =
+        (widget.mode == BitcoinAmountSheetMode.receive &&
+                widget.initialOnChainTab)
+            ? _ReceiveRailTab.onChain
+            : _ReceiveRailTab.lightning;
     _receiveAmountKeypadActive = widget.mode == BitcoinAmountSheetMode.receive &&
         widget.startInReceiveAmountKeypad;
     _recipientController =
@@ -444,8 +476,10 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
         _recipientController.text.trim().isNotEmpty) {
       _reclassifySmartSendTarget(_recipientController.text);
     }
-    if (_receiveOnChainTab) {
+    if (_receiveTab == _ReceiveRailTab.onChain) {
       _ensureOnChainReceiveAddressLoaded();
+    } else if (_receiveTab == _ReceiveRailTab.spark) {
+      _ensureSparkReceiveAddressLoaded();
     }
     _schedulePaymentQuoteIfEligible();
   }
@@ -491,6 +525,14 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
           widget.mode == BitcoinAmountSheetMode.send) {
         _recipientController.text = widget.recipientTarget?.trim() ?? '';
         _reclassifySmartSendTarget(_recipientController.text);
+      }
+      if (oldWidget.walletSlot != widget.walletSlot) {
+        _resolvedOnChainAddress = null;
+        _onChainAddressError = null;
+        _resolvedSparkAddress = null;
+        _sparkAddressError = null;
+        _copiedPrimary = false;
+        _copiedSparkAddress = false;
       }
       _invalidateQuoteAndDustConfirmation();
     }
@@ -769,7 +811,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
     if (_recipientFocus.hasFocus || _spendPinFocus.hasFocus || _awaitingPin) {
       return KeyEventResult.ignored;
     }
-    if (_completedResult != null || _receiveOnChainTab) {
+    if (_completedResult != null || _receiveTab != _ReceiveRailTab.lightning) {
       return KeyEventResult.ignored;
     }
     if (widget.mode == BitcoinAmountSheetMode.receive &&
@@ -1679,8 +1721,10 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
     final bool showPrimaryFooter = widget.snapshot.isWalletUnlocked &&
         _completedResult == null &&
         !_awaitingPin &&
-        (!isReceive || isDirectDmRequest || _receiveAmountKeypadActive) &&
-        !(isReceive && !isDirectDmRequest && _receiveOnChainTab);
+        (!isReceive ||
+            isDirectDmRequest ||
+            (_receiveTab == _ReceiveRailTab.lightning &&
+                _receiveAmountKeypadActive));
 
     return Focus(
       focusNode: _sheetFocus,
@@ -1839,8 +1883,14 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
           _buildReceiveModeToggle(),
           const SizedBox(height: 12),
         ],
-        if (isReceive && !isDirectDmRequest && _receiveOnChainTab)
+        if (isReceive &&
+            !isDirectDmRequest &&
+            _receiveTab == _ReceiveRailTab.onChain)
           _buildOnChainAddressView()
+        else if (isReceive &&
+            !isDirectDmRequest &&
+            _receiveTab == _ReceiveRailTab.spark)
+          _buildSparkAddressView()
         else if (isReceive && !isDirectDmRequest && !_receiveAmountKeypadActive)
           _buildStaticLightningAddressView(context)
         else if (isReceive)
@@ -1959,17 +2009,28 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
         children: <Widget>[
           _buildSegmentPill(
             key: const Key('receive_mode_lightning_btn'),
-            label: 'Lightning',
-            selected: !_receiveOnChainTab,
-            onTap: () => setState(() => _receiveOnChainTab = false),
+            label: AppStrings.t(_lang, 'fee_rail_lightning'),
+            selected: _receiveTab == _ReceiveRailTab.lightning,
+            onTap: () => setState(() => _receiveTab = _ReceiveRailTab.lightning),
+          ),
+          _buildSegmentPill(
+            key: const Key('receive_mode_spark_btn'),
+            label: AppStrings.t(_lang, 'fee_rail_spark'),
+            selected: _receiveTab == _ReceiveRailTab.spark,
+            onTap: () {
+              setState(() {
+                _receiveTab = _ReceiveRailTab.spark;
+                _ensureSparkReceiveAddressLoaded();
+              });
+            },
           ),
           _buildSegmentPill(
             key: const Key('receive_mode_onchain_btn'),
-            label: 'On-Chain',
-            selected: _receiveOnChainTab,
+            label: AppStrings.t(_lang, 'receive_rail_onchain'),
+            selected: _receiveTab == _ReceiveRailTab.onChain,
             onTap: () {
               setState(() {
-                _receiveOnChainTab = true;
+                _receiveTab = _ReceiveRailTab.onChain;
                 _ensureOnChainReceiveAddressLoaded();
               });
             },
@@ -1999,7 +2060,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
             constraints: const BoxConstraints(minHeight: 40),
             child: Center(
               child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
                 child: Text(
                   label,
                   textAlign: TextAlign.center,
@@ -2227,6 +2288,171 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
               ),
             ),
           ],
+        ),
+      ],
+    );
+  }
+
+  Widget _buildSparkAddressView() {
+    _ensureSparkReceiveAddressLoaded();
+    final String? activeAddr =
+        (_resolvedSparkAddress != null &&
+                _resolvedSparkAddress!.trim().isNotEmpty)
+            ? _resolvedSparkAddress!.trim()
+            : null;
+    if (activeAddr == null) {
+      final String errorText =
+          (_sparkAddressError != null && _sparkAddressError!.trim().isNotEmpty)
+              ? _sparkAddressError!.trim()
+              : AppStrings.t(_lang, 'receive_spark_unavailable');
+      return Column(
+        key: const Key('receive_spark_view'),
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Text(
+            AppStrings.t(_lang, 'receive_spark_title'),
+            textAlign: TextAlign.center,
+            style: const TextStyle(
+              fontSize: 16,
+              fontWeight: FontWeight.w800,
+              color: KijijiTokens.inkPrimary,
+            ),
+          ),
+          const SizedBox(height: 12),
+          Container(
+            key: const Key('receive_spark_error_card'),
+            padding: const EdgeInsets.all(16),
+            decoration: BoxDecoration(
+              color: KijijiTokens.statusCautionTint,
+              borderRadius: BorderRadius.circular(18),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                const Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: <Widget>[
+                    KijijiStiftIcon(
+                      StiftIconId.warning,
+                      size: 20,
+                      color: KijijiTokens.statusCaution,
+                    ),
+                    SizedBox(width: 8),
+                    Flexible(
+                      child: Text(
+                        'Address Unavailable',
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w800,
+                          color: KijijiTokens.inkPrimary,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  errorText,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    fontSize: 13,
+                    height: 1.4,
+                    color: KijijiTokens.inkSecondary,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      );
+    }
+    final String chunked = widget.facade.formatL1AddressChunks(activeAddr);
+    return Column(
+      key: const Key('receive_spark_view'),
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        Text(
+          AppStrings.t(_lang, 'receive_spark_title'),
+          textAlign: TextAlign.center,
+          style: const TextStyle(
+            fontSize: 16,
+            fontWeight: FontWeight.w800,
+            color: KijijiTokens.inkPrimary,
+          ),
+        ),
+        const SizedBox(height: 12),
+        Center(
+          child: Container(
+            padding: const EdgeInsets.all(16),
+            decoration: BoxDecoration(
+              color: KijijiTokens.qrQuietZoneBackground,
+              borderRadius: BorderRadius.circular(20),
+              boxShadow: KijijiTokens.cardShadow,
+            ),
+            child: QrCodeView(
+              data: activeAddr,
+              size: 148,
+              semanticLabel: 'Spark receive address QR code',
+            ),
+          ),
+        ),
+        const SizedBox(height: 14),
+        Container(
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            color: KijijiTokens.surfacePaper,
+            borderRadius: BorderRadius.circular(14),
+          ),
+          child: Directionality(
+            textDirection: TextDirection.ltr,
+            child: Text(
+              chunked,
+              key: const Key('chunked_spark_address_ltr'),
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                fontFamily: 'monospace',
+                fontSize: 13,
+                fontWeight: FontWeight.w700,
+                height: 1.45,
+                color: KijijiTokens.inkPrimary,
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(height: 8),
+        Text(
+          AppStrings.t(_lang, 'receive_spark_fee_note'),
+          key: const Key('receive_spark_fee_note'),
+          textAlign: TextAlign.center,
+          style: const TextStyle(
+            fontSize: 12,
+            color: KijijiTokens.inkSecondary,
+          ),
+        ),
+        const SizedBox(height: 14),
+        FilledButton.icon(
+          key: const Key('copy_spark_address_btn'),
+          onPressed: () {
+            Clipboard.setData(ClipboardData(text: activeAddr)).ignore();
+            setState(() => _copiedSparkAddress = true);
+          },
+          style: FilledButton.styleFrom(
+            minimumSize: const Size(double.infinity, 48),
+          ),
+          icon: KijijiStiftIcon(
+            _copiedSparkAddress ? StiftIconId.check : StiftIconId.copy,
+            size: 18,
+          ),
+          label: Text(
+            AppStrings.t(
+              _lang,
+              _copiedSparkAddress
+                  ? 'spark_address_copied'
+                  : 'copy_spark_address',
+            ),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
         ),
       ],
     );

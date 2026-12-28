@@ -15,9 +15,12 @@ import 'package:project_communty_app/presentation/screens/bitcoin_amount_sheet.d
 import 'package:project_communty_app/presentation/screens/profiles_settings_sheet.dart';
 import 'package:project_communty_app/presentation/screens/settings_sheets.dart';
 import 'package:project_communty_app/presentation/screens/zap_sheet.dart';
+import 'package:project_communty_app/presentation/tabs/settings_tab.dart';
 import 'package:project_communty_app/presentation/tabs/townsquare_tab.dart';
 import 'package:project_communty_app/presentation/tabs/wallet_tab.dart';
 import 'package:project_communty_app/presentation/theme.dart';
+import 'package:project_communty_app/presentation/widgets/empty_state_sticker.dart';
+import 'package:project_communty_app/presentation/widgets/qr_code_view.dart';
 import 'package:project_communty_app/presentation/widgets/spark_network_badge.dart';
 import 'package:project_communty_app/presentation/widgets/stift_icon.dart';
 
@@ -27,6 +30,29 @@ class _RecordingSecurityTransport implements ScreenSecurityTransport {
   @override
   Future<void> setFlagSecure(bool enabled) async {
     calls.add(enabled);
+  }
+}
+
+class _TrackingReceiveRailFacade extends FakeAppRuntimeFacade {
+  _TrackingReceiveRailFacade()
+      : super(
+          walletBackupState: WalletBackupState.active,
+          bitcoinNetwork: 'regtest',
+          walletBackendMode: 'live_spark_regtest',
+          liveSparkEnabledOverride: true,
+          liveSparkConnectedOverride: true,
+        );
+
+  final List<({ProfileSlot slot, String rail})> receiveAddressCalls =
+      <({ProfileSlot slot, String rail})>[];
+
+  @override
+  ReceiveAddressResult createReceiveAddress({
+    required ProfileSlot slot,
+    required String rail,
+  }) {
+    receiveAddressCalls.add((slot: slot, rail: rail));
+    return super.createReceiveAddress(slot: slot, rail: rail);
   }
 }
 
@@ -1653,6 +1679,333 @@ void main() {
             expect(emptyMsg, isNot(equals('spark_api_key_empty_error')));
             expect(emptyMsg.trim(), isNotEmpty);
           }
+          expect(tester.takeException(), isNull);
+        },
+      );
+    },
+  );
+
+  group(
+    'S24+ Live Regtest APK UI Polish: Spark Receive Tab, Article Markdown, My Shop Dedup & Empty Wallet Clearance',
+    () {
+      testWidgets(
+        '1. Receive Bitcoin sheet shows 3-tab rail (Lightning | Spark | On-Chain) under Regtest badge, calls createReceiveAddress(rail: spark), renders QR + 4-char LTR address + fee note + >=44x44 Copy button cleanly at 320x640',
+        (WidgetTester tester) async {
+          tester.view.physicalSize = const Size(320, 640);
+          tester.view.devicePixelRatio = 1.0;
+          addTearDown(tester.view.resetPhysicalSize);
+          addTearDown(tester.view.resetDevicePixelRatio);
+
+          final _TrackingReceiveRailFacade facade =
+              _TrackingReceiveRailFacade();
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: buildKijijiTheme(),
+              home: Directionality(
+                textDirection: TextDirection.rtl,
+                child: Scaffold(
+                  body: BitcoinAmountSheet(
+                    key: const ValueKey<String>('s24_spark_receive_sheet'),
+                    facade: facade,
+                    snapshot: facade.loadHomeSnapshot(),
+                    mode: BitcoinAmountSheetMode.receive,
+                    language: AppLanguage.en,
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+
+          // Network badge sits above 3-tab selector (`Lightning | Spark | On-Chain`)
+          expect(
+            find.byKey(const Key('amount_sheet_network_badge')),
+            findsOneWidget,
+          );
+          expect(
+            find.text('Spark Regtest — Test Sats (No Value)'),
+            findsOneWidget,
+          );
+          expect(
+            find.byKey(const Key('receive_mode_lightning_btn')),
+            findsOneWidget,
+          );
+          expect(
+            find.byKey(const Key('receive_mode_spark_btn')),
+            findsOneWidget,
+          );
+          expect(
+            find.byKey(const Key('receive_mode_onchain_btn')),
+            findsOneWidget,
+          );
+          expect(
+            tester.getTopLeft(find.byKey(const Key('amount_sheet_network_badge'))).dy,
+            lessThan(
+              tester
+                  .getTopLeft(find.byKey(const Key('receive_mode_spark_btn')))
+                  .dy,
+            ),
+          );
+
+          // Tap Spark segment -> invokes createReceiveAddress(rail: 'spark')!
+          await tester.tap(find.byKey(const Key('receive_mode_spark_btn')));
+          await tester.pumpAndSettle();
+
+          expect(facade.receiveAddressCalls.length, equals(1));
+          expect(facade.receiveAddressCalls.single.rail, equals('spark'));
+          expect(
+            facade.receiveAddressCalls.single.slot,
+            equals(ProfileSlot.personal),
+          );
+          expect(find.byKey(const Key('receive_spark_view')), findsOneWidget);
+          expect(
+            find.descendant(
+              of: find.byKey(const Key('receive_spark_view')),
+              matching: find.byType(QrCodeView),
+            ),
+            findsOneWidget,
+          );
+
+          // 4-char chunked Spark regtest address wrapped in unconditional LTR Directionality!
+          final Finder chunkFinder =
+              find.byKey(const Key('chunked_spark_address_ltr'));
+          expect(chunkFinder, findsOneWidget);
+          final Directionality chunkDir = tester.widget<Directionality>(
+            find
+                .ancestor(
+                  of: chunkFinder,
+                  matching: find.byType(Directionality),
+                )
+                .first,
+          );
+          expect(chunkDir.textDirection, equals(TextDirection.ltr));
+          expect(
+            tester.widget<Text>(chunkFinder).data,
+            startsWith('spar krt1 '),
+          );
+
+          expect(
+            find.text('Instant · 0 sats fee between Spark & Kijiji wallets.'),
+            findsOneWidget,
+          );
+
+          final Finder copyBtn = find.byKey(const Key('copy_spark_address_btn'));
+          await tester.ensureVisible(copyBtn);
+          await tester.pumpAndSettle();
+          expect(tester.getSize(copyBtn).height, greaterThanOrEqualTo(44.0));
+          expect(find.text('Copy Spark Address'), findsOneWidget);
+          await tester.tap(copyBtn);
+          await tester.pumpAndSettle();
+          expect(find.text('Spark Address Copied'), findsOneWidget);
+          expect(tester.takeException(), isNull);
+        },
+      );
+
+      testWidgets(
+        '2. Townsquare article card derives headline from leading Markdown ## heading (or omits blank title box) and cleans raw ##/### hashes and - bullets',
+        (WidgetTester tester) async {
+          tester.view.physicalSize = const Size(390, 844);
+          tester.view.devicePixelRatio = 1.0;
+          addTearDown(tester.view.resetPhysicalSize);
+          addTearDown(tester.view.resetDevicePixelRatio);
+
+          final FakeAppRuntimeFacade facade = FakeAppRuntimeFacade(
+            walletBackupState: WalletBackupState.active,
+          );
+          final List<TownsquarePostItem> articles = <TownsquarePostItem>[
+            const TownsquarePostItem(
+              id: 'art_md_heading',
+              kind: TownsquarePostKind.article,
+              authorName: 'Steward Amina',
+              authorInitials: 'SA',
+              timestampLabel: '2h ago',
+              body:
+                  '## Welcome to Kimbo Circular Economy\n\n### Community Rules\n- Pay neighbors in sats\n- Share market updates',
+              repliesCount: 0,
+              repostsCount: 0,
+              zapsSats: 0,
+              articleMeta: 'ARTICLE · 4 MIN READ',
+              articleHeadline: null,
+            ),
+            const TownsquarePostItem(
+              id: 'art_no_heading',
+              kind: TownsquarePostKind.article,
+              authorName: 'Steward Amina',
+              authorInitials: 'SA',
+              timestampLabel: '3h ago',
+              body: 'Simple guide body without any markdown title.',
+              repliesCount: 0,
+              repostsCount: 0,
+              zapsSats: 0,
+              articleMeta: 'ARTICLE · 2 MIN READ',
+              articleHeadline: '',
+            ),
+          ];
+
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: buildKijijiTheme(),
+              home: Scaffold(
+                body: TownsquareTabBody(
+                  facade: facade,
+                  scope: TownsquareScope.community,
+                  filter: TownsquareFilter.all,
+                  language: AppLanguage.en,
+                  posts: articles,
+                  savedPostIds: const <String>{},
+                  rsvpEventIds: const <String>{},
+                  onZapPost: (_) {},
+                  onToggleSave: (_) {},
+                  onToggleRsvp: (_) {},
+                  onClaimDeal: (_) {},
+                  onBackToCommunity: () {},
+                ),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+
+          // Leading "## " extracted cleanly as headline & removed from body; "### " stripped; "- " -> "• "!
+          expect(
+            find.byKey(const Key('article_headline_art_md_heading')),
+            findsOneWidget,
+          );
+          expect(
+            find.text('Welcome to Kimbo Circular Economy'),
+            findsOneWidget,
+          );
+          expect(find.textContaining('##'), findsNothing);
+          expect(find.textContaining('###'), findsNothing);
+          expect(
+            find.textContaining('Community Rules\n• Pay neighbors in sats\n• Share market updates'),
+            findsOneWidget,
+          );
+
+          // Missing/empty headline omits blank title box cleanly (zero empty Text('')!)
+          expect(
+            find.byKey(const Key('article_headline_art_no_heading')),
+            findsNothing,
+          );
+          expect(
+            find.text('Simple guide body without any markdown title.'),
+            findsOneWidget,
+          );
+
+          // SEC-POLISH-01 / NB-1: Adversarial ReDoS line with 4000 spaces + lone \r/\u2028/\u2029 completes in < 50ms linear O(n)!
+          final String adversarialInput =
+              '# ${' ' * 4000}\ra\rb\u2028## Heading 2 ###\u2029+ Bullet item';
+          final Stopwatch sw = Stopwatch()..start();
+          final ({String? headline, String body}) adversarialOut =
+              TownsquareTabBody.formatArticleHeadlineAndBody(
+            explicitHeadline: null,
+            rawBody: adversarialInput,
+          );
+          sw.stop();
+          expect(sw.elapsedMilliseconds, lessThan(50));
+          expect(adversarialOut.headline, isNull);
+          expect(
+            adversarialOut.body,
+            equals('#\na\nb\nHeading 2\n• Bullet item'),
+          );
+          expect(tester.takeException(), isNull);
+        },
+      );
+
+      testWidgets(
+        '3. SettingsTabBody deduplicates default/empty "My Shop · My Shop" to "My Shop" while preserving custom shop names',
+        (WidgetTester tester) async {
+          tester.view.physicalSize = const Size(390, 844);
+          tester.view.devicePixelRatio = 1.0;
+          addTearDown(tester.view.resetPhysicalSize);
+          addTearDown(tester.view.resetDevicePixelRatio);
+
+          for (final (String shopName, String expectedTitle) in <(String, String)>[
+            ('My Shop', 'My Shop'),
+            ('   ', 'My Shop'),
+            ('Mama Grace', 'My Shop · Mama Grace'),
+          ]) {
+            final FakeAppRuntimeFacade facade = FakeAppRuntimeFacade(
+              walletBackupState: WalletBackupState.active,
+              isMerchantOrStaff: true,
+              shopName: shopName,
+            );
+            await tester.pumpWidget(
+              MaterialApp(
+                theme: buildKijijiTheme(),
+                home: Scaffold(
+                  body: SettingsTabBody(
+                    key: ValueKey<String>('settings_shop_$shopName'),
+                    facade: facade,
+                    snapshot: facade.loadHomeSnapshot(),
+                    showDockLabels: true,
+                    language: AppLanguage.en,
+                    onToggleDockLabels: (_) {},
+                    onCompleteBackupUnlock: () {},
+                    onOpenBackupQuiz: () {},
+                    onOpenMerchantPos: () {},
+                    onSelectLanguage: (_) {},
+                  ),
+                ),
+              ),
+            );
+            await tester.pumpAndSettle();
+
+            final Finder tile = find.byKey(const Key('settings_my_shop_tile'));
+            await tester.ensureVisible(tile);
+            await tester.pumpAndSettle();
+            expect(
+              find.descendant(
+                of: tile,
+                matching: find.text(expectedTitle),
+              ),
+              findsOneWidget,
+            );
+            expect(find.text('My Shop · My Shop'), findsNothing);
+            expect(tester.takeException(), isNull);
+          }
+        },
+      );
+
+      testWidgets(
+        '4. Wallet empty-activity uses compact imageSize=108 so "Receive Bitcoin" CTA sits cleanly above floating bottom dock on 360x780 (1080x2340 @ 3x) without scrolling',
+        (WidgetTester tester) async {
+          // Samsung S24+ logical viewport: 1080x2340 @ 3.0 DPR = 360x780
+          tester.view.physicalSize = const Size(360, 780);
+          tester.view.devicePixelRatio = 1.0;
+          addTearDown(tester.view.resetPhysicalSize);
+          addTearDown(tester.view.resetDevicePixelRatio);
+
+          final FakeAppRuntimeFacade facade = FakeAppRuntimeFacade(
+            walletBackupState: WalletBackupState.active,
+            initialActivities: const <WalletActivityItem>[],
+          );
+          await tester.pumpWidget(SovereignCommunityApp(facade: facade));
+          await tester.pumpAndSettle();
+          await tester.tap(find.byKey(const Key('dock_tab_wallet')));
+          await tester.pumpAndSettle();
+
+          final Finder emptyFinder =
+              find.byKey(const Key('wallet_empty_activity'));
+          expect(emptyFinder, findsOneWidget);
+          final EmptyStateStickerView emptyWidget =
+              tester.widget<EmptyStateStickerView>(emptyFinder);
+          expect(emptyWidget.imageSize, equals(108.0));
+
+          final Finder receiveCta = find.descendant(
+            of: emptyFinder,
+            matching: find.text('Receive Bitcoin'),
+          );
+          expect(receiveCta, findsOneWidget);
+
+          final Finder dockFinder = find.byKey(const Key('dock_tab_wallet'));
+          final double ctaBottom = tester.getBottomLeft(receiveCta).dy;
+          final double dockTop = tester.getTopLeft(dockFinder).dy;
+          expect(
+            ctaBottom,
+            lessThan(dockTop),
+            reason:
+                '"Receive Bitcoin" CTA bottom ($ctaBottom) must clear floating dock top ($dockTop) without scrolling',
+          );
           expect(tester.takeException(), isNull);
         },
       );

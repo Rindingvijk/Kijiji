@@ -2681,13 +2681,62 @@ fn build_international_search_item_from_record(
     }
 }
 
-/// Strict Townsquare feed kind allowlist: ONLY real feed kinds may enter `townsquare_feed`
-/// (`kind:0` metadata, `kind:1059` gift wraps, plain `30402` listings without `["t","discount"]`,
-/// reactions, zaps, governance, and draft kinds MUST NEVER pollute Townsquare).
+/// Classroom-specific tag keys mutually exclusive with `["t", "community-news"]`
+/// on `LocalCommunity` `kind:30023` events (`ADR-0006` §17.1, `SEC-FB-03`).
+const FORBIDDEN_CLASSROOM_TAGS_ON_COMMUNITY_NEWS: &[&str] = &[
+    "course",
+    "course_slug",
+    "module",
+    "quiz_json",
+    "prerequisite",
+    "unlock_at",
+    "unlock_at_unix",
+    "unlock_after_days",
+    "drip_anchor",
+    "audio_url",
+    "video_url",
+];
+
+/// Returns `true` strictly when a `LocalCommunity` `kind:30023` event is an explicit
+/// Community News article (`["t", "community-news"]`, case-insensitive) and carries
+/// ZERO Classroom-specific lesson tags (`ADR-0006` §17.1).
+/// Any other `LocalCommunity` `kind:30023` event is strictly a Classroom lesson and
+/// MUST NEVER enter `townsquare_feed`.
 #[must_use]
-fn is_townsquare_feed_event(ev: &NostrEventEnvelope) -> bool {
+fn is_local_community_news_article_30023(ev: &NostrEventEnvelope) -> bool {
+    if ev.kind != KIND_CLASSROOM_LESSON {
+        return false;
+    }
+    let has_community_news_tag = ev
+        .tag_values("t")
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case("community-news"));
+    if !has_community_news_tag {
+        return false;
+    }
+    let has_classroom_tag = ev.tags.iter().any(|tag| {
+        tag.first().is_some_and(|k| {
+            FORBIDDEN_CLASSROOM_TAGS_ON_COMMUNITY_NEWS
+                .iter()
+                .any(|f| k.eq_ignore_ascii_case(f))
+        })
+    });
+    !has_classroom_tag
+}
+
+/// Strict scope-aware Townsquare feed kind allowlist: ONLY real feed kinds may enter
+/// `townsquare_feed` (`kind:0` metadata, `kind:1059` gift wraps, plain `30402` listings
+/// without `["t","discount"]`, `LocalCommunity` Classroom `kind:30023` lessons without
+/// `["t","community-news"]`, reactions, zaps, governance, and draft kinds MUST NEVER
+/// pollute Townsquare). `PublicInternational` preserves `kind:30023` long-form articles.
+#[must_use]
+fn is_townsquare_feed_event_for_scope(scope: RelayScope, ev: &NostrEventEnvelope) -> bool {
     match ev.kind {
-        1 | 11 | 1111 | 30023 | 31922 | 31923 => true,
+        1 | 11 | 1111 | 31922 | 31923 => true,
+        30023 => match scope {
+            RelayScope::LocalCommunity => is_local_community_news_article_30023(ev),
+            RelayScope::PublicInternational => true,
+        },
         30402 => ev.tags.iter().any(|t| {
             t.len() >= 2 && t[0] == "t" && t[1].eq_ignore_ascii_case("discount")
         }),
@@ -4166,7 +4215,7 @@ impl AppRuntime {
         mut envelope: NostrEventEnvelope,
         trace_id: &str,
     ) -> Result<bool, DomainError> {
-        if !is_townsquare_feed_event(&envelope) {
+        if !is_townsquare_feed_event_for_scope(scope, &envelope) {
             zeroize_envelope(&mut envelope);
             return Ok(false);
         }
@@ -4964,8 +5013,10 @@ impl AppRuntime {
     /// - `kind == 30402`: ingests valid catalog listings into `self.market_listings`; ONLY `["t","discount"]`
     ///   events also enter Townsquare.
     /// - `kind == 1059`: unwraps authenticated `NIP-44 v2 / NIP-59` wraps addressed to `self_pk` (`kind:14` DMs/groups & `kind:1984` reports), NEVER leaks into Townsquare.
-    /// - Townsquare allowlist (`1`, `11`, `1111`, `30023`, `31922`, `31923`, or `30402` with `["t","discount"]`):
-    ///   admitted into bounded `self.townsquare_feed`.
+    /// - Townsquare allowlist (`1`, `11`, `1111`, `31922`, `31923`, `PublicInternational` `30023`,
+    ///   `LocalCommunity` `30023` strictly with `["t","community-news"]` & zero Classroom tags, or
+    ///   `30402` with `["t","discount"]`): admitted into bounded `self.townsquare_feed`.
+    ///   All other `LocalCommunity` `kind:30023` events route strictly into Classroom (`ingest_classroom_lesson_30023`).
     #[cfg(test)]
     fn ingest_synced_event_bounded(
         &self,
@@ -5044,7 +5095,7 @@ impl AppRuntime {
             }
             30402 => {
                 let ingested_market = self.ingest_synced_market_listing_30402(scope, &ev, trace_id);
-                if is_townsquare_feed_event(&ev) {
+                if is_townsquare_feed_event_for_scope(scope, &ev) {
                     let pushed = self.push_feed_event_bounded(scope, ev, trace_id)?;
                     ingested_market || pushed
                 } else {
@@ -5106,10 +5157,20 @@ impl AppRuntime {
                 zeroize_envelope(&mut ev);
                 ingested
             }
-            _ if is_townsquare_feed_event(&ev) => {
-                if scope == RelayScope::LocalCommunity && ev.kind == KIND_CLASSROOM_LESSON {
-                    let _ = self.ingest_classroom_lesson_30023(&ev, trace_id);
+            KIND_CLASSROOM_LESSON => {
+                if scope == RelayScope::LocalCommunity {
+                    if is_local_community_news_article_30023(&ev) {
+                        self.push_feed_event_bounded(scope, ev, trace_id)?
+                    } else {
+                        let ingested = self.ingest_classroom_lesson_30023(&ev, trace_id);
+                        zeroize_envelope(&mut ev);
+                        ingested
+                    }
+                } else {
+                    self.push_feed_event_bounded(scope, ev, trace_id)?
                 }
+            }
+            _ if is_townsquare_feed_event_for_scope(scope, &ev) => {
                 self.push_feed_event_bounded(scope, ev, trace_id)?
             }
             _ => {
@@ -5989,6 +6050,7 @@ impl AppRuntime {
                     .take(MAX_CLASSROOM_LESSONS_PER_COMMUNITY)
                 {
                     if ev.kind == KIND_CLASSROOM_LESSON
+                        && !is_local_community_news_article_30023(&ev)
                         && !lesson_id.trim().is_empty()
                         && lesson_id.len() <= MAX_CLASSROOM_ID_LEN
                         && reject_raw_html_or_script(&ev.content, trace_id).is_ok()
@@ -6615,7 +6677,7 @@ impl AppRuntime {
                     .iter()
                     .filter(|(ev_scope, ev)| {
                         *ev_scope == scope
-                            && is_townsquare_feed_event(ev)
+                            && is_townsquare_feed_event_for_scope(scope, ev)
                             && (scope != RelayScope::PublicInternational
                                 || ev.kind != 1
                                 || is_readable_public_international_note(ev))
@@ -17077,7 +17139,10 @@ impl AppRuntime {
                     }
                 }
                 for ev in &local_feed {
-                    if ev.kind == 30023 && !standalone.iter().any(|existing| existing.id == ev.id) {
+                    if ev.kind == 30023
+                        && !is_local_community_news_article_30023(ev)
+                        && !standalone.iter().any(|existing| existing.id == ev.id)
+                    {
                         standalone.push(ev.clone());
                     }
                 }
@@ -18927,11 +18992,6 @@ impl AppRuntime {
             }
         }
 
-        let is_community_news = |ev: &NostrEventEnvelope| {
-            ev.tag_values("t")
-                .iter()
-                .any(|t| t.eq_ignore_ascii_case("community-news"))
-        };
         let keep_event = |ev: &NostrEventEnvelope| -> bool {
             if ev.kind == KIND_CLASSROOM_SYLLABUS {
                 let cid = ev
@@ -18941,7 +19001,7 @@ impl AppRuntime {
                     .unwrap_or(ev.id.as_str());
                 return live_course_ids.contains(cid);
             }
-            if ev.kind == KIND_CLASSROOM_LESSON && !is_community_news(ev) {
+            if ev.kind == KIND_CLASSROOM_LESSON && !is_local_community_news_article_30023(ev) {
                 let lid = ev
                     .first_tag_value("d")
                     .map(str::trim)
@@ -19206,7 +19266,7 @@ impl AppRuntime {
     }
 
     fn ingest_classroom_lesson_30023(&self, ev: &NostrEventEnvelope, trace_id: &str) -> bool {
-        if ev.kind != KIND_CLASSROOM_LESSON {
+        if ev.kind != KIND_CLASSROOM_LESSON || is_local_community_news_article_30023(ev) {
             return false;
         }
         if reject_raw_html_or_script(&ev.content, trace_id).is_err() {
@@ -19304,6 +19364,7 @@ impl AppRuntime {
             .unwrap_or_default();
         for ev in self.query_townsquare_feed(RelayScope::LocalCommunity) {
             if ev.kind == KIND_CLASSROOM_LESSON
+                && !is_local_community_news_article_30023(&ev)
                 && reject_raw_html_or_script(&ev.content, trace_id).is_ok()
             {
                 let lid = ev
@@ -22733,8 +22794,14 @@ mod tests {
             "Plaintext lesson body".to_string(),
         );
         assert!(rt
-            .push_feed_event_bounded(RelayScope::LocalCommunity, lesson_ev, "t-m23-lesson")
+            .ingest_synced_event_bounded(RelayScope::LocalCommunity, lesson_ev.clone(), "t-m23-lesson")
             .unwrap());
+        assert!(
+            !rt.query_townsquare_feed(RelayScope::LocalCommunity)
+                .iter()
+                .any(|ev| ev.id == lesson_ev.id),
+            "Classroom kind:30023 lesson MUST NEVER leak into LocalCommunity Townsquare feed"
+        );
 
         let home_json_2 = match rt.execute_command(RuntimeCommand::QueryHomeTiles, "t-m23-home-2") {
             RuntimeCommandResponse::Ok { message } => message,
@@ -35118,5 +35185,294 @@ mod tests {
             .expect("genuine PublicInternational zap receipt must route cleanly");
         assert_eq!(ok_id, rcpt_pub_ok.id);
         assert_eq!(rt.outbox.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn local_classroom_kind30023_never_leaks_into_townsquare_while_community_news_and_international_stay_isolated() {
+        let now = 1_750_300_000i64;
+        let clock = Arc::new(VirtualClock::new(now));
+        let rng = Arc::new(SeededDeterministicRng::new(9899));
+        let tmp_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("target")
+            .join("pca-test-sandboxes")
+            .join(format!("classroom-30023-iso-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db_path = tmp_dir.join("kijiji.db");
+        let msk = "a".repeat(64);
+
+        let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+            .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+        let cfg1 = rt.execute_command(
+            RuntimeCommand::ConfigureNativeStorage {
+                storage_root_dir: tmp_dir.to_string_lossy().to_string(),
+                db_path: db_path.to_string_lossy().to_string(),
+                master_storage_key_hex: RedactedMskHex::from(msk.as_str()),
+            },
+            "t-iso-cfg",
+        );
+        assert!(
+            matches!(cfg1, RuntimeCommandResponse::Ok { .. }),
+            "expected ConfigureNativeStorage Ok, got {cfg1:?}"
+        );
+        let _ = rt
+            .provision_native_account(rng.as_ref(), "123456", "t-iso-prov")
+            .unwrap();
+
+        let educator_seed = 0x71u8;
+        let sample_for_pk = sign_deterministic_test_event(
+            educator_seed,
+            now - 100,
+            1,
+            vec![vec!["-".to_string()]],
+            "pk probe".to_string(),
+        );
+        let educator_pk = sample_for_pk.pubkey.clone();
+
+        let syllabus_ev = sign_deterministic_test_event(
+            educator_seed,
+            now - 90,
+            KIND_CLASSROOM_SYLLABUS,
+            vec![
+                vec!["-".to_string()],
+                vec!["d".to_string(), "btc-101".to_string()],
+                vec!["title".to_string(), "Bitcoin 101".to_string()],
+                vec!["role".to_string(), "tourist".to_string()],
+                vec!["role".to_string(), "neighbor".to_string()],
+                vec!["educator".to_string(), educator_pk.clone()],
+                vec!["a".to_string(), format!("30023:{educator_pk}:lesson-1")],
+                vec!["a".to_string(), format!("30023:{educator_pk}:lesson-spoof-news")],
+            ],
+            "Syllabus body".to_string(),
+        );
+        let lesson_ev = sign_deterministic_test_event(
+            educator_seed,
+            now - 80,
+            KIND_CLASSROOM_LESSON,
+            vec![
+                vec!["-".to_string()],
+                vec!["d".to_string(), "lesson-1".to_string()],
+                vec!["course".to_string(), "btc-101".to_string()],
+                vec!["title".to_string(), "Lesson 1: Seed Safety".to_string()],
+            ],
+            "Write down your 12 words on paper.".to_string(),
+        );
+        // Lesson spoofing `["t", "community-news"]` alongside a forbidden Classroom tag MUST stay out of Townsquare!
+        let spoofed_lesson_ev = sign_deterministic_test_event(
+            educator_seed,
+            now - 75,
+            KIND_CLASSROOM_LESSON,
+            vec![
+                vec!["-".to_string()],
+                vec!["d".to_string(), "lesson-spoof-news".to_string()],
+                vec!["t".to_string(), "community-news".to_string()],
+                vec!["video_url".to_string(), "https://youtu.be/dQw4w9WgXcQ".to_string()],
+                vec!["title".to_string(), "Lesson 2: Video Walkthrough".to_string()],
+            ],
+            "Watch the embedded video.".to_string(),
+        );
+        // Pure Community News `kind:30023` (case-insensitive `["t", "Community-News"]`, ZERO Classroom tags)
+        let community_news_ev = sign_deterministic_test_event(
+            educator_seed,
+            now - 70,
+            KIND_CLASSROOM_LESSON,
+            vec![
+                vec!["-".to_string()],
+                vec!["d".to_string(), "saturday-news".to_string()],
+                vec!["t".to_string(), "Community-News".to_string()],
+                vec!["title".to_string(), "Saturday Market Update".to_string()],
+            ],
+            "Fresh coffee and fruit from 08:00!".to_string(),
+        );
+        // PublicInternational long-form `kind:30023` WITHOUT `community-news` tag -> preserved unchanged!
+        let intl_article_ev = sign_deterministic_test_event(
+            0x72,
+            now - 65,
+            KIND_CLASSROOM_LESSON,
+            vec![
+                vec!["d".to_string(), "intl-essay".to_string()],
+                vec!["title".to_string(), "Global Circular Economies".to_string()],
+            ],
+            "Long-form public Bitcoin essay.".to_string(),
+        );
+
+        // Verify ALL 11 forbidden Classroom tags disqualify `is_local_community_news_article_30023`
+        for forbidden_tag in FORBIDDEN_CLASSROOM_TAGS_ON_COMMUNITY_NEWS {
+            let probe = NostrEventEnvelope {
+                id: "a".repeat(64),
+                pubkey: educator_pk.clone(),
+                created_at: now,
+                kind: KIND_CLASSROOM_LESSON,
+                tags: vec![
+                    vec!["-".to_string()],
+                    vec!["t".to_string(), "community-news".to_string()],
+                    vec![(*forbidden_tag).to_string(), "val".to_string()],
+                ],
+                content: "body".to_string(),
+                sig: "b".repeat(128),
+            };
+            assert!(
+                !is_local_community_news_article_30023(&probe),
+                "tag `{forbidden_tag}` MUST disqualify LocalCommunity kind:30023 from Townsquare news"
+            );
+        }
+
+        // 1. Ingest all LocalCommunity + PublicInternational events
+        assert!(rt
+            .ingest_synced_event_bounded(RelayScope::LocalCommunity, syllabus_ev, "t-iso-syl")
+            .unwrap());
+        assert!(rt
+            .ingest_synced_event_bounded(RelayScope::LocalCommunity, lesson_ev.clone(), "t-iso-l1")
+            .unwrap());
+        assert!(rt
+            .ingest_synced_event_bounded(
+                RelayScope::LocalCommunity,
+                spoofed_lesson_ev.clone(),
+                "t-iso-l2"
+            )
+            .unwrap());
+        assert!(rt
+            .ingest_synced_event_bounded(
+                RelayScope::LocalCommunity,
+                community_news_ev.clone(),
+                "t-iso-news"
+            )
+            .unwrap());
+        assert!(rt
+            .ingest_synced_event_bounded(
+                RelayScope::PublicInternational,
+                intl_article_ev.clone(),
+                "t-iso-intl"
+            )
+            .unwrap());
+
+        // 2. LocalCommunity Townsquare feed contains ONLY `community-news` (0 Classroom lessons!)
+        let local_feed_json = match rt.execute_command(
+            RuntimeCommand::QueryTownsquareFeed {
+                scope: RelayScope::LocalCommunity,
+            },
+            "t-iso-q-local",
+        ) {
+            RuntimeCommandResponse::Ok { message } => message,
+            other => panic!("expected Ok QueryTownsquareFeed Local, got {other:?}"),
+        };
+        let local_feed: QueryTownsquareFeedResponseDto =
+            serde_json::from_str(&local_feed_json).unwrap();
+        assert_eq!(local_feed.events.len(), 1);
+        assert_eq!(local_feed.events[0].event.id, community_news_ev.id);
+
+        // 3. Classroom overview contains BOTH Classroom lessons and ZERO `community-news` leak!
+        let cls_json = match rt.execute_command(
+            RuntimeCommand::QueryClassroomOverview {
+                caller_roles: Some(vec![CommunityRole::Neighbor]),
+            },
+            "t-iso-q-cls",
+        ) {
+            RuntimeCommandResponse::Ok { message } => message,
+            other => panic!("expected Ok QueryClassroomOverview, got {other:?}"),
+        };
+        let cls_dto: ClassroomOverviewDto = serde_json::from_str(&cls_json).unwrap();
+        assert_eq!(cls_dto.courses.len(), 1);
+        let lesson_ids: Vec<&str> = cls_dto.courses[0]
+            .lessons
+            .iter()
+            .map(|l| l.id.as_str())
+            .collect();
+        assert_eq!(lesson_ids, vec!["lesson-1", "lesson-spoof-news"]);
+        let comm_id = rt.communities.lock().unwrap().active().community_id;
+        assert!(
+            !rt.classroom
+                .lock()
+                .unwrap()
+                .lessons_by_community
+                .get(&comm_id)
+                .unwrap()
+                .contains_key("saturday-news"),
+            "community-news kind:30023 MUST NOT leak into classroom.lessons_by_community"
+        );
+
+        // 4. PublicInternational Townsquare preserves non-`community-news` `kind:30023` long-form articles!
+        let intl_feed_json = match rt.execute_command(
+            RuntimeCommand::QueryTownsquareFeed {
+                scope: RelayScope::PublicInternational,
+            },
+            "t-iso-q-intl",
+        ) {
+            RuntimeCommandResponse::Ok { message } => message,
+            other => panic!("expected Ok QueryTownsquareFeed PublicInternational, got {other:?}"),
+        };
+        let intl_feed: QueryTownsquareFeedResponseDto =
+            serde_json::from_str(&intl_feed_json).unwrap();
+        assert_eq!(intl_feed.events.len(), 1);
+        assert_eq!(intl_feed.events[0].event.id, intl_article_ev.id);
+
+        // 5. Defensive read-time filter: even if a legacy Classroom `kind:30023` was already sitting
+        //    directly inside `rt.townsquare_feed`, BOTH `query_townsquare_feed` AND
+        //    `QueryTownsquareFeed { scope: LocalCommunity }` hide it!
+        {
+            let mut raw = rt.townsquare_feed.lock().unwrap();
+            raw.push((RelayScope::LocalCommunity, lesson_ev.clone()));
+            raw.push((RelayScope::LocalCommunity, spoofed_lesson_ev.clone()));
+        }
+        let filtered_local = rt.query_townsquare_feed(RelayScope::LocalCommunity);
+        assert_eq!(filtered_local.len(), 1);
+        assert_eq!(filtered_local[0].id, community_news_ev.id);
+        let local_feed_after_inject: QueryTownsquareFeedResponseDto = match rt.execute_command(
+            RuntimeCommand::QueryTownsquareFeed {
+                scope: RelayScope::LocalCommunity,
+            },
+            "t-iso-q-local-inject",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected Ok QueryTownsquareFeed Local, got {other:?}"),
+        };
+        assert_eq!(local_feed_after_inject.events.len(), 1);
+        assert_eq!(
+            local_feed_after_inject.events[0].event.id,
+            community_news_ev.id
+        );
+
+        // 6. Cold-restart hydration from persisted SQLite `synced_local_events_v1` & `classroom_state_v1`:
+        //    Classroom lessons hydrate ONLY into Classroom, and ONLY `community-news` hydrates into Townsquare!
+        rt.wal_checkpoint_full_if_configured("t-iso-wal").unwrap();
+        drop(rt);
+        let rt2 = AppRuntime::new_with_entropy(false, clock, rng)
+            .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+        assert!(matches!(
+            rt2.execute_command(
+                RuntimeCommand::ConfigureNativeStorage {
+                    storage_root_dir: tmp_dir.to_string_lossy().to_string(),
+                    db_path: db_path.to_string_lossy().to_string(),
+                    master_storage_key_hex: RedactedMskHex::from(msk.as_str()),
+                },
+                "t-iso-cfg2",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let rehydrated_local = rt2.query_townsquare_feed(RelayScope::LocalCommunity);
+        assert_eq!(
+            rehydrated_local.len(),
+            1,
+            "cold-restarted LocalCommunity Townsquare feed MUST exclude Classroom lessons"
+        );
+        assert_eq!(rehydrated_local[0].id, community_news_ev.id);
+        let cls_json2 = match rt2.execute_command(
+            RuntimeCommand::QueryClassroomOverview {
+                caller_roles: Some(vec![CommunityRole::Neighbor]),
+            },
+            "t-iso-q-cls2",
+        ) {
+            RuntimeCommandResponse::Ok { message } => message,
+            other => panic!("expected Ok QueryClassroomOverview after restart, got {other:?}"),
+        };
+        let cls_dto2: ClassroomOverviewDto = serde_json::from_str(&cls_json2).unwrap();
+        assert_eq!(cls_dto2.courses.len(), 1);
+        assert_eq!(cls_dto2.courses[0].lessons.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

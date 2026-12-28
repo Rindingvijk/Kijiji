@@ -285,13 +285,22 @@ class SettingsTabBody extends StatelessWidget {
                   const Divider(height: 1, indent: 16, endIndent: 16),
               ],
               if (snapshot.isMerchantOrStaff) ...<Widget>[
-                _SettingsSectionRow(
-                  tileKey: const Key('settings_my_shop_tile'),
-                  icon: StiftIconId.marketStall,
-                  iconBg: KijijiTokens.surfaceSunGold,
-                  title: 'My Shop · ${snapshot.shopName}',
-                  subtitle: 'Shop Profile, Cashiers & Customer Display',
-                  onTap: onOpenMerchantPos,
+                Builder(
+                  builder: (_) {
+                    final String trimmedShop = snapshot.shopName.trim();
+                    final String myShopTitle = (trimmedShop.isEmpty ||
+                            trimmedShop.toLowerCase() == 'my shop')
+                        ? 'My Shop'
+                        : 'My Shop · $trimmedShop';
+                    return _SettingsSectionRow(
+                      tileKey: const Key('settings_my_shop_tile'),
+                      icon: StiftIconId.marketStall,
+                      iconBg: KijijiTokens.surfaceSunGold,
+                      title: myShopTitle,
+                      subtitle: 'Shop Profile, Cashiers & Customer Display',
+                      onTap: onOpenMerchantPos,
+                    );
+                  },
                 ),
                 if (activeFacade != null)
                   const Divider(height: 1, indent: 16, endIndent: 16),

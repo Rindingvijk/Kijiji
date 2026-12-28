@@ -1992,7 +1992,10 @@ void main() {
         'Chunked L1',
       ];
 
-      void assertZeroJargonAndOverflow(String surface) {
+      void assertZeroJargonAndOverflow(
+        String surface, {
+        bool allowSparkReceiveRail = false,
+      }) {
         expect(
           tester.takeException(),
           isNull,
@@ -2002,6 +2005,11 @@ void main() {
           final Text widget = el.widget as Text;
           final String text = widget.data ?? '';
           for (final String term in forbiddenJargon) {
+            if (allowSparkReceiveRail &&
+                term == 'Spark' &&
+                text.trim() == 'Spark') {
+              continue;
+            }
             expect(
               text.contains(term),
               isFalse,
@@ -2045,11 +2053,17 @@ void main() {
 
       await tester.tap(find.byKey(const Key('wallet_action_receive_btn')));
       await tester.pumpAndSettle();
-      assertZeroJargonAndOverflow('Receive Static QR');
+      assertZeroJargonAndOverflow(
+        'Receive Static QR',
+        allowSparkReceiveRail: true,
+      );
 
       await tester.tap(find.byKey(const Key('receive_set_amount_btn')));
       await tester.pumpAndSettle();
-      assertZeroJargonAndOverflow('Receive Set Amount Keypad');
+      assertZeroJargonAndOverflow(
+        'Receive Set Amount Keypad',
+        allowSparkReceiveRail: true,
+      );
 
       await tester.tap(find.byKey(const Key('amount_sheet_close_btn')));
       await tester.pumpAndSettle();
