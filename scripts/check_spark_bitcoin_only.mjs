@@ -1,14 +1,16 @@
 #!/usr/bin/env node
 /**
- * Project_Communty_App — SEC-P3-05 Bitcoin-Only `breez-sdk-spark` CI Gate
- * Governed by ADR-0003 §4.1 #2 Addendum (2026-12-15, Option B-1) & ARCH-P5S3-001 §7.1.
+ * Project_Communty_App — SEC-P3-05 / SEC-FC-08 Bitcoin-Only `breez-sdk-spark` CI Gate
+ * Governed by ADR-0003 §4.1 #2 Rev-2 (2026-12-27, Option B-1) & ADR-0006 §18 / ARCH-P5S3-001 §7.1.
  *
  * Enforces all 4 hard gates (zero external npm dependencies, cross-platform Node ESM):
  *   Gate 1 — Workspace Boundary Isolation (0 Spark crates under default features or outside adapter-wallet-spark/src/live_spark.rs)
  *   Gate 2 — Forbidden Optional Features & Crates (0 boltz/passkey/turnkey/postgres/mysql/uniffi/db-storage-api/test-utils/browser-tests,
  *            0 boltz-client/openssl-sys/aws-lc-rs/aws-lc-sys/aws_lc_rs/lopdf, reqwest strictly inside platform-utils / breez-sdk-common)
- *   Gate 3 — Static Zero-Token / Zero-Stablecoin / Zero-Fiat-Onramp Source Audit + ALL 7 hard-locked Config fields
- *   Gate 4 — Zero Network::Mainnet / LiveSparkNetwork::Mainnet leak outside #[cfg(feature = "live-spark-mainnet")]
+ *   Gate 3 — Static Zero-Token / Zero-Stablecoin / Zero-Fiat-Onramp Source Audit + ALL 6 unconditional Config locks
+ *            + mandatory validated `config.lnurl_domain = validate_optional_spark_lnurl_domain(...)` (0 raw `Some(...)`, 0 `breez.tips`)
+ *   Gate 4 — Zero Network::Mainnet / LiveSparkNetwork::Mainnet / live-spark-mainnet leak across BOTH
+ *            `crates/adapter-wallet-spark` AND `crates/app-runtime` outside `live-spark-mainnet` feature guards
  */
 
 import fs from "node:fs";
@@ -68,8 +70,9 @@ const PROD_ONLY_BANNED_SOURCE_PATTERNS = [
   { label: "ConversionOptions", re: /\bConversionOptions\b/ },
   { label: "ConversionType::FromBitcoin", re: /\bConversionType::FromBitcoin\b/ },
   { label: "ConversionType::ToBitcoin", re: /\bConversionType::ToBitcoin\b/ },
-  // Negative checks preventing silent re-enabling of any of the 7 locked Config fields or token/conversion sends in prod.
+  // Negative checks preventing silent re-enabling of any locked Config field, raw lnurl_domain, breez.tips, or token/conversion sends in prod.
   { label: "lnurl_domain = Some(...)", re: /\blnurl_domain\s*=\s*Some\b/ },
+  { label: "lnurl_domain -> breez.tips", re: /\blnurl_domain\s*[:=][^\n;]*breez\.tips/i },
   { label: "stable_balance_config = Some(...)", re: /\bstable_balance_config\s*=\s*Some\b/ },
   { label: "cross_chain_config = Some(...)", re: /\bcross_chain_config\s*=\s*Some\b/ },
   { label: "real_time_sync_server_url = Some(...)", re: /\breal_time_sync_server_url\s*=\s*Some\b/ },
@@ -87,7 +90,10 @@ const PROD_ONLY_BANNED_SOURCE_PATTERNS = [
 ];
 
 const REQUIRED_CONFIG_LOCKS = [
-  { label: "lnurl_domain = None", re: /\blnurl_domain\s*=\s*None\s*;/ },
+  {
+    label: "config.lnurl_domain = validate_optional_spark_lnurl_domain(...)",
+    re: /\bconfig\.lnurl_domain\s*=\s*validate_optional_spark_lnurl_domain\s*\(/,
+  },
   { label: "stable_balance_config = None", re: /\bstable_balance_config\s*=\s*None\s*;/ },
   { label: "cross_chain_config = None", re: /\bcross_chain_config\s*=\s*None\s*;/ },
   {
@@ -104,6 +110,38 @@ const REQUIRED_CONFIG_LOCKS = [
     re: /\breal_time_sync_server_url\s*=\s*None\s*;/,
   },
 ];
+
+/**
+ * Masks the body of `pub fn validate_spark_lnurl_domain(...) { ... }` (the single canonical
+ * denylist validator) so Gate 3 can unconditionally ban literal `breez.tips` anywhere else in prod.
+ */
+function maskValidateSparkLnurlDomainFn(prodCode) {
+  const masked = maskRustStringAndCharLiterals(prodCode);
+  const fnRe = /\bpub\s+fn\s+validate_spark_lnurl_domain\b/g;
+  const match = fnRe.exec(masked);
+  if (!match) return prodCode;
+  let i = match.index + match[0].length;
+  while (i < masked.length && masked[i] !== "{") i += 1;
+  if (i >= masked.length) return prodCode;
+  const bodyStart = i;
+  let depth = 0;
+  while (i < masked.length) {
+    if (masked[i] === "{") depth += 1;
+    else if (masked[i] === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        const bodyEnd = i + 1;
+        return (
+          prodCode.slice(0, bodyStart) +
+          prodCode.slice(bodyStart, bodyEnd).replace(/[^\n]/g, " ") +
+          prodCode.slice(bodyEnd)
+        );
+      }
+    }
+    i += 1;
+  }
+  return prodCode;
+}
 
 function isIdentChar(ch) {
   return ch !== "" && /[A-Za-z0-9_]/.test(ch);
@@ -592,6 +630,17 @@ export function checkStaticBitcoinOnlySourceAudit({ adapterSrcFiles, adapterCarg
         errors.push(`Gate 3 FAIL: forbidden non-Bitcoin production API '${label}' referenced in ${relPath}`);
       }
     }
+
+    // SEC-FC-08: Unconditionally ban literal `breez.tips` anywhere in prod outside `validate_spark_lnurl_domain`.
+    const prodWithoutDenylistFn =
+      relPath.endsWith("/live_spark.rs") || relPath === "live_spark.rs"
+        ? maskValidateSparkLnurlDomainFn(prod)
+        : prod;
+    if (/breez\.tips/i.test(prodWithoutDenylistFn)) {
+      errors.push(
+        `Gate 3 FAIL: forbidden hosted Breez domain 'breez.tips' referenced outside validate_spark_lnurl_domain in ${relPath}`
+      );
+    }
   }
 
   const liveSparkFile = adapterSrcFiles.find((f) => f.relPath.endsWith("/live_spark.rs") || f.relPath === "live_spark.rs");
@@ -630,45 +679,73 @@ export function checkStaticBitcoinOnlySourceAudit({ adapterSrcFiles, adapterCarg
   return { ok: errors.length === 0, errors };
 }
 
-/** Gate 4: Zero Network::Mainnet or LiveSparkNetwork::Mainnet leak outside #[cfg(feature = "live-spark-mainnet")]. */
-export function checkZeroMainnetLeakInStaging({ adapterSrcFiles, adapterCargoToml }) {
+function checkCargoFeaturesNoMainnetLeak(crateLabel, cargoToml, errors) {
+  const featuresSectionMatch = cargoToml.match(/\[features\]([\s\S]*?)(?:\r?\n\[|$)/);
+  if (!featuresSectionMatch) {
+    errors.push(`Gate 4 FAIL: [features] table missing in ${crateLabel}/Cargo.toml`);
+    return;
+  }
+  const featuresNoComments = featuresSectionMatch[1]
+    .split(/\r?\n/)
+    .map((line) => line.replace(/#.*$/, ""))
+    .join("\n");
+  const featureEntryRe = /^\s*([A-Za-z0-9_-]+)\s*=\s*\[([\s\S]*?)\]/gm;
+  let featMatch;
+  while ((featMatch = featureEntryRe.exec(featuresNoComments)) !== null) {
+    const featName = featMatch[1];
+    const featBody = featMatch[2];
+    if (featName === "default" && featBody.trim().length > 0) {
+      errors.push(
+        `Gate 4 FAIL: ${crateLabel} default features must stay empty ([]), found [${featBody.trim()}]`
+      );
+    }
+    if (featName !== "live-spark-mainnet" && /"(?:[A-Za-z0-9_-]+\/)?live-spark-mainnet"/.test(featBody)) {
+      errors.push(`Gate 4 FAIL: ${crateLabel} feature '${featName}' must NOT enable live-spark-mainnet`);
+    }
+  }
+}
+
+/**
+ * Gate 4 (`SEC-FC-08`): Zero Network::Mainnet or LiveSparkNetwork::Mainnet leak outside positive
+ * `live-spark-mainnet` guards across BOTH `crates/adapter-wallet-spark` AND `crates/app-runtime`,
+ * and zero `live-spark-mainnet` feature activation under `default` or bare `live-spark-sdk`.
+ */
+export function checkZeroMainnetLeakInStaging({
+  adapterSrcFiles,
+  adapterCargoToml,
+  appRuntimeSrcFiles = [],
+  appRuntimeCargoToml = null,
+  appRuntimeLiveSparkFeatureTree = null,
+}) {
   const errors = [];
-  const MAINNET_CFG_RE = /#\[\s*cfg\s*\(\s*feature\s*=\s*"live-spark-mainnet"\s*\)\s*\]/;
+  const MAINNET_CFG_ATTR_RE = /#\[\s*cfg\s*\(\s*feature\s*=\s*"live-spark-mainnet"\s*\)\s*\]/;
+  // Matches positive `if cfg!(feature = "live-spark-mainnet")` while strictly rejecting `!cfg!(...)`.
+  const MAINNET_CFG_MACRO_RE = /\bif\s+cfg!\s*\(\s*feature\s*=\s*"live-spark-mainnet"\s*\)/;
   const MAINNET_REF_RE = /\b(?:(?:breez_sdk_spark::)?Network|LiveSparkNetwork)::Mainnet\b/;
 
-  // Verify Cargo.toml keeps default = [] and NO feature other than live-spark-mainnet enables live-spark-mainnet.
-  const featuresSectionMatch = adapterCargoToml.match(/\[features\]([\s\S]*?)(?:\r?\n\[|$)/);
-  if (featuresSectionMatch) {
-    const featuresNoComments = featuresSectionMatch[1]
-      .split(/\r?\n/)
-      .map((line) => line.replace(/#.*$/, ""))
-      .join("\n");
-    const featureEntryRe = /^\s*([A-Za-z0-9_-]+)\s*=\s*\[([\s\S]*?)\]/gm;
-    let featMatch;
-    while ((featMatch = featureEntryRe.exec(featuresNoComments)) !== null) {
-      const featName = featMatch[1];
-      const featBody = featMatch[2];
-      if (featName === "default" && featBody.trim().length > 0) {
-        errors.push(
-          `Gate 4 FAIL: adapter-wallet-spark default features must stay empty ([]), found [${featBody.trim()}]`
-        );
-      }
-      if (featName !== "live-spark-mainnet" && /"live-spark-mainnet"/.test(featBody)) {
-        errors.push(`Gate 4 FAIL: feature '${featName}' must NOT enable live-spark-mainnet`);
-      }
-    }
-  } else {
-    errors.push("Gate 4 FAIL: [features] table missing in crates/adapter-wallet-spark/Cargo.toml");
+  checkCargoFeaturesNoMainnetLeak("crates/adapter-wallet-spark", adapterCargoToml, errors);
+  if (appRuntimeCargoToml !== null) {
+    checkCargoFeaturesNoMainnetLeak("crates/app-runtime", appRuntimeCargoToml, errors);
+  }
+  if (
+    typeof appRuntimeLiveSparkFeatureTree === "string" &&
+    /live-spark-mainnet/.test(appRuntimeLiveSparkFeatureTree)
+  ) {
+    errors.push(
+      "Gate 4 FAIL: app-runtime --features live-spark-sdk unexpectedly activated live-spark-mainnet"
+    );
   }
 
-  for (const { relPath, content } of adapterSrcFiles) {
+  const allCheckedSrcFiles = [...adapterSrcFiles, ...appRuntimeSrcFiles];
+
+  for (const { relPath, content } of allCheckedSrcFiles) {
     const stripped = stripRustComments(content);
     const { prod } = splitRustProdAndTests(stripped);
     const maskedProd = maskRustStringAndCharLiterals(prod);
     const lines = prod.split(/\r?\n/);
     const maskedLines = maskedProd.split(/\r?\n/);
 
-    // Track enclosing #[cfg(feature = "live-spark-mainnet")] block brace depth if any.
+    // Track enclosing #[cfg(feature = "live-spark-mainnet")] or `if cfg!(feature = "live-spark-mainnet")` block brace depth.
     let pendingMainnetBlock = false;
     let mainnetBlockDepth = 0;
     let braceDepth = 0;
@@ -679,7 +756,7 @@ export function checkZeroMainnetLeakInStaging({ adapterSrcFiles, adapterCargoTom
       const maskedLine = maskedLines[idx] ?? "";
       const maskedTrimmed = maskedLine.trim();
 
-      if (MAINNET_CFG_RE.test(trimmed)) {
+      if (MAINNET_CFG_ATTR_RE.test(trimmed) || MAINNET_CFG_MACRO_RE.test(trimmed)) {
         pendingMainnetBlock = true;
       }
 
@@ -690,7 +767,7 @@ export function checkZeroMainnetLeakInStaging({ adapterSrcFiles, adapterCargoTom
         const guardedByBlock = mainnetBlockDepth > 0 || pendingMainnetBlock;
         if (!guardedByBlock) {
           errors.push(
-            `Gate 4 FAIL: Mainnet network reference at ${relPath}:${idx + 1} is NOT directly guarded by #[cfg(feature = "live-spark-mainnet")]`
+            `Gate 4 FAIL: Mainnet network reference at ${relPath}:${idx + 1} is NOT directly guarded by #[cfg(feature = "live-spark-mainnet")] or cfg!(feature = "live-spark-mainnet")`
           );
         }
       }
@@ -768,6 +845,16 @@ export function runAllGates(repoRoot) {
     "--features",
     "live-spark-sdk",
   ]);
+  const appRuntimeLiveSparkFeatureTree = runCargoTree(repoRoot, [
+    "tree",
+    "--offline",
+    "-e",
+    "features",
+    "-p",
+    "app-runtime",
+    "--features",
+    "live-spark-sdk",
+  ]);
 
   const allWorkspaceRs = [
     ...walkRsFiles(path.join(repoRoot, "crates"), repoRoot),
@@ -784,6 +871,14 @@ export function runAllGates(repoRoot) {
     path.join(repoRoot, "crates", "adapter-wallet-spark", "Cargo.toml"),
     "utf8"
   );
+  const appRuntimeSrcFiles = walkRsFiles(
+    path.join(repoRoot, "crates", "app-runtime", "src"),
+    repoRoot
+  );
+  const appRuntimeCargoToml = fs.readFileSync(
+    path.join(repoRoot, "crates", "app-runtime", "Cargo.toml"),
+    "utf8"
+  );
 
   const g1 = checkWorkspaceBoundaryIsolation({
     defaultWorkspaceTree,
@@ -793,7 +888,13 @@ export function runAllGates(repoRoot) {
   });
   const g2 = checkForbiddenFeaturesAndCrates({ liveSparkFeatureTree, liveSparkCrateTree });
   const g3 = checkStaticBitcoinOnlySourceAudit({ adapterSrcFiles, adapterCargoToml });
-  const g4 = checkZeroMainnetLeakInStaging({ adapterSrcFiles, adapterCargoToml });
+  const g4 = checkZeroMainnetLeakInStaging({
+    adapterSrcFiles,
+    adapterCargoToml,
+    appRuntimeSrcFiles,
+    appRuntimeCargoToml,
+    appRuntimeLiveSparkFeatureTree,
+  });
 
   const errors = [...g1.errors, ...g2.errors, ...g3.errors, ...g4.errors];
   return { ok: errors.length === 0, errors };
@@ -815,6 +916,6 @@ if (isMainModule) {
     process.exit(1);
   }
   console.log(
-    "PASS: SEC-P3-05 Spark Bitcoin-only 4-gate audit succeeded (0 Spark in default/non-wallet, 0 boltz/forbidden features/openssl/aws-lc, reqwest strictly in platform-utils/breez-sdk-common, all 7 Config locks verified, 0 Mainnet leak in Staging)"
+    "PASS: SEC-P3-05 / SEC-FC-08 Spark Bitcoin-only 4-gate audit succeeded (0 Spark in default/non-wallet, 0 boltz/forbidden features/openssl/aws-lc, reqwest strictly in platform-utils/breez-sdk-common, all 6 unconditional Config locks + validated lnurl_domain verified, 0 breez.tips in prod, 0 Mainnet leak across adapter-wallet-spark & app-runtime)"
   );
 }

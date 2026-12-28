@@ -98,6 +98,11 @@ pub fn classify_forbidden_key(key: &str) -> Option<RedactionClass> {
             "pca_osm_token_encryption_key_hex",
             "token_ciphertext_b64",
             "token_nonce_b64",
+            "breez_api_key",
+            "pca_breez_api_key",
+            "breez_proxy_shared_secret",
+            "x_breez_reverse_proxy_shared_secret",
+            "x-breez-reverse-proxy-shared-secret",
         ],
     ) || k == "msk"
         || k.ends_with("_msk")
@@ -350,6 +355,11 @@ pub fn scrub_text_value(value: &str) -> ScrubOutcome {
         || contains_key_value_marker(&lower, "pca_osm_token_encryption_key_hex")
         || contains_key_value_marker(&lower, "token_ciphertext_b64")
         || contains_key_value_marker(&lower, "token_nonce_b64")
+        || contains_key_value_marker(&lower, "breez_api_key")
+        || contains_key_value_marker(&lower, "pca_breez_api_key")
+        || contains_key_value_marker(&lower, "breez_proxy_shared_secret")
+        || contains_key_value_marker(&lower, "x_breez_reverse_proxy_shared_secret")
+        || contains_key_value_marker(&lower, "x-breez-reverse-proxy-shared-secret")
         || contains_secret_hex64(&lower)
     {
         push_unique(&mut matched, RedactionClass::NostrSecretOrPin);
@@ -1733,5 +1743,68 @@ mod tests {
             otel_yaml.contains("reporter_pubkey|reporter_dedup_hash|blind_hmac_secret|hmac_bucket_key"),
             "Stage-2 otel-collector.yaml must scrub inline/JSON reporter_dedup_hash values"
         );
+    }
+
+    #[test]
+    fn fase_c_sec_fc_03_breez_api_key_and_proxy_secret_stage1_key_and_value_redaction() {
+        // 1. Key-level classification & RedactionGate halt for all 5 SEC-FC-03 markers
+        let markers = [
+            "breez_api_key",
+            "pca_breez_api_key",
+            "breez_proxy_shared_secret",
+            "x_breez_reverse_proxy_shared_secret",
+            "x-breez-reverse-proxy-shared-secret",
+        ];
+        for marker in markers {
+            for key_variant in [
+                marker.to_string(),
+                marker.to_ascii_uppercase(),
+                format!("spark.{marker}"),
+            ] {
+                assert_eq!(
+                    classify_forbidden_key(&key_variant),
+                    Some(RedactionClass::NostrSecretOrPin),
+                    "expected NostrSecretOrPin for key={key_variant}"
+                );
+                let gate = RedactionGate::new();
+                let err = gate
+                    .emit(sample_record(&key_variant, "synthetic-secret-val-12345"))
+                    .unwrap_err();
+                assert_eq!(err.code, ErrorCode::TelemetryRedactionBreach);
+                assert!(gate.is_redaction_halt_tripped());
+                assert!(gate.assert_zero_deny_list_leaks().is_ok());
+            }
+        }
+
+        // 2. Value-level scrubbing in free text, HTTP headers, env dumps, and JSON bodies
+        for marker in markers {
+            for sample in [
+                format!("{marker}=synthetic-secret-value-xyz"),
+                format!("{}: synthetic-secret-value-xyz", marker.to_ascii_uppercase()),
+                format!(r#"{{"{marker}":"synthetic-secret-value-xyz"}}"#),
+                format!("config error while applying {marker}: synthetic-secret-value-xyz"),
+            ] {
+                let out = scrub_text_value(&sample);
+                assert!(out.had_leak(), "expected value-level leak for {sample}");
+                assert!(
+                    out.matched_classes
+                        .contains(&RedactionClass::NostrSecretOrPin),
+                    "expected NostrSecretOrPin for {sample}, got {:?}",
+                    out.matched_classes
+                );
+                assert_eq!(out.scrubbed, REDACTED_TOKEN);
+            }
+        }
+
+        // Benign non-matching wallet/proxy diagnostics must NOT false-positive
+        for benign in [
+            "spark_backend=live_spark_regtest",
+            "lnurl_domain=getkijiji.com",
+            "wallet_sync_status=ok",
+        ] {
+            let out = scrub_text_value(benign);
+            assert!(!out.had_leak(), "unexpected false positive on {benign:?}");
+            assert_eq!(out.scrubbed, benign);
+        }
     }
 }

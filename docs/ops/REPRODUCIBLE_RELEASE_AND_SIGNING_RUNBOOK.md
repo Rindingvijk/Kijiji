@@ -2,7 +2,7 @@
 
 - **Document Status:** `Phase 5 Slice 5.4d Operational Runbook & Live Reproducibility Evidence — Unanimous 4/4 Independent Gate PASS (Air-Gapped RC Hardware Signing Ceremony Pending Q5)`
 - **Owner Role:** `deploy-ops` *(Exclusive Write Path: `docs/ops/**`; `author != verifier` enforced)*
-- **Date (UTC):** `2026-12-27` *(updated from `2026-12-15` Slice 5.4d baseline for neutral Kijiji `org.kijiji.community` + `getkijiji.com` branding per `ADR-0006` & Fase A)*
+- **Date (UTC):** `2026-12-28` *(updated for Fase C `ADR-0003` §4.1 #2 Rev-2 & `ADR-0006` §18.4: `protobuf-compiler` in hermetic builder, `SEC-P5S4D-05` closure, `PCA_SPARK_BUILD_MODE` matrix, and keyless `GC5-09` FOSS vs. official Mainnet `--dart-define` lane)*
 - **Human Operator Approved Tier-1 HITL Scope (`2026-12-15` & `2026-12-27`, Ramon Korpel):**
   - Canonical Android `applicationId`: **`org.kijiji.community`** (`foss` sovereign flavor; official neutral Kijiji brand domain **`getkijiji.com`**; supersedes the pre-`ADR-0006` Slice 5.4d package ID).
   - Live unsigned `--network=none` dual-container reproducible APK verification executed in Slice 5.4d (`GC5-09`); air-gapped / hardware-backed release signing ceremony (`Q5`) executed by the Human maintainer strictly at Release Candidate cut.
@@ -13,7 +13,7 @@
   - [`docs/ops/DEPLOYMENT_AND_ROLLBACK_BASELINE.md`](DEPLOYMENT_AND_ROLLBACK_BASELINE.md) *(Pillars `R3.5`, `R3.6`)*
   - [`docs/ops/STAGING_AND_BYOR_DEPLOYMENT_RUNBOOK.md`](STAGING_AND_BYOR_DEPLOYMENT_RUNBOOK.md) *(Track 4 Pre-Flight & OCI `@sha256:` Digest Pinning)*
   - [`docs/ops/PHASE_5_STAGING_SOAK_AND_ROLLBACK_EVIDENCE.md`](PHASE_5_STAGING_SOAK_AND_ROLLBACK_EVIDENCE.md) *(Slice 5.4a–5.4b Live Stage 6 & Rollback Evidence)*
-  - Security Controls Closed: **`SEC-EXP-04`**, **`SEC-P3-04`**, **`CR-P3-04`**, **`QA-FT2-06`**, **`SEC-P4S3-01`**.
+  - Security Controls Closed: **`SEC-EXP-04`**, **`SEC-P3-04`**, **`CR-P3-04`**, **`CR-P3-07`**, **`QA-FT2-06`**, **`SEC-P4S3-01`**, **`SEC-P5S4D-05`**, **`SEC-FC-07`**.
 
 ---
 
@@ -28,17 +28,35 @@
 
 ### 1.1 Hermetic Builder Toolchain Pins (`.ci/reproducible-apk/Dockerfile`)
 
-The Tier-1 hermetic container builder (`.ci/reproducible-apk/Dockerfile`, targeting a **`linux/amd64`** builder host) pre-bakes and checksum-verifies every build input (`SHA-256` for Flutter `3.50.2` and Gradle `9.5.0`; upstream Google `SHA-1` for Android `cmdline-tools;24.0`) during image construction so the actual APK compilation stage executes with **`--network=none`** (zero network access, zero unpinned downloads, zero dynamic cache drift):
+The Tier-1 hermetic container builder (`.ci/reproducible-apk/Dockerfile`, targeting a **`linux/amd64`** builder host) pre-bakes and **`SHA-256`**-verifies every build input (`SHA-256` for Flutter `3.50.2`, Android `cmdline-tools;24.0`, and Gradle `9.5.0` — zero `sha1sum`, closing `SEC-P5S4D-05`) and installs Debian Bookworm `protobuf-compiler` (`protoc`) + `libprotobuf-dev` (well-known `google/protobuf/*.proto` headers required by `spark-sdk`) so the actual APK compilation stage executes with **`--network=none`** (zero network access, zero unpinned downloads, zero dynamic cache drift) while keeping local developer `just verify-r3-gate` **`0`-`protoc`** and **`100% --offline`**:
 
 | Component | Locked Version & Integrity Pin | Determinism & Sovereignty Guard |
 |---|---|---|
 | **Base Rust / Linux Image** | `rust:1.100.1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc` | Immutable top-level `@sha256:` pin (`linux/amd64` builder host) resolved via `docker buildx imagetools inspect` (never floating `:latest` or bare tag). |
-| **Rust Cross-Targets** | `aarch64-linux-android` + `armv7-linux-androideabi` | Compiles `crates/app-runtime` (`cdylib` `libapp_runtime.so`, `opt-level = "z"`, `lto = true`, `strip = true`, `--locked --offline`, `--remap-path-prefix` stripping build paths). |
-| **Flutter SDK** | **`3.50.2`** *(exact upstream tarball `SHA-256` verified inside `Dockerfile`)* | Matches `.github/workflows/ci.yml` Job 3 pin (`flutter-version: "3.50.2"`), pre-baked `PUB_CACHE`, `flutter build apk --release --flavor foss --split-per-abi --no-pub`. |
-| **Android SDK / NDK** | **`cmdline-tools;24.0`**, **Android SDK Platform `36`**, **NDK `28.2.13676358`** | Verified archive checksums; `minSdk = 24`, `targetSdk = 36`; zero Play Services / Firebase SDK packages installed. |
+| **Protobuf Compiler (`protoc` + headers)** | Debian Bookworm `protobuf-compiler` + `libprotobuf-dev` (`--no-install-recommends`) | Enables offline `--network=none` compilation of `breez-sdk-spark` protobuf schemas (including well-known `google/protobuf/{timestamp,empty,descriptor,duration}.proto`) inside the hermetic builder without requiring `protoc` on local developer workstations (`just verify-r3-gate` remains `0`-`protoc`). |
+| **Rust Cross-Targets** | `aarch64-linux-android` + `armv7-linux-androideabi` | Compiles `crates/app-runtime` (`cdylib` `libapp_runtime.so`, `opt-level = "z"`, `lto = true`, `strip = true`, `--locked --offline`, `--remap-path-prefix` stripping build paths) with fail-closed `PCA_SPARK_BUILD_MODE` (`offline` default `--features live-network`). |
+| **Flutter SDK** | **`3.50.2`** *(exact upstream tarball `SHA-256` verified via `sha256sum -c`)* | Matches `.github/workflows/ci.yml` Job 3 pin (`flutter-version: "3.50.2"`), pre-baked `PUB_CACHE`, `flutter build apk --release --flavor foss --split-per-abi --no-pub`. |
+| **Android SDK / NDK** | **`cmdline-tools;24.0`** (`SHA-256` `c71a5ad028f8cd0ed744b0876beb0007f93d082a7ba3e215685bb2b6420da9d3` verified strictly via `sha256sum -c`, zero `sha1sum`), **Android SDK Platform `36`**, **NDK `28.2.13676358`** | Explicit `minSdk = maxOf(flutter.minSdkVersion, 24)` (`SEC-P5S4D-05`), `targetSdk = 36`; zero Play Services / Firebase SDK packages installed. |
 | **Gradle Wrapper** | **`9.5.0`** *(exact distribution `SHA-256` verified via `distributionSha256Sum`)* | Offline Gradle cache pre-populated in builder image; `--offline --no-daemon` during `--network=none` build runs. |
 | **Determinism & ZIP Hygiene** | `SOURCE_DATE_EPOCH` pinned strictly to Git commit timestamp (`git log -1 --format=%ct`) | Normalized ZIP entry timestamps, deterministic file sorting, fixed permissions, `preserveFileTimestamps = false`, `reproducibleFileOrder = true`, `TZ=UTC`, `LC_ALL=C.UTF-8`. |
 | **Google Dependency Metadata Block** | **`dependenciesInfo { includeInApk = false; includeInBundle = false }`** | Strips the Google-proprietary encrypted dependency metadata signing block from the APK so F-Droid & third-party clean-room verifiers achieve exact bit-for-bit reproducibility. |
+
+### 1.1.1 `PCA_SPARK_BUILD_MODE` Matrix, Keyless `GC5-09` FOSS Lane vs. Official Mainnet Lane (`CR-P3-07`, `SEC-FC-07`)
+
+`.ci/reproducible-apk/build_reproducible_apk.sh` enforces a strict fail-closed build-mode selector and `<= 35 MB` (`36,700,160` bytes) per-ABI APK size budget (`ADR-0002` §7 #6) on BOTH `arm64-v8a` and `armeabi-v7a`:
+
+| `PCA_SPARK_BUILD_MODE` | Rust `app-runtime` Features | Required Confirmation Gate | `PCA_BREEZ_API_KEY` Policy (`CR-P3-07`) | Intended Use |
+|---|---|---|---|---|
+| **`offline`** *(default)* | `--features live-network` (`0` Spark crates) | None | **MUST be unset/empty** (fails closed if set) | Baseline `GC5-09` hermetic reproducible FOSS verification & Slice 5.4d parity |
+| **`regtest`** | `--features live-spark-sdk` (`LiveSparkNetwork::Regtest`, `0` real Mainnet sats) | None | Optional runtime env injected silently via `--dart-define` ONLY when `PCA_REPRODUCIBLE_FOSS_MODE=0`; **MUST be empty** when `PCA_REPRODUCIBLE_FOSS_MODE=1` | `GC5-05` Regtest 12-word recovery & Lightning/Zap sideload drills |
+| **`mainnet`** | `--features live-spark-mainnet` (`LiveSparkNetwork::Mainnet`) | **Fails closed unless `PCA_CONFIRM_GC5_10_MAINNET_BUILD=YES`** | Optional runtime env injected silently via `--dart-define` ONLY when `PCA_REPRODUCIBLE_FOSS_MODE=0`; **MUST be empty** in keyless `GC5-09` / F-Droid rebuilds | Post-`GC5-10` Human-approved official Mainnet RC release |
+| *Any other value* | *(none — aborts immediately)* | Fails closed (`exit 1`, zero raw env echo) | Forbidden | Fail-closed misconfiguration protection |
+
+> [!IMPORTANT]
+> **Keyless Reproducible FOSS (`GC5-09`) vs. Official `--dart-define` Mainnet Lane (`CR-P3-07`):**
+> - **Keyless Reproducible FOSS Lane (`PCA_REPRODUCIBLE_FOSS_MODE=1`, `scripts/verify_reproducible_apk.mjs`):** Fails closed if `PCA_BREEZ_API_KEY` is non-empty, guaranteeing **bit-for-bit reproducibility** by F-Droid and any independent rebuilder without needing a Breez API key. Users may supply or override their own Breez API key at runtime under **Settings -> Advanced Wallet** (RAM-only `Zeroizing<String>`, never persisted to SQLite/logs) or connect a sovereign `NIP-47` NWC wallet (`NIP-44`-only).
+> - **Official Signed Mainnet Release Lane (Optional `--dart-define`):** When the maintainer passes a runtime `PCA_BREEZ_API_KEY` during an explicit `PCA_SPARK_BUILD_MODE=mainnet` + `PCA_CONFIRM_GC5_10_MAINNET_BUILD=YES` build (`PCA_REPRODUCIBLE_FOSS_MODE=0`), `build_reproducible_apk.sh` forwards `--dart-define=PCA_BREEZ_API_KEY=...` silently to `flutter build apk` (NEVER committed to Git, NEVER baked into `Dockerfile` `ARG`/`ENV` or Docker layers, NEVER echoed to stdout/stderr/logs). Be transparent in release notes that `--dart-define` embeds this non-custodial client rate-limit token into compiled AOT `libapp.so` and remains runtime-overridable in Settings.
+> - **Per-ABI Size Budget (`<= 35 MB`):** Both `build_reproducible_apk.sh` and `scripts/verify_reproducible_apk.mjs` fail closed if either `foss-arm64-v8a-unsigned.apk` or `foss-armeabi-v7a-unsigned.apk` exceeds `36,700,160` bytes (`35 MiB`), including when compiled with `breez-sdk-spark`.
 
 ### 1.2 Sovereign `foss` Android Flavor Security Contract (`ADR-0002` §4)
 
@@ -78,8 +96,9 @@ just verify-reproducible-apk
    docker buildx imagetools inspect rust:1.100.1-slim-bookworm
 
    # Build hermetic offline-capable builder image (`linux/amd64`; .ci/reproducible-apk/Dockerfile
-   # hard-pins `FROM rust:1.100.1-slim-bookworm@sha256:e7e97f5b...`, Flutter 3.50.2 SHA-256,
-   # Android cmdline-tools;24.0 SHA-1, SDK 36, NDK 28.2.13676358, Gradle 9.5.0 SHA-256; 0 signing keys!)
+   # hard-pins `FROM rust:1.100.1-slim-bookworm@sha256:e7e97f5b...`, `protobuf-compiler` +
+   # `libprotobuf-dev`, Flutter 3.50.2 SHA-256, Android cmdline-tools;24.0 SHA-256, SDK 36,
+   # NDK 28.2.13676358, Gradle 9.5.0 SHA-256; 0 signing keys, 0 Breez API keys!)
    docker build -f .ci/reproducible-apk/Dockerfile \
      -t pca-reproducible-apk-builder:local .
    ```
@@ -330,7 +349,7 @@ Because signing keys are physically isolated across distinct cryptographic roles
 ## 5. Live Slice 5.4d Local Reproducibility Verification Evidence (`GC5-09`)
 
 > [!IMPORTANT]
-> **Status:** **`LIVE UNSIGNED --network=none DUAL-CONTAINER VERIFICATION PASSED — UNANIMOUS 4/4 INDEPENDENT GATE PASS (2026-12-15)`** — Recorded verbatim from the clean-room live run (`Exit 0`, total dual-run duration **`6m 03s`**, **`0` lingering containers**, `0` Critical/High/Medium open findings; `SEC-P5S4D-05` [Low] tracked for next Dockerfile/RC cut). Maintainer air-gapped / hardware signing ceremony pending Release Candidate cut (`Q5`).
+> **Status:** **`LIVE UNSIGNED --network=none DUAL-CONTAINER VERIFICATION PASSED — UNANIMOUS 4/4 INDEPENDENT GATE PASS (2026-12-15)`** — Recorded verbatim from the clean-room live run (`Exit 0`, total dual-run duration **`6m 03s`**, **`0` lingering containers**, `0` Critical/High/Medium open findings; historical `SEC-P5S4D-05` [Low] subsequently **CLOSED in Fase C on `2026-12-28`** via `CMDLINE_TOOLS_SHA256` + `sha256sum -c` and explicit `minSdk = maxOf(flutter.minSdkVersion, 24)`). Maintainer air-gapped / hardware signing ceremony pending Release Candidate cut (`Q5`).
 
 - **Verification Date (UTC):** `2026-12-15` *(historical Slice 5.4d baseline cut prior to the `ADR-0006` neutral `org.kijiji.community` / `getkijiji.com` rename; the Release Candidate `--network=none` refresh & `Q5` air-gapped signing ceremony target `org.kijiji.community` on `getkijiji.com`)*
 - **Verified Base Git Commit:** `2e4666b`

@@ -1,14 +1,18 @@
 //! Tier-1 Opt-In Bitcoin-Only `breez-sdk-spark` `0.29.0` Adapter (`crates/adapter-wallet-spark/src/live_spark.rs`).
 //!
-//! Governed by `ADR-0003` §4.1 #2 Addendum (`2026-12-15`, Option B-1) and `ARCH-P5S3-001` Part B:
+//! Governed by `ADR-0003` §4.1 #2 Addendum (`2026-12-15`, Option B-1) + Fase C Rev-2 (`2026-12-28`)
+//! and `ADR-0006` §18:
 //! - Sole module in the entire workspace permitted to import `breez_sdk_spark` (strictly behind
 //!   `#[cfg(feature = "live-spark-sdk")]`; `default = []` compiles zero Spark SDK crates).
 //! - Staging builds (`--features live-spark-sdk`) hard-lock `Network::Regtest` (`0` real Mainnet sats);
 //!   `Network::Mainnet` is compile-time gated behind opt-in `live-spark-mainnet`.
 //! - Runtime `PCA_BREEZ_API_KEY` hygiene (`CR-P3-07`): zero committed keys, redacted `fmt::Debug`,
 //!   `Zeroizing<String>` memory hygiene, `None` allowed on Regtest, fail-closed on Mainnet when unset.
-//! - Hard-locks all 7 Bitcoin-only / sovereignty `breez_sdk_spark::Config` fields and enforces strict
-//!   Bitcoin-only allowlist guards on prepare responses and settled payments at the `WalletPaymentPort` boundary.
+//! - Hard-locks all 6 unconditional non-Bitcoin / sovereignty `breez_sdk_spark::Config` fields,
+//!   validates optional `lnurl_domain` exclusively via [`validate_optional_spark_lnurl_domain`]
+//!   (banning `breez.tips`/`.example`/`.test`/`.invalid`), enforces crash-safe per-slot SQLite
+//!   write-ahead payment idempotency (`SEC-FC-02`), and enforces pre-broadcast fee quotes,
+//!   hard `max_fee_sats` caps, and `> 20%` L1 cooperative-exit confirmation (`SEC-FC-06`).
 
 use crate::{
     base58_digit, decode_base58check_25, is_uniform_ascii_case, parse_bolt11_hrp_amount_sats,
@@ -17,26 +21,123 @@ use crate::{
 #[cfg(any(test, feature = "live-spark-sdk"))]
 use crate::{validate_idempotency_key, MAX_INVOICE_SATS};
 use bech32::primitives::decode::CheckedHrpstring;
+use core_ports::{LocalPersistencePort, PaymentReceipt};
 #[cfg(any(test, feature = "live-spark-sdk"))]
 use core_protocol_engine::commerce::require_wallet_backup_active;
-use core_protocol_engine::commerce::{validate_l1_address_network, validate_lnurl_endpoint_https};
-use core_types::{BitcoinNetwork, DomainError, ErrorCode, L1_DUST_MIN_SATS};
+use core_protocol_engine::{
+    commerce::{is_dust_exit_warning, validate_l1_address_network, validate_lnurl_endpoint_https},
+    handles_and_profiles::{has_forbidden_control_or_bidi, is_canonical_hex64},
+    ssrf::is_valid_public_fqdn,
+};
+#[cfg(feature = "live-spark-mainnet")]
+use core_types::DEFAULT_PLATFORM_LNURL_DOMAIN;
 #[cfg(any(test, feature = "live-spark-sdk"))]
-use core_types::{PaymentStatus, WalletBackupState, PAYMENT_DUPLICATE_WINDOW_SECONDS};
+use core_types::WalletBackupState;
+use core_types::{
+    BitcoinNetwork, DomainError, ErrorCode, PaymentStatus, ProfileSlot, L1_DUST_MIN_SATS,
+    L1_EXIT_FEE_RATIO_WARN_BPS, PAYMENT_DUPLICATE_WINDOW_SECONDS,
+};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-#[cfg(any(test, feature = "live-spark-sdk"))]
-use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Component, PathBuf};
-#[cfg(any(test, feature = "live-spark-sdk"))]
-use zeroize::Zeroize;
-use zeroize::Zeroizing;
+#[cfg(feature = "live-spark-sdk")]
+use std::sync::Arc;
+use zeroize::{Zeroize, Zeroizing};
 
 const MODULE_BOUNDARY: &str = "adapter-wallet-spark::live_spark";
 
 /// Runtime environment variable carrying an optional Breez Spark API key (`CR-P3-07`).
 /// Never committed to Git; allowed to be unset on `Regtest`, required on `Mainnet`.
 pub const ENV_BREEZ_API_KEY: &str = "PCA_BREEZ_API_KEY";
+
+/// Persisted encrypted SQLite `NS_APP_STATE` key for `ProfileSlot::Personal` payment idempotency (`SEC-FC-02`).
+pub const PAYMENT_IDEMPOTENCY_PERSONAL_KEY: &str = "payment_idempotency_personal_v1";
+/// Persisted encrypted SQLite `NS_APP_STATE` key for `ProfileSlot::Shop` payment idempotency (`SEC-FC-02`).
+pub const PAYMENT_IDEMPOTENCY_SHOP_KEY: &str = "payment_idempotency_shop_v1";
+/// Bounded per-slot maximum entries retained in `payment_idempotency_{personal,shop}_v1` (`128` per slot = `256` total).
+pub const MAX_PAYMENT_IDEMPOTENCY_ENTRIES_PER_SLOT: usize = 128;
+
+/// Returns the canonical per-slot `NS_APP_STATE` persistence key for payment idempotency records (`SEC-FC-02`).
+#[must_use]
+pub const fn payment_idempotency_storage_key(slot: ProfileSlot) -> &'static str {
+    match slot {
+        ProfileSlot::Personal => PAYMENT_IDEMPOTENCY_PERSONAL_KEY,
+        ProfileSlot::Shop => PAYMENT_IDEMPOTENCY_SHOP_KEY,
+    }
+}
+
+/// Strictly validates a custom Spark `lnurl_domain` (`ADR-0003` §4.1 #2 Rev-2, `SEC-FC-08`):
+/// - Trims leading/trailing ASCII whitespace and lowercases ASCII strictly.
+/// - Rejects empty/oversized (`> 253` bytes), embedded whitespace, non-ASCII, control/BiDi chars,
+///   backslash `\`, trailing dot `.`, scheme `://`, path `/`, query `?`, fragment `#`, userinfo `@`, or port `:`.
+/// - Enforces [`is_valid_public_fqdn`] (no IP literals, Punycode, `.localhost`, `.local`, `.internal`, `.onion`, etc.).
+/// - Explicitly hard-bans `breez.tips`, `*.breez.tips`, `.example`, `.test`, `.invalid`,
+///   `example.{com,net,org}`, and `*.example.{com,net,org}`.
+/// - Any violation fails closed with [`ErrorCode::WalletLnurlSsrfBlocked`].
+pub fn validate_spark_lnurl_domain(raw: &str, trace_id: &str) -> Result<String, DomainError> {
+    let blocked = |detail: &'static str| {
+        DomainError::new(ErrorCode::WalletLnurlSsrfBlocked, MODULE_BOUNDARY, trace_id)
+            .with_detail(detail)
+    };
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 253
+        || !trimmed.is_ascii()
+        || has_forbidden_control_or_bidi(trimmed, false)
+        || trimmed.ends_with('.')
+        || trimmed.contains("://")
+        || trimmed.bytes().any(|b| {
+            b <= 0x20
+                || b == 0x7f
+                || matches!(b, b'\\' | b'/' | b'?' | b'#' | b'@' | b':')
+        })
+    {
+        return Err(blocked(
+            "Spark lnurl_domain failed strict public FQDN hygiene check",
+        ));
+    }
+
+    let normalized = trimmed.to_ascii_lowercase();
+    if !is_valid_public_fqdn(&normalized) {
+        return Err(blocked(
+            "Spark lnurl_domain must be a valid public lowercase FQDN",
+        ));
+    }
+
+    let is_forbidden_domain = normalized == "breez.tips"
+        || normalized.ends_with(".breez.tips")
+        || normalized.ends_with(".example")
+        || normalized.ends_with(".test")
+        || normalized.ends_with(".invalid")
+        || matches!(
+            normalized.as_str(),
+            "example.com" | "example.net" | "example.org"
+        )
+        || normalized.ends_with(".example.com")
+        || normalized.ends_with(".example.net")
+        || normalized.ends_with(".example.org");
+    if is_forbidden_domain {
+        return Err(blocked(
+            "Spark lnurl_domain rejected forbidden third-party or reserved example/test domain",
+        ));
+    }
+
+    Ok(normalized)
+}
+
+/// Validates an optional custom Spark `lnurl_domain` (`None` or empty whitespace -> `Ok(None)`).
+pub fn validate_optional_spark_lnurl_domain(
+    raw: Option<&str>,
+    trace_id: &str,
+) -> Result<Option<String>, DomainError> {
+    match raw {
+        None => Ok(None),
+        Some(val) if val.trim().is_empty() => Ok(None),
+        Some(val) => validate_spark_lnurl_domain(val, trace_id).map(Some),
+    }
+}
 
 /// Fixed RFC 4122 namespace UUID bytes for deterministic Spark payment idempotency keys.
 const UUID_V5_SPARK_NAMESPACE: [u8; 16] = [
@@ -95,14 +196,16 @@ impl TryFrom<BitcoinNetwork> for LiveSparkNetwork {
     }
 }
 
-/// Runtime configuration for [`LiveSparkWalletAdapter`] (`CR-P3-07`, `ARCH-P5S3-001` §7.2).
+/// Runtime configuration for [`LiveSparkWalletAdapter`] (`CR-P3-07`, `ARCH-P5S3-001` §7.2, `SEC-FC-08`).
 /// - `api_key` is stored in `Zeroizing<String>` and unconditionally redacted in `fmt::Debug`.
 /// - `storage_dir` must be a non-empty app-private directory without `..` traversal or `/tmp`.
+/// - `lnurl_domain` defaults to `None` on `Regtest` and `Some("getkijiji.com")` on `Mainnet`.
 #[derive(Clone)]
 pub struct LiveSparkConfig {
     pub network: LiveSparkNetwork,
     pub api_key: Option<Zeroizing<String>>,
     pub storage_dir: PathBuf,
+    pub lnurl_domain: Option<String>,
 }
 
 impl fmt::Debug for LiveSparkConfig {
@@ -112,12 +215,14 @@ impl fmt::Debug for LiveSparkConfig {
             .field("network", &self.network)
             .field("api_key", &redacted)
             .field("storage_dir", &self.storage_dir)
+            .field("lnurl_domain", &self.lnurl_domain)
             .finish()
     }
 }
 
 impl LiveSparkConfig {
     /// Constructs a [`LiveSparkConfig`], trimming `api_key` and treating empty strings as `None`.
+    /// Defaults `lnurl_domain` to `None` on `Regtest` and `Some(DEFAULT_PLATFORM_LNURL_DOMAIN)` on `Mainnet`.
     #[must_use]
     pub fn new(
         network: LiveSparkNetwork,
@@ -132,11 +237,32 @@ impl LiveSparkConfig {
                 Some(Zeroizing::new(trimmed.to_string()))
             }
         });
+        let default_lnurl_domain = match network {
+            LiveSparkNetwork::Regtest => None,
+            #[cfg(feature = "live-spark-mainnet")]
+            LiveSparkNetwork::Mainnet => Some(DEFAULT_PLATFORM_LNURL_DOMAIN.to_string()),
+        };
         Self {
             network,
             api_key: normalized_key,
             storage_dir,
+            lnurl_domain: default_lnurl_domain,
         }
+    }
+
+    /// Sets an explicit optional custom `lnurl_domain` override (empty/whitespace normalized to `None`;
+    /// strictly validated fail-closed via [`validate_optional_spark_lnurl_domain`] during `validate()`).
+    #[must_use]
+    pub fn with_lnurl_domain(mut self, lnurl_domain: Option<String>) -> Self {
+        self.lnurl_domain = lnurl_domain.and_then(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        });
+        self
     }
 
     /// Loads `api_key` strictly from runtime environment variable `PCA_BREEZ_API_KEY` (`CR-P3-07`).
@@ -246,6 +372,8 @@ impl LiveSparkConfig {
             ));
         }
 
+        let _ = validate_optional_spark_lnurl_domain(self.lnurl_domain.as_deref(), trace_id)?;
+
         #[cfg(feature = "live-spark-mainnet")]
         if self.network == LiveSparkNetwork::Mainnet
             && self
@@ -265,6 +393,607 @@ impl LiveSparkConfig {
     }
 }
 
+/// Canonical Bitcoin-only payment rail discriminator for pre-broadcast quotes (`SEC-FC-06`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaymentQuoteRail {
+    Lightning,
+    Spark,
+    OnchainL1,
+}
+
+impl PaymentQuoteRail {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Lightning => "lightning",
+            Self::Spark => "spark",
+            Self::OnchainL1 => "onchain_l1",
+        }
+    }
+}
+
+/// Pre-broadcast Bitcoin-only fee quote summary (`ADR-0006` §18.2 #4, `SEC-FC-06`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SparkPaymentQuote {
+    pub rail: PaymentQuoteRail,
+    pub amount_sats: u64,
+    pub estimated_fee_sats: u64,
+    pub fee_ratio_bps: u64,
+    pub dust_exit_warning: bool,
+    pub max_fee_sats_default: u64,
+    pub l1_address_chunks: Vec<String>,
+    pub available_balance_sats: u64,
+    pub fee_is_upper_bound_estimate: bool,
+}
+
+/// Default Lightning/Spark fee ceiling (`max(25, ceil(amount_sats * 2 / 100))` — `SEC-FC-06`).
+#[must_use]
+pub const fn default_max_fee_sats(amount_sats: u64) -> u64 {
+    let pct_ceil = amount_sats.saturating_mul(2).saturating_add(99) / 100;
+    if pct_ceil > 25 {
+        pct_ceil
+    } else {
+        25
+    }
+}
+
+/// Computes integer ceiling fee ratio in basis points: `ceil(estimated_fee_sats * 10_000 / max(amount_sats, 1))`,
+/// saturating at `u64::MAX` (`SEC-FC-06`).
+#[must_use]
+pub const fn compute_fee_ratio_bps(amount_sats: u64, estimated_fee_sats: u64) -> u64 {
+    let denom = if amount_sats == 0 {
+        1u128
+    } else {
+        amount_sats as u128
+    };
+    let numer = (estimated_fee_sats as u128).saturating_mul(10_000);
+    let ceil_bps = numer.div_ceil(denom);
+    if ceil_bps > u64::MAX as u128 {
+        u64::MAX
+    } else {
+        ceil_bps as u64
+    }
+}
+
+/// Splits an L1 Bitcoin address into 4-character confirmation chunks for RTL-safe visual verification (`SEC-EXP-05`).
+#[must_use]
+pub fn chunk_l1_address_4(addr: &str) -> Vec<String> {
+    let chars: Vec<char> = addr.trim().chars().collect();
+    chars
+        .chunks(4)
+        .map(|chunk| chunk.iter().collect::<String>())
+        .collect()
+}
+
+/// Enforces all pre-broadcast fee ceiling, balance coverage, and `> 20%` L1 cooperative-exit guards
+/// (`ADR-0006` §18.2 #4, `SEC-FC-06`). Returns the effective `max_fee_sats` ceiling on pass.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_payment_fee_guard(
+    rail: PaymentQuoteRail,
+    amount_sats: u64,
+    estimated_fee_sats: u64,
+    available_balance_sats: u64,
+    max_fee_sats: Option<u64>,
+    confirmed_dust_exit_warning: bool,
+    trace_id: &str,
+) -> Result<u64, DomainError> {
+    // 1. On-Chain L1 requires an explicit user-approved quote ceiling (`max_fee_sats: None` fails closed!).
+    let effective_max_fee_sats = match rail {
+        PaymentQuoteRail::OnchainL1 => max_fee_sats.ok_or_else(|| {
+            DomainError::new(ErrorCode::WalletFeeExceedsCap, MODULE_BOUNDARY, trace_id)
+                .with_detail("On-Chain L1 send requires explicit max_fee_sats quote ceiling")
+        })?,
+        PaymentQuoteRail::Lightning | PaymentQuoteRail::Spark => {
+            max_fee_sats.unwrap_or_else(|| default_max_fee_sats(amount_sats))
+        }
+    };
+
+    // 2. Balance must cover `amount_sats + estimated_fee_sats` without overflow.
+    let actual_total = amount_sats.checked_add(estimated_fee_sats).ok_or_else(|| {
+        DomainError::new(
+            ErrorCode::WalletInsufficientBalance,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("payment amount + estimated fee overflowed u64")
+    })?;
+    if actual_total > available_balance_sats {
+        return Err(DomainError::new(
+            ErrorCode::WalletInsufficientBalance,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("available sats balance cannot cover payment amount plus fee"));
+    }
+
+    // 3. For On-Chain L1, balance must also cover `amount_sats + max_fee_sats`.
+    if rail == PaymentQuoteRail::OnchainL1 {
+        let cap_total = amount_sats
+            .checked_add(effective_max_fee_sats)
+            .ok_or_else(|| {
+                DomainError::new(
+                    ErrorCode::WalletInsufficientBalance,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("L1 payment amount + max_fee_sats overflowed u64")
+            })?;
+        if cap_total > available_balance_sats {
+            return Err(DomainError::new(
+                ErrorCode::WalletInsufficientBalance,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("available sats balance cannot cover L1 amount plus max_fee_sats ceiling"));
+        }
+
+        // 4. L1 > 20% fee ratio OR dust-floor warning requires explicit user confirmation.
+        let fee_ratio_bps = compute_fee_ratio_bps(amount_sats, estimated_fee_sats);
+        let dust_warn = fee_ratio_bps > L1_EXIT_FEE_RATIO_WARN_BPS
+            || is_dust_exit_warning(available_balance_sats, estimated_fee_sats);
+        if dust_warn && !confirmed_dust_exit_warning {
+            return Err(DomainError::new(
+                ErrorCode::WalletDustExitWarning,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail(
+                "L1 cooperative exit fee exceeds 20% or dust floor; explicit confirmation required",
+            ));
+        }
+    }
+
+    // 5. Actual/re-prepared fee must never exceed the approved ceiling.
+    if estimated_fee_sats > effective_max_fee_sats {
+        return Err(DomainError::new(
+            ErrorCode::WalletFeeExceedsCap,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("estimated or re-prepared fee exceeds approved max_fee_sats ceiling"));
+    }
+
+    Ok(effective_max_fee_sats)
+}
+
+/// Computes canonical lowercase 64-hex SHA-256 hash of a normalized payment target (zero PII on disk).
+#[must_use]
+pub fn sha256_target_hex(canonical_target: &str) -> String {
+    hex::encode(Sha256::digest(canonical_target.as_bytes()))
+}
+
+/// Canonical persisted status for crash-safe per-slot encrypted SQLite payment idempotency (`SEC-FC-02`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PersistedIdempotencyStatus {
+    PendingVerification,
+    Settled,
+    Failed,
+}
+
+impl PersistedIdempotencyStatus {
+    #[must_use]
+    pub const fn to_payment_status(self) -> PaymentStatus {
+        match self {
+            Self::PendingVerification => PaymentStatus::PendingVerification,
+            Self::Settled => PaymentStatus::Settled,
+            Self::Failed => PaymentStatus::DefinitelyFailed,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_payment_status(status: PaymentStatus) -> Self {
+        match status {
+            PaymentStatus::PendingVerification => Self::PendingVerification,
+            PaymentStatus::Settled => Self::Settled,
+            PaymentStatus::DefinitelyFailed => Self::Failed,
+        }
+    }
+}
+
+/// Single zero-PII persisted payment idempotency record (`NS_APP_STATE / payment_idempotency_{personal,shop}_v1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PaymentIdempotencyRecord {
+    pub slot: ProfileSlot,
+    pub idempotency_key: String,
+    pub payment_uuid: String,
+    pub target_sha256: String,
+    pub amount_sats: u64,
+    pub max_fee_sats: u64,
+    pub status: PersistedIdempotencyStatus,
+    pub created_at_unix: i64,
+    pub updated_at_unix: i64,
+}
+
+impl PaymentIdempotencyRecord {
+    #[must_use]
+    pub fn receipt(&self) -> PaymentReceipt {
+        PaymentReceipt {
+            idempotency_key: self.idempotency_key.clone(),
+            status: self.status.to_payment_status(),
+            amount_sats: self.amount_sats,
+        }
+    }
+
+    fn zeroize_fields(&mut self) {
+        self.idempotency_key.zeroize();
+        self.payment_uuid.zeroize();
+        self.target_sha256.zeroize();
+        self.amount_sats = 0;
+        self.max_fee_sats = 0;
+        self.created_at_unix = 0;
+        self.updated_at_unix = 0;
+    }
+}
+
+/// Outcome returned when checking/staging an outbound payment in [`PaymentIdempotencyStore`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdempotencyStageOutcome {
+    Replay(PaymentReceipt),
+    Staged { payment_uuid: String },
+}
+
+/// Bounded (`<= 128` entries/slot) crash-safe per-slot encrypted SQLite payment idempotency store (`SEC-FC-02`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PaymentIdempotencyStore {
+    pub schema_version: u32,
+    pub slot: ProfileSlot,
+    pub entries: Vec<PaymentIdempotencyRecord>,
+}
+
+impl PaymentIdempotencyStore {
+    pub const SCHEMA_VERSION: u32 = 1;
+
+    #[must_use]
+    pub const fn new(slot: ProfileSlot) -> Self {
+        Self {
+            schema_version: Self::SCHEMA_VERSION,
+            slot,
+            entries: Vec::new(),
+        }
+    }
+
+    /// Hydrates `payment_idempotency_{personal,shop}_v1` from encrypted `LocalPersistencePort`.
+    pub fn load_from_persistence(
+        slot: ProfileSlot,
+        persistence: &dyn LocalPersistencePort,
+        namespace: &str,
+        trace_id: &str,
+    ) -> Result<Self, DomainError> {
+        let key = payment_idempotency_storage_key(slot);
+        let Some(raw) = persistence.get(namespace, key)? else {
+            return Ok(Self::new(slot));
+        };
+        let parsed: Self = serde_json::from_slice(&raw).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, MODULE_BOUNDARY, trace_id)
+                .with_detail("failed decoding persisted payment_idempotency store")
+        })?;
+        if parsed.schema_version != Self::SCHEMA_VERSION
+            || parsed.slot != slot
+            || parsed.entries.len() > MAX_PAYMENT_IDEMPOTENCY_ENTRIES_PER_SLOT
+        {
+            return Err(DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("persisted payment_idempotency store violated schema or slot bounds"));
+        }
+        for rec in &parsed.entries {
+            if rec.slot != slot
+                || rec.idempotency_key.trim().is_empty()
+                || (!rec.target_sha256.is_empty() && !is_canonical_hex64(&rec.target_sha256))
+            {
+                return Err(DomainError::new(
+                    ErrorCode::KeystoreUnavailable,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("persisted payment_idempotency record failed integrity validation"));
+            }
+        }
+        Ok(parsed)
+    }
+
+    /// Persists the entire per-slot table atomically into encrypted `LocalPersistencePort`.
+    pub fn save_to_persistence(
+        &self,
+        persistence: &dyn LocalPersistencePort,
+        namespace: &str,
+        trace_id: &str,
+    ) -> Result<(), DomainError> {
+        let bytes = serde_json::to_vec(self).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, MODULE_BOUNDARY, trace_id)
+                .with_detail("failed encoding payment_idempotency store")
+        })?;
+        persistence
+            .put(namespace, payment_idempotency_storage_key(self.slot), bytes)
+            .map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("write-ahead persistence failed for payment_idempotency store")
+            })
+    }
+
+    /// Total locally reserved sats across all `PendingVerification` entries (`amount_sats + max_fee_sats`).
+    #[must_use]
+    pub fn pending_reserved_sats(&self) -> u64 {
+        self.entries
+            .iter()
+            .filter(|rec| rec.status == PersistedIdempotencyStatus::PendingVerification)
+            .fold(0u64, |acc, rec| {
+                acc.saturating_add(rec.amount_sats.saturating_add(rec.max_fee_sats))
+            })
+    }
+
+    /// Looks up a persisted record by `idempotency_key`.
+    #[must_use]
+    pub fn lookup(&self, idempotency_key: &str) -> Option<&PaymentIdempotencyRecord> {
+        self.entries
+            .iter()
+            .find(|rec| rec.idempotency_key == idempotency_key)
+    }
+
+    /// Read-only preflight check for replay, failed-key reuse, `120 s` duplicate-payment guard,
+    /// and `128`-entry `PendingVerification` saturation (zero mutation).
+    pub fn check_preflight(
+        &self,
+        idempotency_key: &str,
+        target_sha256: &str,
+        amount_sats: u64,
+        now_unix: i64,
+        trace_id: &str,
+    ) -> Result<Option<PaymentReceipt>, DomainError> {
+        if let Some(existing) = self.lookup(idempotency_key) {
+            if existing.target_sha256 != target_sha256 || existing.amount_sats != amount_sats {
+                return Err(DomainError::new(
+                    ErrorCode::WalletPaymentTargetMismatch,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("idempotency_key reused with mismatched target or amount"));
+            }
+            return match existing.status {
+                PersistedIdempotencyStatus::PendingVerification
+                | PersistedIdempotencyStatus::Settled => Ok(Some(existing.receipt())),
+                PersistedIdempotencyStatus::Failed => Err(DomainError::new(
+                    ErrorCode::WalletDuplicatePaymentGuard,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("failed idempotency_key cannot be reused; generate a fresh key")),
+            };
+        }
+
+        // 120s duplicate-payment guard (`NEG-07`) preserved across cold restart
+        for rec in &self.entries {
+            if rec.target_sha256 == target_sha256
+                && rec.amount_sats == amount_sats
+                && matches!(
+                    rec.status,
+                    PersistedIdempotencyStatus::Settled
+                        | PersistedIdempotencyStatus::PendingVerification
+                )
+            {
+                let elapsed = now_unix.saturating_sub(rec.created_at_unix);
+                if elapsed < 0 || (elapsed as u64) <= PAYMENT_DUPLICATE_WINDOW_SECONDS {
+                    return Err(DomainError::new(
+                        ErrorCode::WalletDuplicatePaymentGuard,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail(
+                        "identical target and amount sent within 120s duplicate guard window",
+                    ));
+                }
+            }
+        }
+
+        // Fail closed if all 128 slot entries are PendingVerification (never evicting PendingVerification!)
+        if self.entries.len() >= MAX_PAYMENT_IDEMPOTENCY_ENTRIES_PER_SLOT
+            && !self.entries.iter().any(|rec| {
+                matches!(
+                    rec.status,
+                    PersistedIdempotencyStatus::Settled | PersistedIdempotencyStatus::Failed
+                )
+            })
+        {
+            return Err(DomainError::new(
+                ErrorCode::WalletPendingVerification,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail(
+                "all 128 payment idempotency slots are pending verification; reconcile before sending",
+            ));
+        }
+
+        Ok(None)
+    }
+
+    /// Atomically checks replay/duplicate/saturation and stages a `PendingVerification` entry
+    /// (evicting ONLY oldest terminal `Settled`/`Failed` entries if at `128`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_pending(
+        &mut self,
+        idempotency_key: &str,
+        target_sha256: &str,
+        amount_sats: u64,
+        max_fee_sats: u64,
+        now_unix: i64,
+        trace_id: &str,
+    ) -> Result<IdempotencyStageOutcome, DomainError> {
+        if let Some(replay) =
+            self.check_preflight(idempotency_key, target_sha256, amount_sats, now_unix, trace_id)?
+        {
+            return Ok(IdempotencyStageOutcome::Replay(replay));
+        }
+
+        while self.entries.len() >= MAX_PAYMENT_IDEMPOTENCY_ENTRIES_PER_SLOT {
+            let oldest_terminal_idx = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, rec)| {
+                    matches!(
+                        rec.status,
+                        PersistedIdempotencyStatus::Settled | PersistedIdempotencyStatus::Failed
+                    )
+                })
+                .min_by_key(|(_, rec)| (rec.updated_at_unix, rec.created_at_unix))
+                .map(|(idx, _)| idx);
+            let Some(evict_idx) = oldest_terminal_idx else {
+                return Err(DomainError::new(
+                    ErrorCode::WalletPendingVerification,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail(
+                    "all 128 payment idempotency slots are pending verification; reconcile before sending",
+                ));
+            };
+            let mut removed = self.entries.remove(evict_idx);
+            removed.zeroize_fields();
+        }
+
+        let payment_uuid = derive_payment_idempotency_uuid_v5(self.slot, idempotency_key);
+        self.entries.push(PaymentIdempotencyRecord {
+            slot: self.slot,
+            idempotency_key: idempotency_key.to_string(),
+            payment_uuid: payment_uuid.clone(),
+            target_sha256: target_sha256.to_string(),
+            amount_sats,
+            max_fee_sats,
+            status: PersistedIdempotencyStatus::PendingVerification,
+            created_at_unix: now_unix,
+            updated_at_unix: now_unix,
+        });
+
+        Ok(IdempotencyStageOutcome::Staged { payment_uuid })
+    }
+
+    /// Removes and zeroizes a newly staged entry when write-ahead persistence or pre-broadcast fails.
+    pub fn rollback_staged(&mut self, idempotency_key: &str) {
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|rec| rec.idempotency_key == idempotency_key)
+        {
+            let mut removed = self.entries.remove(pos);
+            removed.zeroize_fields();
+        }
+    }
+
+    /// Updates status & `updated_at_unix` (and optional SDK payment ID / verified amount) post-broadcast.
+    pub fn mark_status(
+        &mut self,
+        idempotency_key: &str,
+        payment_uuid_override: Option<String>,
+        verified_amount_sats: Option<u64>,
+        status: PersistedIdempotencyStatus,
+        updated_at_unix: i64,
+    ) -> Option<PaymentReceipt> {
+        let rec = self
+            .entries
+            .iter_mut()
+            .find(|r| r.idempotency_key == idempotency_key)?;
+        if let Some(pid) = payment_uuid_override {
+            if !pid.is_empty() {
+                rec.payment_uuid = pid;
+            }
+        }
+        if let Some(amt) = verified_amount_sats {
+            rec.amount_sats = amt;
+        }
+        rec.status = status;
+        rec.updated_at_unix = updated_at_unix;
+        Some(rec.receipt())
+    }
+
+    /// Updates or hydrates a reconciled record after confirmed SDK lookup.
+    pub fn hydrate_or_update_reconciled(
+        &mut self,
+        idempotency_key: &str,
+        payment_uuid: String,
+        verified_amount_sats: u64,
+        status: PersistedIdempotencyStatus,
+        now_unix: i64,
+    ) {
+        if self
+            .mark_status(
+                idempotency_key,
+                Some(payment_uuid.clone()),
+                Some(verified_amount_sats),
+                status,
+                now_unix,
+            )
+            .is_some()
+        {
+            return;
+        }
+        if self.entries.len() >= MAX_PAYMENT_IDEMPOTENCY_ENTRIES_PER_SLOT {
+            if let Some(evict_idx) = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, rec)| {
+                    matches!(
+                        rec.status,
+                        PersistedIdempotencyStatus::Settled | PersistedIdempotencyStatus::Failed
+                    )
+                })
+                .min_by_key(|(_, rec)| (rec.updated_at_unix, rec.created_at_unix))
+                .map(|(idx, _)| idx)
+            {
+                let mut removed = self.entries.remove(evict_idx);
+                removed.zeroize_fields();
+            } else {
+                return;
+            }
+        }
+        self.entries.push(PaymentIdempotencyRecord {
+            slot: self.slot,
+            idempotency_key: idempotency_key.to_string(),
+            payment_uuid,
+            target_sha256: String::new(),
+            amount_sats: verified_amount_sats,
+            max_fee_sats: 0,
+            status,
+            created_at_unix: now_unix,
+            updated_at_unix: now_unix,
+        });
+    }
+
+    /// Clean crash-before-broadcast recovery (`SEC-FC-02`): called STRICTLY after `sdk.sync_wallet()`
+    /// succeeded and `sdk.get_payment(payment_uuid)` confirmed `NotFound` (never on transport errors!).
+    /// Transitions a tracked `PendingVerification` entry to `Failed` so the wallet is never wedged.
+    pub fn recover_not_found_after_sync(
+        &mut self,
+        idempotency_key: &str,
+        now_unix: i64,
+    ) -> Option<PaymentReceipt> {
+        let rec = self
+            .entries
+            .iter_mut()
+            .find(|r| r.idempotency_key == idempotency_key)?;
+        if rec.status == PersistedIdempotencyStatus::PendingVerification {
+            rec.status = PersistedIdempotencyStatus::Failed;
+            rec.updated_at_unix = now_unix;
+        }
+        Some(rec.receipt())
+    }
+
+    /// Zeroizes and clears volatile RAM copy (preserving encrypted SQLite on `LockAndWipeSession`).
+    pub fn zeroize_and_clear(&mut self) {
+        for rec in &mut self.entries {
+            rec.zeroize_fields();
+        }
+        self.entries.clear();
+    }
+}
+
 /// Canonical Bitcoin-only target classification for [`LiveSparkWalletAdapter`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LiveSparkTargetKind {
@@ -280,13 +1009,19 @@ pub struct ValidatedLiveSparkTarget {
     pub canonical_target: String,
 }
 
-/// Derives a deterministic canonical RFC 4122 UUID v5 string (`8-4-4-4-12` lowercase hex) from an
-/// application `idempotency_key` strictly via workspace `sha2` (zero extra crate dependencies).
+/// Derives a deterministic canonical RFC 4122 UUID v5 string (`8-4-4-4-12` lowercase hex) scoped
+/// to `(slot, idempotency_key)` strictly via workspace `sha2` (zero extra crate dependencies).
 #[must_use]
-pub fn derive_payment_idempotency_uuid_v5(idempotency_key: &str) -> String {
+pub fn derive_payment_idempotency_uuid_v5(slot: ProfileSlot, idempotency_key: &str) -> String {
+    let slot_tag: &[u8] = match slot {
+        ProfileSlot::Personal => b"personal",
+        ProfileSlot::Shop => b"shop",
+    };
     let mut hasher = Sha256::new();
     hasher.update(UUID_V5_SPARK_NAMESPACE);
     hasher.update(b"pca:spark:payment:v1:");
+    hasher.update(slot_tag);
+    hasher.update(b":");
     hasher.update(idempotency_key.as_bytes());
     let digest = hasher.finalize();
 
@@ -583,36 +1318,6 @@ pub fn validate_received_bolt11_prefix(
     Ok(trimmed.to_string())
 }
 
-#[cfg(any(test, feature = "live-spark-sdk"))]
-#[derive(Debug, Clone)]
-struct LivePaymentRecord {
-    idempotency_key: String,
-    payment_id: String,
-    canonical_target: String,
-    amount_sats: u64,
-    status: PaymentStatus,
-    created_at_unix: i64,
-}
-
-#[cfg(any(test, feature = "live-spark-sdk"))]
-impl LivePaymentRecord {
-    fn receipt(&self) -> core_ports::PaymentReceipt {
-        core_ports::PaymentReceipt {
-            idempotency_key: self.idempotency_key.clone(),
-            status: self.status,
-            amount_sats: self.amount_sats,
-        }
-    }
-
-    fn zeroize_fields(&mut self) {
-        self.idempotency_key.zeroize();
-        self.payment_id.zeroize();
-        self.canonical_target.zeroize();
-        self.amount_sats = 0;
-        self.created_at_unix = 0;
-    }
-}
-
 #[cfg(feature = "live-spark-sdk")]
 const MAX_SEEN_ZAP_PAYMENT_IDS: usize = 1_024;
 
@@ -620,17 +1325,30 @@ const MAX_SEEN_ZAP_PAYMENT_IDS: usize = 1_024;
 struct LiveSparkGuardState {
     backup_state: WalletBackupState,
     wiped: bool,
-    payments_by_key: BTreeMap<String, LivePaymentRecord>,
+    idempotency_store: PaymentIdempotencyStore,
     seen_zap_payment_ids: Vec<String>,
 }
 
 #[cfg(any(test, feature = "live-spark-sdk"))]
 impl LiveSparkGuardState {
-    fn new(backup_state: WalletBackupState) -> Self {
+    fn new(slot: ProfileSlot, backup_state: WalletBackupState) -> Self {
         Self {
             backup_state,
             wiped: false,
-            payments_by_key: BTreeMap::new(),
+            idempotency_store: PaymentIdempotencyStore::new(slot),
+            seen_zap_payment_ids: Vec::new(),
+        }
+    }
+
+    #[cfg(feature = "live-spark-sdk")]
+    fn with_hydrated_store(
+        backup_state: WalletBackupState,
+        idempotency_store: PaymentIdempotencyStore,
+    ) -> Self {
+        Self {
+            backup_state,
+            wiped: false,
+            idempotency_store,
             seen_zap_payment_ids: Vec::new(),
         }
     }
@@ -710,18 +1428,18 @@ impl LiveSparkGuardState {
         Ok(())
     }
 
-    /// Performs preflight validation, replay/duplicate guards, and atomically inserts an in-flight
-    /// `PendingVerification` reservation before releasing the guard lock (`SEC-P5S3B-01`, `NEG-07`).
+    /// Validates pre-send preconditions and runs read-only replay/duplicate/saturation checks
+    /// against `idempotency_store` without mutating state.
     #[allow(clippy::too_many_arguments)]
-    fn reserve_send(
-        &mut self,
+    fn preflight_send(
+        &self,
         network: LiveSparkNetwork,
         idempotency_key: &str,
         target: &str,
         amount_sats: u64,
         spend_auth_token: Option<&str>,
         now_unix: i64,
-    ) -> Result<PreflightSendOutcome, DomainError> {
+    ) -> Result<PreflightCheckOutcome, DomainError> {
         let key = validate_idempotency_key(idempotency_key)?;
         if self.wiped {
             return Err(DomainError::new(
@@ -759,72 +1477,99 @@ impl LiveSparkGuardState {
         }
 
         let validated = validate_live_spark_target(network, target, amount_sats, key)?;
+        let target_sha256 = sha256_target_hex(&validated.canonical_target);
 
-        // 1. Idempotent replay on identical idempotency_key (fail closed on mismatched target/amount).
-        if let Some(existing) = self.payments_by_key.get(key) {
-            if existing.canonical_target != validated.canonical_target
-                || existing.amount_sats != amount_sats
-            {
-                return Err(DomainError::new(
-                    ErrorCode::WalletPaymentTargetMismatch,
-                    MODULE_BOUNDARY,
-                    key,
-                )
-                .with_detail("idempotency_key reused with mismatched target or amount"));
-            }
-            return Ok(PreflightSendOutcome::Replay(existing.receipt()));
+        if let Some(replay) = self.idempotency_store.check_preflight(
+            key,
+            &target_sha256,
+            amount_sats,
+            now_unix,
+            key,
+        )? {
+            return Ok(PreflightCheckOutcome::Replay(replay));
         }
 
-        // 2. 120s duplicate-payment guard (`NEG-07`) across distinct idempotency keys for active/settled sends.
-        for rec in self.payments_by_key.values() {
-            if rec.canonical_target == validated.canonical_target
-                && rec.amount_sats == amount_sats
-                && matches!(
-                    rec.status,
-                    PaymentStatus::Settled | PaymentStatus::PendingVerification
-                )
-            {
-                let elapsed = now_unix.saturating_sub(rec.created_at_unix);
-                if elapsed < 0 || (elapsed as u64) <= PAYMENT_DUPLICATE_WINDOW_SECONDS {
-                    return Err(DomainError::new(
-                        ErrorCode::WalletDuplicatePaymentGuard,
-                        MODULE_BOUNDARY,
-                        key,
-                    )
-                    .with_detail(
-                        "identical target and amount sent within 120s duplicate guard window",
-                    ));
-                }
-            }
-        }
-
-        // 3. Atomically reserve in-flight payment while lock is held (eliminates concurrent double-spend race).
-        let canonical_key = key.to_string();
-        let payment_uuid = derive_payment_idempotency_uuid_v5(key);
-        self.payments_by_key.insert(
-            canonical_key.clone(),
-            LivePaymentRecord {
-                idempotency_key: canonical_key.clone(),
-                payment_id: payment_uuid.clone(),
-                canonical_target: validated.canonical_target.clone(),
-                amount_sats,
-                status: PaymentStatus::PendingVerification,
-                created_at_unix: now_unix,
-            },
-        );
-
-        Ok(PreflightSendOutcome::Proceed {
-            canonical_key,
-            payment_uuid,
+        Ok(PreflightCheckOutcome::Checked {
+            canonical_key: key.to_string(),
+            target_sha256,
             validated,
         })
     }
 
-    /// Removes and zeroizes an in-flight reservation when pre-broadcast preparation fails.
-    fn rollback_pre_broadcast(&mut self, canonical_key: &str) {
-        if let Some(mut rec) = self.payments_by_key.remove(canonical_key) {
-            rec.zeroize_fields();
+    /// Performs preflight validation, replay/duplicate/saturation guards, and atomically stages
+    /// an in-flight `PendingVerification` entry in `idempotency_store` (`SEC-P5S3B-01`, `SEC-FC-02`, `NEG-07`).
+    #[allow(clippy::too_many_arguments)]
+    fn reserve_send_with_fee(
+        &mut self,
+        network: LiveSparkNetwork,
+        idempotency_key: &str,
+        target: &str,
+        amount_sats: u64,
+        max_fee_sats: u64,
+        spend_auth_token: Option<&str>,
+        now_unix: i64,
+    ) -> Result<PreflightSendOutcome, DomainError> {
+        let checked = self.preflight_send(
+            network,
+            idempotency_key,
+            target,
+            amount_sats,
+            spend_auth_token,
+            now_unix,
+        )?;
+        let (canonical_key, target_sha256, validated) = match checked {
+            PreflightCheckOutcome::Replay(receipt) => {
+                return Ok(PreflightSendOutcome::Replay(receipt));
+            }
+            PreflightCheckOutcome::Checked {
+                canonical_key,
+                target_sha256,
+                validated,
+            } => (canonical_key, target_sha256, validated),
+        };
+
+        match self.idempotency_store.stage_pending(
+            &canonical_key,
+            &target_sha256,
+            amount_sats,
+            max_fee_sats,
+            now_unix,
+            &canonical_key,
+        )? {
+            IdempotencyStageOutcome::Replay(receipt) => Ok(PreflightSendOutcome::Replay(receipt)),
+            IdempotencyStageOutcome::Staged { payment_uuid } => Ok(PreflightSendOutcome::Proceed {
+                canonical_key,
+                payment_uuid,
+                validated,
+            }),
         }
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn reserve_send(
+        &mut self,
+        network: LiveSparkNetwork,
+        idempotency_key: &str,
+        target: &str,
+        amount_sats: u64,
+        spend_auth_token: Option<&str>,
+        now_unix: i64,
+    ) -> Result<PreflightSendOutcome, DomainError> {
+        self.reserve_send_with_fee(
+            network,
+            idempotency_key,
+            target,
+            amount_sats,
+            default_max_fee_sats(amount_sats),
+            spend_auth_token,
+            now_unix,
+        )
+    }
+
+    /// Removes and zeroizes an in-flight reservation when write-ahead persist or pre-broadcast fails.
+    fn rollback_pre_broadcast(&mut self, canonical_key: &str) {
+        self.idempotency_store.rollback_staged(canonical_key);
     }
 
     /// Finalizes a reserved payment after a verified `send_payment` response.
@@ -834,14 +1579,17 @@ impl LiveSparkGuardState {
         payment_id: String,
         verified_amount_sats: u64,
         status: PaymentStatus,
+        now_unix: i64,
     ) -> core_ports::PaymentReceipt {
-        if let Some(rec) = self.payments_by_key.get_mut(canonical_key) {
-            if !payment_id.is_empty() {
-                rec.payment_id = payment_id;
-            }
-            rec.amount_sats = verified_amount_sats;
-            rec.status = status;
-            return rec.receipt();
+        let persisted_status = PersistedIdempotencyStatus::from_payment_status(status);
+        if let Some(receipt) = self.idempotency_store.mark_status(
+            canonical_key,
+            Some(payment_id),
+            Some(verified_amount_sats),
+            persisted_status,
+            now_unix,
+        ) {
+            return receipt;
         }
         core_ports::PaymentReceipt {
             idempotency_key: canonical_key.to_string(),
@@ -853,17 +1601,23 @@ impl LiveSparkGuardState {
     /// Finalizes a reserved payment after `send_payment` returns an error:
     /// - Ambiguous transport/timeout (`WalletSspUnreachable`): retains `PendingVerification` and
     ///   returns `Ok(PaymentReceipt { status: PendingVerification, .. })` per `NEG-07`.
-    /// - Definite pre-broadcast rejections: marks `DefinitelyFailed` and returns `Err(err)`.
+    /// - Definite rejections: marks `Failed` (`DefinitelyFailed`) and returns `Err(err)`.
     fn finalize_send_err(
         &mut self,
         canonical_key: &str,
         amount_sats: u64,
+        now_unix: i64,
         err: DomainError,
     ) -> Result<core_ports::PaymentReceipt, DomainError> {
         if err.code == ErrorCode::WalletSspUnreachable {
-            if let Some(rec) = self.payments_by_key.get_mut(canonical_key) {
-                rec.status = PaymentStatus::PendingVerification;
-                return Ok(rec.receipt());
+            if let Some(receipt) = self.idempotency_store.mark_status(
+                canonical_key,
+                None,
+                None,
+                PersistedIdempotencyStatus::PendingVerification,
+                now_unix,
+            ) {
+                return Ok(receipt);
             }
             return Ok(core_ports::PaymentReceipt {
                 idempotency_key: canonical_key.to_string(),
@@ -871,14 +1625,18 @@ impl LiveSparkGuardState {
                 amount_sats,
             });
         }
-        if let Some(rec) = self.payments_by_key.get_mut(canonical_key) {
-            rec.status = PaymentStatus::DefinitelyFailed;
-        }
+        let _ = self.idempotency_store.mark_status(
+            canonical_key,
+            None,
+            None,
+            PersistedIdempotencyStatus::Failed,
+            now_unix,
+        );
         Err(err)
     }
 
     /// Validates reconcile preconditions and returns `(canonical_key, payment_id, expected_amount_opt)`.
-    /// Falls back to deterministic UUID v5 derivation when local in-memory state was lost on restart (`NEG-07`).
+    /// Falls back to deterministic slot-bound UUID v5 derivation when local state is absent (`NEG-07`).
     fn prepare_reconcile(
         &self,
         idempotency_key: &str,
@@ -894,12 +1652,16 @@ impl LiveSparkGuardState {
         }
         require_wallet_backup_active(self.backup_state, key)?;
 
-        if let Some(rec) = self.payments_by_key.get(key) {
-            Ok((key.to_string(), rec.payment_id.clone(), Some(rec.amount_sats)))
+        if let Some(rec) = self.idempotency_store.lookup(key) {
+            Ok((
+                key.to_string(),
+                rec.payment_uuid.clone(),
+                Some(rec.amount_sats),
+            ))
         } else {
             Ok((
                 key.to_string(),
-                derive_payment_idempotency_uuid_v5(key),
+                derive_payment_idempotency_uuid_v5(self.idempotency_store.slot, key),
                 None,
             ))
         }
@@ -917,31 +1679,17 @@ impl LiveSparkGuardState {
         if self.wiped {
             return;
         }
-        if let Some(rec) = self.payments_by_key.get_mut(canonical_key) {
-            if !payment_id.is_empty() {
-                rec.payment_id = payment_id;
-            }
-            rec.amount_sats = verified_amount_sats;
-            rec.status = next_status;
-        } else {
-            self.payments_by_key.insert(
-                canonical_key.to_string(),
-                LivePaymentRecord {
-                    idempotency_key: canonical_key.to_string(),
-                    payment_id,
-                    canonical_target: String::new(),
-                    amount_sats: verified_amount_sats,
-                    status: next_status,
-                    created_at_unix,
-                },
-            );
-        }
+        self.idempotency_store.hydrate_or_update_reconciled(
+            canonical_key,
+            payment_id,
+            verified_amount_sats,
+            PersistedIdempotencyStatus::from_payment_status(next_status),
+            created_at_unix,
+        );
     }
 
     fn wipe(&mut self) {
-        for (_, mut rec) in std::mem::take(&mut self.payments_by_key) {
-            rec.zeroize_fields();
-        }
+        self.idempotency_store.zeroize_and_clear();
         for id in &mut self.seen_zap_payment_ids {
             id.zeroize();
         }
@@ -949,6 +1697,17 @@ impl LiveSparkGuardState {
         self.wiped = true;
         self.backup_state = WalletBackupState::LockedUnbacked;
     }
+}
+
+#[cfg(any(test, feature = "live-spark-sdk"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreflightCheckOutcome {
+    Replay(core_ports::PaymentReceipt),
+    Checked {
+        canonical_key: String,
+        target_sha256: String,
+        validated: ValidatedLiveSparkTarget,
+    },
 }
 
 #[cfg(any(test, feature = "live-spark-sdk"))]
@@ -978,11 +1737,13 @@ mod sdk_bridge {
         handles_and_profiles::{normalize_and_validate_handle, validate_lud16_format},
     };
     use core_types::NostrEventEnvelope;
+    use std::collections::BTreeMap;
     use std::sync::Mutex;
     use std::time::Duration;
 
-    /// Builds a hardened Bitcoin-only `breez_sdk_spark::Config` locking all 7 sovereignty fields
-    /// (`ADR-0003` §4.1 #2 Addendum, `ARCH-P5S3-001` §5.1 & §7.1, `CR-P3-07`).
+    /// Builds a hardened Bitcoin-only `breez_sdk_spark::Config` locking all 6 unconditional
+    /// non-Bitcoin / sovereignty fields and validating optional `lnurl_domain` exclusively via
+    /// [`validate_optional_spark_lnurl_domain`] (`ADR-0003` §4.1 #2 Rev-2, `SEC-FC-08`, `CR-P3-07`).
     pub fn build_bitcoin_only_spark_config(
         cfg: &LiveSparkConfig,
         trace_id: &str,
@@ -997,8 +1758,9 @@ mod sdk_bridge {
 
         let mut config = breez_sdk_spark::default_config(sdk_network);
         config.api_key = cfg.api_key.as_deref().map(ToOwned::to_owned);
-        // Hard-lock all 7 sovereignty / Bitcoin-only fields (`SEC-P3-05` Option B-1):
-        config.lnurl_domain = None;
+        // Validated custom lnurl_domain (banning breez.tips/.example/.test/.invalid) + 6 unconditional locks:
+        config.lnurl_domain =
+            validate_optional_spark_lnurl_domain(cfg.lnurl_domain.as_deref(), trace_id)?;
         config.stable_balance_config = None;
         config.cross_chain_config = None;
         config.token_optimization_config.auto_enabled = false;
@@ -1007,6 +1769,113 @@ mod sdk_bridge {
         config.real_time_sync_server_url = None;
 
         Ok(config)
+    }
+
+    /// Extracts `(rail, estimated_fee_sats, fee_is_upper_bound_estimate)` strictly from a
+    /// Bitcoin-only `PrepareSendPaymentResponse` (`SEC-FC-06`; fails closed on `Token`/cross-chain).
+    pub fn extract_prepare_fee_and_rail(
+        resp: &breez_sdk_spark::PrepareSendPaymentResponse,
+        trace_id: &str,
+    ) -> Result<(PaymentQuoteRail, u64, bool), DomainError> {
+        reject_non_bitcoin_prepare_response(resp, trace_id)?;
+        match &resp.payment_method {
+            breez_sdk_spark::SendPaymentMethod::SparkAddress {
+                fee,
+                token_identifier: None,
+                ..
+            }
+            | breez_sdk_spark::SendPaymentMethod::SparkInvoice {
+                fee,
+                token_identifier: None,
+                ..
+            } => {
+                let fee_u64 = u64::try_from(*fee).map_err(|_| {
+                    DomainError::new(
+                        ErrorCode::WalletFeeExceedsCap,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail("Spark transfer fee overflowed u64")
+                })?;
+                Ok((PaymentQuoteRail::Spark, fee_u64, false))
+            }
+            breez_sdk_spark::SendPaymentMethod::Bolt11Invoice {
+                lightning_fee_sats, ..
+            } => Ok((PaymentQuoteRail::Lightning, *lightning_fee_sats, true)),
+            breez_sdk_spark::SendPaymentMethod::BitcoinAddress { fee_quote, .. } => {
+                let fee_sats = fee_quote
+                    .speed_medium
+                    .user_fee_sat
+                    .saturating_add(fee_quote.speed_medium.l1_broadcast_fee_sat);
+                Ok((PaymentQuoteRail::OnchainL1, fee_sats, fee_quote.is_estimate))
+            }
+            _ => Err(DomainError::new(
+                ErrorCode::WalletInvoiceMalformed,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("non-Bitcoin send payment method rejected")),
+        }
+    }
+
+    /// Verifies that the re-prepared SDK payment target hash matches the original normalized target
+    /// (`SEC-FC-06` TOCTOU target binding guard).
+    fn verify_prepare_target_binding(
+        expected_target_sha256: &str,
+        resp: &breez_sdk_spark::PrepareSendPaymentResponse,
+        trace_id: &str,
+    ) -> Result<(), DomainError> {
+        let prepared_target_norm = match &resp.payment_method {
+            breez_sdk_spark::SendPaymentMethod::SparkAddress { address, .. } => {
+                Some(address.trim().to_ascii_lowercase())
+            }
+            breez_sdk_spark::SendPaymentMethod::Bolt11Invoice { invoice_details, .. } => {
+                Some(invoice_details.invoice.bolt11.trim().to_ascii_lowercase())
+            }
+            breez_sdk_spark::SendPaymentMethod::BitcoinAddress { address, .. } => {
+                let trimmed = address.address.trim();
+                if trimmed.starts_with('1') || trimmed.starts_with('3') {
+                    Some(trimmed.to_string())
+                } else {
+                    Some(trimmed.to_ascii_lowercase())
+                }
+            }
+            breez_sdk_spark::SendPaymentMethod::SparkInvoice { .. } => None,
+            _ => {
+                return Err(DomainError::new(
+                    ErrorCode::WalletInvoiceMalformed,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("non-Bitcoin send payment method rejected"));
+            }
+        };
+        if let Some(norm) = prepared_target_norm {
+            if sha256_target_hex(&norm) != expected_target_sha256 {
+                return Err(DomainError::new(
+                    ErrorCode::WalletPaymentTargetMismatch,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("re-prepared Spark payment target mismatches requested target"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Distinguishes confirmed local SQLite `NotFound` after a successful `sdk.sync_wallet()`
+    /// from transient SSP/network transport errors (`SEC-FC-02`).
+    pub(crate) fn is_sdk_payment_not_found(err: &breez_sdk_spark::SdkError) -> bool {
+        match err {
+            breez_sdk_spark::SdkError::InvalidInput(msg) => {
+                msg.to_ascii_lowercase().contains("not found")
+            }
+            breez_sdk_spark::SdkError::StorageError(msg) => {
+                let lower = msg.to_ascii_lowercase();
+                lower.contains("not found") || lower.contains("query returned no rows")
+            }
+            _ => false,
+        }
     }
 
     /// Fail-closed allowlist guard verifying a `PrepareSendPaymentResponse` represents strictly a
@@ -1284,6 +2153,7 @@ mod sdk_bridge {
         sdk: Option<breez_sdk_spark::BreezSdk>,
         runtime: BackgroundShutdownRuntime,
         config: LiveSparkConfig,
+        persistence: Option<(Arc<dyn LocalPersistencePort>, String)>,
         state: Mutex<LiveSparkGuardState>,
     }
 
@@ -1292,7 +2162,7 @@ mod sdk_bridge {
             let (backup_state, tracked_payments) = self
                 .state
                 .lock()
-                .map(|g| (g.backup_state, g.payments_by_key.len()))
+                .map(|g| (g.backup_state, g.idempotency_store.entries.len()))
                 .unwrap_or((WalletBackupState::LockedUnbacked, 0));
             f.debug_struct("LiveSparkWalletAdapter")
                 .field("config", &self.config)
@@ -1312,11 +2182,32 @@ mod sdk_bridge {
     }
 
     impl LiveSparkWalletAdapter {
-        /// Connects to Spark operators with a Bitcoin-only `Config`, BIP-39 mnemonic, and app-private SQLite storage.
+        /// Connects to Spark operators with a Bitcoin-only `Config`, BIP-39 mnemonic, and app-private
+        /// SQLite storage (hydrating volatile in-memory idempotency store).
         pub fn connect(
+            config: LiveSparkConfig,
+            mnemonic: Zeroizing<String>,
+            backup_state: WalletBackupState,
+            trace_id: &str,
+        ) -> Result<Self, DomainError> {
+            Self::connect_with_persistence(
+                ProfileSlot::Personal,
+                config,
+                mnemonic,
+                backup_state,
+                None,
+                trace_id,
+            )
+        }
+
+        /// Connects to Spark operators with per-slot crash-safe encrypted SQLite idempotency
+        /// hydration (`NS_APP_STATE / payment_idempotency_{personal,shop}_v1`, `SEC-FC-02`).
+        pub fn connect_with_persistence(
+            slot: ProfileSlot,
             config: LiveSparkConfig,
             mut mnemonic: Zeroizing<String>,
             backup_state: WalletBackupState,
+            persistence: Option<(Arc<dyn LocalPersistencePort>, String)>,
             trace_id: &str,
         ) -> Result<Self, DomainError> {
             let sdk_cfg = build_bitcoin_only_spark_config(&config, trace_id)?;
@@ -1341,6 +2232,17 @@ mod sdk_bridge {
                 })?
                 .to_string();
 
+            // Hydrate per-slot crash-safe payment idempotency records BEFORE accepting any command (`SEC-FC-02`).
+            let hydrated_store = match &persistence {
+                Some((port, ns)) => PaymentIdempotencyStore::load_from_persistence(
+                    slot,
+                    port.as_ref(),
+                    ns,
+                    trace_id,
+                )?,
+                None => PaymentIdempotencyStore::new(slot),
+            };
+
             let runtime = BackgroundShutdownRuntime::new(trace_id)?;
 
             // SEC-P5S3B-06: move mnemonic string out of Zeroizing<String> without extra heap clone.
@@ -1363,8 +2265,29 @@ mod sdk_bridge {
                 sdk: Some(sdk),
                 runtime,
                 config,
-                state: Mutex::new(LiveSparkGuardState::new(backup_state)),
+                persistence,
+                state: Mutex::new(LiveSparkGuardState::with_hydrated_store(
+                    backup_state,
+                    hydrated_store,
+                )),
             })
+        }
+
+        /// Returns the validated `lnurl_domain` pinned on this live Spark adapter instance.
+        #[must_use]
+        pub fn lnurl_domain(&self) -> Option<&str> {
+            self.config.lnurl_domain.as_deref()
+        }
+
+        fn persist_idempotency_snapshot(
+            &self,
+            snapshot: &PaymentIdempotencyStore,
+            trace_id: &str,
+        ) -> Result<(), DomainError> {
+            if let Some((ref port, ref ns)) = self.persistence {
+                snapshot.save_to_persistence(port.as_ref(), ns, trace_id)?;
+            }
+            Ok(())
         }
 
         fn sdk_ref(&self, trace_id: &str) -> Result<&breez_sdk_spark::BreezSdk, DomainError> {
@@ -1461,14 +2384,36 @@ mod sdk_bridge {
             Ok(quotes)
         }
 
-        /// Syncs Bitcoin-only wallet balance and payment activity from Spark (`ARCH-M2S3-001` §1.3).
-        /// Filters every payment through `reject_non_bitcoin_payment` so zero token/conversion
-        /// entries ever cross the `WalletPaymentPort` boundary.
+        /// Syncs Bitcoin-only wallet balance and payment activity from Spark (`ARCH-M2S3-001` §1.3,
+        /// `CR-FC-B4`). Enforces Decision A2 `Active`, runs `sdk.sync_wallet()` FIRST (failing closed
+        /// with `WalletSspUnreachable` on `last_sync_error`), and filters every payment through
+        /// `reject_non_bitcoin_payment` so zero token/conversion entries cross `WalletPaymentPort`.
         pub fn sync_balance_and_payments(
             &self,
             trace_id: &str,
         ) -> Result<LiveSparkBalanceSnapshot, DomainError> {
+            {
+                let guard = self.state.lock().map_err(|_| {
+                    DomainError::new(ErrorCode::KeystoreUnavailable, MODULE_BOUNDARY, trace_id)
+                })?;
+                guard.preflight_active_backup(None, trace_id)?;
+            }
             let sdk = self.sdk_ref(trace_id)?;
+            let sync_resp = run_on_owned_runtime(
+                &self.runtime,
+                sdk.sync_wallet(breez_sdk_spark::SyncWalletRequest {}),
+                trace_id,
+            )?;
+            if sync_resp.last_sync_error.is_some() {
+                return Err(DomainError::new(
+                    ErrorCode::WalletSspUnreachable,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail(
+                    "Spark wallet sync reported last_sync_error; refusing stale balance snapshot",
+                ));
+            }
             let info = run_on_owned_runtime(
                 &self.runtime,
                 sdk.get_info(breez_sdk_spark::GetInfoRequest {
@@ -1534,12 +2479,388 @@ mod sdk_bridge {
                 });
             }
 
+            let local_pending_reserved_sats = self
+                .state
+                .lock()
+                .map(|g| g.idempotency_store.pending_reserved_sats())
+                .unwrap_or(0);
+            let total_reserved_sats = pending_outbound_sats.max(local_pending_reserved_sats);
+
             Ok(LiveSparkBalanceSnapshot {
                 balance_sats: info.balance_sats,
-                available_balance_sats: info.balance_sats.saturating_sub(pending_outbound_sats),
+                available_balance_sats: info.balance_sats.saturating_sub(total_reserved_sats),
                 activities,
-                last_synced_at_unix: info.last_synced_at.and_then(|v| i64::try_from(v).ok()),
+                last_synced_at_unix: sync_resp
+                    .last_synced_at
+                    .or(info.last_synced_at)
+                    .and_then(|v| i64::try_from(v).ok()),
             })
+        }
+
+        /// Queries an exact Bitcoin-only pre-broadcast payment fee quote (`ADR-0006` §18.2 #4, `SEC-FC-06`).
+        pub fn prepare_payment_quote(
+            &self,
+            target: &str,
+            amount_sats_opt: Option<u64>,
+            now_unix: i64,
+            trace_id: &str,
+        ) -> Result<SparkPaymentQuote, DomainError> {
+            let local_pending_reserved_sats = {
+                let guard = self.state.lock().map_err(|_| {
+                    DomainError::new(ErrorCode::KeystoreUnavailable, MODULE_BOUNDARY, trace_id)
+                })?;
+                guard.preflight_active_backup(Some(now_unix), trace_id)?;
+                guard.idempotency_store.pending_reserved_sats()
+            };
+
+            let trimmed = target.trim();
+            if trimmed.is_empty() {
+                return Err(DomainError::new(
+                    ErrorCode::WalletInvoiceMalformed,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("quote target must not be empty"));
+            }
+
+            let resolved_amount = match amount_sats_opt {
+                Some(amt) => {
+                    if amt == 0 || amt > MAX_INVOICE_SATS {
+                        return Err(DomainError::new(
+                            ErrorCode::WalletInvoiceMalformed,
+                            MODULE_BOUNDARY,
+                            trace_id,
+                        )
+                        .with_detail("quote amount_sats must be within 1..=100_000_000 sats"));
+                    }
+                    amt
+                }
+                None => {
+                    let lower = trimmed.to_ascii_lowercase();
+                    let (expected_prefix, matches_network_bolt11) = match self.config.network {
+                        LiveSparkNetwork::Regtest => ("lnbcrt", lower.starts_with("lnbcrt")),
+                        #[cfg(feature = "live-spark-mainnet")]
+                        LiveSparkNetwork::Mainnet => (
+                            "lnbc",
+                            lower.starts_with("lnbc") && !lower.starts_with("lnbcrt"),
+                        ),
+                    };
+                    if matches_network_bolt11 {
+                        let checked = CheckedHrpstring::new::<Bolt11Bech32>(trimmed).map_err(|_| {
+                            DomainError::new(
+                                ErrorCode::WalletInvoiceMalformed,
+                                MODULE_BOUNDARY,
+                                trace_id,
+                            )
+                            .with_detail("invalid BOLT11 Bech32 checksum")
+                        })?;
+                        let hrp_lower = checked.hrp().as_str().to_ascii_lowercase();
+                        let amt_part = hrp_lower.strip_prefix(expected_prefix).ok_or_else(|| {
+                            DomainError::new(
+                                ErrorCode::WalletInvoiceMalformed,
+                                MODULE_BOUNDARY,
+                                trace_id,
+                            )
+                        })?;
+                        parse_bolt11_hrp_amount_sats(amt_part, trace_id)?.ok_or_else(|| {
+                            DomainError::new(
+                                ErrorCode::WalletInvoiceMalformed,
+                                MODULE_BOUNDARY,
+                                trace_id,
+                            )
+                            .with_detail("amount_sats required for amountless BOLT11 invoice")
+                        })?
+                    } else {
+                        return Err(DomainError::new(
+                            ErrorCode::WalletInvoiceMalformed,
+                            MODULE_BOUNDARY,
+                            trace_id,
+                        )
+                        .with_detail("amount_sats required for non-invoice payment target"));
+                    }
+                }
+            };
+
+            let validated =
+                validate_live_spark_target(self.config.network, trimmed, resolved_amount, trace_id)?;
+            let sdk = self.sdk_ref(trace_id)?;
+            let info = run_on_owned_runtime(
+                &self.runtime,
+                sdk.get_info(breez_sdk_spark::GetInfoRequest {
+                    ensure_synced: Some(false),
+                }),
+                trace_id,
+            )?;
+            let available_balance_sats = info
+                .balance_sats
+                .saturating_sub(local_pending_reserved_sats);
+
+            let prepare_req = breez_sdk_spark::PrepareSendPaymentRequest {
+                payment_request: breez_sdk_spark::PaymentRequest::Input {
+                    input: validated.canonical_target.clone(),
+                },
+                amount: Some(u128::from(resolved_amount)),
+                token_identifier: None,
+                conversion_options: None,
+                fee_policy: Some(breez_sdk_spark::FeePolicy::FeesExcluded),
+            };
+            let prepare_resp = run_on_owned_runtime(
+                &self.runtime,
+                sdk.prepare_send_payment(prepare_req),
+                trace_id,
+            )?;
+            verify_prepare_rail_and_amount(validated.kind, resolved_amount, &prepare_resp, trace_id)?;
+            let (rail, estimated_fee_sats, fee_is_upper_bound_estimate) =
+                extract_prepare_fee_and_rail(&prepare_resp, trace_id)?;
+
+            let fee_ratio_bps = compute_fee_ratio_bps(resolved_amount, estimated_fee_sats);
+            let dust_exit_warning = rail == PaymentQuoteRail::OnchainL1
+                && (fee_ratio_bps > L1_EXIT_FEE_RATIO_WARN_BPS
+                    || is_dust_exit_warning(available_balance_sats, estimated_fee_sats));
+            let l1_address_chunks = if rail == PaymentQuoteRail::OnchainL1 {
+                chunk_l1_address_4(&validated.canonical_target)
+            } else {
+                Vec::new()
+            };
+
+            Ok(SparkPaymentQuote {
+                rail,
+                amount_sats: resolved_amount,
+                estimated_fee_sats,
+                fee_ratio_bps,
+                dust_exit_warning,
+                max_fee_sats_default: default_max_fee_sats(resolved_amount),
+                l1_address_chunks,
+                available_balance_sats,
+                fee_is_upper_bound_estimate,
+            })
+        }
+
+        /// Executes an outbound Bitcoin-only payment with atomic re-prepare TOCTOU guard,
+        /// hard `max_fee_sats` ceiling, `> 20%` L1 cooperative-exit gate, and write-ahead
+        /// encrypted SQLite idempotency barrier strictly BEFORE `sdk.send_payment(...)`
+        /// (`SEC-FC-02`, `SEC-FC-06`).
+        #[allow(clippy::too_many_arguments)]
+        pub fn execute_payment_with_fee_guard(
+            &self,
+            idempotency_key: &str,
+            target: &str,
+            amount_sats: u64,
+            spend_auth_token: Option<&str>,
+            max_fee_sats: Option<u64>,
+            confirmed_dust_exit_warning: bool,
+            now_unix: i64,
+        ) -> Result<PaymentReceipt, DomainError> {
+            // 1. Read-only preflight check (backup Active, PIN token, target validity, replay/duplicate/saturation).
+            let (canonical_key, target_sha256, validated, local_pending_reserved_sats) = {
+                let guard = self.state.lock().map_err(|_| {
+                    DomainError::new(
+                        ErrorCode::KeystoreUnavailable,
+                        MODULE_BOUNDARY,
+                        "spark-live-send",
+                    )
+                })?;
+                match guard.preflight_send(
+                    self.config.network,
+                    idempotency_key,
+                    target,
+                    amount_sats,
+                    spend_auth_token,
+                    now_unix,
+                )? {
+                    PreflightCheckOutcome::Replay(receipt) => return Ok(receipt),
+                    PreflightCheckOutcome::Checked {
+                        canonical_key,
+                        target_sha256,
+                        validated,
+                    } => (
+                        canonical_key,
+                        target_sha256,
+                        validated,
+                        guard.idempotency_store.pending_reserved_sats(),
+                    ),
+                }
+            };
+
+            let sdk = self.sdk_ref(&canonical_key)?;
+
+            // 2. Atomic re-prepare immediately BEFORE write-ahead & broadcast (`SEC-FC-06`).
+            let prepare_req = breez_sdk_spark::PrepareSendPaymentRequest {
+                payment_request: breez_sdk_spark::PaymentRequest::Input {
+                    input: validated.canonical_target.clone(),
+                },
+                amount: Some(u128::from(amount_sats)),
+                token_identifier: None,
+                conversion_options: None,
+                fee_policy: Some(breez_sdk_spark::FeePolicy::FeesExcluded),
+            };
+            let prepare_resp = run_on_owned_runtime(
+                &self.runtime,
+                sdk.prepare_send_payment(prepare_req),
+                &canonical_key,
+            )?;
+            verify_prepare_rail_and_amount(
+                validated.kind,
+                amount_sats,
+                &prepare_resp,
+                &canonical_key,
+            )?;
+            verify_prepare_target_binding(&target_sha256, &prepare_resp, &canonical_key)?;
+            let (rail, re_prepared_fee_sats, _is_est) =
+                extract_prepare_fee_and_rail(&prepare_resp, &canonical_key)?;
+
+            let info = run_on_owned_runtime(
+                &self.runtime,
+                sdk.get_info(breez_sdk_spark::GetInfoRequest {
+                    ensure_synced: Some(false),
+                }),
+                &canonical_key,
+            )?;
+            let available_balance_sats = info
+                .balance_sats
+                .saturating_sub(local_pending_reserved_sats);
+
+            let effective_max_fee_sats = evaluate_payment_fee_guard(
+                rail,
+                amount_sats,
+                re_prepared_fee_sats,
+                available_balance_sats,
+                max_fee_sats,
+                confirmed_dust_exit_warning,
+                &canonical_key,
+            )?;
+
+            let options = match &prepare_resp.payment_method {
+                breez_sdk_spark::SendPaymentMethod::BitcoinAddress { .. } => {
+                    Some(breez_sdk_spark::SendPaymentOptions::BitcoinAddress {
+                        confirmation_speed: breez_sdk_spark::OnchainConfirmationSpeed::Medium,
+                    })
+                }
+                breez_sdk_spark::SendPaymentMethod::Bolt11Invoice { .. } => {
+                    Some(breez_sdk_spark::SendPaymentOptions::Bolt11Invoice {
+                        prefer_spark: false,
+                        completion_timeout_secs: Some(15),
+                    })
+                }
+                breez_sdk_spark::SendPaymentMethod::SparkAddress { .. } => {
+                    Some(breez_sdk_spark::SendPaymentOptions::SparkAddress {
+                        htlc_options: None,
+                    })
+                }
+                breez_sdk_spark::SendPaymentMethod::SparkInvoice { .. } => None,
+                _ => {
+                    return Err(DomainError::new(
+                        ErrorCode::WalletInvoiceMalformed,
+                        MODULE_BOUNDARY,
+                        &canonical_key,
+                    )
+                    .with_detail("non-Bitcoin send payment method rejected"));
+                }
+            };
+
+            // 3. Atomic stage + WRITE-AHEAD PERSISTENCE BARRIER strictly BEFORE sdk.send_payment (`SEC-FC-02`)!
+            let (payment_uuid, store_snapshot) = {
+                let mut guard = self.state.lock().map_err(|_| {
+                    DomainError::new(
+                        ErrorCode::KeystoreUnavailable,
+                        MODULE_BOUNDARY,
+                        &canonical_key,
+                    )
+                })?;
+                match guard.reserve_send_with_fee(
+                    self.config.network,
+                    &canonical_key,
+                    target,
+                    amount_sats,
+                    effective_max_fee_sats,
+                    spend_auth_token,
+                    now_unix,
+                )? {
+                    PreflightSendOutcome::Replay(receipt) => return Ok(receipt),
+                    PreflightSendOutcome::Proceed { payment_uuid, .. } => {
+                        (payment_uuid, guard.idempotency_store.clone())
+                    }
+                }
+            };
+
+            if let Err(persist_err) =
+                self.persist_idempotency_snapshot(&store_snapshot, &canonical_key)
+            {
+                self.rollback_pre_broadcast_state(&canonical_key);
+                return Err(persist_err);
+            }
+
+            // 4. Broadcast strictly after write-ahead SQLite barrier succeeded!
+            let send_req = breez_sdk_spark::SendPaymentRequest {
+                prepare_response: prepare_resp,
+                options,
+                idempotency_key: Some(payment_uuid.clone()),
+            };
+            let send_res = run_on_owned_runtime(
+                &self.runtime,
+                sdk.send_payment(send_req),
+                &canonical_key,
+            );
+
+            match send_res {
+                Ok(send_resp) => {
+                    let verified_amount = verify_settled_payment_integrity(
+                        &send_resp.payment,
+                        Some(amount_sats),
+                        &canonical_key,
+                    )?;
+                    let status = map_sdk_payment_status(send_resp.payment.status);
+                    let final_payment_id = if send_resp.payment.id.is_empty() {
+                        payment_uuid
+                    } else {
+                        send_resp.payment.id
+                    };
+                    let (receipt, post_snapshot) = if let Ok(mut guard) = self.state.lock() {
+                        let r = guard.finalize_send_ok(
+                            &canonical_key,
+                            final_payment_id,
+                            verified_amount,
+                            status,
+                            now_unix,
+                        );
+                        (r, Some(guard.idempotency_store.clone()))
+                    } else {
+                        (
+                            PaymentReceipt {
+                                idempotency_key: canonical_key.clone(),
+                                status,
+                                amount_sats: verified_amount,
+                            },
+                            None,
+                        )
+                    };
+                    if let Some(snap) = post_snapshot {
+                        let _ = self.persist_idempotency_snapshot(&snap, &canonical_key);
+                    }
+                    Ok(receipt)
+                }
+                Err(err) => {
+                    let (outcome, post_snapshot) = if let Ok(mut guard) = self.state.lock() {
+                        let res = guard.finalize_send_err(&canonical_key, amount_sats, now_unix, err);
+                        (res, Some(guard.idempotency_store.clone()))
+                    } else if err.code == ErrorCode::WalletSspUnreachable {
+                        (
+                            Ok(PaymentReceipt {
+                                idempotency_key: canonical_key.clone(),
+                                status: PaymentStatus::PendingVerification,
+                                amount_sats,
+                            }),
+                            None,
+                        )
+                    } else {
+                        (Err(err), None)
+                    };
+                    if let Some(snap) = post_snapshot {
+                        let _ = self.persist_idempotency_snapshot(&snap, &canonical_key);
+                    }
+                    outcome
+                }
+            }
         }
 
         /// Creates a network-validated Bitcoin L1 on-chain receive address (`ARCH-M2S3-001` §1.3).
@@ -1748,6 +3069,57 @@ mod sdk_bridge {
         }
     }
 
+    enum RawSdkOutcome<T> {
+        Ok(T),
+        SdkErr(breez_sdk_spark::SdkError),
+        BoundaryErr(DomainError),
+    }
+
+    fn run_on_owned_runtime_raw<F, T>(
+        runtime: &BackgroundShutdownRuntime,
+        fut: F,
+        trace_id: &str,
+    ) -> RawSdkOutcome<T>
+    where
+        F: std::future::Future<Output = Result<T, breez_sdk_spark::SdkError>> + Send,
+        T: Send,
+    {
+        let rt = match runtime.runtime(trace_id) {
+            Ok(rt) => rt,
+            Err(err) => return RawSdkOutcome::BoundaryErr(err),
+        };
+        let timeout = Duration::from_secs(LIVE_SDK_CALL_TIMEOUT_SECS);
+        let exec = || match rt.block_on(tokio::time::timeout(timeout, fut)) {
+            Ok(Ok(val)) => RawSdkOutcome::Ok(val),
+            Ok(Err(sdk_err)) => RawSdkOutcome::SdkErr(sdk_err),
+            Err(_) => RawSdkOutcome::BoundaryErr(
+                DomainError::new(
+                    ErrorCode::WalletSspUnreachable,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("Spark SDK operation exceeded bounded timeout"),
+            ),
+        };
+
+        if tokio::runtime::Handle::try_current().is_err() {
+            exec()
+        } else {
+            std::thread::scope(|scope| {
+                scope.spawn(exec).join().unwrap_or_else(|_| {
+                    RawSdkOutcome::BoundaryErr(
+                        DomainError::new(
+                            ErrorCode::WalletSspUnreachable,
+                            MODULE_BOUNDARY,
+                            trace_id,
+                        )
+                        .with_detail("Spark SDK worker thread terminated unexpectedly"),
+                    )
+                })
+            })
+        }
+    }
+
     fn run_on_owned_runtime<F, T>(
         runtime: &BackgroundShutdownRuntime,
         fut: F,
@@ -1757,37 +3129,10 @@ mod sdk_bridge {
         F: std::future::Future<Output = Result<T, breez_sdk_spark::SdkError>> + Send,
         T: Send,
     {
-        let rt = runtime.runtime(trace_id)?;
-        let timeout = Duration::from_secs(LIVE_SDK_CALL_TIMEOUT_SECS);
-        let exec = || {
-            rt.block_on(tokio::time::timeout(timeout, fut))
-                .map_err(|_| {
-                    DomainError::new(
-                        ErrorCode::WalletSspUnreachable,
-                        MODULE_BOUNDARY,
-                        trace_id,
-                    )
-                    .with_detail("Spark SDK operation exceeded bounded timeout")
-                })?
-                .map_err(|e| sanitize_sdk_error(&e, trace_id))
-        };
-
-        if tokio::runtime::Handle::try_current().is_err() {
-            exec()
-        } else {
-            std::thread::scope(|scope| {
-                scope
-                    .spawn(exec)
-                    .join()
-                    .unwrap_or_else(|_| {
-                        Err(DomainError::new(
-                            ErrorCode::WalletSspUnreachable,
-                            MODULE_BOUNDARY,
-                            trace_id,
-                        )
-                        .with_detail("Spark SDK worker thread terminated unexpectedly"))
-                    })
-            })
+        match run_on_owned_runtime_raw(runtime, fut, trace_id) {
+            RawSdkOutcome::Ok(val) => Ok(val),
+            RawSdkOutcome::SdkErr(sdk_err) => Err(sanitize_sdk_error(&sdk_err, trace_id)),
+            RawSdkOutcome::BoundaryErr(err) => Err(err),
         }
     }
 
@@ -1836,148 +3181,15 @@ mod sdk_bridge {
             spend_auth_token: Option<&str>,
             now_unix: i64,
         ) -> Result<PaymentReceipt, DomainError> {
-            // SEC-P5S3B-01: Single mutex acquisition performs preflight + atomic in-flight reservation.
-            let preflight = {
-                let mut guard = self.state.lock().map_err(|_| {
-                    DomainError::new(
-                        ErrorCode::KeystoreUnavailable,
-                        MODULE_BOUNDARY,
-                        "spark-live-send",
-                    )
-                })?;
-                guard.reserve_send(
-                    self.config.network,
-                    idempotency_key,
-                    target,
-                    amount_sats,
-                    spend_auth_token,
-                    now_unix,
-                )?
-            };
-
-            let (canonical_key, payment_uuid, validated) = match preflight {
-                PreflightSendOutcome::Replay(receipt) => return Ok(receipt),
-                PreflightSendOutcome::Proceed {
-                    canonical_key,
-                    payment_uuid,
-                    validated,
-                } => (canonical_key, payment_uuid, validated),
-            };
-
-            let sdk = self.sdk_ref(&canonical_key).inspect_err(|_| {
-                self.rollback_pre_broadcast_state(&canonical_key);
-            })?;
-
-            let prepare_req = breez_sdk_spark::PrepareSendPaymentRequest {
-                payment_request: breez_sdk_spark::PaymentRequest::Input {
-                    input: validated.canonical_target.clone(),
-                },
-                amount: Some(u128::from(amount_sats)),
-                token_identifier: None,
-                conversion_options: None,
-                fee_policy: Some(breez_sdk_spark::FeePolicy::FeesExcluded),
-            };
-            let prepare_resp = run_on_owned_runtime(
-                &self.runtime,
-                sdk.prepare_send_payment(prepare_req),
-                &canonical_key,
-            )
-            .inspect_err(|_| {
-                self.rollback_pre_broadcast_state(&canonical_key);
-            })?;
-            verify_prepare_rail_and_amount(
-                validated.kind,
+            self.execute_payment_with_fee_guard(
+                idempotency_key,
+                target,
                 amount_sats,
-                &prepare_resp,
-                &canonical_key,
+                spend_auth_token,
+                None,
+                false,
+                now_unix,
             )
-            .inspect_err(|_| {
-                self.rollback_pre_broadcast_state(&canonical_key);
-            })?;
-
-            let options = match &prepare_resp.payment_method {
-                breez_sdk_spark::SendPaymentMethod::BitcoinAddress { .. } => {
-                    Some(breez_sdk_spark::SendPaymentOptions::BitcoinAddress {
-                        confirmation_speed: breez_sdk_spark::OnchainConfirmationSpeed::Medium,
-                    })
-                }
-                breez_sdk_spark::SendPaymentMethod::Bolt11Invoice { .. } => {
-                    Some(breez_sdk_spark::SendPaymentOptions::Bolt11Invoice {
-                        prefer_spark: false,
-                        completion_timeout_secs: Some(15),
-                    })
-                }
-                breez_sdk_spark::SendPaymentMethod::SparkAddress { .. } => {
-                    Some(breez_sdk_spark::SendPaymentOptions::SparkAddress {
-                        htlc_options: None,
-                    })
-                }
-                breez_sdk_spark::SendPaymentMethod::SparkInvoice { .. } => None,
-                _ => {
-                    self.rollback_pre_broadcast_state(&canonical_key);
-                    return Err(DomainError::new(
-                        ErrorCode::WalletInvoiceMalformed,
-                        MODULE_BOUNDARY,
-                        &canonical_key,
-                    )
-                    .with_detail("non-Bitcoin send payment method rejected"));
-                }
-            };
-
-            let send_req = breez_sdk_spark::SendPaymentRequest {
-                prepare_response: prepare_resp,
-                options,
-                idempotency_key: Some(payment_uuid.clone()),
-            };
-            let send_res = run_on_owned_runtime(
-                &self.runtime,
-                sdk.send_payment(send_req),
-                &canonical_key,
-            );
-
-            match send_res {
-                Ok(send_resp) => {
-                    let verified_amount = verify_settled_payment_integrity(
-                        &send_resp.payment,
-                        Some(amount_sats),
-                        &canonical_key,
-                    )?;
-                    let status = map_sdk_payment_status(send_resp.payment.status);
-                    let final_payment_id = if send_resp.payment.id.is_empty() {
-                        payment_uuid
-                    } else {
-                        send_resp.payment.id
-                    };
-                    let receipt = if let Ok(mut guard) = self.state.lock() {
-                        guard.finalize_send_ok(
-                            &canonical_key,
-                            final_payment_id,
-                            verified_amount,
-                            status,
-                        )
-                    } else {
-                        PaymentReceipt {
-                            idempotency_key: canonical_key,
-                            status,
-                            amount_sats: verified_amount,
-                        }
-                    };
-                    Ok(receipt)
-                }
-                Err(err) => {
-                    if let Ok(mut guard) = self.state.lock() {
-                        guard.finalize_send_err(&canonical_key, amount_sats, err)
-                    } else if err.code == ErrorCode::WalletSspUnreachable {
-                        Ok(PaymentReceipt {
-                            idempotency_key: canonical_key,
-                            status: PaymentStatus::PendingVerification,
-                            amount_sats,
-                        })
-                    } else {
-                        Err(err)
-                    }
-                }
-            }
         }
 
         fn reconcile_pending_payment(
@@ -1996,50 +3208,112 @@ mod sdk_bridge {
             };
 
             let sdk = self.sdk_ref(&canonical_key)?;
-            let resp = run_on_owned_runtime(
+            // SEC-FC-02: Sync with Spark operators FIRST and require ZERO `last_sync_error` before
+            // treating a local `NotFound` as confirmed crash-before-broadcast recovery (otherwise
+            // keep `PendingVerification` fail-closed -> `WalletSspUnreachable`!).
+            let sync_resp = run_on_owned_runtime(
+                &self.runtime,
+                sdk.sync_wallet(breez_sdk_spark::SyncWalletRequest {}),
+                &canonical_key,
+            )?;
+            if sync_resp.last_sync_error.is_some() {
+                return Err(DomainError::new(
+                    ErrorCode::WalletSspUnreachable,
+                    MODULE_BOUNDARY,
+                    &canonical_key,
+                )
+                .with_detail(
+                    "Spark wallet sync failed to confirm operator state; keeping PendingVerification",
+                ));
+            }
+
+            match run_on_owned_runtime_raw(
                 &self.runtime,
                 sdk.get_payment(breez_sdk_spark::GetPaymentRequest {
                     payment_id: payment_id.clone(),
                 }),
                 &canonical_key,
-            )?;
-            let verified_amount = verify_settled_payment_integrity(
-                &resp.payment,
-                expected_amount_opt,
-                &canonical_key,
-            )?;
-
-            let next_status = map_sdk_payment_status(resp.payment.status);
-            let final_payment_id = if resp.payment.id.is_empty() {
-                payment_id
-            } else {
-                resp.payment.id
-            };
-            let created_at_unix = i64::try_from(resp.payment.timestamp).unwrap_or(0);
-            if let Ok(mut guard) = self.state.lock() {
-                guard.hydrate_reconciled(
-                    &canonical_key,
-                    final_payment_id,
-                    verified_amount,
-                    next_status,
-                    created_at_unix,
-                );
+            ) {
+                RawSdkOutcome::Ok(resp) => {
+                    let verified_amount = verify_settled_payment_integrity(
+                        &resp.payment,
+                        expected_amount_opt,
+                        &canonical_key,
+                    )?;
+                    let next_status = map_sdk_payment_status(resp.payment.status);
+                    let final_payment_id = if resp.payment.id.is_empty() {
+                        payment_id
+                    } else {
+                        resp.payment.id
+                    };
+                    let created_at_unix = i64::try_from(resp.payment.timestamp).unwrap_or(0);
+                    let post_snapshot = if let Ok(mut guard) = self.state.lock() {
+                        guard.hydrate_reconciled(
+                            &canonical_key,
+                            final_payment_id,
+                            verified_amount,
+                            next_status,
+                            created_at_unix,
+                        );
+                        Some(guard.idempotency_store.clone())
+                    } else {
+                        None
+                    };
+                    if let Some(snap) = post_snapshot {
+                        let _ = self.persist_idempotency_snapshot(&snap, &canonical_key);
+                    }
+                    Ok(PaymentReceipt {
+                        idempotency_key: canonical_key,
+                        status: next_status,
+                        amount_sats: verified_amount,
+                    })
+                }
+                RawSdkOutcome::SdkErr(sdk_err) if is_sdk_payment_not_found(&sdk_err) => {
+                    // Confirmed NotFound AFTER sdk.sync_wallet() succeeded -> clean crash-before-broadcast recovery!
+                    let recovered = {
+                        let mut guard = self.state.lock().map_err(|_| {
+                            DomainError::new(
+                                ErrorCode::KeystoreUnavailable,
+                                MODULE_BOUNDARY,
+                                &canonical_key,
+                            )
+                        })?;
+                        let fallback_ts = guard
+                            .idempotency_store
+                            .lookup(&canonical_key)
+                            .map(|r| r.updated_at_unix.saturating_add(1))
+                            .unwrap_or(1);
+                        let rec = guard
+                            .idempotency_store
+                            .recover_not_found_after_sync(&canonical_key, fallback_ts);
+                        (rec, guard.idempotency_store.clone())
+                    };
+                    if let Some(receipt) = recovered.0 {
+                        let _ = self.persist_idempotency_snapshot(&recovered.1, &canonical_key);
+                        Ok(receipt)
+                    } else {
+                        Err(DomainError::new(
+                            ErrorCode::WalletInvoiceMalformed,
+                            MODULE_BOUNDARY,
+                            &canonical_key,
+                        )
+                        .with_detail("payment not found in Spark wallet after full sync"))
+                    }
+                }
+                RawSdkOutcome::SdkErr(sdk_err) => Err(sanitize_sdk_error(&sdk_err, &canonical_key)),
+                RawSdkOutcome::BoundaryErr(err) => Err(err),
             }
-
-            Ok(PaymentReceipt {
-                idempotency_key: canonical_key,
-                status: next_status,
-                amount_sats: verified_amount,
-            })
         }
     }
 }
 
 #[cfg(feature = "live-spark-sdk")]
+pub use core_ports::LiveSparkBalanceSnapshot;
+#[cfg(feature = "live-spark-sdk")]
 pub use sdk_bridge::{
-    build_bitcoin_only_spark_config, map_sdk_payment_status, reject_non_bitcoin_payment,
-    reject_non_bitcoin_prepare_response, verify_prepare_rail_and_amount,
-    verify_settled_payment_integrity, LiveSparkWalletAdapter,
+    build_bitcoin_only_spark_config, extract_prepare_fee_and_rail, map_sdk_payment_status,
+    reject_non_bitcoin_payment, reject_non_bitcoin_prepare_response,
+    verify_prepare_rail_and_amount, verify_settled_payment_integrity, LiveSparkWalletAdapter,
 };
 
 #[cfg(test)]
@@ -2359,17 +3633,20 @@ mod tests {
 
     #[test]
     fn deterministic_uuid_v5_and_atomic_reservation_rollback_and_reconcile_guards_work() {
-        let u1 = derive_payment_idempotency_uuid_v5("idem-order-42");
-        let u2 = derive_payment_idempotency_uuid_v5("idem-order-42");
-        let u3 = derive_payment_idempotency_uuid_v5("idem-order-43");
+        let u1 = derive_payment_idempotency_uuid_v5(ProfileSlot::Personal, "idem-order-42");
+        let u2 = derive_payment_idempotency_uuid_v5(ProfileSlot::Personal, "idem-order-42");
+        let u3 = derive_payment_idempotency_uuid_v5(ProfileSlot::Personal, "idem-order-43");
+        let u_shop = derive_payment_idempotency_uuid_v5(ProfileSlot::Shop, "idem-order-42");
         assert_eq!(u1, u2);
         assert_ne!(u1, u3);
+        assert_ne!(u1, u_shop);
         assert_eq!(u1.len(), 36);
         assert_eq!(&u1[14..15], "5"); // RFC 4122 version 5 nibble
         assert!(matches!(&u1[19..20], "8" | "9" | "a" | "b")); // RFC 4122 variant 1
 
         let reg_spark = "sparkrt1pgss8u24594d9087x234567890abcdef";
-        let mut guards = LiveSparkGuardState::new(WalletBackupState::LockedUnbacked);
+        let mut guards =
+            LiveSparkGuardState::new(ProfileSlot::Personal, WalletBackupState::LockedUnbacked);
 
         // Decision A2 blocks Receive, Send, and Reconcile while LockedUnbacked
         assert_eq!(
@@ -2437,10 +3714,13 @@ mod tests {
         else {
             panic!("expected Proceed");
         };
-        assert_eq!(payment_uuid, derive_payment_idempotency_uuid_v5("k1"));
         assert_eq!(
-            guards.payments_by_key.get("k1").unwrap().status,
-            PaymentStatus::PendingVerification
+            payment_uuid,
+            derive_payment_idempotency_uuid_v5(ProfileSlot::Personal, "k1")
+        );
+        assert_eq!(
+            guards.idempotency_store.lookup("k1").unwrap().status,
+            PersistedIdempotencyStatus::PendingVerification
         );
 
         // Concurrent same-key caller immediately observes Replay(PendingVerification) without double-send
@@ -2481,7 +3761,7 @@ mod tests {
 
         // 2. Pre-broadcast rollback removes reservation cleanly so retry succeeds
         guards.rollback_pre_broadcast(&canonical_key);
-        assert!(!guards.payments_by_key.contains_key("k1"));
+        assert!(guards.idempotency_store.lookup("k1").is_none());
         assert!(matches!(
             guards
                 .reserve_send(
@@ -2496,21 +3776,37 @@ mod tests {
             PreflightSendOutcome::Proceed { .. }
         ));
 
-        // 3. Definite pre-broadcast rejection marks DefinitelyFailed and does NOT trip 120s duplicate guard
+        // 3. Definite pre-broadcast rejection marks Failed (DefinitelyFailed), rejects failed-key reuse,
+        //    and does NOT trip 120s duplicate guard for a fresh key
         let err_insuff = guards
             .finalize_send_err(
                 "k1",
                 1_000,
+                1_700_000_007,
                 DomainError::new(ErrorCode::WalletInsufficientBalance, MODULE_BOUNDARY, "k1"),
             )
             .unwrap_err();
         assert_eq!(err_insuff.code, ErrorCode::WalletInsufficientBalance);
         assert_eq!(
-            guards.payments_by_key.get("k1").unwrap().status,
-            PaymentStatus::DefinitelyFailed
+            guards.idempotency_store.lookup("k1").unwrap().status,
+            PersistedIdempotencyStatus::Failed
+        );
+        assert_eq!(
+            guards
+                .reserve_send(
+                    LiveSparkNetwork::Regtest,
+                    "k1",
+                    reg_spark,
+                    1_000,
+                    Some("pin-ok"),
+                    1_700_000_008
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::WalletDuplicatePaymentGuard
         );
 
-        // Distinct key can safely retry after a DefinitelyFailed attempt
+        // Distinct key can safely retry after a Failed attempt
         assert!(matches!(
             guards
                 .reserve_send(
@@ -2530,6 +3826,7 @@ mod tests {
             .finalize_send_err(
                 "k-ambig",
                 1_000,
+                1_700_000_011,
                 DomainError::new(ErrorCode::WalletSspUnreachable, MODULE_BOUNDARY, "k-ambig"),
             )
             .unwrap();
@@ -2553,8 +3850,13 @@ mod tests {
         );
 
         // Transition PendingVerification -> Settled via finalize_send_ok
-        let settled_receipt =
-            guards.finalize_send_ok("k-ambig", "sdk-pay-99".to_string(), 1_000, PaymentStatus::Settled);
+        let settled_receipt = guards.finalize_send_ok(
+            "k-ambig",
+            "sdk-pay-99".to_string(),
+            1_000,
+            PaymentStatus::Settled,
+            1_700_000_012,
+        );
         assert_eq!(settled_receipt.status, PaymentStatus::Settled);
         assert_eq!(
             guards.prepare_reconcile("k-ambig").unwrap(),
@@ -2581,13 +3883,13 @@ mod tests {
             guards.prepare_reconcile("k-crashed-restart").unwrap(),
             (
                 "k-crashed-restart".to_string(),
-                derive_payment_idempotency_uuid_v5("k-crashed-restart"),
+                derive_payment_idempotency_uuid_v5(ProfileSlot::Personal, "k-crashed-restart"),
                 None
             )
         );
         guards.hydrate_reconciled(
             "k-crashed-restart",
-            derive_payment_idempotency_uuid_v5("k-crashed-restart"),
+            derive_payment_idempotency_uuid_v5(ProfileSlot::Personal, "k-crashed-restart"),
             2_500,
             PaymentStatus::Settled,
             1_700_000_200,
@@ -2596,14 +3898,14 @@ mod tests {
             guards.prepare_reconcile("k-crashed-restart").unwrap(),
             (
                 "k-crashed-restart".to_string(),
-                derive_payment_idempotency_uuid_v5("k-crashed-restart"),
+                derive_payment_idempotency_uuid_v5(ProfileSlot::Personal, "k-crashed-restart"),
                 Some(2_500)
             )
         );
 
         // 6. Session wipe zeroizes volatile state and fails closed on all subsequent calls
         guards.wipe();
-        assert!(guards.payments_by_key.is_empty());
+        assert!(guards.idempotency_store.entries.is_empty());
         assert_eq!(guards.backup_state, WalletBackupState::LockedUnbacked);
         assert_eq!(
             guards
@@ -2630,6 +3932,421 @@ mod tests {
             guards.prepare_reconcile("k-ambig").unwrap_err().code,
             ErrorCode::KeystoreUnavailable
         );
+    }
+
+    #[test]
+    fn sec_fc_08_validate_spark_lnurl_domain_matrix_accepts_getkijiji_and_bans_breez_tips_and_reserved() {
+        // Accepted cases
+        assert_eq!(validate_optional_spark_lnurl_domain(None, "t-none").unwrap(), None);
+        assert_eq!(
+            validate_optional_spark_lnurl_domain(Some("   "), "t-empty").unwrap(),
+            None
+        );
+        assert_eq!(
+            validate_optional_spark_lnurl_domain(Some("getkijiji.com"), "t-kijiji").unwrap(),
+            Some("getkijiji.com".to_string())
+        );
+        assert_eq!(
+            validate_optional_spark_lnurl_domain(Some("  GETKIJIJI.COM  "), "t-case").unwrap(),
+            Some("getkijiji.com".to_string())
+        );
+        assert_eq!(
+            validate_spark_lnurl_domain("pay.bitcoinbabies.org", "t-modeb").unwrap(),
+            "pay.bitcoinbabies.org"
+        );
+
+        // Rejected cases -> strictly WalletLnurlSsrfBlocked
+        for bad in [
+            "breez.tips",
+            "BREEZ.TIPS",
+            "sub.breez.tips",
+            "example.com",
+            "sub.example.com",
+            "example.net",
+            "sub.example.net",
+            "example.org",
+            "sub.example.org",
+            "foo.example",
+            "foo.test",
+            "bar.invalid",
+            "getkijiji.com.",
+            "get\\kijiji.com",
+            "127.0.0.1",
+            "[::1]",
+            "xn--bcher-kva.example",
+            "xn--bcher-kva.de",
+            "getkijiji.com:443",
+            "https://getkijiji.com",
+            "getkijiji.com/path",
+            "user@getkijiji.com",
+            "localhost",
+            "relay.local",
+            "relay.internal",
+            "hidden.onion",
+        ] {
+            assert_eq!(
+                validate_spark_lnurl_domain(bad, "t-bad-dom").unwrap_err().code,
+                ErrorCode::WalletLnurlSsrfBlocked,
+                "expected WalletLnurlSsrfBlocked for domain={bad:?}"
+            );
+            let bad_cfg = LiveSparkConfig::new(
+                LiveSparkNetwork::Regtest,
+                None,
+                PathBuf::from("/var/lib/pca/wallet"),
+            )
+            .with_lnurl_domain(Some(bad.to_string()));
+            assert_eq!(
+                bad_cfg.validate("t-cfg-bad-dom").unwrap_err().code,
+                ErrorCode::WalletLnurlSsrfBlocked,
+                "expected config.validate fail for domain={bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sec_fc_06_fee_helpers_and_evaluate_payment_fee_guard_enforce_caps_and_l1_dust_exit() {
+        assert_eq!(default_max_fee_sats(100), 25);
+        assert_eq!(default_max_fee_sats(1_000), 25);
+        assert_eq!(default_max_fee_sats(1_250), 25);
+        assert_eq!(default_max_fee_sats(1_251), 26); // ceil(1251*2/100) = ceil(25.02) = 26
+        assert_eq!(default_max_fee_sats(5_000), 100);
+
+        assert_eq!(compute_fee_ratio_bps(5_000, 18), 36);
+        assert_eq!(compute_fee_ratio_bps(1_000, 200), 2_000);
+        assert_eq!(compute_fee_ratio_bps(1_000, 201), 2_010);
+        assert_eq!(compute_fee_ratio_bps(1_001, 201), 2_008);
+        assert_eq!(chunk_l1_address_4("bc1q0123456789"), vec!["bc1q", "0123", "4567", "89"]);
+
+        // OnChainL1 with max_fee_sats: None fails closed with WalletFeeExceedsCap
+        assert_eq!(
+            evaluate_payment_fee_guard(
+                PaymentQuoteRail::OnchainL1,
+                5_000,
+                300,
+                50_000,
+                None,
+                true,
+                "t-l1-none"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::WalletFeeExceedsCap
+        );
+
+        // amount + fee > available -> WalletInsufficientBalance
+        assert_eq!(
+            evaluate_payment_fee_guard(
+                PaymentQuoteRail::Lightning,
+                1_000,
+                20,
+                1_010,
+                Some(25),
+                false,
+                "t-insuff"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::WalletInsufficientBalance
+        );
+
+        // OnChainL1: amount + max_fee_sats > available -> WalletInsufficientBalance
+        assert_eq!(
+            evaluate_payment_fee_guard(
+                PaymentQuoteRail::OnchainL1,
+                5_000,
+                200,
+                5_300,
+                Some(400),
+                false,
+                "t-l1-cap-insuff"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::WalletInsufficientBalance
+        );
+
+        // OnChainL1 > 20% fee ratio without confirm -> WalletDustExitWarning
+        assert_eq!(
+            evaluate_payment_fee_guard(
+                PaymentQuoteRail::OnchainL1,
+                1_000,
+                250,
+                50_000,
+                Some(300),
+                false,
+                "t-l1-ratio"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::WalletDustExitWarning
+        );
+
+        // OnChainL1: amount=550, fee=100, avail=700 (18.18% <= 20%, avail >= 646) passes cleanly
+        assert_eq!(
+            evaluate_payment_fee_guard(
+                PaymentQuoteRail::OnchainL1,
+                550,
+                100,
+                700,
+                Some(120),
+                false,
+                "t-l1-safe-below-20"
+            )
+            .unwrap(),
+            120
+        );
+        // OnChainL1: amount=546, fee=110 (20.15% > 20%), avail=700 without confirm -> WalletDustExitWarning
+        assert_eq!(
+            evaluate_payment_fee_guard(
+                PaymentQuoteRail::OnchainL1,
+                546,
+                110,
+                700,
+                Some(120),
+                false,
+                "t-l1-dust-bal"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::WalletDustExitWarning
+        );
+
+        // Confirmed L1 dust exit passes when re-prepared fee <= cap
+        assert_eq!(
+            evaluate_payment_fee_guard(
+                PaymentQuoteRail::OnchainL1,
+                1_000,
+                250,
+                50_000,
+                Some(300),
+                true,
+                "t-l1-ok"
+            )
+            .unwrap(),
+            300
+        );
+
+        // TOCTOU fee spike above approved ceiling -> WalletFeeExceedsCap
+        assert_eq!(
+            evaluate_payment_fee_guard(
+                PaymentQuoteRail::OnchainL1,
+                1_000,
+                350,
+                50_000,
+                Some(300),
+                true,
+                "t-l1-spike"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::WalletFeeExceedsCap
+        );
+
+        // Lightning default cap rejects fee > default_max_fee_sats(1_000) == 25
+        assert_eq!(
+            evaluate_payment_fee_guard(
+                PaymentQuoteRail::Lightning,
+                1_000,
+                26,
+                50_000,
+                None,
+                false,
+                "t-ln-cap"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::WalletFeeExceedsCap
+        );
+        assert_eq!(
+            evaluate_payment_fee_guard(
+                PaymentQuoteRail::Lightning,
+                1_000,
+                25,
+                50_000,
+                None,
+                false,
+                "t-ln-ok"
+            )
+            .unwrap(),
+            25
+        );
+    }
+
+    #[test]
+    fn sec_fc_02_payment_idempotency_store_persistence_saturation_eviction_and_not_found_recovery() {
+        use std::sync::Mutex;
+
+        struct MockPersistence {
+            fail_puts: Mutex<bool>,
+            data: Mutex<std::collections::BTreeMap<(String, String), Vec<u8>>>,
+        }
+        impl LocalPersistencePort for MockPersistence {
+            fn put(&self, ns: &str, key: &str, value: Vec<u8>) -> Result<(), DomainError> {
+                if *self.fail_puts.lock().unwrap() {
+                    return Err(DomainError::new(
+                        ErrorCode::KeystoreUnavailable,
+                        "mock-persist",
+                        "put",
+                    ));
+                }
+                self.data
+                    .lock()
+                    .unwrap()
+                    .insert((ns.to_string(), key.to_string()), value);
+                Ok(())
+            }
+            fn get(&self, ns: &str, key: &str) -> Result<Option<Vec<u8>>, DomainError> {
+                Ok(self
+                    .data
+                    .lock()
+                    .unwrap()
+                    .get(&(ns.to_string(), key.to_string()))
+                    .cloned())
+            }
+            fn delete(&self, ns: &str, key: &str) -> Result<(), DomainError> {
+                self.data
+                    .lock()
+                    .unwrap()
+                    .remove(&(ns.to_string(), key.to_string()));
+                Ok(())
+            }
+            fn list_keys(&self, ns: &str) -> Result<Vec<String>, DomainError> {
+                Ok(self
+                    .data
+                    .lock()
+                    .unwrap()
+                    .keys()
+                    .filter(|(n, _)| n == ns)
+                    .map(|(_, k)| k.clone())
+                    .collect())
+            }
+            fn wipe_namespace(&self, ns: &str) -> Result<(), DomainError> {
+                self.data.lock().unwrap().retain(|(n, _), _| n != ns);
+                Ok(())
+            }
+        }
+
+        let db = MockPersistence {
+            fail_puts: Mutex::new(false),
+            data: Mutex::new(std::collections::BTreeMap::new()),
+        };
+
+        let target_a = sha256_target_hex("sparkrt1aaaaaaaaaaaaaaaaaaaa");
+        let target_b = sha256_target_hex("sparkrt1bbbbbbbbbbbbbbbbbbbb");
+        let mut store = PaymentIdempotencyStore::new(ProfileSlot::Personal);
+
+        // Stage + persist write-ahead
+        assert!(matches!(
+            store
+                .stage_pending("k-wa-1", &target_a, 1_000, 25, 1_700_000_000, "t1")
+                .unwrap(),
+            IdempotencyStageOutcome::Staged { .. }
+        ));
+        assert_eq!(store.pending_reserved_sats(), 1_025);
+        store.save_to_persistence(&db, "app_state", "t-save").unwrap();
+
+        // Simulate cold restart: hydrate from SQLite
+        let mut hydrated = PaymentIdempotencyStore::load_from_persistence(
+            ProfileSlot::Personal,
+            &db,
+            "app_state",
+            "t-load",
+        )
+        .unwrap();
+        assert_eq!(hydrated.pending_reserved_sats(), 1_025);
+
+        // Replay target/amount mismatch -> WalletPaymentTargetMismatch
+        assert_eq!(
+            hydrated
+                .stage_pending("k-wa-1", &target_b, 1_000, 25, 1_700_000_005, "t-mis")
+                .unwrap_err()
+                .code,
+            ErrorCode::WalletPaymentTargetMismatch
+        );
+
+        // Cold-restart 120s duplicate guard blocks distinct key with same target+amount
+        assert_eq!(
+            hydrated
+                .stage_pending("k-dup-cold", &target_a, 1_000, 25, 1_700_000_060, "t-dup")
+                .unwrap_err()
+                .code,
+            ErrorCode::WalletDuplicatePaymentGuard
+        );
+
+        // Write-ahead persistence failure triggers rollback cleanly
+        *db.fail_puts.lock().unwrap() = true;
+        assert!(matches!(
+            hydrated
+                .stage_pending("k-wa-fail", &target_b, 500, 25, 1_700_000_061, "t-f")
+                .unwrap(),
+            IdempotencyStageOutcome::Staged { .. }
+        ));
+        assert_eq!(
+            hydrated
+                .save_to_persistence(&db, "app_state", "t-f")
+                .unwrap_err()
+                .code,
+            ErrorCode::KeystoreUnavailable
+        );
+        hydrated.rollback_staged("k-wa-fail");
+        assert!(hydrated.lookup("k-wa-fail").is_none());
+        *db.fail_puts.lock().unwrap() = false;
+
+        // Crash-before-broadcast NotFound recovery transitions PendingVerification -> Failed
+        let rec = hydrated
+            .recover_not_found_after_sync("k-wa-1", 1_700_000_070)
+            .unwrap();
+        assert_eq!(rec.status, PaymentStatus::DefinitelyFailed);
+        assert_eq!(hydrated.pending_reserved_sats(), 0);
+        // Reusing a failed key is rejected with WalletDuplicatePaymentGuard
+        assert_eq!(
+            hydrated
+                .stage_pending("k-wa-1", &target_a, 1_000, 25, 1_700_000_071, "t-reuse-fail")
+                .unwrap_err()
+                .code,
+            ErrorCode::WalletDuplicatePaymentGuard
+        );
+
+        // Saturation test: 128 PendingVerification entries fail closed with WalletPendingVerification
+        let mut full = PaymentIdempotencyStore::new(ProfileSlot::Shop);
+        for i in 0..MAX_PAYMENT_IDEMPOTENCY_ENTRIES_PER_SLOT {
+            let t_hash = sha256_target_hex(&format!("sparkrt1target{i:04}"));
+            full.stage_pending(
+                &format!("k-pend-{i}"),
+                &t_hash,
+                100 + i as u64,
+                25,
+                1_700_001_000 + i as i64,
+                "t-sat",
+            )
+            .unwrap();
+        }
+        assert_eq!(full.entries.len(), MAX_PAYMENT_IDEMPOTENCY_ENTRIES_PER_SLOT);
+        let t_extra = sha256_target_hex("sparkrt1target_extra");
+        assert_eq!(
+            full.stage_pending("k-overflow", &t_extra, 999, 25, 1_700_002_000, "t-ovf")
+                .unwrap_err()
+                .code,
+            ErrorCode::WalletPendingVerification
+        );
+
+        // Settling one entry allows terminal oldest-first eviction while preserving all 127 PendingVerification!
+        full.mark_status(
+            "k-pend-5",
+            None,
+            None,
+            PersistedIdempotencyStatus::Settled,
+            1_700_001_500,
+        );
+        assert!(matches!(
+            full.stage_pending("k-overflow", &t_extra, 999, 25, 1_700_002_001, "t-evict")
+                .unwrap(),
+            IdempotencyStageOutcome::Staged { .. }
+        ));
+        assert_eq!(full.entries.len(), MAX_PAYMENT_IDEMPOTENCY_ENTRIES_PER_SLOT);
+        assert!(full.lookup("k-pend-5").is_none());
+        assert!(full.lookup("k-pend-0").is_some());
+        assert!(full.lookup("k-overflow").is_some());
     }
 
     #[cfg(feature = "live-spark-sdk")]
@@ -2724,7 +4441,7 @@ mod tests {
 
             // 5. Clean Bitcoin Payment passes; Token, Unknown, conversion_details, and AMM child fail closed
             let clean_payment = breez_sdk_spark::Payment {
-                id: derive_payment_idempotency_uuid_v5("k-btc-1"),
+                id: derive_payment_idempotency_uuid_v5(ProfileSlot::Personal, "k-btc-1"),
                 payment_type: breez_sdk_spark::PaymentType::Send,
                 status: breez_sdk_spark::PaymentStatus::Completed,
                 amount: 1_000,
@@ -2830,7 +4547,7 @@ mod tests {
 
         #[cfg(feature = "live-spark-mainnet")]
         #[test]
-        fn build_bitcoin_only_spark_config_kills_mainnet_lnurl_domain_and_locks_all_7_fields() {
+        fn build_bitcoin_only_spark_config_pins_mainnet_getkijiji_domain_and_locks_all_6_fields() {
             let cfg = LiveSparkConfig::new(
                 LiveSparkNetwork::Mainnet,
                 Some(Zeroizing::new("synthetic-mainnet-key".to_string())),
@@ -2840,7 +4557,7 @@ mod tests {
 
             assert_eq!(sdk_cfg.network, breez_sdk_spark::Network::Mainnet);
             assert_eq!(sdk_cfg.api_key.as_deref(), Some("synthetic-mainnet-key"));
-            assert!(sdk_cfg.lnurl_domain.is_none());
+            assert_eq!(sdk_cfg.lnurl_domain.as_deref(), Some("getkijiji.com"));
             assert!(sdk_cfg.stable_balance_config.is_none());
             assert!(sdk_cfg.cross_chain_config.is_none());
             assert!(!sdk_cfg.token_optimization_config.auto_enabled);
@@ -2991,7 +4708,7 @@ mod tests {
         #[test]
         fn verify_settled_payment_integrity_rejects_overflow_zero_mismatch_and_receive_type() {
             let base = breez_sdk_spark::Payment {
-                id: derive_payment_idempotency_uuid_v5("k-integrity"),
+                id: derive_payment_idempotency_uuid_v5(ProfileSlot::Personal, "k-integrity"),
                 payment_type: breez_sdk_spark::PaymentType::Send,
                 status: breez_sdk_spark::PaymentStatus::Completed,
                 amount: 1_500,

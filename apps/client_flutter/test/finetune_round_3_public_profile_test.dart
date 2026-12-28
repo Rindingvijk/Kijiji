@@ -391,10 +391,10 @@ void main() {
       // Tap inline Lightning address -> copies to clipboard, shows 'Copied', auto-reverts after 2.5s
       await tester.tap(find.byKey(const Key('public_profile_copy_lud16_btn')));
       await tester.pump();
-      expect(copiedClipboard.last, equals('amina@rindingvijk.com'));
+      expect(copiedClipboard.last, equals('amina@getkijiji.com'));
       expect(find.text('Copied'), findsOneWidget);
       await tester.pump(const Duration(milliseconds: 2600));
-      expect(find.text('amina@rindingvijk.com'), findsOneWidget);
+      expect(find.text('amina@getkijiji.com'), findsOneWidget);
 
       // Follow toggle hit-test
       expect(find.text('Following'), findsOneWidget);

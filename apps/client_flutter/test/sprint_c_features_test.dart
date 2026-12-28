@@ -262,9 +262,9 @@ void main() {
     );
   });
 
-  group('Sprint C2 — Honest Wallet Backend Mode Pill & HomeTiles Contract', () {
+  group('Sprint C2 / Fase C — Honest Wallet Network Badges & HomeTiles Contract', () {
     testWidgets(
-      'WalletTab displays wallet_backend_mode_pill for offline_pilot_preview & live_spark_regtest and hides it on live_spark_mainnet',
+      'WalletTab displays all 3 unmistakable SparkNetworkBadge states (offline_pilot_preview, live_spark_regtest, live_spark_mainnet)',
       (WidgetTester tester) async {
         tester.view.physicalSize = const Size(390, 844);
         tester.view.devicePixelRatio = 1.0;
@@ -284,7 +284,7 @@ void main() {
           find.byKey(const Key('wallet_backend_mode_pill')),
           findsOneWidget,
         );
-        expect(find.text('Preview Mode · Not Real Bitcoin'), findsOneWidget);
+        expect(find.text('Preview Wallet (Offline)'), findsOneWidget);
 
         // 2. live_spark_regtest -> visible regtest badge
         final FakeAppRuntimeFacade regtestFacade = FakeAppRuntimeFacade(
@@ -305,9 +305,12 @@ void main() {
           find.byKey(const Key('wallet_backend_mode_pill')),
           findsOneWidget,
         );
-        expect(find.text('Testnet Mode · Regtest'), findsOneWidget);
+        expect(
+          find.text('Spark Regtest — Test Sats (No Value)'),
+          findsOneWidget,
+        );
 
-        // 3. live_spark_mainnet -> badge strictly omitted!
+        // 3. live_spark_mainnet -> visible Bitcoin Mainnet badge (`DC-FC3-01`)
         final FakeAppRuntimeFacade mainnetFacade = FakeAppRuntimeFacade(
           walletBackupState: WalletBackupState.active,
           walletBackendMode: 'live_spark_mainnet',
@@ -324,8 +327,9 @@ void main() {
         await tester.pumpAndSettle();
         expect(
           find.byKey(const Key('wallet_backend_mode_pill')),
-          findsNothing,
+          findsOneWidget,
         );
+        expect(find.text('Bitcoin Mainnet'), findsOneWidget);
         expect(tester.takeException(), isNull);
       },
     );

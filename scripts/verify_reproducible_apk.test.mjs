@@ -9,6 +9,7 @@ import { REQUIRED_PROD_EXPORTS, FORBIDDEN_TEST_EXPORTS } from "./check_prod_ffi_
 import {
   ALLOWED_FLUTTER_COMPILE_ONLY_PLAY_STUBS,
   MAX_APK_BYTES,
+  assertKeylessFossEnvironment,
   auditApkBuffer,
   auditApkEntries,
   auditApkFile,
@@ -576,6 +577,13 @@ test("SEC-P5S4D-04: auditNoCiSigningKeys passes on real workspace and rejects .p
     assert.ok(bad.errors.some((e) => e.includes("Zero-GPS")));
     assert.ok(bad.errors.some((e) => e.includes("@sha256:")));
     assert.ok(bad.errors.some((e) => e.includes("distributionSha256Sum")));
+    assert.ok(bad.errors.some((e) => e.includes("protobuf-compiler")));
+    assert.ok(bad.errors.some((e) => e.includes("libprotobuf-dev")));
+    assert.ok(bad.errors.some((e) => e.includes("CMDLINE_TOOLS_SHA256")));
+    assert.ok(bad.errors.some((e) => e.includes("minSdk = maxOf(flutter.minSdkVersion, 24)")));
+
+    assert.equal(assertKeylessFossEnvironment({}).ok, true);
+    assert.equal(assertKeylessFossEnvironment({ PCA_BREEZ_API_KEY: "non-empty" }).ok, false);
   } finally {
     fs.rmSync(fakeRepo, { recursive: true, force: true });
   }

@@ -18,6 +18,7 @@ import '../../application/app_runtime_facade.dart';
 import '../../l10n/app_strings.dart';
 import '../theme.dart';
 import '../widgets/empty_state_sticker.dart';
+import '../widgets/spark_network_badge.dart';
 import '../widgets/stift_icon.dart';
 
 class WalletTabBody extends StatelessWidget {
@@ -39,6 +40,7 @@ class WalletTabBody extends StatelessWidget {
     this.onCopyLud16,
     this.fallbackNotice,
     this.onDismissFallbackNotice,
+    this.onRefreshWalletBalance,
   });
 
   final HomeSnapshot snapshot;
@@ -63,6 +65,58 @@ class WalletTabBody extends StatelessWidget {
   final ValueChanged<String>? onCopyLud16;
   final String? fallbackNotice;
   final VoidCallback? onDismissFallbackNotice;
+  final Future<void> Function()? onRefreshWalletBalance;
+
+  static final RegExp _lud16TokenPattern = RegExp(
+    r'[A-Za-z0-9._-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}',
+  );
+
+  Widget _buildFallbackNoticeBody(String notice) {
+    final RegExpMatch? match = _lud16TokenPattern.firstMatch(notice);
+    if (match == null) {
+      return Text(
+        notice,
+        style: const TextStyle(
+          fontSize: 12,
+          fontWeight: FontWeight.w700,
+          color: KijijiTokens.statusCaution,
+        ),
+      );
+    }
+    final String before = notice.substring(0, match.start);
+    final String handle = match.group(0)!;
+    final String after = notice.substring(match.end);
+    return Text.rich(
+      TextSpan(
+        style: const TextStyle(
+          fontSize: 12,
+          fontWeight: FontWeight.w700,
+          color: KijijiTokens.statusCaution,
+        ),
+        children: <InlineSpan>[
+          if (before.isNotEmpty) TextSpan(text: before),
+          WidgetSpan(
+            alignment: PlaceholderAlignment.baseline,
+            baseline: TextBaseline.alphabetic,
+            child: Directionality(
+              textDirection: TextDirection.ltr,
+              child: Text(
+                handle,
+                key: const Key('wallet_fallback_notice_handle_ltr'),
+                style: const TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w800,
+                  fontFamily: 'monospace',
+                  color: KijijiTokens.statusCaution,
+                ),
+              ),
+            ),
+          ),
+          if (after.isNotEmpty) TextSpan(text: after),
+        ],
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -72,56 +126,43 @@ class WalletTabBody extends StatelessWidget {
     final bool isExternalLud16 =
         hasLud16 &&
             personalProfile?.lud16State == Lud16States.activeByoOverride;
-    final String normalizedBackendMode =
-        snapshot.walletBackendMode.trim().toLowerCase();
-    final String? backendModeLabel =
-        normalizedBackendMode == 'offline_pilot_preview'
-            ? AppStrings.t(language, 'preview_wallet_badge')
-            : (normalizedBackendMode == 'live_spark_regtest'
-                ? AppStrings.t(language, 'testnet_wallet_badge')
-                : null);
+    final bool showOutageBanner =
+        lockCode == null && snapshot.isLiveSparkOutage;
+    final bool isRtl =
+        language.isRtl || Directionality.of(context) == TextDirection.rtl;
 
-    return ListView(
-      padding: const EdgeInsetsDirectional.fromSTEB(16, 16, 16, 116),
-      children: <Widget>[
-        // Honest Wallet Backend Mode Badge (hidden on live_spark_mainnet)
-        if (backendModeLabel != null) ...<Widget>[
+    return RefreshIndicator(
+      key: const Key('wallet_refresh_indicator'),
+      onRefresh: () async {
+        if (lockCode == null &&
+            snapshot.isWalletUnlocked &&
+            onRefreshWalletBalance != null) {
+          await onRefreshWalletBalance!();
+        }
+      },
+      child: ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsetsDirectional.fromSTEB(16, 16, 16, 116),
+        children: <Widget>[
+          // 3 Unmistakable Non-Color-Dependent Wallet Network Badges (`DC-FC3-01`)
           Align(
             alignment: AlignmentDirectional.centerStart,
-            child: Container(
+            child: SparkNetworkBadge(
               key: const Key('wallet_backend_mode_pill'),
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
-              decoration: BoxDecoration(
-                color: KijijiTokens.statusCautionTint,
-                borderRadius: BorderRadius.circular(999),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  const KijijiStiftIcon(
-                    StiftIconId.info,
-                    size: 15,
-                    color: KijijiTokens.statusCaution,
-                  ),
-                  const SizedBox(width: 6),
-                  Flexible(
-                    child: Text(
-                      backendModeLabel,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w800,
-                        color: KijijiTokens.statusCaution,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
+              walletBackendMode: snapshot.walletBackendMode,
+              language: language,
             ),
           ),
           const SizedBox(height: 10),
-        ],
+
+          // Honest Amber SSP Outage Banner (`DC-FC3-02` — strictly gated on unlocked live Spark!)
+          if (showOutageBanner) ...<Widget>[
+            _SparkOutageBanner(
+              language: language,
+              onRetry: onRefreshWalletBalance,
+            ),
+            const SizedBox(height: 12),
+          ],
 
         // Friendly Wallet Backup Banner (when lockedUnbacked)
         if (lockCode != null) ...<Widget>[
@@ -181,45 +222,41 @@ class WalletTabBody extends StatelessWidget {
 
         // Calm one-time Automatic Safe Fallback notice (when alias fell back to permanent address)
         if (fallbackNotice != null && fallbackNotice!.trim().isNotEmpty) ...<Widget>[
-          BorderlessCard(
-            key: const Key('wallet_fallback_notice_card'),
-            color: KijijiTokens.statusCautionTint,
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-            child: Row(
-              children: <Widget>[
-                const KijijiStiftIcon(
-                  StiftIconId.info,
-                  size: 18,
-                  color: KijijiTokens.statusCaution,
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Text(
-                    fallbackNotice!,
-                    style: const TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w700,
-                      color: KijijiTokens.statusCaution,
-                    ),
+          Semantics(
+            liveRegion: true,
+            child: BorderlessCard(
+              key: const Key('wallet_fallback_notice_card'),
+              color: KijijiTokens.statusCautionTint,
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              child: Row(
+                children: <Widget>[
+                  const KijijiStiftIcon(
+                    StiftIconId.info,
+                    size: 18,
+                    color: KijijiTokens.statusCaution,
                   ),
-                ),
-                if (onDismissFallbackNotice != null)
-                  IconButton(
-                    key: const Key('wallet_fallback_notice_dismiss_btn'),
-                    tooltip: 'Dismiss notice',
-                    constraints: const BoxConstraints(
-                      minWidth: 44,
-                      minHeight: 44,
-                    ),
-                    padding: EdgeInsets.zero,
-                    icon: const KijijiStiftIcon(
-                      StiftIconId.close,
-                      size: 16,
-                      color: KijijiTokens.statusCaution,
-                    ),
-                    onPressed: onDismissFallbackNotice,
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: _buildFallbackNoticeBody(fallbackNotice!.trim()),
                   ),
-              ],
+                  if (onDismissFallbackNotice != null)
+                    IconButton(
+                      key: const Key('wallet_fallback_notice_dismiss_btn'),
+                      tooltip: AppStrings.t(language, 'dismiss_notice'),
+                      constraints: const BoxConstraints(
+                        minWidth: 44,
+                        minHeight: 44,
+                      ),
+                      padding: EdgeInsets.zero,
+                      icon: const KijijiStiftIcon(
+                        StiftIconId.close,
+                        size: 16,
+                        color: KijijiTokens.statusCaution,
+                      ),
+                      onPressed: onDismissFallbackNotice,
+                    ),
+                ],
+              ),
             ),
           ),
           const SizedBox(height: 12),
@@ -259,7 +296,7 @@ class WalletTabBody extends StatelessWidget {
                                 child: const KijijiStiftIcon(
                                   StiftIconId.bolt,
                                   size: 19,
-                                  color: KijijiTokens.accentBitcoin,
+                                  color: KijijiTokens.accentBitcoinInk,
                                 ),
                               ),
                               const SizedBox(width: 10),
@@ -312,10 +349,13 @@ class WalletTabBody extends StatelessWidget {
                                 ),
                               ),
                               if (!hasLud16)
-                                const KijijiStiftIcon(
-                                  StiftIconId.chevronRight,
-                                  size: 18,
-                                  color: KijijiTokens.inkMuted,
+                                Transform.flip(
+                                  flipX: isRtl,
+                                  child: const KijijiStiftIcon(
+                                    StiftIconId.chevronRight,
+                                    size: 18,
+                                    color: KijijiTokens.inkMuted,
+                                  ),
                                 ),
                             ],
                           ),
@@ -692,7 +732,8 @@ class WalletTabBody extends StatelessWidget {
               ),
             );
           }),
-      ],
+        ],
+      ),
     );
   }
 
@@ -737,5 +778,121 @@ class WalletTabBody extends StatelessWidget {
           isFailed: false,
         );
     }
+  }
+}
+
+class _SparkOutageBanner extends StatefulWidget {
+  const _SparkOutageBanner({
+    required this.language,
+    this.onRetry,
+  });
+
+  final AppLanguage language;
+  final Future<void> Function()? onRetry;
+
+  @override
+  State<_SparkOutageBanner> createState() => _SparkOutageBannerState();
+}
+
+class _SparkOutageBannerState extends State<_SparkOutageBanner> {
+  bool _retrying = false;
+
+  Future<void> _handleRetry() async {
+    if (_retrying || widget.onRetry == null) return;
+    setState(() => _retrying = true);
+    try {
+      await widget.onRetry!();
+    } finally {
+      if (mounted) {
+        setState(() => _retrying = false);
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bool reduceMotion = MediaQuery.disableAnimationsOf(context);
+    return Semantics(
+      liveRegion: true,
+      child: BorderlessCard(
+        key: const Key('wallet_ssp_outage_banner'),
+        color: KijijiTokens.statusCautionTint,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                const Padding(
+                  padding: EdgeInsets.only(top: 1),
+                  child: KijijiStiftIcon(
+                    StiftIconId.cloudOff,
+                    size: 20,
+                    color: KijijiTokens.statusCaution,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    AppStrings.t(widget.language, 'wallet_outage_title'),
+                    style: const TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w800,
+                      color: KijijiTokens.statusCaution,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              AppStrings.t(widget.language, 'wallet_outage_body'),
+              style: const TextStyle(
+                fontSize: 12.5,
+                height: 1.38,
+                fontWeight: FontWeight.w600,
+                color: KijijiTokens.inkPrimary,
+              ),
+            ),
+            const SizedBox(height: 10),
+            FilledButton.icon(
+              key: const Key('wallet_ssp_outage_retry_btn'),
+              onPressed:
+                  (_retrying || widget.onRetry == null) ? null : _handleRetry,
+              style: FilledButton.styleFrom(
+                backgroundColor: KijijiTokens.surfaceEspresso,
+                foregroundColor: const Color(0xFFFFFFFF),
+                disabledBackgroundColor:
+                    KijijiTokens.surfaceEspresso.withValues(alpha: 0.7),
+                disabledForegroundColor: const Color(0xFFFFFFFF),
+                minimumSize: const Size(44, 44),
+              ),
+              icon: (_retrying && !reduceMotion)
+                  ? const SizedBox(
+                      width: 15,
+                      height: 15,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: Color(0xFFFFFFFF),
+                      ),
+                    )
+                  : const KijijiStiftIcon(
+                      StiftIconId.refresh,
+                      size: 16,
+                      color: Color(0xFFFFFFFF),
+                    ),
+              label: Text(
+                AppStrings.t(
+                  widget.language,
+                  _retrying ? 'retrying' : 'retry',
+                ),
+                maxLines: 1,
+                softWrap: false,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 }

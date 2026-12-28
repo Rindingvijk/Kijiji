@@ -22,7 +22,7 @@ use adapter_relay_sync::http_client::{
     sha256_hex, validate_http_header_value_strict, validate_relay_origin_for_https,
     PUBLIC_BLOSSOM_IMAGE_MAX_BYTES,
 };
-use core_custody::build_unsigned_nip59_rumor;
+use core_custody::{build_unsigned_nip59_rumor, verify_nostr_event_signature};
 use core_protocol_engine::{
     channel_acl::{
         can_read_channel, can_read_event, can_write_channel, check_channel_read,
@@ -34,6 +34,10 @@ use core_protocol_engine::{
     classroom::{can_learner_access_course, parse_course_allowed_roles, reject_raw_html_or_script},
     directory_and_gps::enforce_zero_gps_on_event,
     handles_and_profiles::{has_forbidden_control_or_bidi, is_canonical_hex64},
+    nip57::{
+        verify_local_zap_receipt_envelope_for_network,
+        verify_public_zap_receipt_envelope_for_network, KIND_ZAP_RECEIPT,
+    },
     scope_firewall::{
         validate_outbound_scope, validate_reaction_scope, validate_repost_scope, KIND_DELETION,
         KIND_NIP29_CHAT_MESSAGE, KIND_REACTION, KIND_REPOST,
@@ -42,13 +46,13 @@ use core_protocol_engine::{
 };
 use core_redaction::contains_gps_pattern;
 use core_types::{
-    CommunityRole, DomainError, ErrorCode, ListingType, NostrEventEnvelope, ProfileSlot,
-    RelayScope, MAX_PINNED_TOWNSQUARE_POSTS, MAX_TOWNSQUARE_IMAGES,
+    CommunityLnurlMode, CommunityRole, DomainError, ErrorCode, ListingType, NostrEventEnvelope,
+    ProfileSlot, RelayScope, MAX_PINNED_TOWNSQUARE_POSTS, MAX_TOWNSQUARE_IMAGES,
     MERCHANT_DISCOUNT_MAX_EXPIRY_SECONDS, NIP17_MAX_GROUP_PARTICIPANTS,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use zeroize::{Zeroize, Zeroizing};
@@ -66,6 +70,10 @@ const MAX_GROUP_DESCRIPTION_CHARS: usize = 280;
 const MAX_ENTITY_ID_CHARS: usize = 128;
 const MAX_PREVIEW_CHARS: usize = 80;
 const MAX_PUBLIC_IMAGE_URL_LEN: usize = 2_048;
+/// Maximum unique `NIP-57` `kind:9735` payment hashes retained in FIFO dedup RAM (`SEC-FC-05`).
+pub(crate) const MAX_SEEN_ZAP_PAYMENT_HASHES: usize = 8_192;
+/// Maximum scope-isolated target event IDs tracked in `zap_totals_sats_by_event_id` (`SEC-FC-05`).
+pub(crate) const MAX_ZAP_TOTALS_PER_SCOPE: usize = 2_048;
 
 /// NIP-78 application-specific data event kind used for NIP-29 group metadata & Townsquare moderation (`C6`).
 pub(crate) const KIND_APP_SPECIFIC_DATA: u16 = 30078;
@@ -220,6 +228,8 @@ pub struct TownsquareStateDto {
     pub repost_counts: BTreeMap<String, u64>,
     pub liked_post_ids: Vec<String>,
     pub like_counts: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub zap_totals_sats: BTreeMap<String, u64>,
     pub event_rsvps: BTreeMap<String, EventRsvpSummaryDto>,
     pub replies: BTreeMap<String, Vec<NostrEventEnvelope>>,
     pub tourist_can_post_general: bool,
@@ -465,6 +475,13 @@ pub(crate) struct TownsquareAndChatState {
     pub public_blossom_server_url: String,
     /// Opt-out privacy toggle for direct external `https://` images on `PublicInternational` (default `true`).
     pub show_international_images: bool,
+    /// Bounded (`<= 8_192` FIFO) deduplication ring/set of verified `kind:9735` payment hashes (`SEC-FC-05`).
+    pub seen_zap_payment_hashes_order: VecDeque<(RelayScope, String)>,
+    pub seen_zap_payment_hashes_set: HashSet<(RelayScope, String)>,
+    /// Strictly scope-isolated `LocalCommunity` verified `kind:9735` zap totals by target `event_id` (`<= 2_048`).
+    pub zap_totals_sats_local: BTreeMap<String, u64>,
+    /// Strictly scope-isolated `PublicInternational` verified `kind:9735` zap totals by target `event_id` (`<= 2_048`).
+    pub zap_totals_sats_public: BTreeMap<String, u64>,
 }
 
 impl Default for TownsquareAndChatState {
@@ -494,14 +511,27 @@ impl Default for TownsquareAndChatState {
             tourist_can_post_general: false,
             public_blossom_server_url: default_public_blossom_server_url(),
             show_international_images: default_show_international_images(),
+            seen_zap_payment_hashes_order: VecDeque::new(),
+            seen_zap_payment_hashes_set: HashSet::new(),
+            zap_totals_sats_local: BTreeMap::new(),
+            zap_totals_sats_public: BTreeMap::new(),
         }
     }
 }
 
 impl TownsquareAndChatState {
+    /// Returns the verified zap total in sats for `(scope, event_id)` (strictly scope-isolated!).
+    #[must_use]
+    pub(crate) fn zap_total_sats(&self, scope: RelayScope, event_id: &str) -> u64 {
+        match scope {
+            RelayScope::LocalCommunity => self.zap_totals_sats_local.get(event_id).copied().unwrap_or(0),
+            RelayScope::PublicInternational => self.zap_totals_sats_public.get(event_id).copied().unwrap_or(0),
+        }
+    }
+
     /// Resets all community-scoped pins, hides, likes, RSVPs, groups, group messages, rate-limit history,
     /// and local Townsquare interaction caches on community switch/join/revocation so community-scoped
-    /// state NEVER bleeds across communities (`SEC-T4-01`, `ADR-0006` §10).
+    /// state NEVER bleeds across communities (`SEC-T4-01`, `SEC-FC-05`, `ADR-0006` §10).
     pub(crate) fn reset_community_scoped_state(&mut self) {
         for id in &mut self.pinned_post_ids {
             id.zeroize();
@@ -552,16 +582,27 @@ impl TownsquareAndChatState {
         self.member_group_create_timestamps.clear();
         self.chat_last_read_unix.clear();
         self.tourist_can_post_general = false;
+        // SEC-FC-05: clear community-scoped zap maps on community switch/leave while preserving public scope
+        self.zap_totals_sats_local.clear();
+        self.seen_zap_payment_hashes_set
+            .retain(|(sc, _)| *sc != RelayScope::LocalCommunity);
+        self.seen_zap_payment_hashes_order
+            .retain(|(sc, _)| *sc != RelayScope::LocalCommunity);
     }
 
-    /// Unconditionally zeroizes and wipes ALL volatile Townsquare & Chat state (including mutes
-    /// and international media config) on `LockAndWipeSession` or `Drop`.
+    /// Unconditionally zeroizes and wipes ALL volatile Townsquare & Chat state (including mutes,
+    /// international media config, and all zap maps across scopes) on `LockAndWipeSession` or `Drop`.
     pub(crate) fn zeroize_and_clear(&mut self) {
         self.reset_community_scoped_state();
         self.muted_pubkeys.clear();
         self.public_blossom_server_url.zeroize();
         self.public_blossom_server_url = default_public_blossom_server_url();
         self.show_international_images = default_show_international_images();
+        self.zap_totals_sats_public.clear();
+        for (_, mut hash) in self.seen_zap_payment_hashes_order.drain(..) {
+            hash.zeroize();
+        }
+        self.seen_zap_payment_hashes_set.clear();
     }
 }
 
@@ -2118,6 +2159,119 @@ impl AppRuntime {
             st.own_reaction_event_ids.insert(target_id, ev.id.clone());
         }
         inserted
+    }
+
+    /// Verifies and aggregates an inbound `NIP-57` `kind: 9735` Zap Receipt (`SEC-FC-05`, `SEC-FC-13`):
+    /// - Verifies outer `kind:9735` BIP-340 Schnorr signature AND inner `kind:9734` BIP-340 signature.
+    /// - On `LocalCommunity`: pins outer `ev.pubkey` strictly to `active_comm.authoritative_lnurl_nostr_pubkey`
+    ///   or the runtime-pinned platform LNURL `nostrPubkey` (failing closed on unpinned publishers!).
+    /// - On `PublicInternational`: rejects self-spoofing (`receipt.pubkey == recipient || sender`),
+    ///   verifies `validate_public_zap_request_9734`, bidirectional `p`/`e`/`a`/optional `P`, optional
+    ///   `preimage`, and network-aware BOLT11 `description_hash` + `amount_msat >= 1_000`.
+    /// - Deduplicates payment hashes in a bounded `<= 8_192` FIFO ring/set and aggregates scope-isolated
+    ///   `zap_totals_sats_{local,public}` capped at `<= 2_048` event IDs per scope!
+    pub(crate) fn ingest_synced_zap_receipt_9735(
+        &self,
+        scope: RelayScope,
+        ev: &NostrEventEnvelope,
+        trace_id: &str,
+    ) -> bool {
+        if ev.kind != KIND_ZAP_RECEIPT || !is_canonical_hex64(&ev.pubkey) {
+            return false;
+        }
+        if verify_nostr_event_signature(ev, trace_id).is_err() {
+            return false;
+        }
+
+        let network = self.active_bitcoin_network();
+        let (verified, inner_req) = match scope {
+            RelayScope::LocalCommunity => {
+                let active_comm = match self.communities.lock() {
+                    Ok(g) => g.active(),
+                    Err(_) => return false,
+                };
+                if active_comm.community_id.is_empty() || active_comm.relay_url.is_empty() {
+                    return false;
+                }
+                let pinned_platform_pk = self.pinned_platform_lnurl_nostr_pubkey();
+                let comm_pk = active_comm.authoritative_lnurl_nostr_pubkey.as_deref();
+                let matched_pin = if comm_pk.is_some_and(|pk| pk == ev.pubkey) {
+                    comm_pk
+                } else if pinned_platform_pk.as_deref().is_some_and(|pk| pk == ev.pubkey) {
+                    pinned_platform_pk.as_deref()
+                } else {
+                    None
+                };
+                let Some(pinned_pk) = matched_pin else {
+                    return false;
+                };
+                let is_external_lnurl = active_comm.address_rail_mode
+                    != CommunityLnurlMode::SelfHostedCommunityLnurl;
+                let Ok((v, inner, _bolt11)) = verify_local_zap_receipt_envelope_for_network(
+                    ev,
+                    pinned_pk,
+                    &active_comm.relay_url,
+                    false,
+                    is_external_lnurl,
+                    network,
+                    trace_id,
+                ) else {
+                    return false;
+                };
+                (v, inner)
+            }
+            RelayScope::PublicInternational => {
+                let known_priv = self.known_private_origins_snapshot();
+                let priv_refs: Vec<&str> = known_priv.iter().map(String::as_str).collect();
+                let Ok((v, inner, _bolt11)) = verify_public_zap_receipt_envelope_for_network(
+                    ev,
+                    &priv_refs,
+                    network,
+                    trace_id,
+                ) else {
+                    return false;
+                };
+                (v, inner)
+            }
+        };
+
+        if verify_nostr_event_signature(&inner_req, trace_id).is_err() {
+            return false;
+        }
+
+        let Ok(mut st) = self.townsquare_chat.lock() else {
+            return false;
+        };
+
+        let dedup_key = (scope, verified.payment_hash_hex.clone());
+        if st.seen_zap_payment_hashes_set.contains(&dedup_key) {
+            return false;
+        }
+        if st.seen_zap_payment_hashes_order.len() >= MAX_SEEN_ZAP_PAYMENT_HASHES {
+            if let Some(mut oldest) = st.seen_zap_payment_hashes_order.pop_front() {
+                st.seen_zap_payment_hashes_set.remove(&oldest);
+                oldest.1.zeroize();
+            }
+        }
+        st.seen_zap_payment_hashes_set.insert(dedup_key.clone());
+        st.seen_zap_payment_hashes_order.push_back(dedup_key);
+
+        let sats = verified.amount_msat / 1_000;
+        if let Some(target_eid) = verified.target_event_id {
+            let totals_map = match scope {
+                RelayScope::LocalCommunity => &mut st.zap_totals_sats_local,
+                RelayScope::PublicInternational => &mut st.zap_totals_sats_public,
+            };
+            if totals_map.contains_key(&target_eid) || totals_map.len() < MAX_ZAP_TOTALS_PER_SCOPE {
+                let next = totals_map
+                    .get(&target_eid)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(sats);
+                totals_map.insert(target_eid, next);
+            }
+        }
+        true
     }
 
     pub(crate) fn ingest_synced_rsvp_kind31925(
@@ -4987,6 +5141,7 @@ impl AppRuntime {
                 repost_counts: st.repost_counts.clone(),
                 liked_post_ids: st.liked_post_ids.iter().cloned().collect(),
                 like_counts: st.like_counts.clone(),
+                zap_totals_sats: st.zap_totals_sats_local.clone(),
                 event_rsvps,
                 replies,
                 tourist_can_post_general: st.tourist_can_post_general,

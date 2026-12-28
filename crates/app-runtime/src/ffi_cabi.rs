@@ -1696,7 +1696,7 @@ mod tests {
             assert_eq!(prof["active_community"]["community_id"], "kijiji-local");
             assert_eq!(prof["communities"].as_array().unwrap().len(), 1);
         }
-        assert_eq!(prof["active_community"]["lnurl_domain"], "rindingvijk.com");
+        assert_eq!(prof["active_community"]["lnurl_domain"], "getkijiji.com");
         assert_eq!(
             prof["platform_lnurl_domain"],
             core_types::DEFAULT_PLATFORM_LNURL_DOMAIN
@@ -1923,7 +1923,7 @@ mod tests {
         );
         assert_eq!(
             prof_active["shop_profile"]["lud16"],
-            "kibera_stall@rindingvijk.com"
+            "kibera_stall@getkijiji.com"
         );
 
         // 5. Once Shop is Active: Shop words, active Shop handle rename, and Shop BYO are gated by SHOP PIN!
@@ -1999,7 +1999,7 @@ mod tests {
         };
         assert_eq!(byo_ok["status"], "ok");
 
-        // Revert Shop BYO back to prior community handle ("kibera_stall_v2@rindingvijk.com") with 72h anti-swap stamp!
+        // Revert Shop BYO back to prior community handle ("kibera_stall_v2@getkijiji.com") with 72h anti-swap stamp!
         let reset_shop_cmd = CString::new(
             r#"{"command":"reset_to_community_lightning_address","slot":"shop"}"#,
         )
@@ -2015,7 +2015,7 @@ mod tests {
         let reset_payload: serde_json::Value =
             serde_json::from_str(reset_shop["message"].as_str().unwrap()).unwrap();
         assert_eq!(reset_payload["state"], "ACTIVE_SPARK_BOUND");
-        assert_eq!(reset_payload["lud16"], "kibera_stall_v2@rindingvijk.com");
+        assert_eq!(reset_payload["lud16"], "kibera_stall_v2@getkijiji.com");
         assert_eq!(reset_payload["payout_target_changed_recently"], true);
 
         unsafe { pca_runtime_drop(handle) };

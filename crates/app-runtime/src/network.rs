@@ -20,8 +20,8 @@ pub use adapter_relay_sync::http_client::{
     MemberSelfProfileWireResult, MerchantClaimMeWireResponse, MerchantClaimSubmitWireOutcome,
     MerchantClaimWithdrawWireResponse, MerchantVerificationClaimWire, PendingAdminSignRequestWire,
     PendingAdminSignRequestsWireResponse, PendingGovernanceSignRequestWire,
-    PendingGovernanceSignRequestsWireResponse, PublicBtcFiatRateQuote,
-    TownsquareReportSignalWireResponse,
+    PendingGovernanceSignRequestsWireResponse, PlatformNip05DeleteWireResponse,
+    PlatformNip05PutWireResponse, PublicBtcFiatRateQuote, TownsquareReportSignalWireResponse,
 };
 use adapter_relay_sync::http_client::{
     AdmissionRedeemWireResult, BlossomFetchWireResult, BlossomUploadWireResult,
@@ -1520,6 +1520,55 @@ pub trait LiveNetworkTransport: Send + Sync {
         let _ = (search_relay_urls, query, limit, cancel_rx, trace_id);
         Box::pin(async move { Ok(Vec::new()) })
     }
+
+    /// Registers or toggles opt-in public neutral platform `NIP-05` exposure via
+    /// `PUT https://<platform_domain>/api/v1/platform/nip05/{slot}` (`ADR-0006` §18.3, `SEC-FC-11`).
+    #[allow(clippy::too_many_arguments)]
+    fn put_platform_nip05<'a>(
+        &'a self,
+        platform_domain: &'a str,
+        slot: &'a str,
+        handle: &'a str,
+        expose_public_nip05: bool,
+        nip98_auth_json: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, PlatformNip05PutWireResponse> {
+        let _ = (slot, handle, expose_public_nip05, nip98_auth_json, cancel_rx);
+        Box::pin(async move {
+            let _ = adapter_relay_sync::http_client::validate_platform_nip05_domain(
+                platform_domain,
+                trace_id,
+            )?;
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-network feature not enabled"),
+            )
+        })
+    }
+
+    /// Releases a caller-owned neutral platform `NIP-05` binding via
+    /// `DELETE https://<platform_domain>/api/v1/platform/nip05/{slot}` (`ADR-0006` §18.3, `SEC-FC-11`).
+    fn delete_platform_nip05<'a>(
+        &'a self,
+        platform_domain: &'a str,
+        slot: &'a str,
+        nip98_auth_json: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, PlatformNip05DeleteWireResponse> {
+        let _ = (slot, nip98_auth_json, cancel_rx);
+        Box::pin(async move {
+            let _ = adapter_relay_sync::http_client::validate_platform_nip05_domain(
+                platform_domain,
+                trace_id,
+            )?;
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-network feature not enabled"),
+            )
+        })
+    }
 }
 
 /// Fail-closed default transport active whenever `live-network` is NOT compiled (`0` TLS crates!).
@@ -2096,6 +2145,52 @@ impl LiveNetworkTransport for RustlsLiveNetworkTransport {
                     nip98_auth_json,
                     trace_id,
                 ),
+            )
+            .await
+        })
+    }
+
+    fn put_platform_nip05<'a>(
+        &'a self,
+        platform_domain: &'a str,
+        slot: &'a str,
+        handle: &'a str,
+        expose_public_nip05: bool,
+        nip98_auth_json: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, PlatformNip05PutWireResponse> {
+        Box::pin(async move {
+            race_with_cancel(
+                cancel_rx,
+                trace_id,
+                self.https.put_platform_nip05(
+                    platform_domain,
+                    slot,
+                    handle,
+                    expose_public_nip05,
+                    nip98_auth_json,
+                    trace_id,
+                ),
+            )
+            .await
+        })
+    }
+
+    fn delete_platform_nip05<'a>(
+        &'a self,
+        platform_domain: &'a str,
+        slot: &'a str,
+        nip98_auth_json: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, PlatformNip05DeleteWireResponse> {
+        Box::pin(async move {
+            race_with_cancel(
+                cancel_rx,
+                trace_id,
+                self.https
+                    .delete_platform_nip05(platform_domain, slot, nip98_auth_json, trace_id),
             )
             .await
         })
@@ -3013,6 +3108,28 @@ fn purge_regular_files_in_dir(dir: &Path) {
             }
         }
     }
+}
+
+/// Creates and validates an isolated `0700` symlink-free Spark SDK state directory at
+/// `<storage_root_dir>/spark/{mainnet|regtest}/{personal|shop}` (`ADR-0006` §18.2 #2).
+pub fn prepare_isolated_spark_slot_dir(
+    storage_root_dir: &Path,
+    network_dir: &str,
+    slot_dir: &str,
+    trace_id: &str,
+) -> Result<PathBuf, DomainError> {
+    if !matches!(network_dir, "mainnet" | "regtest")
+        || !matches!(slot_dir, "personal" | "shop")
+    {
+        return Err(
+            DomainError::new(ErrorCode::KeystoreUnavailable, MODULE_BOUNDARY, trace_id)
+                .with_detail("invalid Spark isolated network or slot directory segment"),
+        );
+    }
+    let spark_root = ensure_non_symlink_subdir(storage_root_dir, "spark", trace_id)?;
+    let net_dir = ensure_non_symlink_subdir(&spark_root, network_dir, trace_id)?;
+    let slot_path = ensure_non_symlink_subdir(&net_dir, slot_dir, trace_id)?;
+    Ok(strip_windows_verbatim_prefix(slot_path))
 }
 
 /// Atomically writes verified Blossom image bytes (`0600`) into `<root>/media_cache/{b1|a}/{sha256}`

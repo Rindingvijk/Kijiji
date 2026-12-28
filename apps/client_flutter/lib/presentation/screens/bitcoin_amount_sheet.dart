@@ -22,9 +22,12 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
 import '../../application/screen_security_controller.dart';
+import '../../l10n/app_strings.dart';
 import '../theme.dart';
+import '../widgets/empty_state_sticker.dart' show BorderlessCard;
 import '../widgets/qr_code_view.dart';
 import '../widgets/rounded_sheet.dart';
+import '../widgets/spark_network_badge.dart';
 import '../widgets/stift_icon.dart';
 import 'customer_pos_display_screen.dart';
 import 'wallet_receipt_sheet.dart';
@@ -61,6 +64,7 @@ Future<WalletOperationResult?> showBitcoinAmountSheet({
   VoidCallback? onOpenProfiles,
   ValueChanged<String>? onOpenDmThread,
   void Function(CrossCommunitySwitchHint hint)? onRequestCommunitySwitch,
+  AppLanguage? language,
 }) {
   return showRoundedCommunitySheet<WalletOperationResult>(
     context: context,
@@ -93,6 +97,7 @@ Future<WalletOperationResult?> showBitcoinAmountSheet({
         onOpenProfiles: onOpenProfiles,
         onOpenDmThread: onOpenDmThread,
         onRequestCommunitySwitch: onRequestCommunitySwitch,
+        language: language,
       );
     },
   );
@@ -128,6 +133,7 @@ class BitcoinAmountSheet extends StatefulWidget {
     this.onOpenProfiles,
     this.onOpenDmThread,
     this.onRequestCommunitySwitch,
+    this.language,
   });
 
   final BitcoinAmountSheetMode mode;
@@ -157,6 +163,7 @@ class BitcoinAmountSheet extends StatefulWidget {
   final VoidCallback? onOpenProfiles;
   final ValueChanged<String>? onOpenDmThread;
   final void Function(CrossCommunitySwitchHint hint)? onRequestCommunitySwitch;
+  final AppLanguage? language;
 
   @override
   State<BitcoinAmountSheet> createState() => _BitcoinAmountSheetState();
@@ -224,6 +231,128 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   bool _confirmedShopWallet = false;
   String? _resolvedOnChainAddress;
   String? _onChainAddressError;
+
+  // Fase C Pre-Broadcast Fee Quote & >20% L1 Cooperative-Exit Warning (`DC-FC3-03`, `DC-FC3-04`)
+  PaymentQuoteModel? _activeQuote;
+  String? _quotedTarget;
+  int? _quotedAmountSats;
+  ProfileSlot? _quotedSlot;
+  bool _isLoadingQuote = false;
+  String? _quoteErrorMessage;
+  String? _quoteErrorTraceId;
+  int _quoteRequestEpoch = 0;
+  bool _confirmedDustExitWarning = false;
+
+  AppLanguage get _lang => resolveAppLanguage(context, widget.language);
+
+  bool get _isOutagePaused =>
+      _isSendLike && widget.snapshot.isLiveSparkOutage;
+
+  void _invalidateQuoteAndDustConfirmation({bool refetch = true}) {
+    _confirmedDustExitWarning = false;
+    _activeQuote = null;
+    _quotedTarget = null;
+    _quotedAmountSats = null;
+    _quotedSlot = null;
+    _quoteErrorMessage = null;
+    _quoteErrorTraceId = null;
+    _isLoadingQuote = false;
+    _quoteRequestEpoch++;
+    if (refetch) {
+      _schedulePaymentQuoteIfEligible();
+    }
+  }
+
+  void _schedulePaymentQuoteIfEligible() {
+    if (!_isSendLike ||
+        !widget.snapshot.isWalletUnlocked ||
+        _isOutagePaused ||
+        _completedResult != null) {
+      return;
+    }
+    final String target = _effectiveRecipientTarget;
+    final int sats = _currentAmountSats;
+    if (target.isEmpty || sats <= 0 || sats > maxBolt11AmountSats) {
+      return;
+    }
+    if (widget.mode == BitcoinAmountSheetMode.send &&
+        _smartSendClassification != null &&
+        !_smartSendClassification!.isValid) {
+      return;
+    }
+    _fetchPaymentQuoteFor(
+      slot: widget.walletSlot,
+      target: target,
+      amountSats: sats,
+    ).ignore();
+  }
+
+  Future<PaymentQuoteResult?> _fetchPaymentQuoteFor({
+    required ProfileSlot slot,
+    required String target,
+    required int amountSats,
+  }) async {
+    final int epoch = ++_quoteRequestEpoch;
+    if (mounted) {
+      setState(() {
+        _isLoadingQuote = true;
+        _quoteErrorMessage = null;
+        _quoteErrorTraceId = null;
+      });
+    } else {
+      _isLoadingQuote = true;
+    }
+    try {
+      final PaymentQuoteResult res = await widget.facade.preparePaymentQuote(
+        slot: slot,
+        target: target,
+        amountSats: amountSats,
+      );
+      if (!mounted || epoch != _quoteRequestEpoch) {
+        return null;
+      }
+      setState(() {
+        _isLoadingQuote = false;
+        if (res.success && res.quote != null) {
+          _activeQuote = res.quote;
+          _quotedTarget = target;
+          _quotedAmountSats = amountSats;
+          _quotedSlot = slot;
+          _quoteErrorMessage = null;
+          _quoteErrorTraceId = null;
+        } else {
+          _activeQuote = null;
+          _quotedTarget = null;
+          _quotedAmountSats = null;
+          _quotedSlot = null;
+          _quoteErrorMessage = friendlyWalletErrorMessage(
+            _lang,
+            res.errorCode,
+            res.message,
+            widget.mode == BitcoinAmountSheetMode.profileZap,
+          );
+          _quoteErrorTraceId = res.traceId;
+        }
+      });
+      return res;
+    } on Object {
+      if (!mounted || epoch != _quoteRequestEpoch) {
+        return null;
+      }
+      setState(() {
+        _isLoadingQuote = false;
+        _activeQuote = null;
+        _quoteErrorMessage = friendlyWalletErrorMessage(
+          _lang,
+          'WALLET_SSP_UNREACHABLE',
+          null,
+          widget.mode == BitcoinAmountSheetMode.profileZap,
+        );
+        _quoteErrorTraceId = null;
+      });
+      return null;
+    }
+  }
 
   bool get _isShopSlotActive =>
       widget.walletSlot == ProfileSlot.shop && widget.snapshot.hasShopVault;
@@ -318,6 +447,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
     if (_receiveOnChainTab) {
       _ensureOnChainReceiveAddressLoaded();
     }
+    _schedulePaymentQuoteIfEligible();
   }
 
   @override
@@ -351,6 +481,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
     if (oldWidget.recipientTarget != widget.recipientTarget ||
         oldWidget.recipientPubkey != widget.recipientPubkey ||
         oldWidget.mode != widget.mode ||
+        oldWidget.walletSlot != widget.walletSlot ||
         oldWidget.relayPayoutTargetUpdatedAtUnix !=
             widget.relayPayoutTargetUpdatedAtUnix) {
       _clearPendingPayoutConfirmation();
@@ -359,7 +490,9 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
       if (oldWidget.recipientTarget != widget.recipientTarget &&
           widget.mode == BitcoinAmountSheetMode.send) {
         _recipientController.text = widget.recipientTarget?.trim() ?? '';
+        _reclassifySmartSendTarget(_recipientController.text);
       }
+      _invalidateQuoteAndDustConfirmation();
     }
   }
 
@@ -562,6 +695,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
         _isSatsPrimary = true;
         _rawInput = '$sats';
       }
+      _invalidateQuoteAndDustConfirmation();
     });
   }
 
@@ -576,6 +710,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
         } else if (_rawInput.length < 9) {
           _rawInput = '$_rawInput$digit';
         }
+        _invalidateQuoteAndDustConfirmation();
         return;
       }
 
@@ -589,6 +724,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
       } else if (_rawInput.length < 7) {
         _rawInput = '$_rawInput$digit';
       }
+      _invalidateQuoteAndDustConfirmation();
     });
   }
 
@@ -600,6 +736,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
       if (!_rawInput.contains('.')) {
         _rawInput = '$_rawInput.';
       }
+      _invalidateQuoteAndDustConfirmation();
     });
   }
 
@@ -613,6 +750,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
       } else {
         _rawInput = _rawInput.substring(0, _rawInput.length - 1);
       }
+      _invalidateQuoteAndDustConfirmation();
     });
   }
 
@@ -622,6 +760,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
       _errorMessage = null;
       _errorTraceId = null;
       _rawInput = '0';
+      _invalidateQuoteAndDustConfirmation(refetch: false);
     });
   }
 
@@ -660,7 +799,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
     if (key == LogicalKeyboardKey.enter ||
         key == LogicalKeyboardKey.numpadEnter) {
       if (_canSubmit) {
-        _submitAction();
+        _submitAction().ignore();
         return KeyEventResult.handled;
       }
     }
@@ -693,6 +832,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   }
 
   bool get _canSubmit {
+    if (_isOutagePaused || _isLoadingQuote) return false;
     if (_currentAmountSats <= 0) return false;
     if (_isSendLike && _effectiveRecipientTarget.isEmpty) {
       return false;
@@ -730,12 +870,25 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
     }
   }
 
-  void _submitAction() {
+  Future<void> _submitAction() async {
     // Capture and immediately consume any single-use target-bound confirmation digest
     // so it can NEVER linger across retries or recipient edits (`SEC-P4S6-SPEC-04`).
     final String? confirmedHash = _confirmedTargetSha256;
     _confirmedTargetSha256 = null;
     _pendingConfirmTargetSha256 = null;
+
+    if (_isOutagePaused) {
+      setState(() {
+        _errorMessage = friendlyWalletErrorMessage(
+          _lang,
+          'WALLET_SSP_UNREACHABLE',
+          null,
+          widget.mode == BitcoinAmountSheetMode.profileZap,
+        );
+        _errorTraceId = null;
+      });
+      return;
+    }
 
     final int sats = _currentAmountSats;
     if (sats <= 0) {
@@ -773,6 +926,71 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
           });
           return;
         }
+
+        // Ensure fresh pre-broadcast fee quote (`DC-FC3-03`, `SEC-FC-06`).
+        PaymentQuoteModel? quote = _activeQuote;
+        if (quote == null ||
+            _quotedTarget != target ||
+            _quotedAmountSats != sats ||
+            _quotedSlot != widget.walletSlot) {
+          final PaymentQuoteResult? quoteRes = await _fetchPaymentQuoteFor(
+            slot: widget.walletSlot,
+            target: target,
+            amountSats: sats,
+          );
+          if (!mounted) return;
+          if (quoteRes != null && quoteRes.success && quoteRes.quote != null) {
+            quote = quoteRes.quote;
+          } else {
+            // For on-chain L1, fail closed on quote failure so max_fee_sats is NEVER omitted (`SEC-FC-06`).
+            final SmartSendClassificationResult cls =
+                widget.facade.classifyPaymentTarget(target);
+            if (cls.isValid &&
+                cls.targetKind == SmartSendTargetKind.bitcoinL1) {
+              return;
+            }
+            if (quoteRes != null &&
+                (quoteRes.errorCode == 'WALLET_SSP_UNREACHABLE' ||
+                    quoteRes.errorCode == 'WALLET_BACKUP_REQUIRED' ||
+                    quoteRes.errorCode == 'WALLET_ONCHAIN_DUST_BELOW_MIN')) {
+              return;
+            }
+          }
+        }
+
+        // >20% L1 Cooperative-Exit Fee Warning Modal (`DC-FC3-04`, `SEC-EXP-05`).
+        if (quote != null &&
+            quote.isOnChainL1 &&
+            quote.dustExitWarning &&
+            !_confirmedDustExitWarning) {
+          final bool? accepted = await showDialog<bool>(
+            context: context,
+            barrierDismissible: true,
+            builder: (BuildContext dialogContext) => _HighOnChainFeeWarningDialog(
+              quote: quote!,
+              language: _lang,
+              fiatCurrency: widget.snapshot.fiatCurrency,
+              feeFiatLabel: _isSatsOnlyLocked
+                  ? null
+                  : _formatFiatMinorForDisplay(
+                      _satsToFiatMinor(quote.estimatedFeeSats),
+                    ),
+              totalFiatLabel: _isSatsOnlyLocked
+                  ? null
+                  : _formatFiatMinorForDisplay(
+                      _satsToFiatMinor(quote.totalSats),
+                    ),
+              isSatsOnlyLocked: _isSatsOnlyLocked,
+            ),
+          );
+          if (!mounted) return;
+          if (accepted != true) {
+            _sheetFocus.requestFocus();
+            return;
+          }
+          setState(() => _confirmedDustExitWarning = true);
+        }
+
         String? effectiveMerchantPubkey =
             widget.recipientPubkey?.trim().isNotEmpty == true
                 ? widget.recipientPubkey!.trim()
@@ -808,6 +1026,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
             isShopSlot: _isShopSlotActive,
             relayPayoutTargetUpdatedAtUnix: effectiveRelayUpdatedAt,
             confirmedTargetSha256: confirmedHash,
+            maxFeeSats: quote?.recommendedMaxFeeSats,
           );
         } else {
           res = widget.facade.executeSendPayment(
@@ -819,6 +1038,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
             confirmedTargetSha256: confirmedHash,
             slot: widget.walletSlot,
             confirmedShopWallet: _isShopSlotActive ? _confirmedShopWallet : false,
+            maxFeeSats: quote?.recommendedMaxFeeSats,
+            confirmedDustExitWarning: _confirmedDustExitWarning,
           );
         }
         break;
@@ -865,11 +1086,22 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
         });
         return;
       }
+      final bool isFeeCapOrDustReject =
+          res.errorCode == 'WALLET_FEE_EXCEEDS_CAP' ||
+          res.errorCode == 'WALLET_DUST_EXIT_WARNING';
       setState(() {
         _pendingConfirmTargetSha256 = null;
         _errorMessage = _friendlyErrorMessage(res);
         _errorTraceId = res.traceId;
+        if (isFeeCapOrDustReject) {
+          // Immediately invalidate stale quote & reset dust warning (`CR-FC-B6`)
+          // so the next submit uses a fresh quote and updated `maxFeeSats`.
+          _invalidateQuoteAndDustConfirmation(refetch: false);
+        }
       });
+      if (isFeeCapOrDustReject) {
+        _schedulePaymentQuoteIfEligible();
+      }
       return;
     }
 
@@ -919,6 +1151,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
       _errorTraceId = null;
       _pendingConfirmTargetSha256 = null;
       _confirmedTargetSha256 = null;
+      _confirmedDustExitWarning = false;
       _copiedPrimary = false;
       _copiedDisplayLink = false;
       _hideSwitchCard = false;
@@ -939,7 +1172,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
     });
   }
 
-  void _submitSpendPin() {
+  Future<void> _submitSpendPin() async {
     final String enteredPin = _spendPinController.text.trim();
     if (enteredPin.isEmpty) {
       setState(() {
@@ -968,8 +1201,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
       _errorMessage = null;
       _errorTraceId = null;
     });
-    _submitAction();
-    if (!_awaitingPin) {
+    await _submitAction();
+    if (mounted && !_awaitingPin) {
       _releasePinSensitiveLock();
     }
   }
@@ -1028,7 +1261,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
             autofocus: true,
             keyboardType: TextInputType.number,
             textInputAction: TextInputAction.done,
-            onSubmitted: (_) => _submitSpendPin(),
+            onSubmitted: (_) => _submitSpendPin().ignore(),
             decoration: InputDecoration(
               hintText: 'Spend PIN',
               isDense: true,
@@ -1062,7 +1295,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
               Expanded(
                 child: FilledButton(
                   key: const Key('amount_sheet_spend_pin_submit_btn'),
-                  onPressed: _submitSpendPin,
+                  onPressed: () => _submitSpendPin().ignore(),
                   style: FilledButton.styleFrom(
                     backgroundColor: KijijiTokens.accentBitcoin,
                     foregroundColor: KijijiTokens.surfaceEspresso,
@@ -1083,33 +1316,13 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
     );
   }
 
-  String _friendlyErrorMessage(WalletOperationResult res) {
-    switch (res.errorCode) {
-      case 'KEYSTORE_UNAVAILABLE':
-        return 'Your phone holds your Bitcoin wallet keys. Open the mobile app to complete this action.';
-      case 'WALLET_BACKUP_REQUIRED':
-        return 'Back up your 12 recovery words and complete the 3-word check first.';
-      case 'WALLET_INSUFFICIENT_BALANCE':
-        return 'Not enough Bitcoin balance for this payment.';
-      case 'PIN_LOCKED_COOLDOWN':
-        return 'Unlock your Spend PIN in Wallet or Settings to confirm sending.';
-      case 'WALLET_DUPLICATE_PAYMENT_GUARD':
-        return 'This exact payment was just sent. Wait a moment to avoid paying twice.';
-      case 'WALLET_PAYOUT_TARGET_RECENTLY_CHANGED':
-        return 'This shop changed its payment address within the last 72 hours. Double-check directly with them before paying.';
-      case 'WALLET_PLAINTEXT_HTTP_LNURL_BLOCKED':
-      case 'WALLET_LNURL_SSRF_BLOCKED':
-        return 'That payment address cannot be reached safely. Please verify the address.';
-      case 'RELAY_SCOPE_LEAK_BLOCKED':
-        return 'Community privacy protection kept this local payment inside your community.';
-      case 'WALLET_SSP_UNREACHABLE':
-        return 'Could not reach the recipient payment server right now. Please try again shortly.';
-      case 'WALLET_ZAP_RECEIPT_INVALID':
-        return 'Could not verify this payment request. Please check the recipient and try again.';
-      default:
-        return res.message;
-    }
-  }
+  String _friendlyErrorMessage(WalletOperationResult res) =>
+      friendlyWalletErrorMessage(
+        _lang,
+        res.errorCode,
+        res.message,
+        widget.mode == BitcoinAmountSheetMode.profileZap,
+      );
 
   void _copyPosDisplayLink() {
     final String url = widget.facade.buildPosDisplayShareUrl();
@@ -1460,6 +1673,15 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
 
   @override
   Widget build(BuildContext context) {
+    final bool isReceive = widget.mode == BitcoinAmountSheetMode.receive;
+    final bool isDirectDmRequest =
+        isReceive && widget.directDmRequestPeerPubkey != null;
+    final bool showPrimaryFooter = widget.snapshot.isWalletUnlocked &&
+        _completedResult == null &&
+        !_awaitingPin &&
+        (!isReceive || isDirectDmRequest || _receiveAmountKeypadActive) &&
+        !(isReceive && !isDirectDmRequest && _receiveOnChainTab);
+
     return Focus(
       focusNode: _sheetFocus,
       autofocus: true,
@@ -1469,7 +1691,35 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
         headerContent: _buildModeHeaderPill(),
         closeButtonKey: const Key('amount_sheet_close_btn'),
         onClose: () => Navigator.of(context).pop(_completedResult),
+        footer: showPrimaryFooter ? _buildPrimaryCtaFooter() : null,
         child: _buildBody(context),
+      ),
+    );
+  }
+
+  Widget _buildPrimaryCtaFooter() {
+    return SizedBox(
+      height: 52,
+      child: FilledButton(
+        key: const Key('amount_sheet_primary_cta'),
+        onPressed: _canSubmit ? () => _submitAction().ignore() : null,
+        style: FilledButton.styleFrom(
+          backgroundColor: KijijiTokens.accentBitcoin,
+          foregroundColor: KijijiTokens.surfaceEspresso,
+          disabledBackgroundColor: KijijiTokens.surfaceCappuccino,
+          disabledForegroundColor: KijijiTokens.inkMuted,
+          shape: const StadiumBorder(),
+          textStyle: const TextStyle(
+            fontSize: 15.5,
+            fontWeight: FontWeight.w800,
+            fontFeatures: KijijiTokens.tabularFigures,
+          ),
+        ),
+        child: Text(
+          _primaryCtaLabel,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
       ),
     );
   }
@@ -1575,6 +1825,16 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
+        // Non-Color-Dependent Wallet Network Badge on ALL Send/Receive/Zap sheets (`DC-FC3-01`)
+        Align(
+          alignment: AlignmentDirectional.centerStart,
+          child: SparkNetworkBadge(
+            key: const Key('amount_sheet_network_badge'),
+            walletBackendMode: widget.snapshot.walletBackendMode,
+            language: _lang,
+          ),
+        ),
+        const SizedBox(height: 6),
         if (isReceive && !isDirectDmRequest) ...<Widget>[
           _buildReceiveModeToggle(),
           const SizedBox(height: 12),
@@ -2135,12 +2395,63 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
 
   Widget _buildKeypadInputFlow(BuildContext context) {
     final double screenH = MediaQuery.sizeOf(context).height;
-    final double keyHeight = screenH < 680 ? 48.0 : 52.0;
+    final double keyHeight = screenH < 680 ? 44.0 : 48.0;
 
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
+        // Honest Amber SSP Outage Guidance (`DC-FC3-02`)
+        if (_isOutagePaused) ...<Widget>[
+          Semantics(
+            liveRegion: true,
+            child: Container(
+              key: const Key('amount_sheet_outage_notice'),
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: KijijiTokens.statusCautionTint,
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  const KijijiStiftIcon(
+                    StiftIconId.cloudOff,
+                    size: 18,
+                    color: KijijiTokens.statusCaution,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Text(
+                          AppStrings.t(_lang, 'wallet_outage_title'),
+                          style: const TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w800,
+                            color: KijijiTokens.statusCaution,
+                          ),
+                        ),
+                        const SizedBox(height: 3),
+                        Text(
+                          AppStrings.t(_lang, 'wallet_outage_body'),
+                          style: const TextStyle(
+                            fontSize: 12,
+                            height: 1.35,
+                            color: KijijiTokens.inkPrimary,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 8),
+        ],
+
         // 72-Hour Safety Notice for merchants whose payout address recently changed
         if (widget.payoutTargetChangedRecently) ...<Widget>[
           Container(
@@ -2498,7 +2809,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                           if (pendingHash == null) return;
                           _confirmedTargetSha256 = pendingHash;
                           _pendingConfirmTargetSha256 = null;
-                          _submitAction();
+                          _submitAction().ignore();
                         },
                         style: FilledButton.styleFrom(
                           backgroundColor: KijijiTokens.statusCaution,
@@ -2529,83 +2840,362 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
         // Inline error banner (never clears entered amount!)
         if (_errorMessage != null) ...<Widget>[
           const SizedBox(height: 8),
-          Container(
-            key: const Key('amount_sheet_error_banner'),
-            padding: const EdgeInsets.all(10),
-            decoration: BoxDecoration(
-              color: KijijiTokens.statusDangerTint,
-              borderRadius: BorderRadius.circular(12),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                Text(
-                  _errorMessage!,
-                  style: const TextStyle(
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w700,
-                    color: KijijiTokens.statusDanger,
-                  ),
-                ),
-                if (_errorTraceId != null &&
-                    _errorTraceId!.isNotEmpty) ...<Widget>[
-                  const SizedBox(height: 4),
-                  Directionality(
-                    textDirection: TextDirection.ltr,
-                    child: Text(
-                      'trace_id: $_errorTraceId',
-                      key: const Key('amount_sheet_error_trace_id'),
-                      style: const TextStyle(
-                        fontSize: 11,
-                        fontFamily: 'monospace',
-                        color: KijijiTokens.inkSecondary,
-                      ),
+          Semantics(
+            liveRegion: true,
+            child: Container(
+              key: const Key('amount_sheet_error_banner'),
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: KijijiTokens.statusDangerTint,
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Text(
+                    _errorMessage!,
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w700,
+                      color: KijijiTokens.statusDanger,
                     ),
                   ),
+                  if (_errorTraceId != null &&
+                      _errorTraceId!.isNotEmpty) ...<Widget>[
+                    const SizedBox(height: 4),
+                    Directionality(
+                      textDirection: TextDirection.ltr,
+                      child: Text(
+                        'trace_id: $_errorTraceId',
+                        key: const Key('amount_sheet_error_trace_id'),
+                        style: const TextStyle(
+                          fontSize: 11,
+                          fontFamily: 'monospace',
+                          color: KijijiTokens.inkSecondary,
+                        ),
+                      ),
+                    ),
+                  ],
                 ],
-              ],
+              ),
             ),
           ),
         ],
 
-        if (!_isAmountLocked) ...<Widget>[
-          const SizedBox(height: 10),
+        if (!_isAmountLocked && !_awaitingPin) ...<Widget>[
+          const SizedBox(height: 8),
           // Built-in spacious 3×4 numeric keypad (zero OS keyboard pop!)
           _buildNumericKeypad(keyHeight: keyHeight),
         ],
 
-        const SizedBox(height: 12),
-        // Primary 52px Stadium CTA (#F7931A Bitcoin Orange / #1E1512 Espresso ink)
-        SizedBox(
-          height: 52,
-          child: FilledButton(
-            key: const Key('amount_sheet_primary_cta'),
-            onPressed: _canSubmit ? _submitAction : null,
-            style: FilledButton.styleFrom(
-              backgroundColor: KijijiTokens.accentBitcoin,
-              foregroundColor: KijijiTokens.surfaceEspresso,
-              disabledBackgroundColor: KijijiTokens.surfaceCappuccino,
-              disabledForegroundColor: KijijiTokens.inkMuted,
-              shape: const StadiumBorder(),
-              textStyle: const TextStyle(
-                fontSize: 15.5,
-                fontWeight: FontWeight.w800,
-                fontFeatures: KijijiTokens.tabularFigures,
-              ),
-            ),
-            child: Text(
-              _primaryCtaLabel,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
-          ),
-        ),
+        // Pre-Broadcast Fee Summary Card (`DC-FC3-03`) — positioned cleanly below keypad & above pinned CTA
+        if (_isSendLike &&
+            !_isOutagePaused &&
+            !_awaitingPin &&
+            (_isLoadingQuote ||
+                _activeQuote != null ||
+                _quoteErrorMessage != null)) ...<Widget>[
+          const SizedBox(height: 8),
+          _buildFeeSummarySection(),
+        ],
 
         // Shop POS Countertop 2nd-Screen bar (always accessible from Shop POS!)
         if (widget.mode == BitcoinAmountSheetMode.shopPos) ...<Widget>[
-          const SizedBox(height: 12),
+          const SizedBox(height: 10),
           _buildCustomerDisplayStrip(),
         ],
+      ],
+    );
+  }
+
+  Widget _buildFeeSummarySection() {
+    final bool reduceMotion = MediaQuery.disableAnimationsOf(context);
+    if (_isLoadingQuote) {
+      return BorderlessCard(
+        key: const Key('amount_sheet_fee_summary_loading'),
+        color: KijijiTokens.surfacePaper,
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        child: Row(
+          children: <Widget>[
+            if (reduceMotion)
+              const KijijiStiftIcon(
+                StiftIconId.clock,
+                size: 16,
+                color: KijijiTokens.inkSecondary,
+              )
+            else
+              const SizedBox(
+                width: 15,
+                height: 15,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                  color: KijijiTokens.surfaceEspresso,
+                ),
+              ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                AppStrings.t(_lang, 'estimating_network_fee'),
+                style: const TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w700,
+                  color: KijijiTokens.inkSecondary,
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    if (_quoteErrorMessage != null) {
+      return Semantics(
+        liveRegion: true,
+        child: Container(
+          key: const Key('amount_sheet_quote_error_banner'),
+          padding: const EdgeInsets.all(10),
+          decoration: BoxDecoration(
+            color: KijijiTokens.statusDangerTint,
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Text(
+                _quoteErrorMessage!,
+                style: const TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  color: KijijiTokens.statusDanger,
+                ),
+              ),
+              if (_quoteErrorTraceId != null &&
+                  _quoteErrorTraceId!.isNotEmpty) ...<Widget>[
+                const SizedBox(height: 3),
+                Directionality(
+                  textDirection: TextDirection.ltr,
+                  child: Text(
+                    'trace_id: $_quoteErrorTraceId',
+                    key: const Key('amount_sheet_quote_error_trace_id'),
+                    style: const TextStyle(
+                      fontSize: 11,
+                      fontFamily: 'monospace',
+                      color: KijijiTokens.inkSecondary,
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      );
+    }
+
+    final PaymentQuoteModel? quote = _activeQuote;
+    if (quote == null) return const SizedBox.shrink();
+
+    final bool isOnChain = quote.isOnChainL1;
+    final StiftIconId railIcon =
+        isOnChain ? StiftIconId.bitcoin : StiftIconId.bolt;
+    final Color railBg = isOnChain
+        ? KijijiTokens.surfaceSunGold
+        : KijijiTokens.statusPositiveTint;
+    final Color railFg = isOnChain
+        ? KijijiTokens.surfaceEspresso
+        : KijijiTokens.statusPositiveInk;
+    final String railLabel = isOnChain
+        ? AppStrings.t(_lang, 'fee_rail_onchain')
+        : (quote.isSpark
+            ? AppStrings.t(_lang, 'fee_rail_spark')
+            : AppStrings.t(_lang, 'fee_rail_lightning'));
+
+    String formatWithOptionalFiat(int sats) {
+      final String satsText = '${formatGroupedInt(sats)} sats';
+      if (_isSatsOnlyLocked) return satsText;
+      final int fiatMinor = _satsToFiatMinor(sats);
+      if (fiatMinor <= 0) return satsText;
+      return '$satsText (≈ ${_formatFiatMinorForDisplay(fiatMinor)} ${widget.snapshot.fiatCurrency})';
+    }
+
+    return BorderlessCard(
+      key: const Key('amount_sheet_fee_summary_card'),
+      color: KijijiTokens.surfacePaper,
+      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Container(
+                key: const Key('fee_summary_rail_badge'),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                decoration: BoxDecoration(
+                  color: railBg,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    KijijiStiftIcon(railIcon, size: 13, color: railFg),
+                    const SizedBox(width: 4),
+                    Text(
+                      railLabel,
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w800,
+                        color: railFg,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const Spacer(),
+              if (quote.dustExitWarning)
+                Container(
+                  key: const Key('fee_summary_high_fee_pill'),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                  decoration: BoxDecoration(
+                    color: KijijiTokens.statusCautionTint,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      const KijijiStiftIcon(
+                        StiftIconId.warning,
+                        size: 12,
+                        color: KijijiTokens.statusCaution,
+                      ),
+                      const SizedBox(width: 4),
+                      Directionality(
+                        textDirection: TextDirection.ltr,
+                        child: Text(
+                          '${quote.feeRatioPercent.toStringAsFixed(1)}%',
+                          style: const TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w800,
+                            color: KijijiTokens.statusCaution,
+                            fontFeatures: KijijiTokens.tabularFigures,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          _buildFeeSummaryRow(
+            label: AppStrings.t(_lang, 'fee_summary_amount'),
+            value: formatWithOptionalFiat(quote.amountSats),
+            valueKey: const Key('fee_summary_amount_value'),
+          ),
+          const SizedBox(height: 3),
+          _buildFeeSummaryRow(
+            label: AppStrings.t(
+              _lang,
+              quote.feeIsUpperBoundEstimate
+                  ? 'fee_summary_network_fee_max'
+                  : 'fee_summary_network_fee',
+            ),
+            value: formatWithOptionalFiat(quote.estimatedFeeSats),
+            valueKey: const Key('fee_summary_fee_value'),
+          ),
+          if (quote.feeIsUpperBoundEstimate) ...<Widget>[
+            const SizedBox(height: 2),
+            Text(
+              AppStrings.t(_lang, 'fee_summary_upper_bound_note'),
+              key: const Key('fee_summary_upper_bound_note'),
+              style: const TextStyle(
+                fontSize: 11,
+                color: KijijiTokens.inkMuted,
+              ),
+            ),
+          ],
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 5),
+            child: Divider(height: 1),
+          ),
+          _buildFeeSummaryRow(
+            label: AppStrings.t(_lang, 'fee_summary_total'),
+            value: formatWithOptionalFiat(quote.totalSats),
+            valueKey: const Key('fee_summary_total_value'),
+            bold: true,
+          ),
+          const SizedBox(height: 4),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              const Padding(
+                padding: EdgeInsets.only(top: 1),
+                child: KijijiStiftIcon(
+                  StiftIconId.shield,
+                  size: 13,
+                  color: KijijiTokens.statusPositiveInk,
+                ),
+              ),
+              const SizedBox(width: 5),
+              Expanded(
+                child: Text(
+                  AppStrings.t(_lang, 'fee_summary_cap_protection').replaceAll(
+                    '{cap}',
+                    formatGroupedInt(quote.recommendedMaxFeeSats),
+                  ),
+                  key: const Key('fee_summary_cap_caption'),
+                  style: const TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    color: KijijiTokens.inkSecondary,
+                    fontFeatures: KijijiTokens.tabularFigures,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildFeeSummaryRow({
+    required String label,
+    required String value,
+    required Key valueKey,
+    bool bold = false,
+  }) {
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.baseline,
+      textBaseline: TextBaseline.alphabetic,
+      children: <Widget>[
+        Expanded(
+          child: Text(
+            label,
+            style: TextStyle(
+              fontSize: bold ? 12.5 : 12,
+              fontWeight: bold ? FontWeight.w800 : FontWeight.w600,
+              color: bold ? KijijiTokens.inkPrimary : KijijiTokens.inkSecondary,
+            ),
+          ),
+        ),
+        const SizedBox(width: 8),
+        Flexible(
+          child: Directionality(
+            textDirection: TextDirection.ltr,
+            child: Text(
+              value,
+              key: valueKey,
+              textAlign: TextAlign.end,
+              style: TextStyle(
+                fontSize: bold ? 12.5 : 12,
+                fontWeight: bold ? FontWeight.w800 : FontWeight.w700,
+                color: KijijiTokens.inkPrimary,
+                fontFeatures: KijijiTokens.tabularFigures,
+              ),
+            ),
+          ),
+        ),
       ],
     );
   }
@@ -2728,26 +3318,30 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
         ),
         if (isEditableSend && _showRecipientEditor) ...<Widget>[
           const SizedBox(height: 8),
-          TextField(
-            key: const Key('amount_sheet_recipient_input'),
-            controller: _recipientController,
-            focusNode: _recipientFocus,
-            autocorrect: false,
-            onChanged: (String val) => setState(() {
-              _clearPendingPayoutConfirmation();
-              _selectedContactPubkey = null;
-              _selectedContactPayoutUpdatedAtUnix = null;
-              _reclassifySmartSendTarget(val);
-            }),
-            decoration: InputDecoration(
-              labelText: 'Lightning address, invoice, or Bitcoin address',
-              hintText: 'name@domain, lnbc…, or bc1…',
-              filled: true,
-              fillColor: KijijiTokens.surfacePaper,
-              isDense: true,
-              border: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(14),
-                borderSide: BorderSide.none,
+          Directionality(
+            textDirection: TextDirection.ltr,
+            child: TextField(
+              key: const Key('amount_sheet_recipient_input'),
+              controller: _recipientController,
+              focusNode: _recipientFocus,
+              autocorrect: false,
+              onChanged: (String val) => setState(() {
+                _clearPendingPayoutConfirmation();
+                _selectedContactPubkey = null;
+                _selectedContactPayoutUpdatedAtUnix = null;
+                _reclassifySmartSendTarget(val);
+                _invalidateQuoteAndDustConfirmation();
+              }),
+              decoration: InputDecoration(
+                labelText: 'Lightning address, invoice, or Bitcoin address',
+                hintText: 'name@domain, lnbc…, or bc1…',
+                filled: true,
+                fillColor: KijijiTokens.surfacePaper,
+                isDense: true,
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  borderSide: BorderSide.none,
+                ),
               ),
             ),
           ),
@@ -2839,6 +3433,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                           _selectedContactPayoutUpdatedAtUnix =
                               contactProfile?.payoutTargetUpdatedAtUnix;
                           _showRecipientEditor = false;
+                          _invalidateQuoteAndDustConfirmation();
                         });
                       },
                     ),
@@ -2864,7 +3459,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
             _buildDigitKey('3', keyHeight),
           ],
         ),
-        const SizedBox(height: 8),
+        const SizedBox(height: 6),
         _buildKeypadRow(
           keyHeight: keyHeight,
           children: <Widget>[
@@ -2873,7 +3468,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
             _buildDigitKey('6', keyHeight),
           ],
         ),
-        const SizedBox(height: 8),
+        const SizedBox(height: 6),
         _buildKeypadRow(
           keyHeight: keyHeight,
           children: <Widget>[
@@ -2882,7 +3477,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
             _buildDigitKey('9', keyHeight),
           ],
         ),
-        const SizedBox(height: 8),
+        const SizedBox(height: 6),
         _buildKeypadRow(
           keyHeight: keyHeight,
           children: <Widget>[
@@ -3704,6 +4299,267 @@ class _PaymentNoteDialogState extends State<_PaymentNoteDialog> {
           ),
           onPressed: _saveAndClose,
           child: const Text('Save'),
+        ),
+      ],
+    );
+  }
+}
+
+/// Dedicated >20% L1 Cooperative-Exit Fee Warning Modal (`ADR-0006` §18.3 #4, `DC-FC3-04`).
+///
+/// Enforces:
+/// - Exact fee percentage (`tabularFigures`, LTR) + sats & fresh fiat (suppressed if Sats-Only)
+/// - Explicit `546`-sat dust-floor explanation
+/// - Full 4-char chunked destination address in unconditional `Directionality(TextDirection.ltr)` (`SEC-EXP-05`)
+/// - Mandatory initially-unchecked `CheckboxListTile` (`>= 44×44`, `surfaceEspresso` active fill)
+/// - Safe default `Cancel` + `statusCaution` (`#B45309`) `Confirm & Continue` disabled until checked
+class _HighOnChainFeeWarningDialog extends StatefulWidget {
+  const _HighOnChainFeeWarningDialog({
+    required this.quote,
+    required this.language,
+    required this.fiatCurrency,
+    required this.isSatsOnlyLocked,
+    this.feeFiatLabel,
+    this.totalFiatLabel,
+  });
+
+  final PaymentQuoteModel quote;
+  final AppLanguage language;
+  final String fiatCurrency;
+  final bool isSatsOnlyLocked;
+  final String? feeFiatLabel;
+  final String? totalFiatLabel;
+
+  @override
+  State<_HighOnChainFeeWarningDialog> createState() =>
+      _HighOnChainFeeWarningDialogState();
+}
+
+class _HighOnChainFeeWarningDialogState
+    extends State<_HighOnChainFeeWarningDialog> {
+  bool _confirmed = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final PaymentQuoteModel quote = widget.quote;
+    final String pctStr = quote.feeRatioPercent.toStringAsFixed(1);
+    final String chunkedAddress = quote.l1AddressChunks.join(' ');
+    final bool showFiat = !widget.isSatsOnlyLocked &&
+        widget.feeFiatLabel != null &&
+        widget.feeFiatLabel!.isNotEmpty;
+
+    return AlertDialog(
+      key: const Key('l1_dust_exit_warning_dialog'),
+      backgroundColor: KijijiTokens.surfaceCardWhite,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(22),
+      ),
+      title: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          const Padding(
+            padding: EdgeInsets.only(top: 2),
+            child: KijijiStiftIcon(
+              StiftIconId.warning,
+              size: 22,
+              color: KijijiTokens.statusCaution,
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              AppStrings.t(widget.language, 'l1_high_fee_title'),
+              style: const TextStyle(
+                fontSize: 16,
+                fontWeight: FontWeight.w800,
+                color: KijijiTokens.statusCaution,
+              ),
+            ),
+          ),
+        ],
+      ),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            Text(
+              AppStrings.t(widget.language, 'l1_high_fee_body')
+                  .replaceAll('{pct}', pctStr),
+              style: const TextStyle(
+                fontSize: 13,
+                height: 1.4,
+                fontWeight: FontWeight.w600,
+                color: KijijiTokens.inkPrimary,
+              ),
+            ),
+            const SizedBox(height: 10),
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: KijijiTokens.statusCautionTint,
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.baseline,
+                    textBaseline: TextBaseline.alphabetic,
+                    children: <Widget>[
+                      Text(
+                        '${AppStrings.t(widget.language, 'fee_summary_network_fee')}: ',
+                        style: const TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w800,
+                          color: KijijiTokens.statusCaution,
+                        ),
+                      ),
+                      Expanded(
+                        child: Directionality(
+                          textDirection: TextDirection.ltr,
+                          child: Text(
+                            showFiat
+                                ? '${formatGroupedInt(quote.estimatedFeeSats)} sats ($pctStr%) · ≈ ${widget.feeFiatLabel} ${widget.fiatCurrency}'
+                                : '${formatGroupedInt(quote.estimatedFeeSats)} sats ($pctStr%)',
+                            key: const Key('l1_dust_exit_fee_impact'),
+                            style: const TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w800,
+                              color: KijijiTokens.statusCaution,
+                              fontFeatures: KijijiTokens.tabularFigures,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.baseline,
+                    textBaseline: TextBaseline.alphabetic,
+                    children: <Widget>[
+                      Text(
+                        '${AppStrings.t(widget.language, 'fee_summary_total')}: ',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                          color: KijijiTokens.inkPrimary,
+                        ),
+                      ),
+                      Expanded(
+                        child: Directionality(
+                          textDirection: TextDirection.ltr,
+                          child: Text(
+                            (showFiat &&
+                                    widget.totalFiatLabel != null &&
+                                    widget.totalFiatLabel!.isNotEmpty)
+                                ? '${formatGroupedInt(quote.totalSats)} sats · ≈ ${widget.totalFiatLabel} ${widget.fiatCurrency}'
+                                : '${formatGroupedInt(quote.totalSats)} sats',
+                            key: const Key('l1_dust_exit_total_impact'),
+                            style: const TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                              color: KijijiTokens.inkPrimary,
+                              fontFeatures: KijijiTokens.tabularFigures,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 10),
+            Text(
+              AppStrings.t(widget.language, 'l1_dust_floor_note'),
+              key: const Key('l1_dust_exit_floor_note'),
+              style: const TextStyle(
+                fontSize: 12,
+                height: 1.38,
+                color: KijijiTokens.inkSecondary,
+              ),
+            ),
+            if (chunkedAddress.isNotEmpty) ...<Widget>[
+              const SizedBox(height: 10),
+              Text(
+                AppStrings.t(widget.language, 'l1_destination_label'),
+                style: const TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w800,
+                  color: KijijiTokens.inkSecondary,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: KijijiTokens.surfacePaper,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Directionality(
+                  textDirection: TextDirection.ltr,
+                  child: Text(
+                    chunkedAddress,
+                    key: const Key('l1_dust_exit_address_chunks'),
+                    style: const TextStyle(
+                      fontFamily: 'monospace',
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w700,
+                      height: 1.45,
+                      color: KijijiTokens.inkPrimary,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+            const SizedBox(height: 10),
+            ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 44),
+              child: CheckboxListTile(
+                key: const Key('l1_dust_exit_confirm_checkbox'),
+                value: _confirmed,
+                onChanged: (bool? next) =>
+                    setState(() => _confirmed = next == true),
+                controlAffinity: ListTileControlAffinity.leading,
+                contentPadding: EdgeInsets.zero,
+                activeColor: KijijiTokens.surfaceEspresso,
+                checkColor: const Color(0xFFFFFFFF),
+                title: Text(
+                  AppStrings.t(widget.language, 'l1_high_fee_checkbox'),
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    height: 1.35,
+                    fontWeight: FontWeight.w700,
+                    color: KijijiTokens.inkPrimary,
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: <Widget>[
+        OutlinedButton(
+          key: const Key('l1_dust_exit_cancel_btn'),
+          style: OutlinedButton.styleFrom(
+            minimumSize: const Size(44, 44),
+          ),
+          onPressed: () => Navigator.of(context).pop(false),
+          child: Text(AppStrings.t(widget.language, 'cancel')),
+        ),
+        FilledButton(
+          key: const Key('l1_dust_exit_confirm_btn'),
+          style: FilledButton.styleFrom(
+            backgroundColor: KijijiTokens.statusCaution,
+            foregroundColor: const Color(0xFFFFFFFF),
+            disabledBackgroundColor: KijijiTokens.surfaceCappuccino,
+            disabledForegroundColor: KijijiTokens.inkMuted,
+            minimumSize: const Size(44, 44),
+          ),
+          onPressed: _confirmed ? () => Navigator.of(context).pop(true) : null,
+          child: Text(AppStrings.t(widget.language, 'confirm_and_continue')),
         ),
       ],
     );

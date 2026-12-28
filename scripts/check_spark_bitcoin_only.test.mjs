@@ -22,22 +22,35 @@ live-spark-mainnet = ["live-spark-sdk"]
 breez-sdk-spark = { git = "https://github.com/breez/spark-sdk", rev = "9deac1b8ec7bfd338d59b66618ff0be1d26ae16c", default-features = false, features = ["sqlite"], optional = true }
 `;
 
+const VALID_APP_RUNTIME_CARGO_TOML = `
+[features]
+default = []
+live-network = ["adapter-relay-sync/live-network"]
+live-spark-sdk = ["adapter-wallet-spark/live-spark-sdk"]
+live-spark-mainnet = ["live-spark-sdk", "adapter-wallet-spark/live-spark-mainnet"]
+`;
+
 const VALID_LIVE_SPARK_RS = `
-pub fn build_bitcoin_only_spark_config(net: LiveSparkNetwork) -> Config {
+pub fn validate_spark_lnurl_domain(raw: &str) -> Result<String, ()> {
+    if raw == "breez.tips" { return Err(()); }
+    Ok(raw.to_string())
+}
+
+pub fn build_bitcoin_only_spark_config(net: LiveSparkNetwork, cfg: &LiveSparkConfig) -> Result<Config, ()> {
     let sdk_network = match net {
         LiveSparkNetwork::Regtest => breez_sdk_spark::Network::Regtest,
         #[cfg(feature = "live-spark-mainnet")]
         LiveSparkNetwork::Mainnet => breez_sdk_spark::Network::Mainnet,
     };
     let mut config = breez_sdk_spark::default_config(sdk_network);
-    config.lnurl_domain = None;
+    config.lnurl_domain = validate_optional_spark_lnurl_domain(cfg.lnurl_domain.as_deref(), "t")?;
     config.stable_balance_config = None;
     config.cross_chain_config = None;
     config.token_optimization_config.auto_enabled = false;
     config.use_default_external_input_parsers = false;
     config.external_input_parsers = None;
     config.real_time_sync_server_url = None;
-    config
+    Ok(config)
 }
 
 #[cfg(test)]
@@ -144,7 +157,7 @@ test("Gate 2: accepts sqlite-only + platform-utils reqwest; rejects boltz, forbi
   assert.match(reqwestFail.errors[0], /adapter-wallet-spark/);
 });
 
-test("Gate 3: enforces 7 Config locks, bans non-Bitcoin/onramp APIs, and enforces immutable SHA Cargo pin", () => {
+test("Gate 3: enforces 6 unconditional Config locks + validated lnurl_domain, bans breez.tips/non-Bitcoin APIs, and enforces immutable SHA Cargo pin", () => {
   const pass = checkStaticBitcoinOnlySourceAudit({
     adapterSrcFiles: [
       { relPath: "crates/adapter-wallet-spark/src/live_spark.rs", content: VALID_LIVE_SPARK_RS },
@@ -157,13 +170,28 @@ test("Gate 3: enforces 7 Config locks, bans non-Bitcoin/onramp APIs, and enforce
     adapterSrcFiles: [
       {
         relPath: "crates/adapter-wallet-spark/src/live_spark.rs",
-        content: VALID_LIVE_SPARK_RS.replace("config.lnurl_domain = None;", ""),
+        content: VALID_LIVE_SPARK_RS.replace(
+          'config.lnurl_domain = validate_optional_spark_lnurl_domain(cfg.lnurl_domain.as_deref(), "t")?;',
+          ""
+        ),
       },
     ],
     adapterCargoToml: VALID_CARGO_TOML,
   });
   assert.equal(missingLnurlLock.ok, false);
-  assert.match(missingLnurlLock.errors[0], /lnurl_domain = None/);
+  assert.match(missingLnurlLock.errors[0], /validate_optional_spark_lnurl_domain/);
+
+  const breezTipsProdLeak = checkStaticBitcoinOnlySourceAudit({
+    adapterSrcFiles: [
+      {
+        relPath: "crates/adapter-wallet-spark/src/live_spark.rs",
+        content: `${VALID_LIVE_SPARK_RS}\nfn sneaky() -> &'static str { "breez.tips" }`,
+      },
+    ],
+    adapterCargoToml: VALID_CARGO_TOML,
+  });
+  assert.equal(breezTipsProdLeak.ok, false);
+  assert.match(breezTipsProdLeak.errors[0], /breez\.tips/);
 
   const bannedApi = checkStaticBitcoinOnlySourceAudit({
     adapterSrcFiles: [
@@ -182,8 +210,8 @@ test("Gate 3: enforces 7 Config locks, bans non-Bitcoin/onramp APIs, and enforce
       {
         relPath: "crates/adapter-wallet-spark/src/live_spark.rs",
         content: `${VALID_LIVE_SPARK_RS.replace(
-          "config.lnurl_domain = None;",
-          "config.lnurl_domain = None;\nlet _ = breez_sdk_spark::PaymentMethod::Token;"
+          "config.stable_balance_config = None;",
+          "config.stable_balance_config = None;\nlet _ = breez_sdk_spark::PaymentMethod::Token;"
         )}`,
       },
     ],
@@ -204,8 +232,9 @@ test("Gate 3: enforces 7 Config locks, bans non-Bitcoin/onramp APIs, and enforce
   assert.equal(mutableTagPin.ok, false);
   assert.match(mutableTagPin.errors[0], /40-char Git commit rev SHA/);
 
-  // Negative prod checks: re-enabling any locked Config field or passing token/conversion options in prod fails closed.
+  // Negative prod checks: re-enabling any locked Config field, raw lnurl_domain = Some(...), or passing token/conversion options in prod fails closed.
   for (const snippet of [
+    'config.lnurl_domain = Some("getkijiji.com".to_string());',
     'config.lnurl_domain = Some("breez.tips".to_string());',
     "config.stable_balance_config = Some(x);",
     "config.cross_chain_config = Some(x);",
@@ -217,8 +246,8 @@ test("Gate 3: enforces 7 Config locks, bans non-Bitcoin/onramp APIs, and enforce
     "let req = Req { conversion_options: Some(opts) };",
   ]) {
     const mutated = VALID_LIVE_SPARK_RS.replace(
-      "    config\n}",
-      `    ${snippet}\n    config\n}`
+      "    Ok(config)\n}",
+      `    ${snippet}\n    Ok(config)\n}`
     );
     const res = checkStaticBitcoinOnlySourceAudit({
       adapterSrcFiles: [{ relPath: "crates/adapter-wallet-spark/src/live_spark.rs", content: mutated }],
@@ -386,4 +415,90 @@ test("Gate 4: blocks unguarded Network::Mainnet and live-spark-mainnet leaks in 
     stripRustComments("// Network::Mainnet comment\nlet x = 1;").includes("Network::Mainnet"),
     false
   );
+
+  // SEC-FC-08: Expanded Gate 4 checks crates/app-runtime Cargo.toml, src/**, and live-spark-sdk feature tree!
+  const appRuntimePass = checkZeroMainnetLeakInStaging({
+    adapterSrcFiles: [
+      { relPath: "crates/adapter-wallet-spark/src/live_spark.rs", content: VALID_LIVE_SPARK_RS },
+    ],
+    adapterCargoToml: VALID_CARGO_TOML,
+    appRuntimeSrcFiles: [
+      {
+        relPath: "crates/app-runtime/src/lib.rs",
+        content: [
+          "fn pick() {",
+          '    if cfg!(feature = "live-spark-mainnet") {',
+          "        let _ = LiveSparkNetwork::Mainnet;",
+          "    }",
+          "}",
+        ].join("\n"),
+      },
+    ],
+    appRuntimeCargoToml: VALID_APP_RUNTIME_CARGO_TOML,
+    appRuntimeLiveSparkFeatureTree: 'app-runtime feature "live-spark-sdk"\n└── adapter-wallet-spark feature "live-spark-sdk"\n',
+  });
+  assert.equal(appRuntimePass.ok, true, appRuntimePass.errors.join("; "));
+
+  const appRuntimeSrcLeak = checkZeroMainnetLeakInStaging({
+    adapterSrcFiles: [
+      { relPath: "crates/adapter-wallet-spark/src/live_spark.rs", content: VALID_LIVE_SPARK_RS },
+    ],
+    adapterCargoToml: VALID_CARGO_TOML,
+    appRuntimeSrcFiles: [
+      {
+        relPath: "crates/app-runtime/src/lib.rs",
+        content: "fn bad_rt() { let _ = LiveSparkNetwork::Mainnet; }",
+      },
+    ],
+    appRuntimeCargoToml: VALID_APP_RUNTIME_CARGO_TOML,
+  });
+  assert.equal(appRuntimeSrcLeak.ok, false);
+  assert.match(appRuntimeSrcLeak.errors[0], /app-runtime\/src\/lib\.rs:1/);
+
+  const appRuntimeNegCfgBypass = checkZeroMainnetLeakInStaging({
+    adapterSrcFiles: [
+      { relPath: "crates/adapter-wallet-spark/src/live_spark.rs", content: VALID_LIVE_SPARK_RS },
+    ],
+    adapterCargoToml: VALID_CARGO_TOML,
+    appRuntimeSrcFiles: [
+      {
+        relPath: "crates/app-runtime/src/lib.rs",
+        content: [
+          "fn bad_neg() {",
+          '    if !cfg!(feature = "live-spark-mainnet") {',
+          "        let _ = LiveSparkNetwork::Mainnet;",
+          "    }",
+          "}",
+        ].join("\n"),
+      },
+    ],
+    appRuntimeCargoToml: VALID_APP_RUNTIME_CARGO_TOML,
+  });
+  assert.equal(appRuntimeNegCfgBypass.ok, false);
+
+  const appRuntimeCargoLeak = checkZeroMainnetLeakInStaging({
+    adapterSrcFiles: [
+      { relPath: "crates/adapter-wallet-spark/src/live_spark.rs", content: VALID_LIVE_SPARK_RS },
+    ],
+    adapterCargoToml: VALID_CARGO_TOML,
+    appRuntimeSrcFiles: [],
+    appRuntimeCargoToml: VALID_APP_RUNTIME_CARGO_TOML.replace(
+      'live-spark-sdk = ["adapter-wallet-spark/live-spark-sdk"]',
+      'live-spark-sdk = ["adapter-wallet-spark/live-spark-mainnet"]'
+    ),
+  });
+  assert.equal(appRuntimeCargoLeak.ok, false);
+  assert.match(appRuntimeCargoLeak.errors[0], /crates\/app-runtime feature 'live-spark-sdk'/);
+
+  const appRuntimeTreeLeak = checkZeroMainnetLeakInStaging({
+    adapterSrcFiles: [
+      { relPath: "crates/adapter-wallet-spark/src/live_spark.rs", content: VALID_LIVE_SPARK_RS },
+    ],
+    adapterCargoToml: VALID_CARGO_TOML,
+    appRuntimeSrcFiles: [],
+    appRuntimeCargoToml: VALID_APP_RUNTIME_CARGO_TOML,
+    appRuntimeLiveSparkFeatureTree: 'app-runtime feature "live-spark-mainnet"\n',
+  });
+  assert.equal(appRuntimeTreeLeak.ok, false);
+  assert.match(appRuntimeTreeLeak.errors[0], /unexpectedly activated live-spark-mainnet/);
 });

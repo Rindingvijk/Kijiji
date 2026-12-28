@@ -799,6 +799,11 @@ export function auditNoCiSigningKeys(repoRoot) {
         "apps/client_flutter/android/app/build.gradle.kts must disable dependenciesInfo (includeInApk = false, includeInBundle = false)",
       );
     }
+    if (!/\bminSdk\s*=\s*maxOf\s*\(\s*flutter\.minSdkVersion\s*,\s*24\s*\)/.test(gradleCode)) {
+      errors.push(
+        "apps/client_flutter/android/app/build.gradle.kts must explicitly enforce minSdk = maxOf(flutter.minSdkVersion, 24) (SEC-P5S4D-05)",
+      );
+    }
   }
 
   // Verify Gradle wrapper distributionSha256Sum pin.
@@ -864,15 +869,66 @@ export function auditNoCiSigningKeys(repoRoot) {
         errors.push(`.ci/reproducible-apk/Dockerfile FROM line must be pinned by @sha256:<64-hex>: ${fl}`);
       }
     }
-    if (!/sha256sum\s+-c/.test(df)) {
-      errors.push(".ci/reproducible-apk/Dockerfile must verify Flutter SDK tarball with sha256sum -c");
+    if (!/FLUTTER_SHA256="?[0-9a-f]{64}"?/.test(df) || !/sha256sum\s+-c/.test(df)) {
+      errors.push(".ci/reproducible-apk/Dockerfile must verify Flutter SDK tarball with FLUTTER_SHA256 + sha256sum -c");
     }
-    if (!/sha1sum\s+-c/.test(df)) {
-      errors.push(".ci/reproducible-apk/Dockerfile must verify Android cmdline-tools zip with sha1sum -c");
+    if (!/CMDLINE_TOOLS_SHA256="?[0-9a-f]{64}"?/.test(df)) {
+      errors.push(".ci/reproducible-apk/Dockerfile must pin 64-hex CMDLINE_TOOLS_SHA256 (SEC-P5S4D-05)");
+    }
+    const sha256CheckMatches = df.match(/sha256sum\s+-c/g) ?? [];
+    if (sha256CheckMatches.length < 2) {
+      errors.push(".ci/reproducible-apk/Dockerfile must run sha256sum -c for BOTH Flutter SDK and Android cmdline-tools");
+    }
+    if (/\bsha1sum\b/i.test(df)) {
+      errors.push(".ci/reproducible-apk/Dockerfile must NOT use sha1sum (use sha256sum -c strictly per SEC-P5S4D-05)");
+    }
+    if (!/\bprotobuf-compiler\b/.test(df)) {
+      errors.push(".ci/reproducible-apk/Dockerfile must install protobuf-compiler (protoc) for hermetic offline Spark builds (SEC-FC-07)");
+    }
+    if (!/\blibprotobuf-dev\b/.test(df)) {
+      errors.push(".ci/reproducible-apk/Dockerfile must install libprotobuf-dev (well-known google/protobuf/*.proto headers) alongside protobuf-compiler (OPS-FC-03)");
+    }
+    if (/\bPCA_BREEZ_API_KEY\b/i.test(df)) {
+      errors.push(".ci/reproducible-apk/Dockerfile must NEVER declare or bake PCA_BREEZ_API_KEY into Docker layers (CR-P3-07 / SEC-FC-07)");
+    }
+  }
+
+  // Verify keyless GC5-09 guard & fail-closed PCA_SPARK_BUILD_MODE in build_reproducible_apk.sh.
+  const buildScriptPath = path.join(repoRoot, ".ci", "reproducible-apk", "build_reproducible_apk.sh");
+  if (!fs.existsSync(buildScriptPath)) {
+    errors.push("Missing required build entrypoint: .ci/reproducible-apk/build_reproducible_apk.sh");
+  } else {
+    const buildSh = fs.readFileSync(buildScriptPath, "utf8");
+    if (!/\bPCA_SPARK_BUILD_MODE\b/.test(buildSh)) {
+      errors.push(".ci/reproducible-apk/build_reproducible_apk.sh must enforce PCA_SPARK_BUILD_MODE (offline|regtest|mainnet)");
+    }
+    if (!/\bPCA_CONFIRM_GC5_10_MAINNET_BUILD\b/.test(buildSh)) {
+      errors.push(".ci/reproducible-apk/build_reproducible_apk.sh must fail closed on mainnet without PCA_CONFIRM_GC5_10_MAINNET_BUILD=YES");
+    }
+    if (!/\bPCA_REPRODUCIBLE_FOSS_MODE\b/.test(buildSh) || !/\bPCA_BREEZ_API_KEY\b/.test(buildSh)) {
+      errors.push(".ci/reproducible-apk/build_reproducible_apk.sh must enforce the keyless GC5-09 PCA_BREEZ_API_KEY guard");
     }
   }
 
   return { ok: errors.length === 0, scannedCount, errors };
+}
+
+/**
+ * Keyless GC5-09 reproducible FOSS guard (`ADR-0003` §4.1 #2 (j), `SEC-FC-07`):
+ * fails closed if `PCA_BREEZ_API_KEY` is non-empty in the environment so clean-room FOSS
+ * verification never accidentally depends on a secret/rate-limit token.
+ */
+export function assertKeylessFossEnvironment(env = process.env) {
+  const raw = env?.PCA_BREEZ_API_KEY;
+  if (typeof raw === "string" && raw.trim().length > 0) {
+    return {
+      ok: false,
+      errors: [
+        "GC5-09 keyless reproducible FOSS build violated: PCA_BREEZ_API_KEY must be unset/empty during reproducible verification (CR-P3-07 / SEC-FC-07)",
+      ],
+    };
+  }
+  return { ok: true, errors: [] };
 }
 
 /** Compares SHA-256 digests of both split-ABI unsigned APKs across two build output dirs. */
@@ -985,6 +1041,11 @@ export function verifyTwoDirs(repoRoot, dirA, dirB, { requireManifest = false } 
 }
 
 function runDualDockerReproVerification(repoRoot, options) {
+  const keylessCheck = assertKeylessFossEnvironment(process.env);
+  if (!keylessCheck.ok) {
+    return { ok: false, staticAudit: null, digestCheck: null, errors: keylessCheck.errors };
+  }
+
   const imageTag = options.imageTag;
   const sourceDateEpoch =
     process.env.SOURCE_DATE_EPOCH ||
@@ -1048,6 +1109,10 @@ function runDualDockerReproVerification(repoRoot, options) {
         "-e",
         "PCA_OUT_DIR=/out",
         "-e",
+        "PCA_REPRODUCIBLE_FOSS_MODE=1",
+        "-e",
+        `PCA_SPARK_BUILD_MODE=${options.sparkBuildMode}`,
+        "-e",
         `SOURCE_DATE_EPOCH=${sourceDateEpoch}`,
         "-v",
         `${repoRoot}:${srcMount}:ro`,
@@ -1085,6 +1150,7 @@ function parseCliArgs(argv) {
   let imageTag = "pca-reproducible-apk:slice54d";
   let skipDockerBuild = false;
   let outRoot = null;
+  let sparkBuildMode = "offline";
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -1096,6 +1162,13 @@ function parseCliArgs(argv) {
     } else if (arg === "--image") {
       if (i + 1 >= argv.length) throw new Error("--image requires an image tag");
       imageTag = argv[++i];
+    } else if (arg === "--spark-mode") {
+      if (i + 1 >= argv.length) throw new Error("--spark-mode requires offline|regtest");
+      const mode = argv[++i];
+      if (mode !== "offline" && mode !== "regtest") {
+        throw new Error(`--spark-mode only permits 'offline' or 'regtest' in keyless GC5-09 verification (got '${mode}')`);
+      }
+      sparkBuildMode = mode;
     } else if (arg === "--skip-docker-build") {
       skipDockerBuild = true;
     } else if (arg === "--out-root") {
@@ -1105,7 +1178,7 @@ function parseCliArgs(argv) {
       throw new Error(`Unknown CLI argument: ${arg}`);
     }
   }
-  return { auditStaticOnly, verifyDirs, imageTag, skipDockerBuild, outRoot };
+  return { auditStaticOnly, verifyDirs, imageTag, skipDockerBuild, outRoot, sparkBuildMode };
 }
 
 const isMain =
@@ -1118,6 +1191,12 @@ if (isMain) {
   try {
     const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
     const opts = parseCliArgs(process.argv.slice(2));
+
+    const keylessRes = assertKeylessFossEnvironment(process.env);
+    if (!keylessRes.ok) {
+      for (const err of keylessRes.errors) console.error(`FATAL: ${err}`);
+      process.exit(1);
+    }
 
     if (opts.auditStaticOnly) {
       const res = auditNoCiSigningKeys(repoRoot);

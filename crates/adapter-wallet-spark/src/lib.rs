@@ -41,7 +41,15 @@ use zeroize::Zeroize;
 
 pub use core_ports::{ActivityDirection, WalletActivityRecord};
 pub use core_protocol_engine::commerce::is_dust_exit_warning;
-pub use live_spark::{is_live_spark_mainnet_enabled, is_live_spark_sdk_enabled};
+pub use live_spark::{
+    chunk_l1_address_4, compute_fee_ratio_bps, default_max_fee_sats,
+    derive_payment_idempotency_uuid_v5, evaluate_payment_fee_guard, is_live_spark_mainnet_enabled,
+    is_live_spark_sdk_enabled, payment_idempotency_storage_key, sha256_target_hex,
+    validate_optional_spark_lnurl_domain, validate_spark_lnurl_domain, IdempotencyStageOutcome,
+    PaymentIdempotencyRecord, PaymentIdempotencyStore, PaymentQuoteRail,
+    PersistedIdempotencyStatus, SparkPaymentQuote, MAX_PAYMENT_IDEMPOTENCY_ENTRIES_PER_SLOT,
+    PAYMENT_IDEMPOTENCY_PERSONAL_KEY, PAYMENT_IDEMPOTENCY_SHOP_KEY,
+};
 pub use lnurl_http::is_live_tls_enabled;
 #[cfg(feature = "live-tls")]
 pub use lnurl_http::RustlsPinnedTlsConnector;
@@ -159,6 +167,7 @@ struct SparkWalletState {
     balance_sats: u64,
     invoice_seq: u64,
     settlement_mode: SparkSettlementMode,
+    simulated_quote_fee_sats: Option<u64>,
     pending_invoices: Vec<PendingInvoiceRecord>,
     payments_by_key: BTreeMap<String, StoredPaymentRecord>,
     incoming_by_key: BTreeMap<String, StoredIncomingRecord>,
@@ -700,6 +709,7 @@ impl SparkWalletAdapter {
         }
         let perm = rec.permanent_lud16.clone()?;
         let (perm_handle, perm_domain) = perm.split_once('@')?;
+        let changed = rec.lud16 != perm;
         rec.handle = perm_handle.to_string();
         rec.domain = perm_domain.to_string();
         rec.lud16 = perm.clone();
@@ -707,6 +717,9 @@ impl SparkWalletAdapter {
         rec.address_rail_mode = CommunityLnurlMode::SharedFallbackDomain;
         rec.active_address_source = ActiveLightningAddressSource::PermanentKijiji;
         rec.updated_at_unix = now_unix;
+        if slot == ProfileSlot::Shop && changed {
+            rec.payout_target_changed_at_unix = Some(now_unix);
+        }
         rec.fallback_notice = Some(format!(
             "Active Lightning Address restored to your permanent Kijiji address ({perm})."
         ));
@@ -1014,6 +1027,105 @@ impl SparkWalletAdapter {
         }
     }
 
+    /// Overrides the deterministic offline fee quote in sats for TOCTOU / fee-cap / dust-exit tests.
+    #[cfg(any(test, feature = "test-fault-injection"))]
+    pub fn set_simulated_quote_fee_sats(&self, fee_sats: Option<u64>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.simulated_quote_fee_sats = fee_sats;
+        }
+    }
+
+    /// Computes a deterministic offline pre-broadcast [`SparkPaymentQuote`] for default/R3 test builds
+    /// using the exact same Bitcoin-only rail validation, fee-ratio, dust-exit, and 4-char L1 chunking
+    /// logic enforced on the live Spark path (`SEC-FC-06`).
+    pub fn prepare_offline_payment_quote(
+        &self,
+        raw_target: &str,
+        amount_sats_opt: Option<u64>,
+        pending_reserved_extra_sats: u64,
+        trace_id: &str,
+    ) -> Result<SparkPaymentQuote, DomainError> {
+        let trimmed = raw_target.trim();
+        let resolved_amount = match amount_sats_opt {
+            Some(amt) => {
+                if amt == 0 || amt > MAX_INVOICE_SATS {
+                    return Err(DomainError::new(
+                        ErrorCode::WalletInvoiceMalformed,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail("quote amount_sats must be within 1..=100_000_000 sats"));
+                }
+                amt
+            }
+            None => {
+                // Allow amount-bearing mainnet BOLT11 invoices to omit explicit amount_sats.
+                if trimmed.to_ascii_lowercase().starts_with("lnbc") {
+                    validate_mainnet_bolt11(trimmed, trace_id)?.ok_or_else(|| {
+                        DomainError::new(
+                            ErrorCode::WalletInvoiceMalformed,
+                            MODULE_BOUNDARY,
+                            trace_id,
+                        )
+                        .with_detail("amount_sats is required for amountless BOLT11 invoice")
+                    })?
+                } else {
+                    return Err(DomainError::new(
+                        ErrorCode::WalletInvoiceMalformed,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail("amount_sats is required for non-invoice payment target"));
+                }
+            }
+        };
+
+        let validated = validate_bitcoin_payment_target(trimmed, resolved_amount, trace_id)?;
+        let (available_balance_sats, fee_override) = {
+            let guard = self.state.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, MODULE_BOUNDARY, trace_id)
+            })?;
+            let avail = guard
+                .available_balance_sats()
+                .saturating_sub(pending_reserved_extra_sats);
+            (avail, guard.simulated_quote_fee_sats)
+        };
+
+        let (rail, default_fee_sats, fee_is_upper_bound_estimate, l1_address_chunks) =
+            match validated.kind {
+                PaymentTargetKind::SparkAddress => (PaymentQuoteRail::Spark, 0u64, false, Vec::new()),
+                PaymentTargetKind::Bolt11Mainnet
+                | PaymentTargetKind::LnurlHttps
+                | PaymentTargetKind::LightningAddress => {
+                    let est = if resolved_amount >= 100 { 10 } else { 1 };
+                    (PaymentQuoteRail::Lightning, est, true, Vec::new())
+                }
+                PaymentTargetKind::BitcoinL1Mainnet => (
+                    PaymentQuoteRail::OnchainL1,
+                    350u64,
+                    true,
+                    chunk_l1_address_4(&validated.canonical_target),
+                ),
+            };
+        let estimated_fee_sats = fee_override.unwrap_or(default_fee_sats);
+        let fee_ratio_bps = compute_fee_ratio_bps(resolved_amount, estimated_fee_sats);
+        let dust_exit_warning = rail == PaymentQuoteRail::OnchainL1
+            && (fee_ratio_bps > L1_EXIT_FEE_RATIO_WARN_BPS
+                || is_dust_exit_warning(available_balance_sats, estimated_fee_sats));
+
+        Ok(SparkPaymentQuote {
+            rail,
+            amount_sats: resolved_amount,
+            estimated_fee_sats,
+            fee_ratio_bps,
+            dust_exit_warning,
+            max_fee_sats_default: default_max_fee_sats(resolved_amount),
+            l1_address_chunks,
+            available_balance_sats,
+            fee_is_upper_bound_estimate,
+        })
+    }
+
     /// Credits an incoming settled payment idempotently using checked integer addition.
     pub fn credit_incoming_payment(
         &self,
@@ -1266,6 +1378,7 @@ impl SparkWalletAdapter {
         guard.balance_sats = 0;
         guard.invoice_seq = 0;
         guard.settlement_mode = SparkSettlementMode::Immediate;
+        guard.simulated_quote_fee_sats = None;
     }
 }
 

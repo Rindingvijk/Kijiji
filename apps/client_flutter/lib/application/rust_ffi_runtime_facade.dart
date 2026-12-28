@@ -22,7 +22,8 @@ import '../core/security/native_security_channels.dart'
     show KeystoreVaultChannel, ScreenSecurityChannel;
 import '../core/security/security_guards.dart';
 import 'app_runtime_facade.dart';
-import 'runtime_bootstrap.dart' show NativeStorageInitResult;
+import 'runtime_bootstrap.dart'
+    show NativeStorageInitResult, applyCompileTimeSparkApiKeyIfNeeded;
 
 export 'runtime_bootstrap.dart' show NativeStorageInitResult;
 
@@ -1126,6 +1127,13 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   bool _cachedLiveSparkConnected = false;
   String _cachedWalletBackendMode = 'offline_pilot_preview';
   bool _cachedLiveLnurlEnabled = false;
+  String? _cachedSparkSyncError;
+  String? _cachedSparkLnurlDomain;
+  bool _hasCustomSparkApiKeyOverride = false;
+  bool _userExplicitlyManagedSparkApiKey = false;
+  bool _personalPlatformNip05Exposed = false;
+  bool _shopPlatformNip05Exposed = false;
+  final Map<String, int> _cachedRustZapTotalsLocal = <String, int>{};
   int? _cachedHomeCompletedLessons;
   int? _cachedHomeTotalLessons;
   bool _cachedFiatDisplaySuppressedByUser = false;
@@ -1402,6 +1410,17 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   String? get fallbackNotice => _cachedFallbackNotice;
 
   @override
+  bool get hasCustomSparkApiKeyOverride => _hasCustomSparkApiKeyOverride;
+
+  @override
+  bool get userExplicitlyManagedSparkApiKey =>
+      _userExplicitlyManagedSparkApiKey;
+
+  @override
+  bool isPlatformNip05PubliclyExposed({required bool isShop}) =>
+      isShop ? _shopPlatformNip05Exposed : _personalPlatformNip05Exposed;
+
+  @override
   void clearFallbackNotice() {
     _cachedFallbackNotice = null;
   }
@@ -1496,6 +1515,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     _cachedTouristCanPostGeneral = false;
     _cachedPrivateDms.clear();
     _rustPostZapDeltas.clear();
+    _cachedRustZapTotalsLocal.clear();
     _inFlightBlossomHydrations.clear();
     _cachedLiveMapConfig = null;
     _cachedLiveCommunityMapMerchants.clear();
@@ -1572,6 +1592,12 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     _cachedLiveSparkConnected = false;
     _cachedWalletBackendMode = 'offline_pilot_preview';
     _cachedLiveLnurlEnabled = false;
+    _cachedSparkSyncError = null;
+    _cachedSparkLnurlDomain = null;
+    _hasCustomSparkApiKeyOverride = false;
+    _personalPlatformNip05Exposed = false;
+    _shopPlatformNip05Exposed = false;
+    _cachedRustZapTotalsLocal.clear();
     _cachedHomeCompletedLessons = null;
     _cachedHomeTotalLessons = null;
     _cachedFiatDisplaySuppressedByUser = false;
@@ -1977,6 +2003,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
           // Non-fatal; syncActiveCommunity/loadPublicRelays will retry.
         }
       }
+      applyCompileTimeSparkApiKeyIfNeeded(this);
       return WalletOperationResult(
         success: true,
         message: (resp['message'] as String?) ?? 'Spend PIN unlocked.',
@@ -2021,6 +2048,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       AppRuntimeFacade.zeroizeByteBuffer(cmdUtf8);
     }
     if (resp['status'] == 'ok') {
+      applyCompileTimeSparkApiKeyIfNeeded(this);
       return WalletOperationResult(
         success: true,
         message: (resp['message'] as String?) ?? 'Shop Spend PIN unlocked.',
@@ -2139,6 +2167,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     if (w.containsKey('live_lnurl_enabled')) {
       _cachedLiveLnurlEnabled = w['live_lnurl_enabled'] == true;
     }
+    _cachedSparkSyncError = _nonEmptyString(w['spark_sync_error']);
+    _cachedSparkLnurlDomain = _nonEmptyString(w['spark_lnurl_domain']);
     if (w.containsKey('fiat_display_suppressed_by_user')) {
       _cachedFiatDisplaySuppressedByUser =
           w['fiat_display_suppressed_by_user'] == true;
@@ -2356,6 +2386,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         liveSparkConnected: _cachedLiveSparkConnected,
         walletBackendMode: _cachedWalletBackendMode,
         liveLnurlEnabled: _cachedLiveLnurlEnabled,
+        sparkSyncError: _cachedSparkSyncError,
+        sparkLnurlDomain: _cachedSparkLnurlDomain,
         fiatDisplaySuppressedByUser: _cachedFiatDisplaySuppressedByUser,
         preferredCurrencyOverride: _cachedPreferredCurrencyOverride,
         quickZapDefaultSats: _cachedQuickZapDefaultSats,
@@ -2438,6 +2470,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       liveSparkConnected: _cachedLiveSparkConnected,
       walletBackendMode: _cachedWalletBackendMode,
       liveLnurlEnabled: _cachedLiveLnurlEnabled,
+      sparkSyncError: _cachedSparkSyncError,
+      sparkLnurlDomain: _cachedSparkLnurlDomain,
       fiatDisplaySuppressedByUser: _cachedFiatDisplaySuppressedByUser,
       preferredCurrencyOverride: _cachedPreferredCurrencyOverride,
       quickZapDefaultSats: _cachedQuickZapDefaultSats,
@@ -2564,6 +2598,249 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   }
 
   @override
+  Future<PaymentQuoteResult> preparePaymentQuote({
+    ProfileSlot slot = ProfileSlot.personal,
+    required String target,
+    int? amountSats,
+  }) async {
+    _ensureOpen();
+    _guardNoNul(target, 'target');
+    final String traceId = 'dart-ffi-quote-${_cmdCounter++}';
+    final Map<String, dynamic> cmd = <String, dynamic>{
+      'command': 'prepare_payment_quote',
+      'slot': slot.wireName,
+      'target': target.trim(),
+      if (amountSats != null) 'amount_sats': amountSats,
+    };
+    final Map<String, dynamic> resp = isLiveNetworkEnabled
+        ? await _dispatchAsyncJsonCommand(cmd, traceId)
+        : _lib.dispatch(_handle, cmd, traceId);
+    if (resp['status'] == 'ok') {
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+      if (dto != null) {
+        return PaymentQuoteResult(
+          success: true,
+          message: 'Quote ready.',
+          quote: PaymentQuoteModel.fromJson(dto),
+          traceId: traceId,
+        );
+      }
+      return PaymentQuoteResult(
+        success: false,
+        errorCode: 'WALLET_INVOICE_MALFORMED',
+        message: 'Could not parse fee quote.',
+        traceId: traceId,
+      );
+    }
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
+    return PaymentQuoteResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  @override
+  Future<HomeSnapshot> syncWalletBalance({
+    ProfileSlot slot = ProfileSlot.personal,
+  }) async {
+    _ensureOpen();
+    final String traceId = 'dart-ffi-sync-bal-${_cmdCounter++}';
+    final Map<String, dynamic> cmd = <String, dynamic>{
+      'command': 'sync_wallet_balance',
+      'slot': slot.wireName,
+    };
+    final Map<String, dynamic> resp = isLiveNetworkEnabled
+        ? await _dispatchAsyncJsonCommand(cmd, traceId)
+        : _lib.dispatch(_handle, cmd, traceId);
+    if (resp['status'] == 'ok') {
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+      if (dto != null) {
+        _hydrateWalletMetaFromMap(dto);
+      }
+    }
+    return loadHomeSnapshot();
+  }
+
+  @override
+  Future<PlatformNip05SyncResult> syncPlatformNip05({
+    required ProfileSlot slot,
+    required String handle,
+    required bool exposePublicNip05,
+  }) async {
+    _ensureOpen();
+    _guardNoNul(handle, 'handle');
+    final String traceId = 'dart-ffi-plat-nip05-${_cmdCounter++}';
+    final Map<String, dynamic> cmd = <String, dynamic>{
+      'command': 'sync_platform_nip05',
+      'slot': slot.wireName,
+      'handle': handle.trim(),
+      'expose_public_nip05': exposePublicNip05,
+    };
+    final Map<String, dynamic> resp = isLiveNetworkEnabled
+        ? await _dispatchAsyncJsonCommand(cmd, traceId)
+        : _lib.dispatch(_handle, cmd, traceId);
+    if (resp['status'] == 'ok') {
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+      final bool exposed = dto?['expose_public_nip05'] == true;
+      final String domain =
+          _nonEmptyString(dto?['domain']) ?? _cachedPlatformLnurlDomain;
+      if (slot == ProfileSlot.shop) {
+        _shopPlatformNip05Exposed = exposed;
+      } else {
+        _personalPlatformNip05Exposed = exposed;
+      }
+      try {
+        _refreshProfileStateFromRust();
+      } on Object {
+        // Non-fatal if profile cache refresh races teardown.
+      }
+      return PlatformNip05SyncResult(
+        success: true,
+        slot: slot,
+        handleNormalized: _nonEmptyString(dto?['handle_normalized']),
+        nip05: _nonEmptyString(dto?['nip05']),
+        domain: domain,
+        exposePublicNip05: exposed,
+        syncedLive: dto?['synced_live'] == true,
+        message: exposed
+            ? 'Public verification badge enabled.'
+            : 'Public verification badge hidden.',
+        traceId: traceId,
+      );
+    }
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
+    return PlatformNip05SyncResult(
+      success: false,
+      slot: slot,
+      domain: _cachedPlatformLnurlDomain,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  @override
+  Future<PlatformNip05SyncResult> releasePlatformNip05({
+    required ProfileSlot slot,
+  }) async {
+    _ensureOpen();
+    final String traceId = 'dart-ffi-plat-nip05-del-${_cmdCounter++}';
+    final Map<String, dynamic> cmd = <String, dynamic>{
+      'command': 'release_platform_nip05',
+      'slot': slot.wireName,
+    };
+    final Map<String, dynamic> resp = isLiveNetworkEnabled
+        ? await _dispatchAsyncJsonCommand(cmd, traceId)
+        : _lib.dispatch(_handle, cmd, traceId);
+    if (resp['status'] == 'ok') {
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+      final String domain =
+          _nonEmptyString(dto?['domain']) ?? _cachedPlatformLnurlDomain;
+      if (slot == ProfileSlot.shop) {
+        _shopPlatformNip05Exposed = false;
+      } else {
+        _personalPlatformNip05Exposed = false;
+      }
+      try {
+        _refreshProfileStateFromRust();
+      } on Object {
+        // Non-fatal if profile cache refresh races teardown.
+      }
+      return PlatformNip05SyncResult(
+        success: true,
+        slot: slot,
+        domain: domain,
+        exposePublicNip05: false,
+        released: dto?['released'] == true,
+        syncedLive: dto?['synced_live'] == true,
+        message: 'Public verification badge turned off.',
+        traceId: traceId,
+      );
+    }
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
+    return PlatformNip05SyncResult(
+      success: false,
+      slot: slot,
+      domain: _cachedPlatformLnurlDomain,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  @override
+  WalletOperationResult configureSparkApiKey(
+    String apiKey, {
+    bool isUserOverride = true,
+  }) {
+    _ensureOpen();
+    final String traceId = 'dart-ffi-spark-key-${_cmdCounter++}';
+    if (isWebSurface) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'KEYSTORE_UNAVAILABLE',
+        message: 'Mobile app required.',
+        traceId: traceId,
+      );
+    }
+    _guardNoNul(apiKey, 'apiKey');
+    Uint8List? cmdUtf8;
+    final Map<String, dynamic> resp;
+    try {
+      cmdUtf8 = _buildSensitiveCommandUtf8Bytes(<String, Object?>{
+        'command': 'configure_spark_api_key',
+        'api_key': apiKey.trim(),
+      });
+      resp = _lib.dispatchUtf8Bytes(_handle, cmdUtf8, traceId);
+    } finally {
+      AppRuntimeFacade.zeroizeByteBuffer(cmdUtf8);
+    }
+    if (resp['status'] == 'ok') {
+      if (isUserOverride) {
+        _userExplicitlyManagedSparkApiKey = true;
+      }
+      final bool active = apiKey.trim().isNotEmpty;
+      _hasCustomSparkApiKeyOverride = active;
+      return WalletOperationResult(
+        success: true,
+        message: active
+            ? 'Custom key saved in RAM.'
+            : 'Custom key cleared from RAM.',
+        traceId: traceId,
+      );
+    }
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
+    return WalletOperationResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  @override
   WalletOperationResult executeSendPayment(
     String target,
     int amountSats, {
@@ -2574,6 +2851,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     String? idempotencyKey,
     ProfileSlot slot = ProfileSlot.personal,
     bool confirmedShopWallet = false,
+    int? maxFeeSats,
+    bool confirmedDustExitWarning = false,
   }) {
     _ensureOpen();
     _guardNoNul(target, 'target');
@@ -2602,6 +2881,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       if (confirmedTargetSha256 != null &&
           confirmedTargetSha256.trim().isNotEmpty)
         'confirmed_target_sha256': confirmedTargetSha256.trim(),
+      if (maxFeeSats != null) 'max_fee_sats': maxFeeSats,
+      if (confirmedDustExitWarning) 'confirmed_dust_exit_warning': true,
     };
     final Map<String, dynamic> resp = _lib.dispatch(
       _handle,
@@ -2661,6 +2942,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     int? relayPayoutTargetUpdatedAtUnix,
     String? confirmedTargetSha256,
     String? idempotencyKey,
+    int? maxFeeSats,
   }) {
     _ensureOpen();
     _guardNoNul(recipientPubkey, 'recipientPubkey');
@@ -2712,6 +2994,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         'confirmed_target_sha256': confirmedTargetSha256.trim(),
       if (relayPayoutTargetUpdatedAtUnix != null)
         'relay_payout_target_updated_at_unix': relayPayoutTargetUpdatedAtUnix,
+      if (maxFeeSats != null) 'max_fee_sats': maxFeeSats,
     };
 
     final Map<String, dynamic> resp = _lib.dispatch(_handle, cmd, traceId);
@@ -3430,6 +3713,13 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       cachedTrendingLikeCounts: _cachedTrendingLikeCounts,
     );
 
+    final int envZaps = (env['zaps_sats'] as num?)?.toInt() ?? 0;
+    final int stateZaps =
+        isInternational ? 0 : (_cachedRustZapTotalsLocal[id] ?? 0);
+    final int rustZaps = envZaps > stateZaps ? envZaps : stateZaps;
+    final int deltaZaps = _rustPostZapDeltas[id] ?? 0;
+    final int resolvedZapsSats = rustZaps > deltaZaps ? rustZaps : deltaZaps;
+
     return TownsquarePostItem(
       id: id,
       kind: postKind,
@@ -3445,7 +3735,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       repliesCount: postReplies.length,
       repostsCount: _cachedRepostCounts[id] ?? 0,
       likesCount: resolvedLikesCount,
-      zapsSats: _rustPostZapDeltas[id] ?? 0,
+      zapsSats: resolvedZapsSats,
       hasPhoto: resolvedImageRefs.isNotEmpty ||
           cachedPhotos.isNotEmpty ||
           externalMediaUrls.isNotEmpty ||
@@ -3759,6 +4049,19 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       cachedLikeCounts: _cachedLikeCounts,
       cachedTrendingLikeCounts: _cachedTrendingLikeCounts,
     );
+
+    _cachedRustZapTotalsLocal.clear();
+    if (dto['zap_totals_sats'] is Map<dynamic, dynamic>) {
+      (dto['zap_totals_sats'] as Map<dynamic, dynamic>).forEach(
+        (dynamic k, dynamic v) {
+          final String key = k.toString().trim();
+          final int? sats = (v as num?)?.toInt();
+          if (key.isNotEmpty && sats != null && sats >= 0) {
+            _cachedRustZapTotalsLocal[key] = sats;
+          }
+        },
+      );
+    }
 
     _cachedEventRsvpCounts.clear();
     _cachedEventGoingIds.clear();
@@ -10455,6 +10758,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       final String? pubkey = resp['message'] as String?;
       if (!_disposing && !_disposed) {
         try {
+          applyCompileTimeSparkApiKeyIfNeeded(this);
           _refreshProfileStateFromRust();
         } on StateError {
           // Ignore if disposed concurrently.
@@ -10767,6 +11071,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         }
         if (!_disposing && !_disposed) {
           try {
+            applyCompileTimeSparkApiKeyIfNeeded(this);
             _hydrateOrSeedPublicRelaysFromRust();
             _refreshProfileStateFromRust();
             _queryRawWalletSnapshot();

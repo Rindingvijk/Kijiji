@@ -60,7 +60,7 @@ void main() {
         'Static guard: zero hardcoded platform domain literals in lib/presentation/** or rust_ffi_runtime_facade.dart',
         () {
       final RegExp forbidden = RegExp(
-        r'rindingvijk\.com|kijiji\.app|joinkijiji\.com',
+        r'rindingvijk\.com|getkijiji\.com|kijiji\.app|joinkijiji\.com',
         caseSensitive: false,
       );
       final List<String> violations = <String>[];

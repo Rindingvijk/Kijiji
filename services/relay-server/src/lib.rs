@@ -9,6 +9,7 @@
 //! - `tombstone_ledger`: Immutable Backup Purge Tombstone Ledger
 //! - `sovereign_export`: 1-click signed Sovereign Exit Export & fresh-DB round-trip verifier
 //! - `live_revocation`: Active WS subscription `CLOSED`-before-`EVENT` teardown
+//! - `platform_nip05`: Neutral `getkijiji.com` Platform `NIP-05` Registry mode (`PCA_SERVER_MODE=platform_nip05`, `ADR-0006` §18.4, `SEC-FC-11`)
 //!
 //! Tier-2 Transport Module:
 //! - `ws_transport`: Axum HTTP/WebSocket loop, dual-engine EventStore, Embedded Blossom (`0` `lopdf` deps)
@@ -20,6 +21,7 @@ pub mod db;
 pub mod live_revocation;
 pub mod map_merchants;
 pub mod map_tiles;
+pub mod platform_nip05;
 pub mod sovereign_export;
 pub mod startup_preflight;
 pub mod tombstone_ledger;

@@ -17,6 +17,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
 import '../../application/screen_security_controller.dart';
+import '../../l10n/app_strings.dart';
 import '../theme.dart';
 import '../widgets/blossom_image.dart';
 import '../widgets/empty_state_sticker.dart';
@@ -108,6 +109,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
   bool _isUploadingPhoto = false;
   bool _uploadingBanner = false;
   bool _isHydratingFromNostr = false;
+  bool _isSyncingNip05 = false;
   final Set<bool> _clearedAvatarSlots = <bool>{};
   final Set<bool> _clearedCoverSlots = <bool>{};
   bool _hasShopPinSensitiveLock = false;
@@ -589,9 +591,8 @@ class _EditProfilePageState extends State<EditProfilePage> {
         _statusTraceId = null;
         _statusIsError = false;
       } else {
-        _statusMessage = res.errorCode != null
-            ? '${res.message} (${res.errorCode})'
-            : res.message;
+        _statusMessage =
+            _friendlyProfileWalletError(res.errorCode, res.message);
         _statusTraceId = res.traceId;
         _statusIsError = true;
       }
@@ -599,6 +600,24 @@ class _EditProfilePageState extends State<EditProfilePage> {
     if (res.success) {
       widget.onStateChanged();
     }
+  }
+
+  String _friendlyProfileWalletError(String? errorCode, String message) {
+    final String code = (errorCode ?? '').trim().toUpperCase();
+    if (code.startsWith('WALLET_') ||
+        code == 'PIN_LOCKED_COOLDOWN' ||
+        code == 'MERCHANT_POS_PAYOUT_EDIT_FORBIDDEN' ||
+        code == 'KEYSTORE_UNAVAILABLE') {
+      return friendlyWalletErrorMessage(
+        resolveAppLanguage(context),
+        code,
+        message,
+      );
+    }
+    final String clean = message.trim();
+    return clean.isNotEmpty
+        ? clean
+        : friendlyWalletErrorMessage(resolveAppLanguage(context), code);
   }
 
   Future<void> _selectActiveAddressSource(
@@ -634,9 +653,8 @@ class _EditProfilePageState extends State<EditProfilePage> {
         _statusTraceId = null;
         _statusIsError = false;
       } else {
-        _statusMessage = res.errorCode != null
-            ? '${res.message} (${res.errorCode})'
-            : res.message;
+        _statusMessage =
+            _friendlyProfileWalletError(res.errorCode, res.message);
         _statusTraceId = res.traceId;
         _statusIsError = true;
       }
@@ -646,14 +664,117 @@ class _EditProfilePageState extends State<EditProfilePage> {
     }
   }
 
+  String? _permanentPlatformHandle() {
+    final String platformDomain =
+        widget.facade.platformLnurlDomain.trim().toLowerCase();
+    final String? perm = _activeProfile.permanentLud16?.trim().toLowerCase();
+    if (perm != null && perm.contains('@')) {
+      final List<String> parts = perm.split('@');
+      if (parts.length == 2 &&
+          parts[1] == platformDomain &&
+          parts[0].isNotEmpty) {
+        return parts[0];
+      }
+    }
+    final String? direct = _activeProfile.handle?.trim().toLowerCase();
+    if (direct != null && direct.isNotEmpty) {
+      return direct;
+    }
+    final String? cur = _activeProfile.lud16?.trim().toLowerCase();
+    if (cur != null && cur.contains('@')) {
+      final List<String> parts = cur.split('@');
+      if (parts.length == 2 &&
+          parts[1] == platformDomain &&
+          parts[0].isNotEmpty) {
+        return parts[0];
+      }
+    }
+    return null;
+  }
+
+  Future<void> _togglePlatformNip05(bool enable) async {
+    if (_isSyncingNip05) return;
+    if (!_unlockShopPinIfEntered()) {
+      return;
+    }
+    final ProfileSlot slot = _isShop ? ProfileSlot.shop : ProfileSlot.personal;
+    final String? handle = _permanentPlatformHandle();
+    if (enable && (handle == null || handle.isEmpty)) {
+      setState(() {
+        _statusMessage = 'Claim your permanent address above first.';
+        _statusTraceId = null;
+        _statusIsError = true;
+      });
+      return;
+    }
+    setState(() {
+      _isSyncingNip05 = true;
+      _statusMessage = null;
+      _statusTraceId = null;
+      _statusIsError = false;
+    });
+    try {
+      PlatformNip05SyncResult res = enable
+          ? await widget.facade.syncPlatformNip05(
+              slot: slot,
+              handle: handle!,
+              exposePublicNip05: true,
+            )
+          : await widget.facade.releasePlatformNip05(slot: slot);
+      if (!res.success &&
+          _isShop &&
+          res.errorCode == 'PIN_LOCKED_COOLDOWN' &&
+          mounted) {
+        final bool unlocked = await _promptShopPinDialog();
+        if (!mounted) return;
+        if (unlocked) {
+          res = enable
+              ? await widget.facade.syncPlatformNip05(
+                  slot: slot,
+                  handle: handle!,
+                  exposePublicNip05: true,
+                )
+              : await widget.facade.releasePlatformNip05(slot: slot);
+        }
+      }
+      if (!mounted) return;
+      setState(() {
+        _isSyncingNip05 = false;
+        if (res.success) {
+          _refreshProfileModelOnly();
+          _statusMessage = res.message;
+          _statusTraceId = null;
+          _statusIsError = false;
+        } else {
+          _statusMessage =
+              _friendlyProfileWalletError(res.errorCode, res.message);
+          _statusTraceId = res.traceId;
+          _statusIsError = true;
+        }
+      });
+      if (res.success) {
+        widget.onStateChanged();
+      }
+    } on Object {
+      if (!mounted) return;
+      setState(() {
+        _isSyncingNip05 = false;
+        _statusMessage = 'Could not update public verification right now.';
+        _statusTraceId = 'profile-nip05-error';
+        _statusIsError = true;
+      });
+    }
+  }
+
   Future<bool> _promptShopPinDialog() async {
     final ScreenSecurityController security = _resolveScreenSecurity();
-    await security.acquireSensitiveLock();
+    security.acquireSensitiveLock().ignore();
     try {
       if (!mounted) return false;
+      final AppLanguage lang = resolveAppLanguage(context);
       final String? enteredPin = await showDialog<String>(
         context: context,
-        builder: (BuildContext dialogContext) => const _ShopPinDialog(),
+        builder: (BuildContext dialogContext) => _ShopPinDialog(language: lang),
       );
       if (enteredPin == null || enteredPin.isEmpty) {
         return false;
@@ -662,16 +783,15 @@ class _EditProfilePageState extends State<EditProfilePage> {
           widget.facade.unlockShopSpendPin(enteredPin);
       if (!pinRes.success && mounted) {
         setState(() {
-          _statusMessage = pinRes.errorCode != null
-              ? '${pinRes.message} (${pinRes.errorCode})'
-              : pinRes.message;
+          _statusMessage =
+              _friendlyProfileWalletError(pinRes.errorCode, pinRes.message);
           _statusTraceId = pinRes.traceId;
           _statusIsError = true;
         });
       }
       return pinRes.success;
     } finally {
-      await security.releaseSensitiveLock();
+      security.releaseSensitiveLock().ignore();
     }
   }
 
@@ -1425,11 +1545,26 @@ class _EditProfilePageState extends State<EditProfilePage> {
     required HomeSnapshot snapshot,
     required ({String label, Color bg, Color fg, StiftIconId icon}) statusMeta,
   }) {
+    final AppLanguage lang = resolveAppLanguage(context);
+    final String platformDomain = widget.facade.platformLnurlDomain.trim();
+    final String? aliasDomain =
+        (_activeProfile.communityAliasLud16 != null &&
+                _activeProfile.communityAliasLud16!.contains('@'))
+            ? _activeProfile.communityAliasLud16!.split('@').last.trim()
+            : widget.facade.optionalCommunityAliasDomain?.trim();
     final bool hasAddress =
         _activeProfile.lud16 != null && _activeProfile.lud16!.isNotEmpty;
     final bool isExternalAddress =
         _activeProfile.lud16State == Lud16States.activeByoOverride;
     final String? railLabel = _addressRailLabel();
+    final bool slotBackupActive = _isShop
+        ? widget.facade.shopBackupState == WalletBackupState.active
+        : snapshot.isWalletUnlocked;
+    final String? permHandle = _permanentPlatformHandle();
+    final bool canTogglePlatformNip05 =
+        slotBackupActive && permHandle != null && permHandle.isNotEmpty;
+    final bool platformNip05Exposed =
+        widget.facade.isPlatformNip05PubliclyExposed(isShop: _isShop);
 
     return BorderlessCard(
       key: const Key('profile_lud16_section'),
@@ -1442,7 +1577,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
               KijijiStiftIcon(
                 StiftIconId.bolt,
                 size: 18,
-                color: KijijiTokens.accentBitcoin,
+                color: KijijiTokens.accentBitcoinInk,
               ),
               SizedBox(width: 6),
               Expanded(
@@ -1581,6 +1716,39 @@ class _EditProfilePageState extends State<EditProfilePage> {
                     ),
                   ),
                 ),
+              if (isExternalAddress)
+                Container(
+                  key: const Key('profile_external_address_active_indicator'),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                  decoration: BoxDecoration(
+                    color: KijijiTokens.statusCautionTint,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      const KijijiStiftIcon(
+                        StiftIconId.externalLink,
+                        size: 13,
+                        color: KijijiTokens.statusCaution,
+                      ),
+                      const SizedBox(width: 4),
+                      Flexible(
+                        child: Text(
+                          AppStrings.t(lang, 'external_addr_active_pill'),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w800,
+                            color: KijijiTokens.statusCaution,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
               if (_activeCommunity.isMockupFallbackDomain)
                 Container(
                   key: const Key('profile_domain_label'),
@@ -1674,18 +1842,21 @@ class _EditProfilePageState extends State<EditProfilePage> {
           Row(
             children: <Widget>[
               Expanded(
-                child: TextField(
-                  key: const Key('profile_handle_input'),
-                  controller: _handleController,
-                  focusNode: _handleFocus,
-                  autocorrect: false,
-                  enableSuggestions: false,
-                  scrollPadding: _keyboardSafeScrollPadding,
-                  decoration: _softInputDecoration(
-                    label: isExternalAddress
-                        ? 'Optional app address'
-                        : 'Choose your name',
-                    suffixText: '@${widget.facade.platformLnurlDomain}',
+                child: Directionality(
+                  textDirection: TextDirection.ltr,
+                  child: TextField(
+                    key: const Key('profile_handle_input'),
+                    controller: _handleController,
+                    focusNode: _handleFocus,
+                    autocorrect: false,
+                    enableSuggestions: false,
+                    scrollPadding: _keyboardSafeScrollPadding,
+                    decoration: _softInputDecoration(
+                      label: isExternalAddress
+                          ? 'Optional app address'
+                          : 'Choose your name',
+                      suffixText: '@$platformDomain',
+                    ),
                   ),
                 ),
               ),
@@ -1709,32 +1880,38 @@ class _EditProfilePageState extends State<EditProfilePage> {
             ],
           ),
 
-          // Optional Community Alias & Active Address Selector (`ADR-0006` §8 Amendment 1, `CR-M23-04`)
+          // Optional Community Alias & Active Address Selector (`ADR-0006` §8 Amendment 1, `DC-FC3-05`)
           if (widget.facade.optionalCommunityAliasDomain != null) ...<Widget>[
             const SizedBox(height: 12),
-            Text(
-              'Optional community alias (@${widget.facade.optionalCommunityAliasDomain})',
-              style: const TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w700,
-                color: KijijiTokens.inkSecondary,
+            Directionality(
+              textDirection: TextDirection.ltr,
+              child: Text(
+                'Optional community alias (@${widget.facade.optionalCommunityAliasDomain})',
+                style: const TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  color: KijijiTokens.inkSecondary,
+                ),
               ),
             ),
             const SizedBox(height: 6),
             Row(
               children: <Widget>[
                 Expanded(
-                  child: TextField(
-                    key: const Key('profile_alias_handle_input'),
-                    controller: _aliasHandleController,
-                    focusNode: _aliasHandleFocus,
-                    autocorrect: false,
-                    enableSuggestions: false,
-                    scrollPadding: _keyboardSafeScrollPadding,
-                    decoration: _softInputDecoration(
-                      label: 'Community alias',
-                      suffixText:
-                          '@${widget.facade.optionalCommunityAliasDomain}',
+                  child: Directionality(
+                    textDirection: TextDirection.ltr,
+                    child: TextField(
+                      key: const Key('profile_alias_handle_input'),
+                      controller: _aliasHandleController,
+                      focusNode: _aliasHandleFocus,
+                      autocorrect: false,
+                      enableSuggestions: false,
+                      scrollPadding: _keyboardSafeScrollPadding,
+                      decoration: _softInputDecoration(
+                        label: 'Community alias',
+                        suffixText:
+                            '@${widget.facade.optionalCommunityAliasDomain}',
+                      ),
                     ),
                   ),
                 ),
@@ -1769,7 +1946,12 @@ class _EditProfilePageState extends State<EditProfilePage> {
               children: <Widget>[
                 ChoiceChip(
                   key: const Key('profile_select_addr_permanent'),
-                  label: const Text('Permanent Address'),
+                  label: Text(
+                    AppStrings.t(lang, 'permanent_kijiji_addr_chip')
+                        .replaceAll('{domain}', platformDomain),
+                    maxLines: 2,
+                    softWrap: true,
+                  ),
                   selected: _activeProfile.activeAddressSource ==
                       ActiveLightningAddressSource.permanentKijiji,
                   onSelected: (_) => _selectActiveAddressSource(
@@ -1778,7 +1960,12 @@ class _EditProfilePageState extends State<EditProfilePage> {
                 ),
                 ChoiceChip(
                   key: const Key('profile_select_addr_alias'),
-                  label: const Text('Community Alias'),
+                  label: Text(
+                    AppStrings.t(lang, 'community_alias_chip')
+                        .replaceAll('{domain}', aliasDomain ?? ''),
+                    maxLines: 2,
+                    softWrap: true,
+                  ),
                   selected: _activeProfile.activeAddressSource ==
                       ActiveLightningAddressSource.communityAlias,
                   onSelected: (_) => _selectActiveAddressSource(
@@ -1786,6 +1973,49 @@ class _EditProfilePageState extends State<EditProfilePage> {
                   ),
                 ),
               ],
+            ),
+          ],
+
+          // Opt-In Public Platform Verification Badge (default OFF, gated on Decision A2 Active — `DC-FC3-05`)
+          if (platformDomain.isNotEmpty) ...<Widget>[
+            const SizedBox(height: 12),
+            Material(
+              key: const Key('profile_platform_nip05_card'),
+              color: KijijiTokens.surfacePaper,
+              borderRadius: BorderRadius.circular(14),
+              clipBehavior: Clip.antiAlias,
+              child: SwitchListTile(
+                key: const Key('profile_platform_nip05_switch'),
+                contentPadding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+                title: Text(
+                  AppStrings.t(lang, 'public_nip05_badge_title')
+                      .replaceAll('{domain}', platformDomain),
+                  style: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w800,
+                    color: KijijiTokens.inkPrimary,
+                  ),
+                ),
+                subtitle: Text(
+                  !slotBackupActive
+                      ? AppStrings.t(lang, 'public_nip05_backup_gate')
+                      : (!canTogglePlatformNip05
+                          ? AppStrings.t(lang, 'public_nip05_claim_first')
+                              .replaceAll('{domain}', platformDomain)
+                          : AppStrings.t(lang, 'public_nip05_badge_subtitle')
+                              .replaceAll('{domain}', platformDomain)),
+                  style: const TextStyle(
+                    fontSize: 11.5,
+                    height: 1.35,
+                    color: KijijiTokens.inkSecondary,
+                  ),
+                ),
+                value: platformNip05Exposed,
+                onChanged: (canTogglePlatformNip05 && !_isSyncingNip05)
+                    ? (bool next) => _togglePlatformNip05(next).ignore()
+                    : null,
+              ),
             ),
           ],
 
@@ -1905,7 +2135,9 @@ class _EditProfilePageState extends State<EditProfilePage> {
 }
 
 class _ShopPinDialog extends StatefulWidget {
-  const _ShopPinDialog();
+  const _ShopPinDialog({this.language = AppLanguage.en});
+
+  final AppLanguage language;
 
   @override
   State<_ShopPinDialog> createState() => _ShopPinDialogState();
@@ -1941,11 +2173,12 @@ class _ShopPinDialogState extends State<_ShopPinDialog> {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          const Text(
-            'Confirm your Shop PIN to update your shop payment address.',
-            style: TextStyle(
+          Text(
+            AppStrings.t(widget.language, 'shop_pin_dialog_72h_body'),
+            key: const Key('shop_pin_dialog_72h_notice'),
+            style: const TextStyle(
               fontSize: 13,
-              height: 1.35,
+              height: 1.38,
               color: KijijiTokens.inkSecondary,
             ),
           ),

@@ -1,0 +1,13 @@
+# Kijiji Neutral Platform VPS (`getkijiji.com`) — 5-Minute Non-Spending Healthcheck Timer
+[Unit]
+Description=Run Kijiji Platform Non-Spending Healthcheck Every 5 Minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+RandomizedDelaySec=20s
+AccuracySec=30s
+Unit=kijiji-platform-healthcheck.service
+
+[Install]
+WantedBy=timers.target

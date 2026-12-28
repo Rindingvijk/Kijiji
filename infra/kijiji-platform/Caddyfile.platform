@@ -1,0 +1,162 @@
+# Project_Communty_App — Neutral Kijiji Platform Hardened Caddy Edge (`getkijiji.com`)
+# Governed by ADR-0006 §18.4 & SEC-FC-12:
+#   - Automated ACME TLS 1.2/1.3, `admin off`, zero `Server` banner
+#   - R3.3 privacy-filtered JSON access logs deleting auth/secret headers, client IPs & `uri_query`
+#   - Mode B Breez Hosted LNURL Reverse Proxy (replace-only headers) + commented Mode A self-hosted swap
+#   - Isolated neutral `platform-nip05` registry (`/.well-known/nostr.json`, `/api/v1/platform/nip05/*`)
+#   - Strictly allowlisted read-only `/download/*` releases (`GET`/`HEAD` only, `attachment` on `.apk`)
+#   - Static Astro documentation portal on `https://docs.getkijiji.com` with strict CSP
+
+{
+	admin off
+	email {$ACME_EMAIL}
+}
+
+(r3_privacy_access_log) {
+	log {
+		format filter {
+			wrap json
+			fields {
+				request>headers>X-Breez-Reverse-Proxy-Shared-Secret delete
+				request>headers>Authorization delete
+				request>headers>X-Nostr-Auth delete
+				request>headers>Cookie delete
+				request>headers>X-Forwarded-For delete
+				request>headers>X-Real-Ip delete
+				request>remote_ip delete
+				request>client_ip delete
+				request>uri_query delete
+				request>uri regexp "\\?.*$" ""
+			}
+		}
+	}
+}
+
+# ---------------------------------------------------------------------------
+# 1. Neutral Platform Root (`https://getkijiji.com`): LNURL + NIP-05 + /download/
+# ---------------------------------------------------------------------------
+https://{$PCA_PLATFORM_DOMAIN:getkijiji.com} {
+	import r3_privacy_access_log
+
+	tls {
+		protocols tls1.2 tls1.3
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		Content-Security-Policy "default-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+		Referrer-Policy "no-referrer"
+		X-Content-Type-Options "nosniff"
+		Permissions-Policy "geolocation=(), camera=(), microphone=(), payment=(), usb=()"
+	}
+	header -Server
+
+	# Hard-block external access to internal health/readiness probes, metrics, admin, or WS routes
+	@blocked_internal {
+		path /health /health/* /healthz /healthz/* /readyz /readyz/* /metrics /metrics/* /admin /admin/* /ws /ws/*
+	}
+	handle @blocked_internal {
+		respond 404
+	}
+
+	# Mode B Breez Hosted LNURL Reverse Proxy (`/.well-known/lnurlp/*`, `/lnurlp/*`, `/lnurlpay/*`)
+	# Replace-only `header_up` (NEVER `+` append!) strips any client-spoofed shared secret or XFF hop.
+	@breez_lnurl {
+		path /.well-known/lnurlp/* /lnurlp/* /lnurlpay/*
+	}
+	handle @breez_lnurl {
+		request_body {
+			max_size 64KB
+		}
+		reverse_proxy https://breez.tips {
+			header_up Host {$PCA_PLATFORM_DOMAIN:getkijiji.com}
+			header_up X-Breez-Reverse-Proxy-Shared-Secret {$BREEZ_PROXY_SHARED_SECRET}
+			header_up X-Forwarded-For {remote_host}
+			transport http {
+				tls_server_name breez.tips
+			}
+		}
+		# Mode A Self-Hosted `breez-lnurl` Exit Swap (full sovereignty escape hatch):
+		# Comment out `reverse_proxy https://breez.tips { ... }` above and uncomment below:
+		# reverse_proxy breez-lnurl:8081 {
+		# 	header_up Host {$PCA_PLATFORM_DOMAIN:getkijiji.com}
+		# 	header_up X-Forwarded-For {remote_host}
+		# }
+	}
+
+	# Neutral Platform NIP-05 Registry (`/.well-known/nostr.json` & `/api/v1/platform/nip05/*`)
+	@platform_nip05 {
+		path /.well-known/nostr.json /api/v1/platform/nip05/*
+	}
+	handle @platform_nip05 {
+		request_body {
+			max_size 64KB
+		}
+		reverse_proxy platform-nip05:8080 {
+			header_up X-Forwarded-For {remote_host}
+		}
+	}
+
+	# Signed FOSS Release Downloads (`/download/*`): GET/HEAD only, strict filename allowlist, zero `..`
+	@download_traversal {
+		path /download/*..*
+	}
+	handle @download_traversal {
+		respond 404
+	}
+
+	@download_allowed {
+		method GET HEAD
+		path_regexp dl ^/download/[A-Za-z0-9][A-Za-z0-9._-]*\.(apk|txt|asc|minisig|sha256)$
+	}
+	@download_apk path *.apk
+	handle @download_allowed {
+		header @download_apk Content-Disposition "attachment"
+		header {
+			Content-Security-Policy "default-src 'none'; sandbox"
+			X-Content-Type-Options "nosniff"
+			Referrer-Policy "no-referrer"
+			Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		}
+		uri strip_prefix /download
+		root * /srv/download
+		file_server
+	}
+
+	# Fail-closed 404 on every unmatched path or disallowed method
+	handle {
+		respond 404
+	}
+}
+
+# ---------------------------------------------------------------------------
+# 2. Static Astro Documentation Portal (`https://docs.getkijiji.com`)
+# ---------------------------------------------------------------------------
+https://docs.{$PCA_PLATFORM_DOMAIN:getkijiji.com} {
+	import r3_privacy_access_log
+
+	tls {
+		protocols tls1.2 tls1.3
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+		Referrer-Policy "no-referrer"
+		X-Content-Type-Options "nosniff"
+		Permissions-Policy "geolocation=(), camera=(), microphone=(), payment=(), usb=()"
+	}
+	header -Server
+
+	@docs_methods {
+		method GET HEAD
+	}
+	handle @docs_methods {
+		root * /srv/docs-site/dist
+		file_server
+	}
+
+	handle {
+		respond 405
+	}
+}

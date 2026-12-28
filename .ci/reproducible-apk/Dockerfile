@@ -1,8 +1,9 @@
 # Project_Communty_App — Hermetic `--network=none` Reproducible FOSS Android APK Builder (GC5-09)
-# Governed by ADR-0002 §4 #2, ADR-0005 §4 #4, SEC-P3-04:
-#   - Digest-pinned Rust 1.100.1 Bookworm base + SHA-verified Flutter 3.50.2 & Android SDK 36 / NDK 28.2.13676358
+# Governed by ADR-0002 §4 #2, ADR-0005 §4 #4, ADR-0006 §18.4, SEC-P3-04, SEC-P5S4D-05, SEC-FC-07:
+#   - Digest-pinned Rust 1.100.1 Bookworm base + SHA-256 verified Flutter 3.50.2 & Android SDK 36 / NDK 28.2.13676358
+#   - Pinned Debian Bookworm `protobuf-compiler` (`protoc`) + `libprotobuf-dev` for offline `--network=none` Spark protobuf builds
 #   - Pre-baked read-only offline caches under /opt/pca-cache/ (Cargo, Pub, Gradle)
-#   - Zero signing keystores, zero CI signing secrets, zero GMS/Firebase/Play Services dependencies
+#   - Zero signing keystores, zero CI signing secrets, zero Breez API keys, zero GMS/Firebase/Play Services dependencies
 
 FROM rust:1.100.1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc
 
@@ -19,7 +20,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     ANDROID_SDK_ROOT=/opt/android-sdk \
     PATH="/opt/flutter/bin:/opt/android-sdk/cmdline-tools/latest/bin:/opt/android-sdk/platform-tools:/opt/android-sdk/build-tools/36.0.0:${PATH}"
 
-# 1. Install pinned Debian Bookworm build dependencies (Java 17, Node.js, Python 3, Clang/LLD, ZIP/Git).
+# 1. Install pinned Debian Bookworm build dependencies (Java 17, Node.js, Python 3, Clang/LLD, protoc, ZIP/Git).
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         openjdk-17-jdk-headless \
@@ -35,6 +36,8 @@ RUN apt-get update \
         clang \
         lld \
         pkg-config \
+        protobuf-compiler \
+        libprotobuf-dev \
         libglu1-mesa \
     && rm -rf /var/lib/apt/lists/*
 
@@ -56,11 +59,11 @@ RUN git config --global --add safe.directory /opt/flutter \
     && dart --disable-analytics \
     && flutter --suppress-analytics --no-version-check precache --android
 
-# 4. Install & SHA-1 verify Android cmdline-tools 24.0 and pin SDK 36 + Build-Tools 36.0.0 + NDK 28.2.13676358.
+# 4. Install & SHA-256 verify Android cmdline-tools 24.0 (`SEC-P5S4D-05` closure) and pin SDK 36 + Build-Tools 36.0.0 + NDK 28.2.13676358.
 ARG CMDLINE_TOOLS_URL="https://dl.google.com/android/repository/commandlinetools-linux-17093898_latest.zip"
-ARG CMDLINE_TOOLS_SHA1="004febf4fc1c08a429c3a8bb9811ce5b48c69652"
+ARG CMDLINE_TOOLS_SHA256="c71a5ad028f8cd0ed744b0876beb0007f93d082a7ba3e215685bb2b6420da9d3"
 RUN curl -fsSL "${CMDLINE_TOOLS_URL}" -o /tmp/cmdline-tools.zip \
-    && echo "${CMDLINE_TOOLS_SHA1}  /tmp/cmdline-tools.zip" | sha1sum -c - \
+    && echo "${CMDLINE_TOOLS_SHA256}  /tmp/cmdline-tools.zip" | sha256sum -c - \
     && mkdir -p /opt/android-sdk/cmdline-tools /tmp/ct \
     && unzip -q /tmp/cmdline-tools.zip -d /tmp/ct \
     && mv /tmp/ct/cmdline-tools /opt/android-sdk/cmdline-tools/latest \

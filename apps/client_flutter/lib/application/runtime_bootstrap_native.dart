@@ -10,7 +10,11 @@ import 'dart:typed_data' show Uint8List;
 import '../core/security/native_security_channels.dart';
 import 'app_runtime_facade.dart';
 import 'runtime_bootstrap.dart'
-    show RuntimeBootstrapResult, bootstrapAndroidRuntimeWithInjectors;
+    show
+        RuntimeBootstrapResult,
+        applyCompileTimeSparkApiKeyIfNeeded,
+        bootstrapAndroidRuntimeWithInjectors,
+        kCompileTimeSparkApiKey;
 import 'rust_ffi_runtime_facade.dart';
 
 /// Compiled Rust `cdylib` bundled inside Android APK `jniLibs/<abi>/libapp_runtime.so`.
@@ -20,16 +24,21 @@ const String androidRustRuntimeLibraryName = 'libapp_runtime.so';
 ///
 /// - On Android (`Platform.isAndroid`): loads `libapp_runtime.so`, fetches the
 ///   32-byte MSK from `KeystoreVaultChannel`, opens `RustFfiRuntimeFacade.openProduction`,
-///   executes zero-string `configureNativeStorage`, and fails closed to
+///   executes zero-string `configureNativeStorage`, applies optional compile-time
+///   `PCA_BREEZ_API_KEY` into RAM (`SEC-FC-04`), and fails closed to
 ///   `RuntimeBootstrapResult.failure(...)` on ANY error (NEVER degrades to fake).
 /// - On desktop dev hosts (`!Platform.isAndroid`): preserves `FakeAppRuntimeFacade`.
 Future<RuntimeBootstrapResult> bootstrapPlatformNativeRuntime({
   KeystoreVaultChannel keystoreChannel = const KeystoreVaultChannel(),
 }) async {
   if (!Platform.isAndroid) {
-    return RuntimeBootstrapResult.ready(
-      facade: FakeAppRuntimeFacade(isWebSurface: false),
+    final FakeAppRuntimeFacade desktopFacade =
+        FakeAppRuntimeFacade(isWebSurface: false);
+    applyCompileTimeSparkApiKeyIfNeeded(
+      desktopFacade,
+      compileTimeKey: kCompileTimeSparkApiKey,
     );
+    return RuntimeBootstrapResult.ready(facade: desktopFacade);
   }
 
   return bootstrapAndroidRuntimeWithInjectors(

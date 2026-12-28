@@ -98,6 +98,8 @@ pub const NIP11_TIMEOUT: Duration = Duration::from_secs(5);
 pub const ADMISSION_REDEEM_TIMEOUT: Duration = Duration::from_secs(10);
 /// Single end-to-end deadline for `PUT /api/v1/handles/{slot}` (`10 s`).
 pub const HANDLE_PUT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Single end-to-end deadline for `PUT`/`DELETE /api/v1/platform/nip05/{slot}` (`10 s`, `SEC-FC-11`).
+pub const PLATFORM_NIP05_TIMEOUT: Duration = Duration::from_secs(10);
 /// Single end-to-end deadline for `GET /api/v1/map/merchants` (`10 s`, `ADR-0007`).
 pub const MAP_MERCHANTS_TIMEOUT: Duration = Duration::from_secs(10);
 /// Single end-to-end deadline for `GET /api/v1/member/me` (`10 s`).
@@ -582,6 +584,30 @@ pub struct HandlePutWireResponse {
     pub lnurl_domain: String,
     pub lud16: Option<String>,
     pub reserved_until_unix: Option<i64>,
+}
+
+/// Validated `PUT /api/v1/platform/nip05/{slot}` wire response (`ADR-0006` §18.3 & §18.4, `SEC-FC-11`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlatformNip05PutWireResponse {
+    #[serde(default, alias = "handle_normalized")]
+    pub handle: String,
+    #[serde(default, alias = "lnurl_domain")]
+    pub domain: String,
+    #[serde(default, alias = "profile_slot")]
+    pub slot: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub expose_public_nip05: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nip05: Option<String>,
+}
+
+/// Validated `DELETE /api/v1/platform/nip05/{slot}` wire response (`ADR-0006` §18.3 & §18.4, `SEC-FC-11`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlatformNip05DeleteWireResponse {
+    pub slot: String,
+    pub released: bool,
 }
 
 /// Privacy-safe BTC fiat exchange rate quote parsed from a zero-auth public feed (`H1`).
@@ -1699,6 +1725,256 @@ pub fn build_handle_put_request_body(handle: &str, status: &str) -> String {
         "status": status,
     })
     .to_string()
+}
+
+/// Validates a neutral platform `NIP-05` host (strictly bare public lowercase FQDN, e.g. `getkijiji.com`).
+pub fn validate_platform_nip05_domain(
+    raw_domain: &str,
+    trace_id: &str,
+) -> Result<String, DomainError> {
+    let trimmed = raw_domain.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 253
+        || !trimmed.is_ascii()
+        || has_forbidden_control_or_bidi(trimmed, false)
+        || trimmed.ends_with('.')
+        || trimmed.contains("://")
+        || trimmed
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'\\' | b'/' | b'?' | b'#' | b'@' | b':'))
+    {
+        return Err(
+            DomainError::new(ErrorCode::WalletLnurlSsrfBlocked, MODULE_BOUNDARY, trace_id)
+                .with_detail("platform NIP-05 domain failed strict public FQDN hygiene check"),
+        );
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !is_valid_public_fqdn(&lower) {
+        return Err(
+            DomainError::new(ErrorCode::WalletLnurlSsrfBlocked, MODULE_BOUNDARY, trace_id)
+                .with_detail("platform NIP-05 domain must be a valid public lowercase FQDN"),
+        );
+    }
+    Ok(lower)
+}
+
+/// Builds canonical JSON request body for `PUT /api/v1/platform/nip05/{slot}` (`ADR-0006` §18.4 #1).
+#[must_use]
+pub fn build_platform_nip05_put_request_body(handle: &str, expose_public_nip05: bool) -> String {
+    serde_json::json!({
+        "handle": handle,
+        "expose_public_nip05": expose_public_nip05,
+    })
+    .to_string()
+}
+
+/// Maps HTTP status & validates `PUT /api/v1/platform/nip05/{slot}` response fail-closed (`SEC-FC-11`).
+pub fn parse_platform_nip05_put_http_response(
+    status: u16,
+    body: &[u8],
+    expected_domain: &str,
+    expected_slot: &str,
+    expected_handle: &str,
+    requested_expose: bool,
+    trace_id: &str,
+) -> Result<PlatformNip05PutWireResponse, DomainError> {
+    if (300..400).contains(&status) {
+        return Err(DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("HTTP redirects are strictly blocked (max_redirects=0)"));
+    }
+    match status {
+        200 | 201 => {
+            if body.is_empty() || body.len() > JSON_API_MAX_BODY_BYTES {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("platform NIP-05 PUT response empty or exceeded 16 KiB cap"));
+            }
+            let mut parsed: PlatformNip05PutWireResponse =
+                serde_json::from_slice(body).map_err(|_| {
+                    DomainError::new(
+                        ErrorCode::RelayFailClosedMisconfigured,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail("platform NIP-05 PUT 2xx response failed JSON schema validation")
+                })?;
+            if parsed.slot.is_empty() {
+                parsed.slot = expected_slot.to_string();
+            } else if parsed.slot != expected_slot {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("platform NIP-05 PUT response slot mismatches requested slot"));
+            }
+            if parsed.domain.is_empty() {
+                parsed.domain = expected_domain.to_string();
+            } else {
+                let dom_lower = parsed.domain.trim().to_ascii_lowercase();
+                if !dom_lower.eq_ignore_ascii_case(expected_domain)
+                    || !is_valid_public_fqdn(&dom_lower)
+                {
+                    return Err(DomainError::new(
+                        ErrorCode::RelayFailClosedMisconfigured,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail("platform NIP-05 PUT response domain mismatches pinned host"));
+                }
+                parsed.domain = dom_lower;
+            }
+            if parsed.handle.is_empty() {
+                parsed.handle = expected_handle.to_string();
+            } else if !parsed.handle.eq_ignore_ascii_case(expected_handle) {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("platform NIP-05 PUT response handle mismatches requested handle"));
+            }
+            if parsed.status.is_empty() {
+                parsed.status = if requested_expose {
+                    "active".to_string()
+                } else {
+                    "reserved_pending_backup".to_string()
+                };
+            }
+            parsed.expose_public_nip05 =
+                parsed.expose_public_nip05 || parsed.status == "active";
+            if parsed.expose_public_nip05 && parsed.nip05.is_none() {
+                parsed.nip05 = Some(format!("{}@{}", parsed.handle, parsed.domain));
+            }
+            Ok(parsed)
+        }
+        400 => Err(
+            DomainError::new(ErrorCode::HandleFormatInvalid, MODULE_BOUNDARY, trace_id)
+                .with_detail("platform NIP-05 PUT rejected invalid handle format or slot"),
+        ),
+        401 => Err(DomainError::new(
+            ErrorCode::RelayAuthChallengeFailed,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("platform NIP-05 PUT NIP-98 authentication failed")),
+        403 => {
+            let code = match extract_server_error_code(body) {
+                Some(ErrorCode::HandleReservedOrImpersonation) => {
+                    ErrorCode::HandleReservedOrImpersonation
+                }
+                _ => ErrorCode::RelayChannelAclDenied,
+            };
+            Err(DomainError::new(code, MODULE_BOUNDARY, trace_id)
+                .with_detail("platform NIP-05 PUT forbidden or reserved handle"))
+        }
+        409 => {
+            let body_str = std::str::from_utf8(body).unwrap_or("");
+            let code = if body_str.contains("HANDLE_ALREADY_TAKEN") {
+                ErrorCode::HandleAlreadyTaken
+            } else {
+                ErrorCode::HandleReservedOrImpersonation
+            };
+            Err(DomainError::new(code, MODULE_BOUNDARY, trace_id)
+                .with_detail("platform NIP-05 PUT rejected due to handle collision or cooldown"))
+        }
+        429 => Err(
+            DomainError::new(ErrorCode::RelayRateLimited, MODULE_BOUNDARY, trace_id)
+                .with_detail("platform NIP-05 PUT rate-limited"),
+        ),
+        _ => Err(
+            DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                .with_detail("platform NIP-05 PUT endpoint returned unexpected HTTP status"),
+        ),
+    }
+}
+
+/// Maps HTTP status & validates `DELETE /api/v1/platform/nip05/{slot}` response fail-closed (`SEC-FC-11`).
+pub fn parse_platform_nip05_delete_http_response(
+    status: u16,
+    body: &[u8],
+    expected_slot: &str,
+    trace_id: &str,
+) -> Result<PlatformNip05DeleteWireResponse, DomainError> {
+    if (300..400).contains(&status) {
+        return Err(DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("HTTP redirects are strictly blocked (max_redirects=0)"));
+    }
+    match status {
+        204 => Ok(PlatformNip05DeleteWireResponse {
+            slot: expected_slot.to_string(),
+            released: true,
+        }),
+        200 => {
+            if body.len() > JSON_API_MAX_BODY_BYTES {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("platform NIP-05 DELETE response exceeded 16 KiB cap"));
+            }
+            if body.is_empty() {
+                return Ok(PlatformNip05DeleteWireResponse {
+                    slot: expected_slot.to_string(),
+                    released: true,
+                });
+            }
+            let val: Value = serde_json::from_slice(body).map_err(|_| {
+                DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("platform NIP-05 DELETE 200 response failed JSON validation")
+            })?;
+            let released = val
+                .get("released")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            Ok(PlatformNip05DeleteWireResponse {
+                slot: expected_slot.to_string(),
+                released,
+            })
+        }
+        404 => Ok(PlatformNip05DeleteWireResponse {
+            slot: expected_slot.to_string(),
+            released: false,
+        }),
+        400 => Err(
+            DomainError::new(ErrorCode::HandleFormatInvalid, MODULE_BOUNDARY, trace_id)
+                .with_detail("platform NIP-05 DELETE rejected invalid slot"),
+        ),
+        401 => Err(DomainError::new(
+            ErrorCode::RelayAuthChallengeFailed,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("platform NIP-05 DELETE NIP-98 authentication failed")),
+        403 => Err(
+            DomainError::new(ErrorCode::RelayChannelAclDenied, MODULE_BOUNDARY, trace_id)
+                .with_detail("platform NIP-05 DELETE forbidden"),
+        ),
+        429 => Err(
+            DomainError::new(ErrorCode::RelayRateLimited, MODULE_BOUNDARY, trace_id)
+                .with_detail("platform NIP-05 DELETE rate-limited"),
+        ),
+        _ => Err(
+            DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                .with_detail("platform NIP-05 DELETE endpoint returned unexpected HTTP status"),
+        ),
+    }
 }
 
 /// Maps HTTP status & validates `PUT /api/v1/handles/{slot}` response fail-closed:
@@ -3988,6 +4264,226 @@ impl PinnedRelayHttpsClient {
         }
     }
 
+    /// Registers or toggles opt-in public platform `NIP-05` exposure via
+    /// `PUT https://<platform_domain>/api/v1/platform/nip05/{slot}` (`slot` in `{"personal","shop"}`)
+    /// with Rust-signed `NIP-98` `Authorization: Nostr <base64>`, SSRF post-DNS IP-pinning,
+    /// `max_redirects = 0`, bounded response `<= 16 KiB`, and `10 s` deadline (`SEC-FC-11`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn put_platform_nip05(
+        &self,
+        platform_domain: &str,
+        slot: &str,
+        handle: &str,
+        expose_public_nip05: bool,
+        nip98_auth_header: &str,
+        trace_id: &str,
+    ) -> Result<PlatformNip05PutWireResponse, DomainError> {
+        let (host, trimmed_handle) = validate_platform_nip05_put_args(
+            platform_domain,
+            slot,
+            handle,
+            nip98_auth_header,
+            trace_id,
+        )?;
+        let body = Zeroizing::new(build_platform_nip05_put_request_body(
+            trimmed_handle,
+            expose_public_nip05,
+        ));
+        #[cfg(not(feature = "live-relay-tls"))]
+        {
+            let _ = (&host, &body);
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-relay-tls feature not enabled"),
+            )
+        }
+        #[cfg(feature = "live-relay-tls")]
+        {
+            let fut = async {
+                let ips = resolve_host_ips(&host, REQUIRED_HTTPS_PORT, trace_id).await?;
+                let pinned_addr = select_pinned_https_dial_addr(
+                    &host,
+                    &ips,
+                    ErrorCode::WalletLnurlSsrfBlocked,
+                    trace_id,
+                )?;
+                self.put_platform_nip05_pinned_addr(
+                    pinned_addr,
+                    &host,
+                    slot,
+                    trimmed_handle,
+                    expose_public_nip05,
+                    body.as_bytes(),
+                    nip98_auth_header,
+                    trace_id,
+                )
+                .await
+            };
+            tokio::time::timeout(PLATFORM_NIP05_TIMEOUT, fut)
+                .await
+                .map_err(|_| {
+                    DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                        .with_detail("platform NIP-05 PUT HTTPS request exceeded 10s deadline")
+                })?
+        }
+    }
+
+    /// Injectable post-DNS IP-pinning seam for deterministic offline SSRF / DNS-rebind tests
+    /// against `PUT /api/v1/platform/nip05/{slot}` (`SEC-FC-11`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn put_platform_nip05_with_resolved_ips(
+        &self,
+        platform_domain: &str,
+        resolved_ips: &[IpAddr],
+        slot: &str,
+        handle: &str,
+        expose_public_nip05: bool,
+        nip98_auth_header: &str,
+        trace_id: &str,
+    ) -> Result<PlatformNip05PutWireResponse, DomainError> {
+        let (host, trimmed_handle) = validate_platform_nip05_put_args(
+            platform_domain,
+            slot,
+            handle,
+            nip98_auth_header,
+            trace_id,
+        )?;
+        let pinned_addr = select_pinned_https_dial_addr(
+            &host,
+            resolved_ips,
+            ErrorCode::WalletLnurlSsrfBlocked,
+            trace_id,
+        )?;
+        let body = Zeroizing::new(build_platform_nip05_put_request_body(
+            trimmed_handle,
+            expose_public_nip05,
+        ));
+        #[cfg(not(feature = "live-relay-tls"))]
+        {
+            let _ = (pinned_addr, &body);
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-relay-tls feature not enabled"),
+            )
+        }
+        #[cfg(feature = "live-relay-tls")]
+        {
+            tokio::time::timeout(
+                PLATFORM_NIP05_TIMEOUT,
+                self.put_platform_nip05_pinned_addr(
+                    pinned_addr,
+                    &host,
+                    slot,
+                    trimmed_handle,
+                    expose_public_nip05,
+                    body.as_bytes(),
+                    nip98_auth_header,
+                    trace_id,
+                ),
+            )
+            .await
+            .map_err(|_| {
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("platform NIP-05 PUT HTTPS request exceeded 10s deadline")
+            })?
+        }
+    }
+
+    /// Releases a caller-owned platform `NIP-05` binding via
+    /// `DELETE https://<platform_domain>/api/v1/platform/nip05/{slot}` (`slot` in `{"personal","shop"}`)
+    /// with Rust-signed `NIP-98` `Authorization: Nostr <base64>`, SSRF post-DNS IP-pinning,
+    /// `max_redirects = 0`, and `10 s` deadline (`SEC-FC-11`).
+    pub async fn delete_platform_nip05(
+        &self,
+        platform_domain: &str,
+        slot: &str,
+        nip98_auth_header: &str,
+        trace_id: &str,
+    ) -> Result<PlatformNip05DeleteWireResponse, DomainError> {
+        let host =
+            validate_platform_nip05_delete_args(platform_domain, slot, nip98_auth_header, trace_id)?;
+        #[cfg(not(feature = "live-relay-tls"))]
+        {
+            let _ = &host;
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-relay-tls feature not enabled"),
+            )
+        }
+        #[cfg(feature = "live-relay-tls")]
+        {
+            let fut = async {
+                let ips = resolve_host_ips(&host, REQUIRED_HTTPS_PORT, trace_id).await?;
+                let pinned_addr = select_pinned_https_dial_addr(
+                    &host,
+                    &ips,
+                    ErrorCode::WalletLnurlSsrfBlocked,
+                    trace_id,
+                )?;
+                self.delete_platform_nip05_pinned_addr(
+                    pinned_addr,
+                    &host,
+                    slot,
+                    nip98_auth_header,
+                    trace_id,
+                )
+                .await
+            };
+            tokio::time::timeout(PLATFORM_NIP05_TIMEOUT, fut)
+                .await
+                .map_err(|_| {
+                    DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                        .with_detail("platform NIP-05 DELETE HTTPS request exceeded 10s deadline")
+                })?
+        }
+    }
+
+    /// Injectable post-DNS IP-pinning seam for deterministic offline SSRF / DNS-rebind tests
+    /// against `DELETE /api/v1/platform/nip05/{slot}` (`SEC-FC-11`).
+    pub async fn delete_platform_nip05_with_resolved_ips(
+        &self,
+        platform_domain: &str,
+        resolved_ips: &[IpAddr],
+        slot: &str,
+        nip98_auth_header: &str,
+        trace_id: &str,
+    ) -> Result<PlatformNip05DeleteWireResponse, DomainError> {
+        let host =
+            validate_platform_nip05_delete_args(platform_domain, slot, nip98_auth_header, trace_id)?;
+        let pinned_addr = select_pinned_https_dial_addr(
+            &host,
+            resolved_ips,
+            ErrorCode::WalletLnurlSsrfBlocked,
+            trace_id,
+        )?;
+        #[cfg(not(feature = "live-relay-tls"))]
+        {
+            let _ = pinned_addr;
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-relay-tls feature not enabled"),
+            )
+        }
+        #[cfg(feature = "live-relay-tls")]
+        {
+            tokio::time::timeout(
+                PLATFORM_NIP05_TIMEOUT,
+                self.delete_platform_nip05_pinned_addr(
+                    pinned_addr,
+                    &host,
+                    slot,
+                    nip98_auth_header,
+                    trace_id,
+                ),
+            )
+            .await
+            .map_err(|_| {
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("platform NIP-05 DELETE HTTPS request exceeded 10s deadline")
+            })?
+        }
+    }
+
     /// Fetches zero-auth privacy-safe BTC fiat exchange rates from
     /// `GET https://api.coinbase.com/v2/exchange-rates?currency=BTC` (`H1`):
     /// SSRF-pinned post-DNS, `max_redirects = 0`, `<= 64 KiB` body, `6 s` deadline,
@@ -5493,6 +5989,91 @@ impl PinnedRelayHttpsClient {
     }
 
     #[cfg(feature = "live-relay-tls")]
+    #[allow(clippy::too_many_arguments)]
+    async fn put_platform_nip05_pinned_addr(
+        &self,
+        pinned_addr: SocketAddr,
+        host: &str,
+        slot: &str,
+        handle: &str,
+        expose_public_nip05: bool,
+        body: &[u8],
+        nip98_auth_header: &str,
+        trace_id: &str,
+    ) -> Result<PlatformNip05PutWireResponse, DomainError> {
+        let (auth_header, raw_header_opt) =
+            build_nip98_authorization_headers(nip98_auth_header, trace_id)?;
+        let mut headers: Vec<(&str, &str)> = vec![
+            ("Content-Type", "application/json"),
+            ("Accept", "application/json"),
+            ("Authorization", auth_header.as_str()),
+        ];
+        if let Some(raw_h) = raw_header_opt {
+            headers.push(("X-Nostr-Auth", raw_h));
+        }
+        let mut tls = self.connect_tls_pinned(pinned_addr, host, trace_id).await?;
+        let path = format!("/api/v1/platform/nip05/{slot}");
+        let resp = send_http11_request_over_stream(
+            &mut tls,
+            "PUT",
+            host,
+            &path,
+            &headers,
+            body,
+            JSON_API_MAX_BODY_BYTES,
+            ErrorCode::RelayFailClosedMisconfigured,
+            ErrorCode::RelayFailClosedMisconfigured,
+            trace_id,
+        )
+        .await?;
+        parse_platform_nip05_put_http_response(
+            resp.status,
+            &resp.body,
+            host,
+            slot,
+            handle,
+            expose_public_nip05,
+            trace_id,
+        )
+    }
+
+    #[cfg(feature = "live-relay-tls")]
+    async fn delete_platform_nip05_pinned_addr(
+        &self,
+        pinned_addr: SocketAddr,
+        host: &str,
+        slot: &str,
+        nip98_auth_header: &str,
+        trace_id: &str,
+    ) -> Result<PlatformNip05DeleteWireResponse, DomainError> {
+        let (auth_header, raw_header_opt) =
+            build_nip98_authorization_headers(nip98_auth_header, trace_id)?;
+        let mut headers: Vec<(&str, &str)> = vec![
+            ("Accept", "application/json"),
+            ("Authorization", auth_header.as_str()),
+        ];
+        if let Some(raw_h) = raw_header_opt {
+            headers.push(("X-Nostr-Auth", raw_h));
+        }
+        let mut tls = self.connect_tls_pinned(pinned_addr, host, trace_id).await?;
+        let path = format!("/api/v1/platform/nip05/{slot}");
+        let resp = send_http11_request_over_stream(
+            &mut tls,
+            "DELETE",
+            host,
+            &path,
+            &headers,
+            &[],
+            JSON_API_MAX_BODY_BYTES,
+            ErrorCode::RelayFailClosedMisconfigured,
+            ErrorCode::RelayFailClosedMisconfigured,
+            trace_id,
+        )
+        .await?;
+        parse_platform_nip05_delete_http_response(resp.status, &resp.body, slot, trace_id)
+    }
+
+    #[cfg(feature = "live-relay-tls")]
     async fn fetch_public_btc_fiat_rates_pinned_addr(
         &self,
         pinned_addr: SocketAddr,
@@ -6385,6 +6966,62 @@ fn validate_admin_qr_approve_args<'a>(
     }
     let (auth_hdr, raw_opt) = build_nip98_authorization_headers(nip98_auth_json, trace_id)?;
     Ok((host, clean_challenge, clean_sas, auth_hdr, raw_opt))
+}
+
+fn validate_platform_nip05_put_args<'a>(
+    platform_domain: &str,
+    slot: &str,
+    handle: &'a str,
+    nip98_auth_header: &str,
+    trace_id: &str,
+) -> Result<(String, &'a str), DomainError> {
+    let host = validate_platform_nip05_domain(platform_domain, trace_id)?;
+    if !matches!(slot, "personal" | "shop") {
+        return Err(
+            DomainError::new(ErrorCode::HandleFormatInvalid, MODULE_BOUNDARY, trace_id)
+                .with_detail("platform NIP-05 slot must be strictly 'personal' or 'shop'"),
+        );
+    }
+    if handle.bytes().any(|b| b <= 0x1F || b == 0x7F) {
+        return Err(
+            DomainError::new(ErrorCode::HandleFormatInvalid, MODULE_BOUNDARY, trace_id)
+                .with_detail("handle contains forbidden control characters"),
+        );
+    }
+    let trimmed_handle = handle.trim();
+    if trimmed_handle.is_empty() || trimmed_handle.len() > 64 {
+        return Err(
+            DomainError::new(ErrorCode::HandleFormatInvalid, MODULE_BOUNDARY, trace_id)
+                .with_detail("handle must be 1..=64 printable bytes"),
+        );
+    }
+    validate_http_header_value_strict(
+        nip98_auth_header,
+        ErrorCode::RelayAuthChallengeFailed,
+        trace_id,
+    )?;
+    Ok((host, trimmed_handle))
+}
+
+fn validate_platform_nip05_delete_args(
+    platform_domain: &str,
+    slot: &str,
+    nip98_auth_header: &str,
+    trace_id: &str,
+) -> Result<String, DomainError> {
+    let host = validate_platform_nip05_domain(platform_domain, trace_id)?;
+    if !matches!(slot, "personal" | "shop") {
+        return Err(
+            DomainError::new(ErrorCode::HandleFormatInvalid, MODULE_BOUNDARY, trace_id)
+                .with_detail("platform NIP-05 slot must be strictly 'personal' or 'shop'"),
+        );
+    }
+    validate_http_header_value_strict(
+        nip98_auth_header,
+        ErrorCode::RelayAuthChallengeFailed,
+        trace_id,
+    )?;
+    Ok(host)
 }
 
 fn validate_handle_put_args<'a>(
@@ -10838,5 +11475,152 @@ mod tests {
         assert_eq!(parsed_legacy.deleted_count, None);
         assert!(parsed_legacy.deleted_coords.is_empty());
         assert!(parsed_legacy.deleted_event_ids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn sec_fc_11_platform_nip05_put_and_delete_ssrf_pinning_and_response_parsing() {
+        assert_eq!(
+            validate_platform_nip05_domain("GETKIJIJI.COM", "t-dom-ok").unwrap(),
+            "getkijiji.com"
+        );
+        for bad_dom in [
+            "127.0.0.1",
+            "localhost",
+            "https://getkijiji.com",
+            "getkijiji.com:443",
+            "getkijiji.com/path",
+            "getkijiji.com.",
+            "relay.local",
+        ] {
+            assert_eq!(
+                validate_platform_nip05_domain(bad_dom, "t-dom-bad")
+                    .unwrap_err()
+                    .code,
+                ErrorCode::WalletLnurlSsrfBlocked,
+                "expected SSRF reject for {bad_dom}"
+            );
+        }
+
+        let body = build_platform_nip05_put_request_body("mama_grace", true);
+        let parsed_req: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed_req["handle"], "mama_grace");
+        assert_eq!(parsed_req["expose_public_nip05"], true);
+
+        // Parse 200 OK response (both canonical and HandlePut-style aliases)
+        let ok_json = serde_json::json!({
+            "handle_normalized": "mama_grace",
+            "lnurl_domain": "getkijiji.com",
+            "profile_slot": "personal",
+            "status": "active"
+        })
+        .to_string();
+        let parsed = parse_platform_nip05_put_http_response(
+            200,
+            ok_json.as_bytes(),
+            "getkijiji.com",
+            "personal",
+            "mama_grace",
+            true,
+            "t-p-ok",
+        )
+        .unwrap();
+        assert_eq!(parsed.handle, "mama_grace");
+        assert_eq!(parsed.domain, "getkijiji.com");
+        assert!(parsed.expose_public_nip05);
+        assert_eq!(parsed.nip05.as_deref(), Some("mama_grace@getkijiji.com"));
+
+        // Redirect 302 fails closed
+        assert_eq!(
+            parse_platform_nip05_put_http_response(
+                302,
+                b"",
+                "getkijiji.com",
+                "personal",
+                "mama_grace",
+                true,
+                "t-p-redir"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::RelayFailClosedMisconfigured
+        );
+
+        // CR-FC-NB1: HTTP 403 maps HANDLE_RESERVED_OR_IMPERSONATION specifically, else RelayChannelAclDenied
+        assert_eq!(
+            parse_platform_nip05_put_http_response(
+                403,
+                br#"{"error":"HANDLE_RESERVED_OR_IMPERSONATION"}"#,
+                "getkijiji.com",
+                "personal",
+                "admin",
+                true,
+                "t-p-403-res"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::HandleReservedOrImpersonation
+        );
+        assert_eq!(
+            parse_platform_nip05_put_http_response(
+                403,
+                br#"{"error":"FORBIDDEN"}"#,
+                "getkijiji.com",
+                "personal",
+                "mama_grace",
+                true,
+                "t-p-403-acl"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::RelayChannelAclDenied
+        );
+
+        // DELETE 204 & 404 map cleanly; 401 -> RelayAuthChallengeFailed
+        assert!(parse_platform_nip05_delete_http_response(204, b"", "shop", "t-d-204")
+            .unwrap()
+            .released);
+        assert!(!parse_platform_nip05_delete_http_response(404, b"", "shop", "t-d-404")
+            .unwrap()
+            .released);
+        assert_eq!(
+            parse_platform_nip05_delete_http_response(401, b"", "shop", "t-d-401")
+                .unwrap_err()
+                .code,
+            ErrorCode::RelayAuthChallengeFailed
+        );
+
+        // DNS rebinding to private loopback IP fails closed with WalletLnurlSsrfBlocked
+        let client = PinnedRelayHttpsClient::new().unwrap();
+        let priv_ip: IpAddr = "127.0.0.1".parse().unwrap();
+        assert_eq!(
+            client
+                .put_platform_nip05_with_resolved_ips(
+                    "getkijiji.com",
+                    &[priv_ip],
+                    "personal",
+                    "mama_grace",
+                    true,
+                    "Nostr dGVzdA==",
+                    "t-ssrf-put"
+                )
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::WalletLnurlSsrfBlocked
+        );
+        assert_eq!(
+            client
+                .delete_platform_nip05_with_resolved_ips(
+                    "getkijiji.com",
+                    &[priv_ip],
+                    "personal",
+                    "Nostr dGVzdA==",
+                    "t-ssrf-del"
+                )
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::WalletLnurlSsrfBlocked
+        );
     }
 }

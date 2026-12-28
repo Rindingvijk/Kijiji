@@ -14,10 +14,53 @@ export PATH="/opt/flutter/bin:/usr/local/cargo/bin:/opt/android-sdk/platform-too
 
 PCA_SRC_DIR="${PCA_SRC_DIR:-/src}"
 PCA_OUT_DIR="${PCA_OUT_DIR:-/out}"
+PCA_SPARK_BUILD_MODE="${PCA_SPARK_BUILD_MODE:-offline}"
+PCA_REPRODUCIBLE_FOSS_MODE="${PCA_REPRODUCIBLE_FOSS_MODE:-0}"
+PCA_CONFIRM_GC5_10_MAINNET_BUILD="${PCA_CONFIRM_GC5_10_MAINNET_BUILD:-}"
+MAX_APK_BYTES=36700160
 WORK_DIR="/tmp/pca-work"
 GRADLE_TMP="/tmp/gradle-home"
 NDK_LLVM_BIN="/opt/android-sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
 ZIPALIGN="/opt/android-sdk/build-tools/36.0.0/zipalign"
+
+# Fail-closed PCA_SPARK_BUILD_MODE selector (`ADR-0006` §18.4, `SEC-FC-07`):
+#   - `offline` (default): `--features live-network` (`0` Spark crates; Slice 5.4d baseline)
+#   - `regtest`:           `--features live-spark-sdk` (`LiveSparkNetwork::Regtest`, GC5-05 drills)
+#   - `mainnet`:           FAILS CLOSED unless `PCA_CONFIRM_GC5_10_MAINNET_BUILD=YES` -> `--features live-spark-mainnet`
+#   - anything else:       FAILS CLOSED (zero raw echo)
+case "${PCA_SPARK_BUILD_MODE}" in
+  offline)
+    RUST_FEATURES="live-network"
+    ;;
+  regtest)
+    RUST_FEATURES="live-spark-sdk"
+    ;;
+  mainnet)
+    if [[ "${PCA_CONFIRM_GC5_10_MAINNET_BUILD}" != "YES" ]]; then
+      echo "FATAL: PCA_SPARK_BUILD_MODE=mainnet requires explicit PCA_CONFIRM_GC5_10_MAINNET_BUILD=YES" >&2
+      exit 1
+    fi
+    RUST_FEATURES="live-spark-mainnet"
+    ;;
+  *)
+    echo "FATAL: unrecognized PCA_SPARK_BUILD_MODE (expected 'offline', 'regtest', or 'mainnet')" >&2
+    exit 1
+    ;;
+esac
+
+# Keyless GC5-09 FOSS guard (`ADR-0003` §4.1 #2 (j), `CR-P3-07`, `SEC-FC-07`):
+# Keyless reproducible FOSS builds and default `offline` mode MUST fail closed if PCA_BREEZ_API_KEY is set.
+# For operator-invoked `regtest`/`mainnet` builds, forward strictly via `--dart-define` without ever echoing it.
+FLUTTER_DART_DEFINES=()
+BREEZ_KEY_INJECTED="false"
+if [[ -n "${PCA_BREEZ_API_KEY:-}" ]]; then
+  if [[ "${PCA_REPRODUCIBLE_FOSS_MODE}" == "1" || "${PCA_SPARK_BUILD_MODE}" == "offline" ]]; then
+    echo "FATAL: PCA_BREEZ_API_KEY must be unset/empty in keyless GC5-09 reproducible FOSS or offline build mode" >&2
+    exit 1
+  fi
+  FLUTTER_DART_DEFINES+=( "--dart-define=PCA_BREEZ_API_KEY=${PCA_BREEZ_API_KEY}" )
+  BREEZ_KEY_INJECTED="true"
+fi
 
 if [[ ! -d "$PCA_SRC_DIR" ]]; then
   echo "FATAL: PCA_SRC_DIR '$PCA_SRC_DIR' does not exist" >&2
@@ -37,6 +80,10 @@ export SOURCE_DATE_EPOCH
 echo "=== Hermetic Reproducible FOSS Android APK Build (GC5-09) ==="
 echo "PCA_SRC_DIR=${PCA_SRC_DIR}"
 echo "PCA_OUT_DIR=${PCA_OUT_DIR}"
+echo "PCA_SPARK_BUILD_MODE=${PCA_SPARK_BUILD_MODE}"
+echo "RUST_FEATURES=${RUST_FEATURES}"
+echo "PCA_REPRODUCIBLE_FOSS_MODE=${PCA_REPRODUCIBLE_FOSS_MODE}"
+echo "BREEZ_KEY_INJECTED=${BREEZ_KEY_INJECTED}"
 echo "SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}"
 echo "HOSTNAME=$(hostname)"
 
@@ -85,11 +132,11 @@ export CFLAGS_aarch64_linux_android="-ffile-prefix-map=${WORK_DIR}=/pca-src -ffi
 export CFLAGS_armv7_linux_androideabi="${CFLAGS_aarch64_linux_android}"
 export RUSTFLAGS="--remap-path-prefix=${WORK_DIR}=/pca-src --remap-path-prefix=/opt/pca-cache/cargo-home=/pca-cargo --remap-path-prefix=/opt/android-sdk=/pca-ndk --remap-path-prefix=/usr/local/rustup=/pca-rustup --remap-path-prefix=/usr/local/cargo=/pca-cargo-sys -C symbol-mangling-version=v0 -C link-arg=-Wl,--build-id=none"
 
-echo "--- [1/4] Cross-compiling Rust app-runtime (--features live-network, arm64-v8a & armeabi-v7a, offline/frozen/locked) ---"
+echo "--- [1/4] Cross-compiling Rust app-runtime (--features ${RUST_FEATURES}, arm64-v8a & armeabi-v7a, offline/frozen/locked) ---"
 (
   cd "$WORK_DIR"
-  cargo build -p app-runtime --features live-network --release --offline --frozen --locked --target aarch64-linux-android
-  cargo build -p app-runtime --features live-network --release --offline --frozen --locked --target armv7-linux-androideabi
+  cargo build -p app-runtime --features "${RUST_FEATURES}" --release --offline --frozen --locked --target aarch64-linux-android
+  cargo build -p app-runtime --features "${RUST_FEATURES}" --release --offline --frozen --locked --target armv7-linux-androideabi
 )
 
 JNILIBS_DIR="${WORK_DIR}/apps/client_flutter/android/app/src/main/jniLibs"
@@ -125,7 +172,8 @@ export GRADLE_OPTS="-Xmx1536m -Dorg.gradle.daemon=false -Dorg.gradle.workers.max
     --flavor foss \
     --split-per-abi \
     --no-pub \
-    --target-platform android-arm64,android-arm
+    --target-platform android-arm64,android-arm \
+    ${FLUTTER_DART_DEFINES[@]+"${FLUTTER_DART_DEFINES[@]}"}
 )
 
 # 5. Canonicalize & 16 KiB zipalign both unsigned APKs and emit sorted SHA-256 manifest.
@@ -149,6 +197,11 @@ for ABI in arm64-v8a armeabi-v7a; do
     --source-date-epoch "$SOURCE_DATE_EPOCH"
   "$ZIPALIGN" -P 16 -f 4 "$CANON_APK" "$FINAL_APK"
   "$ZIPALIGN" -c -P 16 4 "$FINAL_APK"
+  APK_BYTES="$(wc -c < "$FINAL_APK")"
+  if (( APK_BYTES > MAX_APK_BYTES )); then
+    echo "FATAL: ${ABI} APK size (${APK_BYTES} B) exceeds 35 MB budget (${MAX_APK_BYTES} B)" >&2
+    exit 1
+  fi
   chmod 0644 "$FINAL_APK"
   touch -d "@${SOURCE_DATE_EPOCH}" "$FINAL_APK"
   rm -f "$CANON_APK"

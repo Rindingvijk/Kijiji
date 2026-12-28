@@ -737,8 +737,8 @@ fn wallet_bound_lightning_handle_reservation_promotion_byo_gate_and_wipe() {
         )
         .unwrap();
     assert_eq!(res.handle, "grace_w");
-    assert_eq!(res.domain, "rindingvijk.com");
-    assert_eq!(res.lud16, "grace_w@rindingvijk.com");
+    assert_eq!(res.domain, "getkijiji.com");
+    assert_eq!(res.lud16, "grace_w@getkijiji.com");
     assert_eq!(res.state, LightningAddressState::ReservedPendingBackup);
     assert_eq!(
         res.reserved_until_unix,
@@ -808,4 +808,55 @@ fn wallet_bound_lightning_handle_reservation_promotion_byo_gate_and_wipe() {
     wallet.wipe_session_state();
     assert!(wallet.bound_address(ProfileSlot::Personal).is_none());
     assert!(wallet.bound_address(ProfileSlot::Shop).is_none());
+}
+
+#[test]
+fn sec_fc_10_shop_automatic_safe_fallback_stamps_payout_target_changed_at_unix() {
+    use core_types::{
+        ActiveLightningAddressSource, CommunityLnurlMode, ProfileSlot, WalletBackupState,
+        DEFAULT_PLATFORM_LNURL_DOMAIN,
+    };
+
+    let wallet = SparkWalletAdapter::new(0);
+    let now = 1_700_500_000;
+    let _ = wallet
+        .reserve_lightning_handle(
+            ProfileSlot::Shop,
+            "kibera_stall",
+            DEFAULT_PLATFORM_LNURL_DOMAIN,
+            CommunityLnurlMode::SharedFallbackDomain,
+            now,
+            WalletBackupState::Active,
+            "t-fc10-perm",
+        )
+        .unwrap();
+    let alias = wallet
+        .claim_community_lnurl_alias(
+            ProfileSlot::Shop,
+            "kibera_stall",
+            "pay.bitcoinbabies.org",
+            CommunityLnurlMode::BreezManagedCustomDomain,
+            true,
+            WalletBackupState::Active,
+            now + 100,
+            "t-fc10-alias",
+        )
+        .unwrap();
+    assert_eq!(
+        alias.active_address_source,
+        ActiveLightningAddressSource::CommunityAlias
+    );
+    assert_eq!(alias.payout_target_changed_at_unix, Some(now + 100));
+
+    // Community switch/leave triggers automatic safe fallback AND stamps a fresh 72h Shop timestamp!
+    let restored = wallet
+        .apply_automatic_safe_fallback_if_needed(ProfileSlot::Shop, None, now + 500)
+        .expect("expected Shop automatic safe fallback");
+    assert_eq!(
+        restored.active_address_source,
+        ActiveLightningAddressSource::PermanentKijiji
+    );
+    assert_eq!(restored.lud16, "kibera_stall@getkijiji.com");
+    assert_eq!(restored.payout_target_changed_at_unix, Some(now + 500));
+    assert!(restored.fallback_notice.is_some());
 }

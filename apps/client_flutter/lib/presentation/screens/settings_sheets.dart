@@ -237,6 +237,8 @@ Future<void> showSettingsWalletSheet({
   required String activeCommunityCurrency,
   required bool isWebSurface,
   VoidCallback? onStateChanged,
+  ScreenSecurityController? screenSecurity,
+  AppLanguage? language,
 }) {
   return showExpandableCommunitySheet<void>(
     context: context,
@@ -246,6 +248,8 @@ Future<void> showSettingsWalletSheet({
       activeCommunityCurrency: activeCommunityCurrency,
       isWebSurface: isWebSurface,
       onStateChanged: onStateChanged,
+      screenSecurity: screenSecurity,
+      language: language,
     ),
   );
 }
@@ -258,6 +262,8 @@ class SettingsWalletSheet extends StatelessWidget {
     required this.activeCommunityCurrency,
     required this.isWebSurface,
     this.onStateChanged,
+    this.screenSecurity,
+    this.language,
   });
 
   final AppRuntimeFacade facade;
@@ -265,6 +271,8 @@ class SettingsWalletSheet extends StatelessWidget {
   final String activeCommunityCurrency;
   final bool isWebSurface;
   final VoidCallback? onStateChanged;
+  final ScreenSecurityController? screenSecurity;
+  final AppLanguage? language;
 
   @override
   Widget build(BuildContext context) {
@@ -288,6 +296,8 @@ class SettingsWalletSheet extends StatelessWidget {
           snapshot: snapshot,
           isWebSurface: isWebSurface,
           onStateChanged: onStateChanged,
+          screenSecurity: screenSecurity,
+          language: language,
         ),
       ],
     );
@@ -2033,12 +2043,16 @@ class _AdvancedWalletSettingsCard extends StatefulWidget {
     required this.snapshot,
     required this.isWebSurface,
     this.onStateChanged,
+    this.screenSecurity,
+    this.language,
   });
 
   final AppRuntimeFacade facade;
   final HomeSnapshot snapshot;
   final bool isWebSurface;
   final VoidCallback? onStateChanged;
+  final ScreenSecurityController? screenSecurity;
+  final AppLanguage? language;
 
   @override
   State<_AdvancedWalletSettingsCard> createState() =>
@@ -2054,7 +2068,7 @@ class _AdvancedWalletSettingsCardState
   bool _expanded = false;
   bool _isShopSlot = false;
   bool _externalSwitchOn = false;
-  bool _shopPinSecurityLockHeld = false;
+  bool _advancedSecurityLockHeld = false;
   ScreenSecurityController? _pinSecurityController;
   String? _statusMessage;
   String? _statusTraceId;
@@ -2069,28 +2083,47 @@ class _AdvancedWalletSettingsCardState
   @override
   void didUpdateWidget(covariant _AdvancedWalletSettingsCard oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.facade != widget.facade) {
+    if (oldWidget.facade != widget.facade ||
+        !identical(oldWidget.screenSecurity, widget.screenSecurity)) {
       _shopPinController.clear();
       _syncSlotState();
-      _syncShopPinSecurityLock();
+      if (!identical(oldWidget.screenSecurity, widget.screenSecurity) &&
+          _advancedSecurityLockHeld) {
+        final ScreenSecurityController? previous = _pinSecurityController;
+        final ScreenSecurityController next = _resolveSecurityController();
+        if (!identical(previous, next)) {
+          _pinSecurityController = next;
+          next.acquireSensitiveLock().ignore();
+          previous?.releaseSensitiveLock().ignore();
+        }
+      } else {
+        _syncAdvancedSecurityLock();
+      }
     }
   }
 
-  void _syncShopPinSecurityLock() {
-    final bool shouldHold = _expanded && _isShopSlot;
-    if (shouldHold && !_shopPinSecurityLockHeld) {
-      _pinSecurityController =
-          ScreenSecurityScope.readOf(context) ?? ScreenSecurityController.shared;
-      _shopPinSecurityLockHeld = true;
+  ScreenSecurityController _resolveSecurityController() =>
+      widget.screenSecurity ??
+      ScreenSecurityScope.readOf(context) ??
+      ScreenSecurityController.shared;
+
+  /// Holds Android `FLAG_SECURE` unconditionally on BOTH Personal AND Shop slots
+  /// whenever Advanced Wallet Settings is expanded (`DC-FC3-06` — protects both
+  /// Spark API Key Override on Personal/Shop AND Shop Spend PIN!).
+  void _syncAdvancedSecurityLock() {
+    final bool shouldHold = _expanded;
+    if (shouldHold && !_advancedSecurityLockHeld) {
+      _pinSecurityController = _resolveSecurityController();
+      _advancedSecurityLockHeld = true;
       _pinSecurityController!.acquireSensitiveLock().ignore();
-    } else if (!shouldHold && _shopPinSecurityLockHeld) {
-      _releaseShopPinSecurityLock();
+    } else if (!shouldHold && _advancedSecurityLockHeld) {
+      _releaseAdvancedSecurityLock();
     }
   }
 
-  void _releaseShopPinSecurityLock() {
-    if (!_shopPinSecurityLockHeld) return;
-    _shopPinSecurityLockHeld = false;
+  void _releaseAdvancedSecurityLock() {
+    if (!_advancedSecurityLockHeld) return;
+    _advancedSecurityLockHeld = false;
     final ScreenSecurityController? controller = _pinSecurityController;
     _pinSecurityController = null;
     controller?.releaseSensitiveLock().ignore();
@@ -2098,11 +2131,29 @@ class _AdvancedWalletSettingsCardState
 
   @override
   void dispose() {
-    _releaseShopPinSecurityLock();
+    _releaseAdvancedSecurityLock();
     _shopPinController.clear();
     _shopPinController.dispose();
     _externalAddressController.dispose();
     super.dispose();
+  }
+
+  Future<void> _openSparkApiKeyDialog(BuildContext context) async {
+    final AppLanguage lang = resolveAppLanguage(context, widget.language);
+    final bool? updated = await showDialog<bool>(
+      context: context,
+      builder: (BuildContext _) => _SparkApiKeyOverrideDialog(
+        facade: widget.facade,
+        isWebSurface: widget.isWebSurface,
+        language: lang,
+        screenSecurity: _resolveSecurityController(),
+      ),
+    );
+    if (!mounted) return;
+    if (updated == true) {
+      setState(() {});
+      widget.onStateChanged?.call();
+    }
   }
 
   UserProfileModel? _safeLoadSlotProfile(bool isShop) {
@@ -2131,7 +2182,7 @@ class _AdvancedWalletSettingsCardState
       _statusIsError = false;
       _syncSlotState();
     });
-    _syncShopPinSecurityLock();
+    _syncAdvancedSecurityLock();
   }
 
   bool _verifyAndUnlockShopPinIfNeeded() {
@@ -2299,7 +2350,7 @@ class _AdvancedWalletSettingsCardState
                   _shopPinController.clear();
                 }
               });
-              _syncShopPinSecurityLock();
+              _syncAdvancedSecurityLock();
             },
             borderRadius: BorderRadius.circular(KijijiTokens.cardRadius),
             child: ConstrainedBox(
@@ -2640,11 +2691,107 @@ class _AdvancedWalletSettingsCardState
                       ),
                     ),
                   ],
+                  // Spark API Key Override (Optional, RAM-Only, Dual-Slot FLAG_SECURE — `DC-FC3-06`)
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 14),
+                    child: Divider(height: 1),
+                  ),
+                  _buildSparkApiKeySection(
+                    resolveAppLanguage(context, widget.language),
+                  ),
                 ],
               ),
             ),
           ],
         ],
+      ),
+    );
+  }
+
+  Widget _buildSparkApiKeySection(AppLanguage lang) {
+    final bool hasCustomKey = widget.facade.hasCustomSparkApiKeyOverride;
+    final bool isRtl = Directionality.of(context) == TextDirection.rtl;
+    return Material(
+      key: const Key('settings_spark_api_key_section'),
+      color: KijijiTokens.surfacePaper,
+      borderRadius: BorderRadius.circular(14),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        key: const Key('settings_spark_api_key_row'),
+        onTap: () => _openSparkApiKeyDialog(context),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 52),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            child: Row(
+              children: <Widget>[
+                const KijijiStiftIcon(
+                  StiftIconId.key,
+                  size: 17,
+                  color: KijijiTokens.surfaceEspresso,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text(
+                        AppStrings.t(lang, 'wallet_network_api_key_row_title'),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w800,
+                          color: KijijiTokens.inkPrimary,
+                        ),
+                      ),
+                      const SizedBox(height: 3),
+                      Container(
+                        key: const Key('settings_spark_api_key_status_badge'),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: hasCustomKey
+                              ? KijijiTokens.statusPositiveTint
+                              : KijijiTokens.surfaceCardWhite,
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: Text(
+                          AppStrings.t(
+                            lang,
+                            hasCustomKey
+                                ? 'spark_api_key_status_active'
+                                : 'spark_api_key_status_unset',
+                          ),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w800,
+                            color: hasCustomKey
+                                ? KijijiTokens.statusPositiveInk
+                                : KijijiTokens.inkSecondary,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Transform.flip(
+                  flipX: isRtl,
+                  child: const KijijiStiftIcon(
+                    StiftIconId.chevronRight,
+                    size: 16,
+                    color: KijijiTokens.inkMuted,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -3264,10 +3411,13 @@ class _InternationalMediaSettingsCardState
                       ),
                     ),
                     const SizedBox(width: 8),
-                    const KijijiStiftIcon(
-                      StiftIconId.chevronRight,
-                      size: 16,
-                      color: KijijiTokens.inkMuted,
+                    Transform.flip(
+                      flipX: Directionality.of(context) == TextDirection.rtl,
+                      child: const KijijiStiftIcon(
+                        StiftIconId.chevronRight,
+                        size: 16,
+                        color: KijijiTokens.inkMuted,
+                      ),
                     ),
                   ],
                 ),
@@ -3413,6 +3563,314 @@ class _PublicBlossomServerDialogState
           key: const Key('settings_public_blossom_save_btn'),
           onPressed: _save,
           child: const Text('Save'),
+        ),
+      ],
+    );
+  }
+}
+
+/// Dedicated `FLAG_SECURE` modal dialog for optional RAM-only Spark API key
+/// override (`DC-FC3-06`, `SEC-FC-04`, `CR-P3-07`).
+///
+/// Acquires `ScreenSecurityController.acquireSensitiveLock()` unconditionally
+/// on BOTH Personal and Shop slots, never echoes any existing key, wipes its
+/// `TextEditingController` in `try/finally` and `dispose()`, and renders a
+/// calm disabled informational card on web surfaces.
+class _SparkApiKeyOverrideDialog extends StatefulWidget {
+  const _SparkApiKeyOverrideDialog({
+    required this.facade,
+    required this.isWebSurface,
+    required this.language,
+    required this.screenSecurity,
+  });
+
+  final AppRuntimeFacade facade;
+  final bool isWebSurface;
+  final AppLanguage language;
+  final ScreenSecurityController screenSecurity;
+
+  @override
+  State<_SparkApiKeyOverrideDialog> createState() =>
+      _SparkApiKeyOverrideDialogState();
+}
+
+class _SparkApiKeyOverrideDialogState
+    extends State<_SparkApiKeyOverrideDialog> {
+  final TextEditingController _apiKeyController = TextEditingController();
+  bool _securityLockHeld = false;
+  bool _updated = false;
+  String? _statusMessage;
+  bool _statusIsError = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _securityLockHeld = true;
+    widget.screenSecurity.acquireSensitiveLock().ignore();
+  }
+
+  @override
+  void dispose() {
+    if (_securityLockHeld) {
+      _securityLockHeld = false;
+      widget.screenSecurity.releaseSensitiveLock().ignore();
+    }
+    _apiKeyController.clear();
+    _apiKeyController.dispose();
+    super.dispose();
+  }
+
+  void _saveKey() {
+    final String candidate = _apiKeyController.text.trim();
+    try {
+      if (widget.isWebSurface) {
+        setState(() {
+          _statusMessage =
+              AppStrings.t(widget.language, 'spark_api_key_web_disabled');
+          _statusIsError = true;
+        });
+        return;
+      }
+      if (candidate.isEmpty) {
+        setState(() {
+          _statusMessage =
+              AppStrings.t(widget.language, 'spark_api_key_empty_error');
+          _statusIsError = true;
+        });
+        return;
+      }
+      final WalletOperationResult res =
+          widget.facade.configureSparkApiKey(candidate);
+      setState(() {
+        if (res.success) {
+          _updated = true;
+          _statusMessage =
+              AppStrings.t(widget.language, 'spark_api_key_status_active');
+          _statusIsError = false;
+        } else {
+          _statusMessage = friendlyWalletErrorMessage(
+            widget.language,
+            res.errorCode,
+            res.message,
+          );
+          _statusIsError = true;
+        }
+      });
+    } finally {
+      _apiKeyController.clear();
+    }
+  }
+
+  void _clearKey() {
+    try {
+      if (widget.isWebSurface) return;
+      final WalletOperationResult res = widget.facade.configureSparkApiKey('');
+      setState(() {
+        if (res.success) {
+          _updated = true;
+          _statusMessage =
+              AppStrings.t(widget.language, 'spark_api_key_status_unset');
+          _statusIsError = false;
+        } else {
+          _statusMessage = friendlyWalletErrorMessage(
+            widget.language,
+            res.errorCode,
+            res.message,
+          );
+          _statusIsError = true;
+        }
+      });
+    } finally {
+      _apiKeyController.clear();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bool hasCustomKey = widget.facade.hasCustomSparkApiKeyOverride;
+    final AppLanguage lang = widget.language;
+    return AlertDialog(
+      key: const Key('settings_spark_api_key_dialog'),
+      backgroundColor: KijijiTokens.surfaceCardWhite,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+      title: Row(
+        children: <Widget>[
+          const KijijiStiftIcon(
+            StiftIconId.key,
+            size: 18,
+            color: KijijiTokens.surfaceEspresso,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              AppStrings.t(lang, 'spark_api_key_title'),
+              style: const TextStyle(
+                fontSize: 16,
+                fontWeight: FontWeight.w800,
+                color: KijijiTokens.inkPrimary,
+              ),
+            ),
+          ),
+        ],
+      ),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            Align(
+              alignment: AlignmentDirectional.centerStart,
+              child: Container(
+                key: const Key('spark_api_key_dialog_status_badge'),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                decoration: BoxDecoration(
+                  color: hasCustomKey
+                      ? KijijiTokens.statusPositiveTint
+                      : KijijiTokens.surfacePaper,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Text(
+                  AppStrings.t(
+                    lang,
+                    hasCustomKey
+                        ? 'spark_api_key_status_active'
+                        : 'spark_api_key_status_unset',
+                  ),
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w800,
+                    color: hasCustomKey
+                        ? KijijiTokens.statusPositiveInk
+                        : KijijiTokens.inkSecondary,
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(height: 10),
+            Text(
+              AppStrings.t(lang, 'spark_api_key_guidance'),
+              style: const TextStyle(
+                fontSize: 12,
+                height: 1.4,
+                color: KijijiTokens.inkSecondary,
+              ),
+            ),
+            const SizedBox(height: 12),
+            if (widget.isWebSurface)
+              Container(
+                key: const Key('settings_spark_api_key_web_disabled'),
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: KijijiTokens.surfacePaper,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    const KijijiStiftIcon(
+                      StiftIconId.phone,
+                      size: 16,
+                      color: KijijiTokens.inkSecondary,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        AppStrings.t(lang, 'spark_api_key_web_disabled'),
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: KijijiTokens.inkSecondary,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              )
+            else ...<Widget>[
+              Directionality(
+                textDirection: TextDirection.ltr,
+                child: TextField(
+                  key: const Key('settings_spark_api_key_input'),
+                  controller: _apiKeyController,
+                  obscureText: true,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  textInputAction: TextInputAction.done,
+                  onSubmitted: (_) => _saveKey(),
+                  decoration: InputDecoration(
+                    labelText: AppStrings.t(lang, 'spark_api_key_input_label'),
+                    isDense: true,
+                    filled: true,
+                    fillColor: KijijiTokens.surfacePaper,
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(14),
+                      borderSide: BorderSide.none,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+              Row(
+                children: <Widget>[
+                  Expanded(
+                    child: FilledButton(
+                      key: const Key('settings_spark_api_key_save_btn'),
+                      onPressed: _saveKey,
+                      style: FilledButton.styleFrom(
+                        minimumSize: const Size(44, 44),
+                      ),
+                      child: Text(
+                        AppStrings.t(lang, 'save_key'),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: OutlinedButton(
+                      key: const Key('settings_spark_api_key_clear_btn'),
+                      onPressed: _clearKey,
+                      style: OutlinedButton.styleFrom(
+                        minimumSize: const Size(44, 44),
+                      ),
+                      child: Text(
+                        AppStrings.t(lang, 'clear_key'),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+            if (_statusMessage != null) ...<Widget>[
+              const SizedBox(height: 10),
+              Semantics(
+                liveRegion: true,
+                child: Text(
+                  _statusMessage!,
+                  key: const Key('settings_spark_api_key_status_msg'),
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: _statusIsError
+                        ? KijijiTokens.statusDanger
+                        : KijijiTokens.statusPositiveInk,
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: <Widget>[
+        TextButton(
+          key: const Key('settings_spark_api_key_close_btn'),
+          style: TextButton.styleFrom(minimumSize: const Size(44, 44)),
+          onPressed: () => Navigator.of(context).pop(_updated),
+          child: Text(AppStrings.t(lang, 'close')),
         ),
       ],
     );

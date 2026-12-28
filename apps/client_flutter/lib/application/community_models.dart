@@ -330,6 +330,123 @@ class WalletOperationResult {
       requiresPayoutTargetChangeConfirmation;
 }
 
+/// Pre-broadcast Bitcoin-only payment fee quote matching Rust `PaymentQuoteDto`
+/// (`ADR-0006` §18.2 #4, `SEC-FC-06`).
+class PaymentQuoteModel {
+  const PaymentQuoteModel({
+    required this.rail,
+    required this.amountSats,
+    required this.estimatedFeeSats,
+    required this.feeRatioBps,
+    required this.dustExitWarning,
+    required this.maxFeeSatsDefault,
+    required this.l1AddressChunks,
+    required this.availableBalanceSats,
+    required this.feeIsUpperBoundEstimate,
+  });
+
+  factory PaymentQuoteModel.fromJson(Map<String, dynamic> json) {
+    final List<String> chunks = (json['l1_address_chunks'] is List<dynamic>)
+        ? (json['l1_address_chunks'] as List<dynamic>)
+            .map((dynamic e) => e.toString().trim())
+            .where((String s) => s.isNotEmpty)
+            .toList(growable: false)
+        : const <String>[];
+    return PaymentQuoteModel(
+      rail: (json['rail'] as String? ?? 'lightning').trim().toLowerCase(),
+      amountSats: (json['amount_sats'] as num?)?.toInt() ?? 0,
+      estimatedFeeSats: (json['estimated_fee_sats'] as num?)?.toInt() ?? 0,
+      feeRatioBps: (json['fee_ratio_bps'] as num?)?.toInt() ?? 0,
+      dustExitWarning: json['dust_exit_warning'] == true,
+      maxFeeSatsDefault: (json['max_fee_sats_default'] as num?)?.toInt() ?? 25,
+      l1AddressChunks: List<String>.unmodifiable(chunks),
+      availableBalanceSats:
+          (json['available_balance_sats'] as num?)?.toInt() ?? 0,
+      feeIsUpperBoundEstimate: json['fee_is_upper_bound_estimate'] == true,
+    );
+  }
+
+  /// `"spark" | "lightning" | "onchain_l1"`
+  final String rail;
+  final int amountSats;
+  final int estimatedFeeSats;
+  final int feeRatioBps;
+  final bool dustExitWarning;
+  final int maxFeeSatsDefault;
+  final List<String> l1AddressChunks;
+  final int availableBalanceSats;
+  final bool feeIsUpperBoundEstimate;
+
+  int get totalSats => amountSats + estimatedFeeSats;
+
+  bool get isOnChainL1 => rail.trim().toLowerCase() == 'onchain_l1';
+
+  bool get isSpark => rail.trim().toLowerCase() == 'spark';
+
+  double get feeRatioPercent => feeRatioBps / 100.0;
+
+  /// Safe approved fee ceiling (`>= estimatedFeeSats` and `<= availableBalanceSats - amountSats`
+  /// whenever affordable) matching `SEC-FC-06`.
+  int get recommendedMaxFeeSats {
+    final int base =
+        estimatedFeeSats > maxFeeSatsDefault
+            ? estimatedFeeSats
+            : maxFeeSatsDefault;
+    final int headroom = availableBalanceSats - amountSats;
+    if (headroom <= 0) {
+      return estimatedFeeSats;
+    }
+    final int clamped = base > headroom ? headroom : base;
+    return clamped < estimatedFeeSats ? estimatedFeeSats : clamped;
+  }
+}
+
+/// Typed result for `prepare_payment_quote` (`ADR-0006` §18.2 #4, `DC-FC3-03`).
+class PaymentQuoteResult {
+  const PaymentQuoteResult({
+    required this.success,
+    required this.message,
+    this.quote,
+    this.errorCode,
+    this.traceId,
+  });
+
+  final bool success;
+  final String message;
+  final PaymentQuoteModel? quote;
+  final String? errorCode;
+  final String? traceId;
+}
+
+/// Typed result for `sync_platform_nip05` and `release_platform_nip05` (`ADR-0006` §18.3 #1).
+class PlatformNip05SyncResult {
+  const PlatformNip05SyncResult({
+    required this.success,
+    required this.slot,
+    required this.domain,
+    required this.message,
+    this.handleNormalized,
+    this.nip05,
+    this.exposePublicNip05 = false,
+    this.syncedLive = false,
+    this.released = false,
+    this.errorCode,
+    this.traceId,
+  });
+
+  final bool success;
+  final ProfileSlot slot;
+  final String domain;
+  final String message;
+  final String? handleNormalized;
+  final String? nip05;
+  final bool exposePublicNip05;
+  final bool syncedLive;
+  final bool released;
+  final String? errorCode;
+  final String? traceId;
+}
+
 class BackupWordsResult {
   const BackupWordsResult({
     required this.success,

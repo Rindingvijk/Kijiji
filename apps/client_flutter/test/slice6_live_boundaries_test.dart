@@ -36,6 +36,7 @@ class _JargonZapErrorFacade extends FakeAppRuntimeFacade {
     int? relayPayoutTargetUpdatedAtUnix,
     String? confirmedTargetSha256,
     String? idempotencyKey,
+    int? maxFeeSats,
   }) {
     final int idx =
         _callIndex < results.length ? _callIndex++ : results.length - 1;

@@ -20,9 +20,11 @@ import 'package:flutter/services.dart'
 import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
+import '../../l10n/app_strings.dart';
 import '../theme.dart';
 import '../widgets/blossom_image.dart';
 import '../widgets/rounded_sheet.dart';
+import '../widgets/spark_network_badge.dart';
 import '../widgets/stift_icon.dart';
 
 /// Opens the compact [Nip57ZapSheet] inside a `MODAL-CLIP-01` rounded modal.
@@ -44,6 +46,7 @@ Future<({int amountSats, String comment})?> showNip57ZapSheet({
   String? channelScope,
   bool? isRestrictedPrivateChannel,
   int initialAmountSats = 21,
+  AppLanguage? language,
 }) {
   return showRoundedCommunitySheet<({int amountSats, String comment})>(
     context: context,
@@ -63,6 +66,7 @@ Future<({int amountSats, String comment})?> showNip57ZapSheet({
         channelScope: channelScope,
         isRestrictedPrivateChannel: isRestrictedPrivateChannel,
         initialAmountSats: initialAmountSats,
+        language: language,
       );
     },
   );
@@ -85,6 +89,7 @@ class Nip57ZapSheet extends StatefulWidget {
     this.channelScope,
     this.isRestrictedPrivateChannel,
     this.initialAmountSats = 21,
+    this.language,
   });
 
   final AppRuntimeFacade? facade;
@@ -101,6 +106,7 @@ class Nip57ZapSheet extends StatefulWidget {
   final String? channelScope;
   final bool? isRestrictedPrivateChannel;
   final int initialAmountSats;
+  final AppLanguage? language;
 
   @override
   State<Nip57ZapSheet> createState() => _Nip57ZapSheetState();
@@ -192,7 +198,7 @@ class _Nip57ZapSheetState extends State<Nip57ZapSheet> {
   }
 
   void _confirmZap() {
-    if (_selectedAmountSats <= 0) return;
+    if (_selectedAmountSats <= 0 || widget.snapshot.isLiveSparkOutage) return;
     final String comment =
         _isRestrictedChannel ? '' : _commentController.text.trim();
     Navigator.of(context).pop<({int amountSats, String comment})>((
@@ -278,7 +284,7 @@ class _Nip57ZapSheetState extends State<Nip57ZapSheet> {
                     size: 14,
                     color: selected
                         ? KijijiTokens.surfaceEspresso
-                        : KijijiTokens.accentBitcoin,
+                        : KijijiTokens.accentBitcoinInk,
                   ),
                   const SizedBox(width: 4),
                 ],
@@ -303,6 +309,8 @@ class _Nip57ZapSheetState extends State<Nip57ZapSheet> {
 
   @override
   Widget build(BuildContext context) {
+    final AppLanguage lang = resolveAppLanguage(context, widget.language);
+    final bool isOutagePaused = widget.snapshot.isLiveSparkOutage;
     final int? fiatMajor = _selectedAmountSats > 0
         ? widget.snapshot.fiatMajorForSats(_selectedAmountSats)
         : null;
@@ -355,6 +363,67 @@ class _Nip57ZapSheetState extends State<Nip57ZapSheet> {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
+          // Non-Color-Dependent Wallet Network Badge (`DC-FC3-01`)
+          Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: SparkNetworkBadge(
+              key: const Key('zap_sheet_network_badge'),
+              walletBackendMode: widget.snapshot.walletBackendMode,
+              language: lang,
+            ),
+          ),
+          const SizedBox(height: 10),
+
+          if (isOutagePaused) ...<Widget>[
+            Semantics(
+              liveRegion: true,
+              child: Container(
+                key: const Key('zap_sheet_outage_notice'),
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: KijijiTokens.statusCautionTint,
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    const KijijiStiftIcon(
+                      StiftIconId.cloudOff,
+                      size: 18,
+                      color: KijijiTokens.statusCaution,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          Text(
+                            AppStrings.t(lang, 'wallet_outage_title'),
+                            style: const TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w800,
+                              color: KijijiTokens.statusCaution,
+                            ),
+                          ),
+                          const SizedBox(height: 3),
+                          Text(
+                            AppStrings.t(lang, 'wallet_outage_body'),
+                            style: const TextStyle(
+                              fontSize: 12,
+                              height: 1.35,
+                              color: KijijiTokens.inkPrimary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 10),
+          ],
+
           // Amount Presets + Custom Chip
           Wrap(
             spacing: 8,
@@ -515,7 +584,9 @@ class _Nip57ZapSheetState extends State<Nip57ZapSheet> {
             height: 50,
             child: FilledButton.icon(
               key: const Key('zap_confirm_btn'),
-              onPressed: _selectedAmountSats > 0 ? _confirmZap : null,
+              onPressed: (_selectedAmountSats > 0 && !isOutagePaused)
+                  ? _confirmZap
+                  : null,
               style: FilledButton.styleFrom(
                 backgroundColor: KijijiTokens.accentBitcoin,
                 foregroundColor: KijijiTokens.surfaceEspresso,

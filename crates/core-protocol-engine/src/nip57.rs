@@ -8,7 +8,7 @@ use crate::{
     nip42::canonicalize_wss_relay_url,
     ssrf::is_valid_public_fqdn,
 };
-use core_types::{DomainError, ErrorCode, NostrEventEnvelope};
+use core_types::{BitcoinNetwork, DomainError, ErrorCode, NostrEventEnvelope};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -261,12 +261,14 @@ pub(crate) fn parse_bolt11_amount_msat(amount_str: &str) -> Option<Option<u64>> 
     Some(Some(msat))
 }
 
-/// Pure-Rust BOLT11 mainnet invoice decoder for `NIP-57` (`SEC-P4S5-02`):
-/// verifies uniform ASCII case, full Bech32 checksum, mainnet `lnbc` HRP + `amount_msat`,
+/// Pure-Rust BOLT11 invoice decoder for `NIP-57` (`SEC-P4S5-02`, `SEC-FC-13`):
+/// verifies uniform ASCII case, full Bech32 checksum, network-pinned HRP (`lnbc` strictly on
+/// `BitcoinNetwork::Mainnet`, `lnbcrt` strictly on `BitcoinNetwork::Regtest`) + `amount_msat`,
 /// 35-bit timestamp + `x` expiry, and exact single-occurrence `p` (`payment_hash`, 32B) and
 /// `h` (`description_hash`, 32B) tagged fields!
-pub fn parse_bolt11_for_nip57(
+pub fn parse_bolt11_for_nip57_for_network(
     raw: &str,
+    network: BitcoinNetwork,
     trace_id: &str,
 ) -> Result<ParsedBolt11ForNip57, DomainError> {
     let malformed = |detail: &'static str| {
@@ -288,12 +290,26 @@ pub fn parse_bolt11_for_nip57(
         return Err(malformed("BOLT11 missing Bech32 separator '1'"));
     };
 
-    let Some(amount_part) = hrp.strip_prefix("lnbc") else {
-        return Err(malformed("BOLT11 must use mainnet lnbc HRP"));
+    let amount_part = match network {
+        BitcoinNetwork::Mainnet => {
+            if hrp.starts_with("lnbcrt") {
+                return Err(malformed("BOLT11 regtest lnbcrt HRP rejected on mainnet"));
+            }
+            hrp.strip_prefix("lnbc")
+                .ok_or_else(|| malformed("BOLT11 must use mainnet lnbc HRP"))?
+        }
+        BitcoinNetwork::Regtest => hrp
+            .strip_prefix("lnbcrt")
+            .ok_or_else(|| malformed("BOLT11 must use regtest lnbcrt HRP"))?,
+        BitcoinNetwork::Testnet | BitcoinNetwork::Signet => {
+            return Err(malformed(
+                "unsupported Bitcoin network for NIP-57 BOLT11 (only mainnet or regtest allowed)",
+            ));
+        }
     };
 
     let amount_msat = parse_bolt11_amount_msat(amount_part)
-        .ok_or_else(|| malformed("BOLT11 invalid mainnet amount specification"))?;
+        .ok_or_else(|| malformed("BOLT11 invalid amount specification"))?;
 
     // Minimum data: 7 (timestamp) + 104 (65B sig) + 6 (checksum) = 117 5-bit chars
     if data_part.len() < 117 {
@@ -390,16 +406,22 @@ pub fn parse_bolt11_for_nip57(
     })
 }
 
-/// Validates a mainnet Bech32 BOLT11 invoice for POS display & payment amount binding (`SEC-P4S6-SPEC-05`):
-/// enforces uniform ASCII case, length `20..=2048`, full BIP-173 Bech32 checksum, mainnet `lnbc`
-/// HRP, non-amountless whole-satoshi amount (`1..=100_000_000` sats), and exact equality
-/// `decoded_sats == expected_sats`.
-///
-/// Hard-rejects `lntb`, `lnbcrt`, amountless `lnbc1...`, sub-satoshi msat, bad Bech32 checksums
-/// (`WalletInvoiceMalformed`), and amount mismatches (`WalletPaymentTargetMismatch`).
-pub fn validate_mainnet_bolt11_amount_sats(
+/// Pure-Rust BOLT11 mainnet invoice decoder for `NIP-57` (`SEC-P4S5-02`).
+/// Strictly enforces `BitcoinNetwork::Mainnet` (`lnbc` HRP); use
+/// [`parse_bolt11_for_nip57_for_network`] for explicit Regtest support (`SEC-FC-13`).
+pub fn parse_bolt11_for_nip57(
+    raw: &str,
+    trace_id: &str,
+) -> Result<ParsedBolt11ForNip57, DomainError> {
+    parse_bolt11_for_nip57_for_network(raw, BitcoinNetwork::Mainnet, trace_id)
+}
+
+/// Network-aware Bech32 BOLT11 invoice validator for POS display & payment amount binding
+/// (`SEC-P4S6-SPEC-05`, `SEC-FC-01`): accepts strictly `lnbc` on `Mainnet` or `lnbcrt` on `Regtest`.
+pub fn validate_bolt11_amount_sats_for_network(
     raw_invoice: &str,
     expected_sats: u64,
+    network: BitcoinNetwork,
     trace_id: &str,
 ) -> Result<u64, DomainError> {
     let malformed = |detail: &'static str| {
@@ -428,15 +450,30 @@ pub fn validate_mainnet_bolt11_amount_sats(
         return Err(malformed("BOLT11 missing Bech32 separator '1'"));
     };
 
-    let Some(amount_part) = hrp.strip_prefix("lnbc") else {
-        return Err(malformed(
-            "BOLT11 must use Bitcoin mainnet lnbc HRP (testnet/regtest rejected)",
-        ));
+    let amount_part = match network {
+        BitcoinNetwork::Mainnet => {
+            if hrp.starts_with("lnbcrt") {
+                return Err(malformed(
+                    "BOLT11 must use Bitcoin mainnet lnbc HRP (testnet/regtest rejected)",
+                ));
+            }
+            hrp.strip_prefix("lnbc").ok_or_else(|| {
+                malformed("BOLT11 must use Bitcoin mainnet lnbc HRP (testnet/regtest rejected)")
+            })?
+        }
+        BitcoinNetwork::Regtest => hrp.strip_prefix("lnbcrt").ok_or_else(|| {
+            malformed("BOLT11 must use Bitcoin regtest lnbcrt HRP (mainnet/testnet rejected)")
+        })?,
+        BitcoinNetwork::Testnet | BitcoinNetwork::Signet => {
+            return Err(malformed(
+                "unsupported Bitcoin network for BOLT11 amount verification",
+            ));
+        }
     };
 
     if amount_part.is_empty() {
         return Err(malformed(
-            "amountless lnbc BOLT11 invoice rejected where explicit sats amount is required",
+            "amountless BOLT11 invoice rejected where explicit sats amount is required",
         ));
     }
 
@@ -457,7 +494,7 @@ pub fn validate_mainnet_bolt11_amount_sats(
     }
 
     let Some(Some(amount_msat)) = parse_bolt11_amount_msat(amount_part) else {
-        return Err(malformed("BOLT11 invalid mainnet HRP amount specification"));
+        return Err(malformed("BOLT11 invalid HRP amount specification"));
     };
     if amount_msat < 1_000 || amount_msat % 1_000 != 0 {
         return Err(malformed(
@@ -484,11 +521,27 @@ pub fn validate_mainnet_bolt11_amount_sats(
     Ok(decoded_sats)
 }
 
-/// Deterministic mainnet Bech32 BOLT11 encoder producing genuine spec-compliant invoices carrying
-/// `amount_msat`, `timestamp_unix`, `p` (`payment_hash`), `h` (`description_hash`), `x` (`expiry`),
-/// 65-byte signature payload, and valid BIP-173 Bech32 checksum (for offline Spark adapter & tests).
+/// Validates a mainnet Bech32 BOLT11 invoice for POS display & payment amount binding (`SEC-P4S6-SPEC-05`):
+/// enforces uniform ASCII case, length `20..=2048`, full BIP-173 Bech32 checksum, mainnet `lnbc`
+/// HRP, non-amountless whole-satoshi amount (`1..=100_000_000` sats), and exact equality
+/// `decoded_sats == expected_sats`.
+///
+/// Hard-rejects `lntb`, `lnbcrt`, amountless `lnbc1...`, sub-satoshi msat, bad Bech32 checksums
+/// (`WalletInvoiceMalformed`), and amount mismatches (`WalletPaymentTargetMismatch`).
+pub fn validate_mainnet_bolt11_amount_sats(
+    raw_invoice: &str,
+    expected_sats: u64,
+    trace_id: &str,
+) -> Result<u64, DomainError> {
+    validate_bolt11_amount_sats_for_network(raw_invoice, expected_sats, BitcoinNetwork::Mainnet, trace_id)
+}
+
+/// Deterministic Bech32 BOLT11 encoder for `Mainnet` (`lnbc`) or `Regtest` (`lnbcrt`) producing
+/// genuine spec-compliant invoices carrying `amount_msat`, `timestamp_unix`, `p` (`payment_hash`),
+/// `h` (`description_hash`), `x` (`expiry`), 65-byte signature payload, and valid BIP-173 checksum.
 #[must_use]
-pub fn encode_deterministic_bolt11_for_nip57(
+pub fn encode_deterministic_bolt11_for_nip57_for_network(
+    network: BitcoinNetwork,
     amount_msat: Option<u64>,
     timestamp_unix: u64,
     expiry_seconds: u64,
@@ -496,10 +549,16 @@ pub fn encode_deterministic_bolt11_for_nip57(
     description_hash: &[u8; 32],
     sig_bytes: &[u8; 65],
 ) -> String {
+    let prefix = match network {
+        BitcoinNetwork::Regtest => "lnbcrt",
+        BitcoinNetwork::Testnet => "lntb",
+        BitcoinNetwork::Signet => "lntbs",
+        BitcoinNetwork::Mainnet => "lnbc",
+    };
     let hrp = match amount_msat {
-        None => "lnbc".to_string(),
-        Some(msat) if msat % 100 == 0 && msat > 0 => format!("lnbc{}n", msat / 100),
-        Some(msat) => format!("lnbc{}p", msat.saturating_mul(10)),
+        None => prefix.to_string(),
+        Some(msat) if msat % 100 == 0 && msat > 0 => format!("{prefix}{}n", msat / 100),
+        Some(msat) => format!("{prefix}{}p", msat.saturating_mul(10)),
     };
 
     let mut data = Vec::with_capacity(256);
@@ -556,6 +615,29 @@ pub fn encode_deterministic_bolt11_for_nip57(
         out.push(BECH32_CHARSET[usize::from(v)] as char);
     }
     out
+}
+
+/// Deterministic mainnet Bech32 BOLT11 encoder producing genuine spec-compliant invoices carrying
+/// `amount_msat`, `timestamp_unix`, `p` (`payment_hash`), `h` (`description_hash`), `x` (`expiry`),
+/// 65-byte signature payload, and valid BIP-173 Bech32 checksum (for offline Spark adapter & tests).
+#[must_use]
+pub fn encode_deterministic_bolt11_for_nip57(
+    amount_msat: Option<u64>,
+    timestamp_unix: u64,
+    expiry_seconds: u64,
+    payment_hash: &[u8; 32],
+    description_hash: &[u8; 32],
+    sig_bytes: &[u8; 65],
+) -> String {
+    encode_deterministic_bolt11_for_nip57_for_network(
+        BitcoinNetwork::Mainnet,
+        amount_msat,
+        timestamp_unix,
+        expiry_seconds,
+        payment_hash,
+        description_hash,
+        sig_bytes,
+    )
 }
 
 /// Validates a `LocalCommunity` `NIP-57` Zap Request (`kind: 9734`) against `NEG-01` & `SEC-P4S5-02`:
@@ -1167,6 +1249,29 @@ pub fn verify_local_zap_receipt_envelope(
     is_external_lnurl: bool,
     trace_id: &str,
 ) -> Result<(VerifiedZapReceipt, NostrEventEnvelope, ParsedBolt11ForNip57), DomainError> {
+    verify_local_zap_receipt_envelope_for_network(
+        receipt,
+        pinned_lnurl_nostr_pubkey,
+        canonical_community_wss,
+        is_restricted_channel,
+        is_external_lnurl,
+        BitcoinNetwork::Mainnet,
+        trace_id,
+    )
+}
+
+/// Network-aware `LocalCommunity` `kind: 9735` Zap Receipt verifier (`SEC-P4S5-01`, `SEC-FC-05`, `SEC-FC-13`).
+/// Callers MUST also verify BIP-340 Schnorr signatures on BOTH `receipt` and returned `inner_req`!
+#[allow(clippy::too_many_arguments)]
+pub fn verify_local_zap_receipt_envelope_for_network(
+    receipt: &NostrEventEnvelope,
+    pinned_lnurl_nostr_pubkey: &str,
+    canonical_community_wss: &str,
+    is_restricted_channel: bool,
+    is_external_lnurl: bool,
+    network: BitcoinNetwork,
+    trace_id: &str,
+) -> Result<(VerifiedZapReceipt, NostrEventEnvelope, ParsedBolt11ForNip57), DomainError> {
     let invalid = |detail: &'static str| {
         DomainError::new(ErrorCode::WalletZapReceiptInvalid, MODULE_BOUNDARY, trace_id)
             .with_detail(detail)
@@ -1267,7 +1372,176 @@ pub fn verify_local_zap_receipt_envelope(
         }
     }
 
-    let bolt11 = parse_bolt11_for_nip57(bolt11_tags[0], trace_id)?;
+    let bolt11 = parse_bolt11_for_nip57_for_network(bolt11_tags[0], network, trace_id)?;
+    let Some(amount_msat) = bolt11.amount_msat else {
+        return Err(invalid("amountless BOLT11 forbidden in NIP-57 zap receipt"));
+    };
+    if amount_msat < 1_000 {
+        return Err(invalid("BOLT11 amount_msat must be >= 1000 (1 sat)"));
+    }
+
+    if let Some(req_amt_str) = inner_req.first_tag_value("amount") {
+        let req_amt = req_amt_str
+            .parse::<u64>()
+            .map_err(|_| invalid("malformed amount tag on kind:9734"))?;
+        if req_amt != amount_msat {
+            return Err(invalid("BOLT11 amount_msat disagrees with kind:9734 amount tag"));
+        }
+    }
+
+    let expected_desc_hash = hex::encode(Sha256::digest(description_raw.as_bytes()));
+    if bolt11.description_hash_hex != expected_desc_hash {
+        return Err(invalid("BOLT11 description_hash != SHA256(description)"));
+    }
+
+    if let Some(&preimage_hex) = preimage_tags.first() {
+        if !is_canonical_hex64(preimage_hex) {
+            return Err(invalid("preimage tag must be canonical 64-char lowercase hex"));
+        }
+        let preimage_bytes = hex::decode(preimage_hex)
+            .map_err(|_| invalid("failed decoding preimage hex"))?;
+        let computed_payment_hash = hex::encode(Sha256::digest(&preimage_bytes));
+        if computed_payment_hash != bolt11.payment_hash_hex {
+            return Err(invalid("SHA256(preimage) != BOLT11 payment_hash"));
+        }
+    }
+
+    enforce_zero_gps_on_event(receipt, trace_id)
+        .map_err(|_| invalid("kind:9735 violated Zero-GPS invariant"))?;
+
+    let verified = VerifiedZapReceipt {
+        payment_hash_hex: bolt11.payment_hash_hex.clone(),
+        amount_msat,
+        sender_pubkey: inner_req.pubkey.clone(),
+        recipient_pubkey: p_tags[0].to_string(),
+        target_event_id: e_tags.first().map(|s| (*s).to_string()),
+        target_address: a_tags.first().map(|s| (*s).to_string()),
+    };
+
+    Ok((verified, inner_req, bolt11))
+}
+
+/// Network-aware `PublicInternational` `kind: 9735` Zap Receipt verifier (`SEC-FC-05`, `SEC-FC-13`):
+/// - Rejects outer `["-"]`, `h`, `d`, `cohort` tags (`RelayScope::PublicInternational` purity)
+/// - Enforces anti-self-spoofing: `receipt.pubkey != recipient_pubkey && receipt.pubkey != inner_9734.pubkey`
+/// - Validates embedded `kind: 9734` via [`validate_public_zap_request_9734`] (zero private relays/hosts)
+/// - Enforces bidirectional `p`/`e`/`a`/optional `P == inner_9734.pubkey`
+/// - Validates network-aware BOLT11 (`lnbc` on Mainnet, `lnbcrt` on Regtest), `amount_msat >= 1_000`,
+///   exact `description_hash == SHA256(description)`, optional `preimage` (`SHA256(preimage) == payment_hash`),
+///   and Zero-GPS on BOTH envelopes.
+///
+/// NOTE: Callers MUST also verify BIP-340 Schnorr signatures on BOTH `receipt` and returned `inner_req`!
+pub fn verify_public_zap_receipt_envelope_for_network(
+    receipt: &NostrEventEnvelope,
+    known_private_relays: &[&str],
+    network: BitcoinNetwork,
+    trace_id: &str,
+) -> Result<(VerifiedZapReceipt, NostrEventEnvelope, ParsedBolt11ForNip57), DomainError> {
+    let invalid = |detail: &'static str| {
+        DomainError::new(ErrorCode::WalletZapReceiptInvalid, MODULE_BOUNDARY, trace_id)
+            .with_detail(detail)
+    };
+
+    if receipt.kind != KIND_ZAP_RECEIPT || !is_canonical_hex64(&receipt.pubkey) {
+        return Err(invalid("expected canonical kind:9735 zap receipt"));
+    }
+
+    let mut p_tags: Vec<&str> = Vec::new();
+    let mut e_tags: Vec<&str> = Vec::new();
+    let mut a_tags: Vec<&str> = Vec::new();
+    let mut cap_p_tags: Vec<&str> = Vec::new();
+    let mut bolt11_tags: Vec<&str> = Vec::new();
+    let mut desc_tags: Vec<&str> = Vec::new();
+    let mut preimage_tags: Vec<&str> = Vec::new();
+
+    for tag in &receipt.tags {
+        let Some(k) = tag.first().map(String::as_str) else {
+            continue;
+        };
+        let val = tag.get(1).map(String::as_str);
+        match k {
+            "-" | "h" | "d" | "cohort" => {
+                return Err(invalid(
+                    "outer PublicInternational kind:9735 must not carry '-', h, d, or cohort tags",
+                ));
+            }
+            "p" => {
+                let v = val.ok_or_else(|| invalid("missing p-tag value"))?;
+                p_tags.push(v);
+            }
+            "e" => {
+                let v = val.ok_or_else(|| invalid("missing e-tag value"))?;
+                e_tags.push(v);
+            }
+            "a" => {
+                let v = val.ok_or_else(|| invalid("missing a-tag value"))?;
+                a_tags.push(v);
+            }
+            "P" => {
+                let v = val.ok_or_else(|| invalid("missing P-tag value"))?;
+                cap_p_tags.push(v);
+            }
+            "bolt11" => {
+                let v = val.ok_or_else(|| invalid("missing bolt11 value"))?;
+                bolt11_tags.push(v);
+            }
+            "description" => {
+                let v = val.ok_or_else(|| invalid("missing description value"))?;
+                desc_tags.push(v);
+            }
+            "preimage" => {
+                let v = val.ok_or_else(|| invalid("missing preimage value"))?;
+                preimage_tags.push(v);
+            }
+            _ => {}
+        }
+    }
+
+    if p_tags.len() != 1
+        || !is_canonical_hex64(p_tags[0])
+        || e_tags.len() > 1
+        || a_tags.len() > 1
+        || cap_p_tags.len() > 1
+        || bolt11_tags.len() != 1
+        || desc_tags.len() != 1
+        || preimage_tags.len() > 1
+    {
+        return Err(invalid("PublicInternational kind:9735 tag cardinality violation"));
+    }
+
+    let description_raw = desc_tags[0];
+    let inner_req: NostrEventEnvelope = serde_json::from_str(description_raw)
+        .map_err(|_| invalid("kind:9735 description is not valid JSON NostrEventEnvelope"))?;
+
+    if !is_canonical_hex64(&inner_req.pubkey) {
+        return Err(invalid("embedded kind:9734 pubkey is not canonical 64-hex"));
+    }
+
+    // SEC-FC-05 anti-self-spoofing: outer receipt signer cannot be recipient or zapper!
+    if receipt.pubkey == p_tags[0] || receipt.pubkey == inner_req.pubkey {
+        return Err(invalid(
+            "PublicInternational kind:9735 signer cannot self-spoof recipient or zapper pubkey",
+        ));
+    }
+
+    validate_public_zap_request_9734(&inner_req, known_private_relays, trace_id)
+        .map_err(|_| invalid("embedded kind:9734 failed PublicInternational NIP-57 validation"))?;
+
+    // Bidirectional exact tag equality between outer 9735 and inner 9734
+    if p_tags != inner_req.tag_values("p")
+        || e_tags != inner_req.tag_values("e")
+        || a_tags != inner_req.tag_values("a")
+    {
+        return Err(invalid("kind:9735 p/e/a tags disagree with embedded kind:9734"));
+    }
+
+    if let Some(&cap_p) = cap_p_tags.first() {
+        if cap_p != inner_req.pubkey {
+            return Err(invalid("kind:9735 P-tag does not match embedded kind:9734 sender pubkey"));
+        }
+    }
+
+    let bolt11 = parse_bolt11_for_nip57_for_network(bolt11_tags[0], network, trace_id)?;
     let Some(amount_msat) = bolt11.amount_msat else {
         return Err(invalid("amountless BOLT11 forbidden in NIP-57 zap receipt"));
     };
@@ -1561,6 +1835,215 @@ mod tests {
                 .unwrap_err()
                 .code,
             ErrorCode::WalletInvoiceMalformed
+        );
+    }
+
+    #[test]
+    fn sec_fc_13_network_aware_bolt11_for_nip57_mainnet_vs_regtest() {
+        let preimage = [0x55u8; 32];
+        let payment_hash: [u8; 32] = Sha256::digest(preimage).into();
+        let desc_hash: [u8; 32] = Sha256::digest(b"regtest-9734-json").into();
+        let sig = [0x22u8; 65];
+
+        let mainnet_inv = encode_deterministic_bolt11_for_nip57_for_network(
+            BitcoinNetwork::Mainnet,
+            Some(42_000),
+            1_700_000_000,
+            600,
+            &payment_hash,
+            &desc_hash,
+            &sig,
+        );
+        let regtest_inv = encode_deterministic_bolt11_for_nip57_for_network(
+            BitcoinNetwork::Regtest,
+            Some(42_000),
+            1_700_000_000,
+            600,
+            &payment_hash,
+            &desc_hash,
+            &sig,
+        );
+        assert!(mainnet_inv.starts_with("lnbc420n1"));
+        assert!(regtest_inv.starts_with("lnbcrt420n1"));
+
+        // Default parse_bolt11_for_nip57 stays strictly Mainnet
+        let parsed_main = parse_bolt11_for_nip57(&mainnet_inv, "t-fc13-main").unwrap();
+        assert_eq!(parsed_main.amount_msat, Some(42_000));
+        assert_eq!(
+            parse_bolt11_for_nip57(&regtest_inv, "t-fc13-main-rej-rt")
+                .unwrap_err()
+                .code,
+            ErrorCode::WalletZapReceiptInvalid
+        );
+
+        // Network-aware Regtest accepts lnbcrt and rejects lnbc
+        let parsed_rt =
+            parse_bolt11_for_nip57_for_network(&regtest_inv, BitcoinNetwork::Regtest, "t-fc13-rt")
+                .unwrap();
+        assert_eq!(parsed_rt.amount_msat, Some(42_000));
+        assert_eq!(parsed_rt.payment_hash_hex, hex::encode(payment_hash));
+        assert_eq!(parsed_rt.description_hash_hex, hex::encode(desc_hash));
+        assert_eq!(
+            parse_bolt11_for_nip57_for_network(
+                &mainnet_inv,
+                BitcoinNetwork::Regtest,
+                "t-fc13-rt-rej-main"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::WalletZapReceiptInvalid
+        );
+
+        // Testnet / Signet fail closed
+        assert_eq!(
+            parse_bolt11_for_nip57_for_network(
+                &regtest_inv,
+                BitcoinNetwork::Testnet,
+                "t-fc13-testnet"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::WalletZapReceiptInvalid
+        );
+        assert_eq!(
+            parse_bolt11_for_nip57_for_network(
+                &mainnet_inv,
+                BitcoinNetwork::Signet,
+                "t-fc13-signet"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::WalletZapReceiptInvalid
+        );
+
+        // POS amount validator works network-aware on both Mainnet and Regtest
+        assert_eq!(
+            validate_bolt11_amount_sats_for_network(
+                &regtest_inv,
+                42,
+                BitcoinNetwork::Regtest,
+                "t-fc13-pos-rt"
+            )
+            .unwrap(),
+            42
+        );
+        assert_eq!(
+            validate_bolt11_amount_sats_for_network(
+                &mainnet_inv,
+                42,
+                BitcoinNetwork::Regtest,
+                "t-fc13-pos-cross"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::WalletInvoiceMalformed
+        );
+    }
+
+    #[test]
+    fn sec_fc_05_public_zap_receipt_verifier_blocks_self_spoof_and_enforces_preimage_and_tags() {
+        let sender_pk = "a".repeat(64);
+        let recipient_pk = "b".repeat(64);
+        let lnurl_pk = "c".repeat(64);
+        let post_id = "d".repeat(64);
+        let preimage = [0x77u8; 32];
+        let payment_hash: [u8; 32] = Sha256::digest(preimage).into();
+
+        let inner_9734 = NostrEventEnvelope {
+            id: "1".repeat(64),
+            pubkey: sender_pk.clone(),
+            created_at: 1_700_000_000,
+            kind: 9734,
+            tags: vec![
+                vec!["relays".to_string(), "wss://relay.damus.io".to_string()],
+                vec!["amount".to_string(), "21000".to_string()],
+                vec!["p".to_string(), recipient_pk.clone()],
+                vec!["e".to_string(), post_id.clone()],
+            ],
+            content: "Nice!".to_string(),
+            sig: "0".repeat(128),
+        };
+        let desc_json = serde_json::to_string(&inner_9734).unwrap();
+        let desc_hash: [u8; 32] = Sha256::digest(desc_json.as_bytes()).into();
+        let bolt11 = encode_deterministic_bolt11_for_nip57_for_network(
+            BitcoinNetwork::Regtest,
+            Some(21_000),
+            1_700_000_000,
+            600,
+            &payment_hash,
+            &desc_hash,
+            &[0x33u8; 65],
+        );
+
+        let valid_receipt = NostrEventEnvelope {
+            id: "2".repeat(64),
+            pubkey: lnurl_pk,
+            created_at: 1_700_000_001,
+            kind: 9735,
+            tags: vec![
+                vec!["p".to_string(), recipient_pk.clone()],
+                vec!["e".to_string(), post_id.clone()],
+                vec!["P".to_string(), sender_pk.clone()],
+                vec!["bolt11".to_string(), bolt11],
+                vec!["description".to_string(), desc_json],
+                vec!["preimage".to_string(), hex::encode(preimage)],
+            ],
+            content: String::new(),
+            sig: "0".repeat(128),
+        };
+
+        let (verified, _, _) = verify_public_zap_receipt_envelope_for_network(
+            &valid_receipt,
+            &["wss://kimbo.bitcoinbabies.org"],
+            BitcoinNetwork::Regtest,
+            "t-pub9735-ok",
+        )
+        .unwrap();
+        assert_eq!(verified.amount_msat, 21_000);
+        assert_eq!(verified.target_event_id.as_deref(), Some(post_id.as_str()));
+
+        // Self-spoof by recipient or sender rejected
+        let mut spoof_recipient = valid_receipt.clone();
+        spoof_recipient.pubkey = recipient_pk;
+        assert_eq!(
+            verify_public_zap_receipt_envelope_for_network(
+                &spoof_recipient,
+                &[],
+                BitcoinNetwork::Regtest,
+                "t-spoof-r"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::WalletZapReceiptInvalid
+        );
+
+        let mut spoof_sender = valid_receipt.clone();
+        spoof_sender.pubkey = sender_pk;
+        assert_eq!(
+            verify_public_zap_receipt_envelope_for_network(
+                &spoof_sender,
+                &[],
+                BitcoinNetwork::Regtest,
+                "t-spoof-s"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::WalletZapReceiptInvalid
+        );
+
+        // Bad preimage rejected
+        let mut bad_preimage = valid_receipt;
+        bad_preimage.tags[5][1] = "ff".repeat(32);
+        assert_eq!(
+            verify_public_zap_receipt_envelope_for_network(
+                &bad_preimage,
+                &[],
+                BitcoinNetwork::Regtest,
+                "t-bad-pre"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::WalletZapReceiptInvalid
         );
     }
 }

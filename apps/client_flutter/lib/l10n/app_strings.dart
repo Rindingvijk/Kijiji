@@ -249,16 +249,558 @@ class AppStrings {
       AppLanguage.ur: 'سب کچھ مکمل ہے',
     },
     'preview_wallet_badge': <AppLanguage, String>{
-      AppLanguage.en: 'Preview Mode · Not Real Bitcoin',
-      AppLanguage.fr: 'Mode aperçu · Pas de vrai Bitcoin',
-      AppLanguage.sw: 'Hali ya Onyesho · Sio Bitcoin Halisi',
-      AppLanguage.ur: 'پیش نظارہ موڈ · حقیقی بٹ کوائن نہیں',
+      AppLanguage.en: 'Preview Wallet (Offline)',
+      AppLanguage.fr: 'Portefeuille aperçu (Hors ligne)',
+      AppLanguage.sw: 'Pochi ya Onyesho (Nje ya Mtandao)',
+      AppLanguage.ur: 'پیش نظارہ والٹ (آف لائن)',
+    },
+    'preview_wallet_badge_semantics': <AppLanguage, String>{
+      AppLanguage.en: 'Wallet network: Preview Wallet offline mode',
+      AppLanguage.fr: 'Réseau du portefeuille : mode aperçu hors ligne',
+      AppLanguage.sw: 'Mtandao wa pochi: hali ya onyesho nje ya mtandao',
+      AppLanguage.ur: 'والٹ نیٹ ورک: پیش نظارہ آف لائن موڈ',
     },
     'testnet_wallet_badge': <AppLanguage, String>{
-      AppLanguage.en: 'Testnet Mode · Regtest',
-      AppLanguage.fr: 'Mode Testnet · Regtest',
-      AppLanguage.sw: 'Hali ya Majaribio · Regtest',
-      AppLanguage.ur: 'ٹیسٹ نیٹ موڈ · ریگ ٹیسٹ',
+      AppLanguage.en: 'Spark Regtest — Test Sats (No Value)',
+      AppLanguage.fr: 'Spark Regtest — Sats de test (Sans valeur)',
+      AppLanguage.sw: 'Spark Regtest — Sats za Majaribio (Bila Thamani)',
+      AppLanguage.ur: 'اسپارک ریگ ٹیسٹ — ٹیسٹ سیٹس (بے قدر)',
+    },
+    'testnet_wallet_badge_semantics': <AppLanguage, String>{
+      AppLanguage.en: 'Wallet network: Spark Regtest test sats, no monetary value',
+      AppLanguage.fr: 'Réseau du portefeuille : Spark Regtest, sats de test sans valeur monétaire',
+      AppLanguage.sw: 'Mtandao wa pochi: Spark Regtest, sats za majaribio bila thamani ya kifedha',
+      AppLanguage.ur: 'والٹ نیٹ ورک: اسپارک ریگ ٹیسٹ، ٹیسٹ سیٹس جن کی کوئی مالی قدر نہیں',
+    },
+    'mainnet_wallet_badge': <AppLanguage, String>{
+      AppLanguage.en: 'Bitcoin Mainnet',
+      AppLanguage.fr: 'Bitcoin Mainnet',
+      AppLanguage.sw: 'Bitcoin Mainnet',
+      AppLanguage.ur: 'بٹ کوائن مین نیٹ',
+    },
+    'mainnet_wallet_badge_semantics': <AppLanguage, String>{
+      AppLanguage.en: 'Wallet network: Bitcoin Mainnet',
+      AppLanguage.fr: 'Réseau du portefeuille : Bitcoin Mainnet',
+      AppLanguage.sw: 'Mtandao wa pochi: Bitcoin Mainnet',
+      AppLanguage.ur: 'والٹ نیٹ ورک: بٹ کوائن مین نیٹ',
+    },
+    'wallet_outage_title': <AppLanguage, String>{
+      AppLanguage.en: 'Wallet network unreachable',
+      AppLanguage.fr: 'Réseau du portefeuille inaccessible',
+      AppLanguage.sw: 'Mtandao wa pochi haupatikani',
+      AppLanguage.ur: 'والٹ نیٹ ورک تک رسائی نہیں',
+    },
+    'wallet_outage_body': <AppLanguage, String>{
+      AppLanguage.en:
+          'Balances and sends are paused until connection returns. Your recovery words and funds remain safe.',
+      AppLanguage.fr:
+          'Les soldes et envois sont en pause jusqu’au retour de la connexion. Vos mots de récupération et vos fonds restent en sécurité.',
+      AppLanguage.sw:
+          'Salio na utumaji vimesitishwa hadi muunganisho urejee. Maneno yako ya urejeshaji na fedha zako ziko salama.',
+      AppLanguage.ur:
+          'کنکشن بحال ہونے تک بیلنس اور ادائیگیاں عارضی طور پر رکی ہوئی ہیں۔ آپ کے ریکوری الفاظ اور فنڈز محفوظ ہیں۔',
+    },
+    'retrying': <AppLanguage, String>{
+      AppLanguage.en: 'Retrying…',
+      AppLanguage.fr: 'Nouvelle tentative…',
+      AppLanguage.sw: 'Inajaribu tena…',
+      AppLanguage.ur: 'دوبارہ کوشش جاری…',
+    },
+    'balance_paused': <AppLanguage, String>{
+      AppLanguage.en: 'Balance paused',
+      AppLanguage.fr: 'Solde en pause',
+      AppLanguage.sw: 'Salio limesitishwa',
+      AppLanguage.ur: 'بیلنس عارضی طور پر رکا ہوا ہے',
+    },
+    'dismiss_notice': <AppLanguage, String>{
+      AppLanguage.en: 'Dismiss notice',
+      AppLanguage.fr: "Fermer l'avis",
+      AppLanguage.sw: 'Funga taarifa',
+      AppLanguage.ur: 'اطلاع بند کریں',
+    },
+    'estimating_network_fee': <AppLanguage, String>{
+      AppLanguage.en: 'Estimating network fee…',
+      AppLanguage.fr: 'Estimation des frais réseau…',
+      AppLanguage.sw: 'Inakadiria ada ya mtandao…',
+      AppLanguage.ur: 'نیٹ ورک فیس کا تخمینہ لگایا جا رہا ہے…',
+    },
+    'fee_rail_spark': <AppLanguage, String>{
+      AppLanguage.en: 'Spark',
+      AppLanguage.fr: 'Spark',
+      AppLanguage.sw: 'Spark',
+      AppLanguage.ur: 'اسپارک',
+    },
+    'fee_rail_lightning': <AppLanguage, String>{
+      AppLanguage.en: 'Lightning',
+      AppLanguage.fr: 'Lightning',
+      AppLanguage.sw: 'Lightning',
+      AppLanguage.ur: 'لائٹننگ',
+    },
+    'fee_rail_onchain': <AppLanguage, String>{
+      AppLanguage.en: 'On-Chain Bitcoin',
+      AppLanguage.fr: 'Bitcoin On-Chain',
+      AppLanguage.sw: 'Bitcoin On-Chain',
+      AppLanguage.ur: 'آن چین بٹ کوائن',
+    },
+    'fee_summary_amount': <AppLanguage, String>{
+      AppLanguage.en: 'Amount',
+      AppLanguage.fr: 'Montant',
+      AppLanguage.sw: 'Kiasi',
+      AppLanguage.ur: 'رقم',
+    },
+    'fee_summary_network_fee_max': <AppLanguage, String>{
+      AppLanguage.en: 'Network fee (est. max)',
+      AppLanguage.fr: 'Frais réseau (max est.)',
+      AppLanguage.sw: 'Ada ya mtandao (makadirio ya juu)',
+      AppLanguage.ur: 'نیٹ ورک فیس (زیادہ سے زیادہ تخمینہ)',
+    },
+    'fee_summary_network_fee': <AppLanguage, String>{
+      AppLanguage.en: 'Network fee',
+      AppLanguage.fr: 'Frais réseau',
+      AppLanguage.sw: 'Ada ya mtandao',
+      AppLanguage.ur: 'نیٹ ورک فیس',
+    },
+    'fee_summary_upper_bound_note': <AppLanguage, String>{
+      AppLanguage.en: 'Estimated maximum; actual fee may be lower.',
+      AppLanguage.fr: 'Maximum estimé ; les frais réels peuvent être inférieurs.',
+      AppLanguage.sw: 'Kiwango cha juu cha makadirio; ada halisi inaweza kuwa chini.',
+      AppLanguage.ur: 'زیادہ سے زیادہ تخمینہ؛ اصل فیس کم ہو سکتی ہے۔',
+    },
+    'fee_summary_total': <AppLanguage, String>{
+      AppLanguage.en: 'Total',
+      AppLanguage.fr: 'Total',
+      AppLanguage.sw: 'Jumla',
+      AppLanguage.ur: 'کل',
+    },
+    'fee_summary_cap_protection': <AppLanguage, String>{
+      AppLanguage.en: 'Max-fee protection active (cap: {cap} sats)',
+      AppLanguage.fr: 'Protection frais max active (plafond : {cap} sats)',
+      AppLanguage.sw: 'Ulinzi wa ada ya juu umewashwa (kikomo: sats {cap})',
+      AppLanguage.ur: 'زیادہ سے زیادہ فیس کا تحفظ فعال ہے (حد: {cap} سیٹس)',
+    },
+    'l1_high_fee_title': <AppLanguage, String>{
+      AppLanguage.en: 'High On-Chain Fee Warning',
+      AppLanguage.fr: 'Avertissement : frais on-chain élevés',
+      AppLanguage.sw: 'Onyo la Ada Kubwa ya On-Chain',
+      AppLanguage.ur: 'زیادہ آن چین فیس کی تنبیہ',
+    },
+    'l1_high_fee_body': <AppLanguage, String>{
+      AppLanguage.en:
+          'This on-chain send carries an estimated network fee of {pct}% of the amount.',
+      AppLanguage.fr:
+          'Cet envoi on-chain comporte des frais réseau estimés à {pct} % du montant.',
+      AppLanguage.sw:
+          'Utumaji huu wa on-chain una makadirio ya ada ya mtandao ya {pct}% ya kiasi.',
+      AppLanguage.ur:
+          'اس آن چین ادائیگی پر نیٹ ورک فیس رقم کا تقریباً {pct}% ہے۔',
+    },
+    'l1_dust_floor_note': <AppLanguage, String>{
+      AppLanguage.en:
+          'Bitcoin on-chain transactions require outputs above the 546-sat dust floor. Confirm this fee before continuing.',
+      AppLanguage.fr:
+          'Les transactions Bitcoin on-chain exigent des sorties supérieures au seuil de 546 sats. Confirmez ces frais avant de continuer.',
+      AppLanguage.sw:
+          'Miamala ya Bitcoin on-chain inahitaji kiwango zaidi ya kizingiti cha sats 546. Thibitisha ada hii kabla ya kuendelea.',
+      AppLanguage.ur:
+          'آن چین بٹ کوائن لین دین کے لیے 546 سیٹس کی کم از کم حد سے اوپر رقم ضروری ہے۔ آگے بڑھنے سے پہلے اس فیس کی تصدیق کریں۔',
+    },
+    'l1_destination_label': <AppLanguage, String>{
+      AppLanguage.en: 'Destination Bitcoin address',
+      AppLanguage.fr: 'Adresse Bitcoin de destination',
+      AppLanguage.sw: 'Anwani ya Bitcoin ya mpokeaji',
+      AppLanguage.ur: 'وصول کنندہ کا بٹ کوائن پتہ',
+    },
+    'l1_high_fee_checkbox': <AppLanguage, String>{
+      AppLanguage.en:
+          'I accept the high on-chain fee and verified the destination address.',
+      AppLanguage.fr:
+          "J'accepte les frais on-chain élevés et j'ai vérifié l'adresse de destination.",
+      AppLanguage.sw:
+          'Ninakubali ada kubwa ya on-chain na nimekagua anwani ya mpokeaji.',
+      AppLanguage.ur:
+          'میں زیادہ آن چین فیس قبول کرتا/کرتی ہوں اور وصول کنندہ کے پتے کی تصدیق کر لی ہے۔',
+    },
+    'confirm_and_continue': <AppLanguage, String>{
+      AppLanguage.en: 'Confirm & Continue',
+      AppLanguage.fr: 'Confirmer et continuer',
+      AppLanguage.sw: 'Thibitisha na Endelea',
+      AppLanguage.ur: 'تصدیق کریں اور جاری رکھیں',
+    },
+    'permanent_kijiji_addr_chip': <AppLanguage, String>{
+      AppLanguage.en: 'Permanent Kijiji Address · @{domain}',
+      AppLanguage.fr: 'Adresse Kijiji permanente · @{domain}',
+      AppLanguage.sw: 'Anwani ya Kudumu ya Kijiji · @{domain}',
+      AppLanguage.ur: 'مستقل کیجیجی پتہ · @{domain}',
+    },
+    'community_alias_chip': <AppLanguage, String>{
+      AppLanguage.en: 'Community Alias · @{domain}',
+      AppLanguage.fr: 'Alias de communauté · @{domain}',
+      AppLanguage.sw: 'Jina Mbadala la Jamii · @{domain}',
+      AppLanguage.ur: 'کمیونٹی عرفیت · @{domain}',
+    },
+    'external_addr_active_pill': <AppLanguage, String>{
+      AppLanguage.en: 'External Address Active',
+      AppLanguage.fr: 'Adresse externe active',
+      AppLanguage.sw: 'Anwani ya Nje Imewashwa',
+      AppLanguage.ur: 'بیرونی پتہ فعال ہے',
+    },
+    'public_nip05_badge_title': <AppLanguage, String>{
+      AppLanguage.en: 'Public Kijiji verification badge (@{domain})',
+      AppLanguage.fr: 'Badge public de vérification Kijiji (@{domain})',
+      AppLanguage.sw: 'Beji ya uthibitishaji wa umma ya Kijiji (@{domain})',
+      AppLanguage.ur: 'عوامی کیجیجی تصدیقی بیج (@{domain})',
+    },
+    'public_nip05_badge_subtitle': <AppLanguage, String>{
+      AppLanguage.en:
+          'Off by default. Lets Nostr apps verify your @{domain} handle publicly without listing other members.',
+      AppLanguage.fr:
+          'Désactivé par défaut. Permet aux apps Nostr de vérifier votre identifiant @{domain} publiquement sans lister les autres membres.',
+      AppLanguage.sw:
+          'Imezimwa kwa chaguomsingi. Huruhusu programu za Nostr kuthibitisha jina lako la @{domain} hadharani bila kuorodhesha wanachama wengine.',
+      AppLanguage.ur:
+          'پہلے سے بند ہے۔ نوسٹر ایپس کو دیگر اراکین کی فہرست ظاہر کیے بغیر آپ کے @{domain} ہینڈل کی عوامی تصدیق کی اجازت دیتا ہے۔',
+    },
+    'public_nip05_backup_gate': <AppLanguage, String>{
+      AppLanguage.en:
+          'Complete your 12-word wallet backup first to enable public verification.',
+      AppLanguage.fr:
+          'Complétez d’abord votre sauvegarde de 12 mots pour activer la vérification publique.',
+      AppLanguage.sw:
+          'Kamilisha kwanza hifadhi yako ya maneno 12 ili kuwasha uthibitishaji wa umma.',
+      AppLanguage.ur:
+          'عوامی تصدیق فعال کرنے کے لیے پہلے اپنا 12 الفاظ کا والٹ بیک اپ مکمل کریں۔',
+    },
+    'public_nip05_claim_first': <AppLanguage, String>{
+      AppLanguage.en: 'Claim your @{domain} address above first to opt in.',
+      AppLanguage.fr:
+          "Réclamez d'abord votre adresse @{domain} ci-dessus pour l'activer.",
+      AppLanguage.sw:
+          'Chukua kwanza anwani yako ya @{domain} hapo juu ili kujiunga.',
+      AppLanguage.ur:
+          'شامل ہونے کے لیے پہلے اوپر اپنا @{domain} پتہ حاصل کریں۔',
+    },
+    'shop_pin_dialog_72h_body': <AppLanguage, String>{
+      AppLanguage.en:
+          'Confirm your Shop PIN to update your shop payment address. Customers will see a 72-hour customer safety notice.',
+      AppLanguage.fr:
+          'Confirmez votre code PIN boutique pour modifier votre adresse de paiement. Les clients verront un avis de sécurité de 72 heures.',
+      AppLanguage.sw:
+          'Thibitisha PIN ya Duka lako ili kusasisha anwani ya malipo ya duka. Wateja wataona taarifa ya usalama ya saa 72.',
+      AppLanguage.ur:
+          'اپنی دکان کا ادائیگی پتہ اپ ڈیٹ کرنے کے لیے شاپ پن کی تصدیق کریں۔ صارفین کو 72 گھنٹے کا حفاظتی نوٹس دکھایا جائے گا۔',
+    },
+    'wallet_network_api_key_row_title': <AppLanguage, String>{
+      AppLanguage.en: 'Wallet Network API Key',
+      AppLanguage.fr: 'Clé API du réseau de portefeuille',
+      AppLanguage.sw: 'Ufunguo wa API ya Mtandao wa Pochi',
+      AppLanguage.ur: 'والٹ نیٹ ورک اے پی آئی کلید',
+    },
+    'spark_api_key_title': <AppLanguage, String>{
+      AppLanguage.en: 'Spark API Key Override',
+      AppLanguage.fr: 'Clé API Spark personnalisée',
+      AppLanguage.sw: 'Ufunguo Mbadala wa API ya Spark',
+      AppLanguage.ur: 'اسپارک اے پی آئی کلید اوور رائیڈ',
+    },
+    'spark_api_key_status_active': <AppLanguage, String>{
+      AppLanguage.en: 'Custom key active (RAM only)',
+      AppLanguage.fr: 'Clé personnalisée active (RAM uniquement)',
+      AppLanguage.sw: 'Ufunguo maalum unatumika (RAM pekee)',
+      AppLanguage.ur: 'اپنی کلید فعال ہے (صرف ریم میں)',
+    },
+    'spark_api_key_status_unset': <AppLanguage, String>{
+      AppLanguage.en: 'Not set',
+      AppLanguage.fr: 'Non définie',
+      AppLanguage.sw: 'Haijawekwa',
+      AppLanguage.ur: 'سیٹ نہیں',
+    },
+    'spark_api_key_guidance': <AppLanguage, String>{
+      AppLanguage.en:
+          'Optional for self-built FOSS apps or custom infrastructure. Kept strictly in RAM while unlocked, wiped on lock, and never saved to disk or logs. Your 12 recovery words always stay sovereign.',
+      AppLanguage.fr:
+          'Optionnel pour les builds FOSS personnels. Conservé uniquement en RAM lorsque déverrouillé, effacé au verrouillage et jamais écrit sur disque ou dans les journaux. Vos 12 mots restent souverains.',
+      AppLanguage.sw:
+          'Hiari kwa programu za FOSS ulizojenga mwenyewe. Huhifadhiwa kwenye RAM pekee inapofunguliwa, hufutwa ukifunga, na haiandikwi kwenye diski wala kumbukumbu. Maneno yako 12 yanabaki kuwa yako.',
+      AppLanguage.ur:
+          'خود تیار کردہ FOSS ایپس کے لیے اختیاری۔ ان لاک رہنے تک صرف ریم میں محفوظ رہتی ہے، لاک ہونے پر مٹ جاتی ہے، اور کبھی ڈسک یا لاگز میں محفوظ نہیں ہوتی۔ آپ کے 12 ریکوری الفاظ ہمیشہ خود مختار رہتے ہیں۔',
+    },
+    'spark_api_key_web_disabled': <AppLanguage, String>{
+      AppLanguage.en:
+          'Spark API key overrides are only available on the mobile app where wallet keys live.',
+      AppLanguage.fr:
+          "Les clés API Spark personnalisées sont disponibles uniquement sur l'application mobile qui détient les clés du portefeuille.",
+      AppLanguage.sw:
+          'Mabadiliko ya ufunguo wa API ya Spark yanapatikana tu kwenye programu ya simu ambapo funguo za pochi zipo.',
+      AppLanguage.ur:
+          'اسپارک اے پی آئی کلید کی تبدیلی صرف موبائل ایپ پر دستیاب ہے جہاں والٹ کی کلیدیں محفوظ ہیں۔',
+    },
+    'spark_api_key_input_label': <AppLanguage, String>{
+      AppLanguage.en: 'Spark API Key',
+      AppLanguage.fr: 'Clé API Spark',
+      AppLanguage.sw: 'Ufunguo wa API ya Spark',
+      AppLanguage.ur: 'اسپارک اے پی آئی کلید',
+    },
+    'spark_api_key_empty_error': <AppLanguage, String>{
+      AppLanguage.en: 'Enter an API key before saving.',
+      AppLanguage.fr: 'Saisissez une clé API avant d’enregistrer.',
+      AppLanguage.sw: 'Ingiza ufunguo wa API kabla ya kuhifadhi.',
+      AppLanguage.ur: 'محفوظ کرنے سے پہلے اے پی آئی کلید درج کریں۔',
+    },
+    'save_key': <AppLanguage, String>{
+      AppLanguage.en: 'Save Key',
+      AppLanguage.fr: 'Enregistrer la clé',
+      AppLanguage.sw: 'Hifadhi Ufunguo',
+      AppLanguage.ur: 'کلید محفوظ کریں',
+    },
+    'clear_key': <AppLanguage, String>{
+      AppLanguage.en: 'Clear Key',
+      AppLanguage.fr: 'Effacer la clé',
+      AppLanguage.sw: 'Futa Ufunguo',
+      AppLanguage.ur: 'کلید صاف کریں',
+    },
+    'custom_zap': <AppLanguage, String>{
+      AppLanguage.en: 'Custom Zap…',
+      AppLanguage.fr: 'Zap personnalisé…',
+      AppLanguage.sw: 'Zap Maalum…',
+      AppLanguage.ur: 'حسب ضرورت زَیپ…',
+    },
+    'sending': <AppLanguage, String>{
+      AppLanguage.en: 'Sending…',
+      AppLanguage.fr: 'Envoi…',
+      AppLanguage.sw: 'Inatuma…',
+      AppLanguage.ur: 'بھیجا جا رہا ہے…',
+    },
+    'zapped_n_sats': <AppLanguage, String>{
+      AppLanguage.en: 'Zapped {sats} sats',
+      AppLanguage.fr: 'Zap de {sats} sats envoyé',
+      AppLanguage.sw: 'Umetuma zap ya sats {sats}',
+      AppLanguage.ur: '{sats} سیٹس زَیپ کر دیے گئے',
+    },
+    'zap_action_label': <AppLanguage, String>{
+      AppLanguage.en: 'Zap post, {sats} sats total',
+      AppLanguage.fr: 'Zapper la publication, {sats} sats au total',
+      AppLanguage.sw: 'Tuma zap kwa chapisho, jumla sats {sats}',
+      AppLanguage.ur: 'پوسٹ کو زَیپ کریں، کل {sats} سیٹس',
+    },
+    'zap_tap_hint': <AppLanguage, String>{
+      AppLanguage.en: 'Send quick zap',
+      AppLanguage.fr: 'Envoyer un zap rapide',
+      AppLanguage.sw: 'Tuma zap ya haraka',
+      AppLanguage.ur: 'فوری زَیپ بھیجیں',
+    },
+    'zap_long_press_hint': <AppLanguage, String>{
+      AppLanguage.en: 'Choose custom zap amount',
+      AppLanguage.fr: 'Choisir un montant de zap personnalisé',
+      AppLanguage.sw: 'Chagua kiasi maalum cha zap',
+      AppLanguage.ur: 'حسب ضرورت زَیپ کی رقم منتخب کریں',
+    },
+    'err_wallet_ssp_unreachable': <AppLanguage, String>{
+      AppLanguage.en:
+          'Could not reach the recipient payment server right now. Please try again shortly.',
+      AppLanguage.fr:
+          'Impossible de joindre le serveur de paiement pour le moment. Veuillez réessayer bientôt.',
+      AppLanguage.sw:
+          'Imeshindikana kufikia seva ya malipo kwa sasa. Tafadhali jaribu tena baada ya muda mfupi.',
+      AppLanguage.ur:
+          'اس وقت ادائیگی سرور تک رسائی ممکن نہیں۔ براہ کرم تھوڑی دیر بعد دوبارہ کوشش کریں۔',
+    },
+    'err_wallet_fee_exceeds_cap': <AppLanguage, String>{
+      AppLanguage.en:
+          'Network fees rose above your approved maximum. Refresh the fee quote and try again.',
+      AppLanguage.fr:
+          'Les frais réseau ont dépassé votre plafond approuvé. Actualisez le devis et réessayez.',
+      AppLanguage.sw:
+          'Ada za mtandao zimezidi kiwango ulichoidhinisha. Onyesha upya makadirio ya ada kisha ujaribu tena.',
+      AppLanguage.ur:
+          'نیٹ ورک فیس آپ کی منظور شدہ حد سے بڑھ گئی ہے۔ فیس کا تخمینہ تازہ کریں اور دوبارہ کوشش کریں۔',
+    },
+    'err_wallet_insufficient_balance': <AppLanguage, String>{
+      AppLanguage.en: 'Not enough Bitcoin balance for this payment.',
+      AppLanguage.fr: 'Solde Bitcoin insuffisant pour ce paiement.',
+      AppLanguage.sw: 'Salio la Bitcoin halitoshi kwa malipo haya.',
+      AppLanguage.ur: 'اس ادائیگی کے لیے بٹ کوائن بیلنس ناکافی ہے۔',
+    },
+    'err_wallet_insufficient_balance_zap': <AppLanguage, String>{
+      AppLanguage.en: 'Not enough Bitcoin balance for this zap.',
+      AppLanguage.fr: 'Solde Bitcoin insuffisant pour ce zap.',
+      AppLanguage.sw: 'Salio la Bitcoin halitoshi kwa zap hii.',
+      AppLanguage.ur: 'اس زَیپ کے لیے بٹ کوائن بیلنس ناکافی ہے۔',
+    },
+    'err_wallet_backup_required': <AppLanguage, String>{
+      AppLanguage.en:
+          'Back up your 12 recovery words and complete the 3-word check first.',
+      AppLanguage.fr:
+          "Sauvegardez d'abord vos 12 mots de récupération et terminez le contrôle de 3 mots.",
+      AppLanguage.sw:
+          'Hifadhi kwanza maneno yako 12 ya urejeshaji na ukamilishe ukaguzi wa maneno 3.',
+      AppLanguage.ur:
+          'پہلے اپنے 12 ریکوری الفاظ محفوظ کریں اور 3 الفاظ کی تصدیق مکمل کریں۔',
+    },
+    'err_wallet_dust_exit_warning': <AppLanguage, String>{
+      AppLanguage.en:
+          'On-chain fee is unusually high for this amount. Review and confirm the fee warning to continue.',
+      AppLanguage.fr:
+          'Les frais on-chain sont exceptionnellement élevés pour ce montant. Vérifiez et confirmez l’avertissement pour continuer.',
+      AppLanguage.sw:
+          'Ada ya on-chain ni kubwa sana kwa kiasi hiki. Kagua na uthibitishe onyo la ada ili kuendelea.',
+      AppLanguage.ur:
+          'اس رقم کے لیے آن چین فیس غیر معمولی طور پر زیادہ ہے۔ آگے بڑھنے کے لیے فیس کی تنبیہ کی تصدیق کریں۔',
+    },
+    'err_wallet_onchain_dust_below_min': <AppLanguage, String>{
+      AppLanguage.en: 'On-chain Bitcoin sends must be at least 546 sats.',
+      AppLanguage.fr:
+          'Les envois Bitcoin on-chain doivent être d’au moins 546 sats.',
+      AppLanguage.sw:
+          'Utumaji wa Bitcoin on-chain lazima uwe angalau sats 546.',
+      AppLanguage.ur:
+          'آن چین بٹ کوائن ادائیگی کم از کم 546 سیٹس ہونی چاہیے۔',
+    },
+    'err_wallet_duplicate_payment_guard': <AppLanguage, String>{
+      AppLanguage.en:
+          'This exact payment was just sent. Wait a moment to avoid paying twice.',
+      AppLanguage.fr:
+          'Ce paiement exact vient d’être envoyé. Patientez un instant pour éviter un doublon.',
+      AppLanguage.sw:
+          'Malipo haya haya yametumwa hivi punde. Subiri kidogo kuepuka kulipa mara mbili.',
+      AppLanguage.ur:
+          'یہی ادائیگی ابھی بھیجی گئی ہے۔ دو بار ادائیگی سے بچنے کے لیے تھوڑا انتظار کریں۔',
+    },
+    'err_wallet_duplicate_zap_guard': <AppLanguage, String>{
+      AppLanguage.en:
+          'This exact zap was just sent. Wait a moment to avoid paying twice.',
+      AppLanguage.fr:
+          'Ce zap exact vient d’être envoyé. Patientez un instant pour éviter un doublon.',
+      AppLanguage.sw:
+          'Zap hii hii imetumwa hivi punde. Subiri kidogo kuepuka kulipa mara mbili.',
+      AppLanguage.ur:
+          'یہی زَیپ ابھی بھیجا گیا ہے۔ دو بار ادائیگی سے بچنے کے لیے تھوڑا انتظار کریں۔',
+    },
+    'err_wallet_payment_target_mismatch': <AppLanguage, String>{
+      AppLanguage.en:
+          'Could not verify this payment request. Please check the recipient and try again.',
+      AppLanguage.fr:
+          'Impossible de vérifier cette demande de paiement. Vérifiez le destinataire et réessayez.',
+      AppLanguage.sw:
+          'Imeshindikana kuthibitisha ombi hili la malipo. Tafadhali kagua mpokeaji na ujaribu tena.',
+      AppLanguage.ur:
+          'اس ادائیگی کی درخواست کی تصدیق نہیں ہو سکی۔ براہ کرم وصول کنندہ چیک کریں اور دوبارہ کوشش کریں۔',
+    },
+    'err_wallet_pending_verification': <AppLanguage, String>{
+      AppLanguage.en:
+          'A previous payment is still verifying with the network. Pull to refresh your wallet before sending again.',
+      AppLanguage.fr:
+          'Un paiement précédent est encore en cours de vérification. Actualisez votre portefeuille avant de renvoyer.',
+      AppLanguage.sw:
+          'Malipo ya awali bado yanathibitishwa kwenye mtandao. Onyesha upya pochi yako kabla ya kutuma tena.',
+      AppLanguage.ur:
+          'پچھلی ادائیگی ابھی نیٹ ورک پر تصدیق کے مرحلے میں ہے۔ دوبارہ بھیجنے سے پہلے والٹ تازہ کریں۔',
+    },
+    'err_merchant_pos_payout_edit_forbidden': <AppLanguage, String>{
+      AppLanguage.en:
+          'Only the verified shop owner can change shop payout settings.',
+      AppLanguage.fr:
+          'Seul le propriétaire vérifié de la boutique peut modifier les paramètres de paiement.',
+      AppLanguage.sw:
+          'Ni mmiliki aliyethibitishwa wa duka pekee anayeweza kubadilisha mipangilio ya malipo ya duka.',
+      AppLanguage.ur:
+          'صرف دکان کا تصدیق شدہ مالک ہی دکان کی ادائیگی کی ترتیبات تبدیل کر سکتا ہے۔',
+    },
+    'err_keystore_unavailable': <AppLanguage, String>{
+      AppLanguage.en:
+          'Your phone holds your Bitcoin wallet keys. Open the mobile app to complete this action.',
+      AppLanguage.fr:
+          "Votre téléphone détient les clés de votre portefeuille Bitcoin. Ouvrez l'application mobile pour continuer.",
+      AppLanguage.sw:
+          'Simu yako inashikilia funguo za pochi yako ya Bitcoin. Fungua programu ya simu ili kukamilisha hatua hii.',
+      AppLanguage.ur:
+          'آپ کے بٹ کوائن والٹ کی کلیدیں آپ کے فون میں محفوظ ہیں۔ یہ عمل مکمل کرنے کے لیے موبائل ایپ کھولیں۔',
+    },
+    'err_keystore_unavailable_zap': <AppLanguage, String>{
+      AppLanguage.en:
+          'Your phone holds your Bitcoin wallet keys. Open the mobile app to send a zap.',
+      AppLanguage.fr:
+          "Votre téléphone détient les clés de votre portefeuille Bitcoin. Ouvrez l'application mobile pour envoyer un zap.",
+      AppLanguage.sw:
+          'Simu yako inashikilia funguo za pochi yako ya Bitcoin. Fungua programu ya simu ili kutuma zap.',
+      AppLanguage.ur:
+          'آپ کے بٹ کوائن والٹ کی کلیدیں آپ کے فون میں محفوظ ہیں۔ زَیپ بھیجنے کے لیے موبائل ایپ کھولیں۔',
+    },
+    'err_pin_locked_cooldown': <AppLanguage, String>{
+      AppLanguage.en:
+          'Unlock your Spend PIN in Wallet or Settings to confirm sending.',
+      AppLanguage.fr:
+          'Déverrouillez votre code PIN de dépense dans Portefeuille ou Paramètres pour confirmer.',
+      AppLanguage.sw:
+          'Fungua PIN yako ya matumizi katika Pochi au Mipangilio ili kuthibitisha kutuma.',
+      AppLanguage.ur:
+          'بھیجنے کی تصدیق کے لیے والٹ یا ترتیبات میں اپنا اسپینڈ پن ان لاک کریں۔',
+    },
+    'err_wallet_payout_target_changed': <AppLanguage, String>{
+      AppLanguage.en:
+          'This payment address changed within the last 72 hours. Double-check directly with the recipient before sending.',
+      AppLanguage.fr:
+          'Cette adresse de paiement a changé au cours des dernières 72 heures. Vérifiez directement auprès du destinataire avant d’envoyer.',
+      AppLanguage.sw:
+          'Anwani hii ya malipo ilibadilika ndani ya saa 72 zilizopita. Thibitisha moja kwa moja na mpokeaji kabla ya kutuma.',
+      AppLanguage.ur:
+          'یہ ادائیگی پتہ گزشتہ 72 گھنٹوں میں تبدیل ہوا ہے۔ بھیجنے سے پہلے وصول کنندہ سے براہ راست تصدیق کریں۔',
+    },
+    'err_wallet_lnurl_blocked': <AppLanguage, String>{
+      AppLanguage.en:
+          'That payment address cannot be reached safely. Please verify the address.',
+      AppLanguage.fr:
+          'Cette adresse de paiement ne peut pas être jointe en toute sécurité. Vérifiez l’adresse.',
+      AppLanguage.sw:
+          'Anwani hiyo ya malipo haiwezi kufikiwa kwa usalama. Tafadhali kagua anwani hiyo.',
+      AppLanguage.ur:
+          'اس ادائیگی پتے تک محفوظ رسائی ممکن نہیں۔ براہ کرم پتہ چیک کریں۔',
+    },
+    'err_relay_scope_leak_blocked': <AppLanguage, String>{
+      AppLanguage.en:
+          'Community privacy protection kept this local payment inside your community.',
+      AppLanguage.fr:
+          'La protection de la vie privée a maintenu ce paiement local dans votre communauté.',
+      AppLanguage.sw:
+          'Ulinzi wa faragha ya jamii umebakiza malipo haya ndani ya jamii yako.',
+      AppLanguage.ur:
+          'کمیونٹی رازداری کے تحفظ نے اس مقامی ادائیگی کو آپ کی کمیونٹی کے اندر محدود رکھا۔',
+    },
+    'err_profile_metadata_invalid': <AppLanguage, String>{
+      AppLanguage.en:
+          'Could not verify this recipient right now. Please try again.',
+      AppLanguage.fr:
+          'Impossible de vérifier ce destinataire pour le moment. Veuillez réessayer.',
+      AppLanguage.sw:
+          'Imeshindikana kuthibitisha mpokeaji huyu kwa sasa. Tafadhali jaribu tena.',
+      AppLanguage.ur:
+          'اس وقت اس وصول کنندہ کی تصدیق نہیں ہو سکی۔ براہ کرم دوبارہ کوشش کریں۔',
+    },
+    'err_zero_gps_violation': <AppLanguage, String>{
+      AppLanguage.en:
+          'For your privacy, exact location coordinates and map links are not allowed.',
+      AppLanguage.fr:
+          'Pour votre confidentialité, les coordonnées exactes et liens de carte ne sont pas autorisés.',
+      AppLanguage.sw:
+          'Kwa faragha yako, kuratibu halisi za mahali na viungo vya ramani haviruhusiwi.',
+      AppLanguage.ur:
+          'آپ کی رازداری کے لیے درست محل وقوع کے نقاط اور نقشے کے لنکس کی اجازت نہیں۔',
+    },
+    'err_wallet_generic': <AppLanguage, String>{
+      AppLanguage.en: 'Could not complete payment right now. Please try again.',
+      AppLanguage.fr:
+          'Impossible de finaliser le paiement pour le moment. Veuillez réessayer.',
+      AppLanguage.sw:
+          'Imeshindikana kukamilisha malipo kwa sasa. Tafadhali jaribu tena.',
+      AppLanguage.ur:
+          'اس وقت ادائیگی مکمل نہیں ہو سکی۔ براہ کرم دوبارہ کوشش کریں۔',
+    },
+    'err_zap_generic': <AppLanguage, String>{
+      AppLanguage.en: 'Could not complete zap right now. Please try again.',
+      AppLanguage.fr:
+          'Impossible de finaliser le zap pour le moment. Veuillez réessayer.',
+      AppLanguage.sw:
+          'Imeshindikana kukamilisha zap kwa sasa. Tafadhali jaribu tena.',
+      AppLanguage.ur:
+          'اس وقت زَیپ مکمل نہیں ہو سکا۔ براہ کرم دوبارہ کوشش کریں۔',
     },
     'recent_activity': <AppLanguage, String>{
       AppLanguage.en: 'RECENT ACTIVITY',
@@ -304,4 +846,98 @@ class AppStrings {
 
   /// Backward-compatible alias delegating directly to [t].
   static String tabLabel(AppLanguage lang, String key) => t(lang, key);
+}
+
+/// Resolves [AppLanguage] from an explicit argument or ambient [Localizations].
+AppLanguage resolveAppLanguage(
+  BuildContext context, [
+  AppLanguage? explicit,
+]) {
+  if (explicit != null) return explicit;
+  final String? code = Localizations.maybeLocaleOf(context)?.languageCode;
+  switch (code?.toLowerCase()) {
+    case 'fr':
+      return AppLanguage.fr;
+    case 'sw':
+      return AppLanguage.sw;
+    case 'ur':
+      return AppLanguage.ur;
+    case 'en':
+    default:
+      return AppLanguage.en;
+  }
+}
+
+/// Shared 4-locale (`en`/`fr`/`sw`/`ur`) wallet & zap error mapper (`DC-FC3-08`).
+///
+/// Strictly translates canonical Rust/facade `ErrorCode` values into calm user copy
+/// with ZERO raw `WALLET_*` codes or raw internal `res.message` leaks.
+String friendlyWalletErrorMessage(
+  AppLanguage lang,
+  String? errorCode, [
+  String? fallback,
+  bool isZap = false,
+]) {
+  final String normalized = (errorCode ?? '').trim().toUpperCase();
+  switch (normalized) {
+    case 'WALLET_SSP_UNREACHABLE':
+    case 'RELAY_UNREACHABLE':
+      return AppStrings.t(lang, 'err_wallet_ssp_unreachable');
+    case 'WALLET_FEE_EXCEEDS_CAP':
+      return AppStrings.t(lang, 'err_wallet_fee_exceeds_cap');
+    case 'WALLET_INSUFFICIENT_BALANCE':
+      return AppStrings.t(
+        lang,
+        isZap
+            ? 'err_wallet_insufficient_balance_zap'
+            : 'err_wallet_insufficient_balance',
+      );
+    case 'WALLET_BACKUP_REQUIRED':
+      return AppStrings.t(lang, 'err_wallet_backup_required');
+    case 'WALLET_DUST_EXIT_WARNING':
+      return AppStrings.t(lang, 'err_wallet_dust_exit_warning');
+    case 'WALLET_ONCHAIN_DUST_BELOW_MIN':
+      return AppStrings.t(lang, 'err_wallet_onchain_dust_below_min');
+    case 'WALLET_DUPLICATE_PAYMENT_GUARD':
+      return AppStrings.t(
+        lang,
+        isZap
+            ? 'err_wallet_duplicate_zap_guard'
+            : 'err_wallet_duplicate_payment_guard',
+      );
+    case 'WALLET_PAYMENT_TARGET_MISMATCH':
+    case 'WALLET_ZAP_RECEIPT_INVALID':
+    case 'WALLET_INVOICE_MALFORMED':
+    case 'WALLET_INVOICE_EXPIRED':
+      return AppStrings.t(lang, 'err_wallet_payment_target_mismatch');
+    case 'WALLET_PENDING_VERIFICATION':
+      return AppStrings.t(lang, 'err_wallet_pending_verification');
+    case 'MERCHANT_POS_PAYOUT_EDIT_FORBIDDEN':
+      return AppStrings.t(lang, 'err_merchant_pos_payout_edit_forbidden');
+    case 'KEYSTORE_UNAVAILABLE':
+      return AppStrings.t(
+        lang,
+        isZap ? 'err_keystore_unavailable_zap' : 'err_keystore_unavailable',
+      );
+    case 'PIN_LOCKED_COOLDOWN':
+      return AppStrings.t(lang, 'err_pin_locked_cooldown');
+    case 'WALLET_PAYOUT_TARGET_RECENTLY_CHANGED':
+      return AppStrings.t(lang, 'err_wallet_payout_target_changed');
+    case 'WALLET_PLAINTEXT_HTTP_LNURL_BLOCKED':
+    case 'WALLET_LNURL_SSRF_BLOCKED':
+      return AppStrings.t(lang, 'err_wallet_lnurl_blocked');
+    case 'RELAY_SCOPE_LEAK_BLOCKED':
+      return AppStrings.t(lang, 'err_relay_scope_leak_blocked');
+    case 'PROFILE_METADATA_INVALID':
+      return AppStrings.t(lang, 'err_profile_metadata_invalid');
+    case 'ZERO_GPS_VIOLATION':
+      return AppStrings.t(lang, 'err_zero_gps_violation');
+    default:
+      // Fail-closed: NEVER echo raw `res.message`, internal details, or `WALLET_*` codes.
+      assert(fallback == null || fallback.isNotEmpty || fallback.isEmpty);
+      return AppStrings.t(
+        lang,
+        isZap ? 'err_zap_generic' : 'err_wallet_generic',
+      );
+  }
 }

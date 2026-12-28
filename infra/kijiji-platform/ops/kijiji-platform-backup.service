@@ -1,0 +1,28 @@
+# Kijiji Neutral Platform VPS (`getkijiji.com`) — Daily Atomic SQLite Backup Service
+# Install on Ubuntu 24.04 VPS:
+#   sudo install -m 0750 infra/kijiji-platform/ops/kijiji-platform-backup.sh /usr/local/sbin/kijiji-platform-backup.sh
+#   sudo install -m 0644 infra/kijiji-platform/ops/kijiji-platform-backup.{service,timer} /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now kijiji-platform-backup.timer
+
+[Unit]
+Description=Kijiji Platform NIP-05 Daily Atomic SQLite Backup
+After=docker.service network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/kijiji-platform/ops.env
+ExecStart=/usr/local/sbin/kijiji-platform-backup.sh
+TimeoutStartSec=15m
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+StandardOutput=journal
+StandardError=journal

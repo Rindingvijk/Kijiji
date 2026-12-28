@@ -101,6 +101,8 @@ class HomeSnapshot {
     this.liveSparkConnected = false,
     this.walletBackendMode = 'offline_pilot_preview',
     this.liveLnurlEnabled = false,
+    this.sparkSyncError,
+    this.sparkLnurlDomain,
     this.fiatDisplaySuppressedByUser = false,
     this.preferredCurrencyOverride,
     this.quickZapDefaultSats = defaultQuickZapSats,
@@ -143,6 +145,8 @@ class HomeSnapshot {
   final bool liveSparkConnected;
   final String walletBackendMode;
   final bool liveLnurlEnabled;
+  final String? sparkSyncError;
+  final String? sparkLnurlDomain;
   final bool fiatDisplaySuppressedByUser;
   final String? preferredCurrencyOverride;
   final int quickZapDefaultSats;
@@ -172,6 +176,14 @@ class HomeSnapshot {
 
   bool get isWalletUnlocked =>
       WalletActivationGuard.canReceiveOrSend(walletBackupState);
+
+  /// True strictly when an unlocked live Spark wallet is unreachable or
+  /// reporting a sync error (`DC-FC3-02`). NEVER true while `LockedUnbacked`.
+  bool get isLiveSparkOutage =>
+      isWalletUnlocked &&
+      liveSparkEnabled &&
+      (!liveSparkConnected ||
+          (sparkSyncError != null && sparkSyncError!.trim().isNotEmpty));
 
   /// Pure integer fiat major estimate for 1,000 sats (returns null when >24h or user suppressed).
   int? get fiatMajorFor1000Sats {
@@ -776,6 +788,8 @@ abstract class AppRuntimeFacade {
     String? idempotencyKey,
     ProfileSlot slot = ProfileSlot.personal,
     bool confirmedShopWallet = false,
+    int? maxFeeSats,
+    bool confirmedDustExitWarning = false,
   });
 
   /// Signed NIP-57 Zap execution (`SEC-P4S5-CODE-06` (a)(b), `ARCH-P4S6-001` §1.3).
@@ -793,7 +807,47 @@ abstract class AppRuntimeFacade {
     int? relayPayoutTargetUpdatedAtUnix,
     String? confirmedTargetSha256,
     String? idempotencyKey,
+    int? maxFeeSats,
   });
+
+  /// Pre-broadcast Bitcoin-only payment fee quote (`ADR-0006` §18.2 #4, `SEC-FC-06`).
+  Future<PaymentQuoteResult> preparePaymentQuote({
+    ProfileSlot slot = ProfileSlot.personal,
+    required String target,
+    int? amountSats,
+  });
+
+  /// Explicit live Spark wallet balance & payment sync (`ADR-0006` §18.2, `DC-FC3-02`).
+  Future<HomeSnapshot> syncWalletBalance({
+    ProfileSlot slot = ProfileSlot.personal,
+  });
+
+  /// Opt-in neutral platform `@<platformLnurlDomain>` NIP-05 sync (`ADR-0006` §18.3 #1).
+  Future<PlatformNip05SyncResult> syncPlatformNip05({
+    required ProfileSlot slot,
+    required String handle,
+    required bool exposePublicNip05,
+  });
+
+  /// Releases the caller's neutral platform `@<platformLnurlDomain>` NIP-05 mapping.
+  Future<PlatformNip05SyncResult> releasePlatformNip05({
+    required ProfileSlot slot,
+  });
+
+  /// Returns whether the slot has explicitly opted in to public platform NIP-05 exposure (default `false`).
+  bool isPlatformNip05PubliclyExposed({required bool isShop}) => false;
+
+  /// Configures an opt-in Breez Spark API key strictly in RAM (`SEC-FC-04`, empty string clears).
+  WalletOperationResult configureSparkApiKey(
+    String apiKey, {
+    bool isUserOverride = true,
+  });
+
+  /// Non-secret status flag indicating whether a custom Spark API key is currently active in RAM.
+  bool get hasCustomSparkApiKeyOverride => false;
+
+  /// True once the user has explicitly saved or cleared a Spark API key override in Settings.
+  bool get userExplicitlyManagedSparkApiKey => false;
 
   /// Whether one-tap demo backup unlock is permitted (`true` for offline fake only; `false` on live Rust FFI).
   bool get supportsDemoBackupUnlock => false;
@@ -2686,7 +2740,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     this.joinLiveOverride,
     this.syncOverride,
     bool isLiveCommunityMode = false,
-    String platformLnurlDomain = 'rindingvijk.com',
+    String platformLnurlDomain = 'getkijiji.com',
     bool? hasShopVault,
     List<WalletActivityItem>? initialShopActivities,
     List<RateHistoryPoint>? initialRateHistory,
@@ -2695,6 +2749,14 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     String bitcoinNetwork = 'mainnet',
     String walletBackendMode = 'offline_pilot_preview',
     bool liveLnurlEnabled = false,
+    bool? liveSparkEnabledOverride,
+    bool? liveSparkConnectedOverride,
+    String? initialSparkSyncError,
+    String? sparkLnurlDomain,
+    this.preparePaymentQuoteOverride,
+    this.syncWalletBalanceOverride,
+    this.syncPlatformNip05Override,
+    this.releasePlatformNip05Override,
     List<String>? initialMarketCategories,
     CommunityMapConfig? mapConfigOverride,
     List<MarketMerchantItem>? initialLiveCommunityMapMerchants,
@@ -2719,6 +2781,10 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
         _bitcoinNetwork = bitcoinNetwork,
         _walletBackendMode = walletBackendMode,
         _liveLnurlEnabled = liveLnurlEnabled,
+        liveSparkEnabledOverride = liveSparkEnabledOverride,
+        liveSparkConnectedOverride = liveSparkConnectedOverride,
+        sparkSyncError = initialSparkSyncError,
+        sparkLnurlDomain = sparkLnurlDomain,
         _preferredCurrencyOverride = preferredCurrencyOverride,
         _quickZapDefaultSats = quickZapDefaultSats,
         _mapConfigOverride = mapConfigOverride,
@@ -2914,7 +2980,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
         name: communityName,
         shortName: communityShortName,
         relayUrl: 'wss://relay.kijiji.example',
-        lnurlDomain: 'rindingvijk.com',
+        lnurlDomain: platformLnurlDomain,
         addressRailMode: 'MOCKUP_FALLBACK_DOMAIN',
         isMockupFallbackDomain: true,
         approxMemberCount: 420,
@@ -2960,12 +3026,12 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       isShopProfile: false,
       displayName: 'Grace Wanjiku',
       handle: hasInitialCommunityHandles ? 'grace' : null,
-      lud16: hasInitialCommunityHandles ? 'grace@rindingvijk.com' : null,
+      lud16: hasInitialCommunityHandles ? 'grace@$platformLnurlDomain' : null,
       lud16State: initialLud16State,
       addressRailMode: 'MOCKUP_FALLBACK_DOMAIN',
       nip05: hasInitialCommunityHandles &&
               walletBackupState == WalletBackupState.active
-          ? 'grace@rindingvijk.com'
+          ? 'grace@$platformLnurlDomain'
           : null,
       about:
           'Mother, savings circle organizer, and weekly market regular in our local community.',
@@ -2981,12 +3047,12 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       isShopProfile: true,
       displayName: 'Mama Grace Fresh Produce',
       handle: hasInitialCommunityHandles ? 'mamagrace' : null,
-      lud16: hasInitialCommunityHandles ? 'mamagrace@rindingvijk.com' : null,
+      lud16: hasInitialCommunityHandles ? 'mamagrace@$platformLnurlDomain' : null,
       lud16State: initialLud16State,
       addressRailMode: 'MOCKUP_FALLBACK_DOMAIN',
       nip05: hasInitialCommunityHandles &&
               walletBackupState == WalletBackupState.active
-          ? 'mamagrace@rindingvijk.com'
+          ? 'mamagrace@$platformLnurlDomain'
           : null,
       about:
           'Fresh sukuma wiki, mangoes, avocados, and daily produce bundles accepting instant Bitcoin sats at Stall #4.',
@@ -3073,6 +3139,36 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
   final String _bitcoinNetwork;
   final String _walletBackendMode;
   final bool _liveLnurlEnabled;
+  bool? liveSparkEnabledOverride;
+  bool? liveSparkConnectedOverride;
+  String? sparkSyncError;
+  String? sparkLnurlDomain;
+  Future<PaymentQuoteResult> Function({
+    required ProfileSlot slot,
+    required String target,
+    int? amountSats,
+  })? preparePaymentQuoteOverride;
+  Future<HomeSnapshot> Function({required ProfileSlot slot})?
+      syncWalletBalanceOverride;
+  Future<PlatformNip05SyncResult> Function({
+    required ProfileSlot slot,
+    required String handle,
+    required bool exposePublicNip05,
+  })? syncPlatformNip05Override;
+  Future<PlatformNip05SyncResult> Function({required ProfileSlot slot})?
+      releasePlatformNip05Override;
+  bool _hasCustomSparkApiKeyOverride = false;
+  bool _userExplicitlyManagedSparkApiKey = false;
+  bool _personalPlatformNip05Exposed = false;
+  bool _shopPlatformNip05Exposed = false;
+  int configureSparkApiKeyCallCount = 0;
+  int syncWalletBalanceCallCount = 0;
+  int syncPlatformNip05CallCount = 0;
+  int releasePlatformNip05CallCount = 0;
+  int? lastSendMaxFeeSats;
+  bool lastSendConfirmedDustExitWarning = false;
+  int? lastZapMaxFeeSats;
+  int defaultFakeL1FeeSats = 2500;
   CommunityMapConfig? _mapConfigOverride;
   final List<MarketMerchantItem> _liveCommunityMapMerchants;
   final List<MarketMerchantItem> _liveRegionalMapMerchants;
@@ -3766,10 +3862,10 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       isShopProfile: false,
       displayName: 'Amina O.',
       handle: 'amina',
-      lud16: 'amina@rindingvijk.com',
+      lud16: 'amina@getkijiji.com',
       lud16State: Lud16States.activeSparkBound,
       addressRailMode: 'MOCKUP_FALLBACK_DOMAIN',
-      nip05: 'amina@rindingvijk.com',
+      nip05: 'amina@getkijiji.com',
       about:
           'Organizing Saturday backup rehearsals and household sats savings circles for local mothers.',
       pictureAssetPath: 'assets/stickers/welcome_village.png',
@@ -3782,10 +3878,10 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       isShopProfile: false,
       displayName: 'Coach John',
       handle: 'coachjohn',
-      lud16: 'coachjohn@rindingvijk.com',
+      lud16: 'coachjohn@getkijiji.com',
       lud16State: Lud16States.activeSparkBound,
       addressRailMode: 'MOCKUP_FALLBACK_DOMAIN',
-      nip05: 'coachjohn@rindingvijk.com',
+      nip05: 'coachjohn@getkijiji.com',
       about:
           'Youth football coach, Bitcoin educator, and community steward helping stalls accept Bitcoin.',
       pictureAssetPath: 'assets/stickers/classroom_empty.png',
@@ -3800,10 +3896,10 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       isShopProfile: true,
       displayName: 'Daniel M. · Local Grain Mill',
       handle: 'grainmill',
-      lud16: 'grainmill@rindingvijk.com',
+      lud16: 'grainmill@getkijiji.com',
       lud16State: Lud16States.activeSparkBound,
       addressRailMode: 'MOCKUP_FALLBACK_DOMAIN',
-      nip05: 'grainmill@rindingvijk.com',
+      nip05: 'grainmill@getkijiji.com',
       about:
           'Stone-ground organic maize flour (unga), beans, and millet with instant Bitcoin checkout.',
       pictureAssetPath: 'assets/illustrations/market_stall.png',
@@ -3819,10 +3915,10 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       isShopProfile: true,
       displayName: 'Community Tailors Collective',
       handle: 'tailors',
-      lud16: 'tailors@rindingvijk.com',
+      lud16: 'tailors@getkijiji.com',
       lud16State: Lud16States.activeSparkBound,
       addressRailMode: 'MOCKUP_FALLBACK_DOMAIN',
-      nip05: 'tailors@rindingvijk.com',
+      nip05: 'tailors@getkijiji.com',
       about:
           'Handwoven baby carrier wraps, school uniforms, and local repairs paid in sats.',
       pictureAssetPath: 'assets/illustrations/classroom_savings.jpg',
@@ -3838,10 +3934,10 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       isShopProfile: false,
       displayName: 'Educator Faith',
       handle: 'faith',
-      lud16: 'faith@rindingvijk.com',
+      lud16: 'faith@getkijiji.com',
       lud16State: Lud16States.activeSparkBound,
       addressRailMode: 'MOCKUP_FALLBACK_DOMAIN',
-      nip05: 'faith@rindingvijk.com',
+      nip05: 'faith@getkijiji.com',
       about:
           'Authoring offline Swahili & English Bitcoin self-custody audio guides for local families.',
       pictureAssetPath: 'assets/illustrations/classroom_savings.jpg',
@@ -3858,7 +3954,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       pubkey: defaultShopPubkey,
       displayName: 'Mama Grace Fresh Produce',
       roleBadge: 'Verified Merchant',
-      lud16: 'mamagrace@rindingvijk.com',
+      lud16: 'mamagrace@getkijiji.com',
       neighborhoodLabel: 'Community Center · Stall #4',
     ),
     WalletContactItem(
@@ -3866,7 +3962,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       pubkey: aminaPubkey,
       displayName: 'Amina O.',
       roleBadge: 'Savings Circle Lead',
-      lud16: 'amina@rindingvijk.com',
+      lud16: 'amina@getkijiji.com',
       neighborhoodLabel: 'North Market District',
     ),
     WalletContactItem(
@@ -3874,7 +3970,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       pubkey: coachJohnPubkey,
       displayName: 'Coach John',
       roleBadge: 'Community Steward',
-      lud16: 'coachjohn@rindingvijk.com',
+      lud16: 'coachjohn@getkijiji.com',
       neighborhoodLabel: 'Community Youth Field',
     ),
     WalletContactItem(
@@ -3882,7 +3978,7 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
       pubkey: danielPubkey,
       displayName: 'Daniel M. · Local Grain Mill',
       roleBadge: 'Verified Merchant',
-      lud16: 'grainmill@rindingvijk.com',
+      lud16: 'grainmill@getkijiji.com',
       neighborhoodLabel: 'Market Square Road',
     ),
   ];
@@ -4856,12 +4952,33 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
     return ((first - last) * 10000) ~/ last;
   }
 
+  bool get _effectiveLiveSparkEnabled =>
+      liveSparkEnabledOverride ??
+      (_walletBackendMode == 'live_spark_mainnet' ||
+          _walletBackendMode == 'live_spark_regtest');
+
+  bool get _effectiveLiveSparkConnected =>
+      liveSparkConnectedOverride ?? _effectiveLiveSparkEnabled;
+
+  @override
+  bool get hasCustomSparkApiKeyOverride => _hasCustomSparkApiKeyOverride;
+
+  @override
+  bool get userExplicitlyManagedSparkApiKey =>
+      _userExplicitlyManagedSparkApiKey;
+
+  @override
+  bool isPlatformNip05PubliclyExposed({required bool isShop}) =>
+      isShop ? _shopPlatformNip05Exposed : _personalPlatformNip05Exposed;
+
   @override
   HomeSnapshot loadHomeSnapshot() {
     final CommunitySummaryModel activeComm = loadActiveCommunity();
     final String effectiveCurrency = _effectiveFiatCurrency(activeComm);
     final int? deltaBps = rateDeltaBps;
     final List<ClassroomTrackItem> visibleTracks = loadClassroomTracks();
+    final bool sparkEnabled = _effectiveLiveSparkEnabled;
+    final bool sparkConnected = _effectiveLiveSparkConnected;
     if (_isLiveCommunityMode) {
       return HomeSnapshot(
         communityName: activeComm.name,
@@ -4890,12 +5007,12 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
         shopBalanceSats: shopBalanceSats,
         platformLnurlDomain: _platformLnurlDomain,
         bitcoinNetwork: _bitcoinNetwork,
-        liveSparkEnabled: _walletBackendMode == 'live_spark_mainnet' ||
-            _walletBackendMode == 'live_spark_regtest',
-        liveSparkConnected: _walletBackendMode == 'live_spark_mainnet' ||
-            _walletBackendMode == 'live_spark_regtest',
+        liveSparkEnabled: sparkEnabled,
+        liveSparkConnected: sparkConnected,
         walletBackendMode: _walletBackendMode,
         liveLnurlEnabled: _liveLnurlEnabled,
+        sparkSyncError: sparkSyncError,
+        sparkLnurlDomain: sparkLnurlDomain,
         fiatDisplaySuppressedByUser: fiatDisplaySuppressedByUser,
         preferredCurrencyOverride: _preferredCurrencyOverride,
         quickZapDefaultSats: _quickZapDefaultSats,
@@ -4930,12 +5047,12 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
       shopBalanceSats: shopBalanceSats,
       platformLnurlDomain: _platformLnurlDomain,
       bitcoinNetwork: _bitcoinNetwork,
-      liveSparkEnabled: _walletBackendMode == 'live_spark_mainnet' ||
-          _walletBackendMode == 'live_spark_regtest',
-      liveSparkConnected: _walletBackendMode == 'live_spark_mainnet' ||
-          _walletBackendMode == 'live_spark_regtest',
+      liveSparkEnabled: sparkEnabled,
+      liveSparkConnected: sparkConnected,
       walletBackendMode: _walletBackendMode,
       liveLnurlEnabled: _liveLnurlEnabled,
+      sparkSyncError: sparkSyncError,
+      sparkLnurlDomain: sparkLnurlDomain,
       fiatDisplaySuppressedByUser: fiatDisplaySuppressedByUser,
       preferredCurrencyOverride: _preferredCurrencyOverride,
       quickZapDefaultSats: _quickZapDefaultSats,
@@ -5090,6 +5207,282 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
   }
 
   @override
+  Future<PaymentQuoteResult> preparePaymentQuote({
+    ProfileSlot slot = ProfileSlot.personal,
+    required String target,
+    int? amountSats,
+  }) async {
+    if (preparePaymentQuoteOverride != null) {
+      return preparePaymentQuoteOverride!(
+        slot: slot,
+        target: target,
+        amountSats: amountSats,
+      );
+    }
+    final String traceId = _nextTrace('quote');
+    final String? blockCode =
+        WalletActivationGuard.blockReasonCode(walletBackupState);
+    if (blockCode != null) {
+      return PaymentQuoteResult(
+        success: false,
+        errorCode: blockCode,
+        message: 'Wallet backup required.',
+        traceId: traceId,
+      );
+    }
+    if (_effectiveLiveSparkEnabled &&
+        (!_effectiveLiveSparkConnected ||
+            (sparkSyncError != null && sparkSyncError!.trim().isNotEmpty))) {
+      return PaymentQuoteResult(
+        success: false,
+        errorCode: 'WALLET_SSP_UNREACHABLE',
+        message: 'Wallet network unreachable.',
+        traceId: traceId,
+      );
+    }
+    final String cleanTarget = target.trim();
+    final SmartSendClassificationResult classified =
+        classifyPaymentTarget(cleanTarget);
+    if (!classified.isValid || classified.targetKind == null) {
+      return PaymentQuoteResult(
+        success: false,
+        errorCode: classified.errorCode ?? 'WALLET_INVOICE_MALFORMED',
+        message: classified.errorMessage ?? 'Invalid payment target.',
+        traceId: traceId,
+      );
+    }
+    final int amt = amountSats ?? classified.embeddedAmountSats ?? 0;
+    if (amt <= 0 || amt > maxBolt11AmountSats) {
+      return PaymentQuoteResult(
+        success: false,
+        errorCode: 'WALLET_INVOICE_MALFORMED',
+        message: 'Enter an amount above 0.',
+        traceId: traceId,
+      );
+    }
+    final int available =
+        slot == ProfileSlot.shop ? shopBalanceSats : balanceSats;
+    final int defaultMaxFee = max(25, (amt * 2 + 99) ~/ 100);
+    if (classified.targetKind == SmartSendTargetKind.bitcoinL1) {
+      if (amt < 546) {
+        return PaymentQuoteResult(
+          success: false,
+          errorCode: 'WALLET_ONCHAIN_DUST_BELOW_MIN',
+          message: 'On-chain Bitcoin sends must be at least 546 sats.',
+          traceId: traceId,
+        );
+      }
+      final int estFee = defaultFakeL1FeeSats;
+      final int feeRatioBps = (estFee * 10000 + amt - 1) ~/ amt;
+      final bool dustWarn =
+          feeRatioBps > 2000 || available < estFee + 546;
+      return PaymentQuoteResult(
+        success: true,
+        message: 'Quote ready.',
+        traceId: traceId,
+        quote: PaymentQuoteModel(
+          rail: 'onchain_l1',
+          amountSats: amt,
+          estimatedFeeSats: estFee,
+          feeRatioBps: feeRatioBps,
+          dustExitWarning: dustWarn,
+          maxFeeSatsDefault: defaultMaxFee,
+          l1AddressChunks: formatL1AddressChunks(cleanTarget).split(' '),
+          availableBalanceSats: available,
+          feeIsUpperBoundEstimate: true,
+        ),
+      );
+    }
+    if (classified.targetKind == SmartSendTargetKind.sparkAddress) {
+      return PaymentQuoteResult(
+        success: true,
+        message: 'Quote ready.',
+        traceId: traceId,
+        quote: PaymentQuoteModel(
+          rail: 'spark',
+          amountSats: amt,
+          estimatedFeeSats: 0,
+          feeRatioBps: 0,
+          dustExitWarning: false,
+          maxFeeSatsDefault: defaultMaxFee,
+          l1AddressChunks: const <String>[],
+          availableBalanceSats: available,
+          feeIsUpperBoundEstimate: false,
+        ),
+      );
+    }
+    final int estLnFee = max(1, (amt * 5 + 999) ~/ 1000);
+    final int lnRatioBps = (estLnFee * 10000 + amt - 1) ~/ amt;
+    return PaymentQuoteResult(
+      success: true,
+      message: 'Quote ready.',
+      traceId: traceId,
+      quote: PaymentQuoteModel(
+        rail: 'lightning',
+        amountSats: amt,
+        estimatedFeeSats: estLnFee,
+        feeRatioBps: lnRatioBps,
+        dustExitWarning: false,
+        maxFeeSatsDefault: defaultMaxFee,
+        l1AddressChunks: const <String>[],
+        availableBalanceSats: available,
+        feeIsUpperBoundEstimate: true,
+      ),
+    );
+  }
+
+  @override
+  Future<HomeSnapshot> syncWalletBalance({
+    ProfileSlot slot = ProfileSlot.personal,
+  }) async {
+    syncWalletBalanceCallCount++;
+    if (syncWalletBalanceOverride != null) {
+      return syncWalletBalanceOverride!(slot: slot);
+    }
+    return loadHomeSnapshot();
+  }
+
+  @override
+  Future<PlatformNip05SyncResult> syncPlatformNip05({
+    required ProfileSlot slot,
+    required String handle,
+    required bool exposePublicNip05,
+  }) async {
+    syncPlatformNip05CallCount++;
+    if (syncPlatformNip05Override != null) {
+      return syncPlatformNip05Override!(
+        slot: slot,
+        handle: handle,
+        exposePublicNip05: exposePublicNip05,
+      );
+    }
+    final String traceId = _nextTrace('nip05');
+    final String? blockCode =
+        WalletActivationGuard.blockReasonCode(walletBackupState);
+    if (blockCode != null) {
+      return PlatformNip05SyncResult(
+        success: false,
+        slot: slot,
+        domain: _platformLnurlDomain,
+        errorCode: blockCode,
+        message: 'Complete wallet backup first.',
+        traceId: traceId,
+      );
+    }
+    if (slot == ProfileSlot.shop && !_isShopPinSessionActive) {
+      return PlatformNip05SyncResult(
+        success: false,
+        slot: slot,
+        domain: _platformLnurlDomain,
+        errorCode: 'PIN_LOCKED_COOLDOWN',
+        message: 'Shop PIN required.',
+        traceId: traceId,
+      );
+    }
+    final String clean = handle.trim().toLowerCase();
+    if (!AppRuntimeFacade.isValidLud16LocalPart(clean)) {
+      return PlatformNip05SyncResult(
+        success: false,
+        slot: slot,
+        domain: _platformLnurlDomain,
+        errorCode: 'HANDLE_FORMAT_INVALID',
+        message: 'Invalid handle.',
+        traceId: traceId,
+      );
+    }
+    final String fullNip05 = '$clean@$_platformLnurlDomain';
+    if (slot == ProfileSlot.shop) {
+      _shopPlatformNip05Exposed = exposePublicNip05;
+      _shopProfile = _shopProfile.copyWith(
+        nip05: exposePublicNip05 ? fullNip05 : null,
+      );
+    } else {
+      _personalPlatformNip05Exposed = exposePublicNip05;
+      _personalProfile = _personalProfile.copyWith(
+        nip05: exposePublicNip05 ? fullNip05 : null,
+      );
+    }
+    return PlatformNip05SyncResult(
+      success: true,
+      slot: slot,
+      handleNormalized: clean,
+      nip05: exposePublicNip05 ? fullNip05 : null,
+      domain: _platformLnurlDomain,
+      exposePublicNip05: exposePublicNip05,
+      syncedLive: _liveLnurlEnabled,
+      message: exposePublicNip05
+          ? 'Public verification badge enabled ($fullNip05).'
+          : 'Public verification badge hidden.',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  Future<PlatformNip05SyncResult> releasePlatformNip05({
+    required ProfileSlot slot,
+  }) async {
+    releasePlatformNip05CallCount++;
+    if (releasePlatformNip05Override != null) {
+      return releasePlatformNip05Override!(slot: slot);
+    }
+    final String traceId = _nextTrace('nip05');
+    if (slot == ProfileSlot.shop && !_isShopPinSessionActive) {
+      return PlatformNip05SyncResult(
+        success: false,
+        slot: slot,
+        domain: _platformLnurlDomain,
+        errorCode: 'PIN_LOCKED_COOLDOWN',
+        message: 'Shop PIN required.',
+        traceId: traceId,
+      );
+    }
+    if (slot == ProfileSlot.shop) {
+      _shopPlatformNip05Exposed = false;
+    } else {
+      _personalPlatformNip05Exposed = false;
+    }
+    return PlatformNip05SyncResult(
+      success: true,
+      slot: slot,
+      domain: _platformLnurlDomain,
+      exposePublicNip05: false,
+      released: true,
+      syncedLive: _liveLnurlEnabled,
+      message: 'Public verification badge turned off.',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  WalletOperationResult configureSparkApiKey(
+    String apiKey, {
+    bool isUserOverride = true,
+  }) {
+    configureSparkApiKeyCallCount++;
+    final String traceId = _nextTrace('spark-key');
+    if (isWebSurface) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'KEYSTORE_UNAVAILABLE',
+        message: 'Mobile app required.',
+        traceId: traceId,
+      );
+    }
+    if (isUserOverride) {
+      _userExplicitlyManagedSparkApiKey = true;
+    }
+    final bool hasKey = apiKey.trim().isNotEmpty;
+    _hasCustomSparkApiKeyOverride = hasKey;
+    return WalletOperationResult(
+      success: true,
+      message: hasKey
+          ? 'Custom key saved in RAM.'
+          : 'Custom key cleared from RAM.',
+      traceId: traceId,
+    );
+  }
+
+  @override
   WalletOperationResult executeSendPayment(
     String target,
     int amountSats, {
@@ -5100,7 +5493,11 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
     String? idempotencyKey,
     ProfileSlot slot = ProfileSlot.personal,
     bool confirmedShopWallet = false,
+    int? maxFeeSats,
+    bool confirmedDustExitWarning = false,
   }) {
+    lastSendMaxFeeSats = maxFeeSats;
+    lastSendConfirmedDustExitWarning = confirmedDustExitWarning;
     final String traceId = _nextTrace('wallet');
     final String? blockCode =
         WalletActivationGuard.blockReasonCode(walletBackupState);
@@ -5109,6 +5506,16 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
         success: false,
         errorCode: blockCode,
         message: 'Back up your 12 recovery words before sending Bitcoin.',
+        traceId: traceId,
+      );
+    }
+    if (_effectiveLiveSparkEnabled &&
+        (!_effectiveLiveSparkConnected ||
+            (sparkSyncError != null && sparkSyncError!.trim().isNotEmpty))) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'WALLET_SSP_UNREACHABLE',
+        message: 'Wallet network unreachable.',
         traceId: traceId,
       );
     }
@@ -5183,6 +5590,47 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
         message: 'On-chain Bitcoin sends must be at least 546 sats.',
         traceId: traceId,
       );
+    }
+    if (smartClass.isValid &&
+        smartClass.targetKind == SmartSendTargetKind.bitcoinL1) {
+      if (maxFeeSats == null) {
+        return WalletOperationResult(
+          success: false,
+          errorCode: 'WALLET_FEE_EXCEEDS_CAP',
+          message: 'Approve a fee quote before sending on-chain.',
+          traceId: traceId,
+        );
+      }
+      final int estFee = defaultFakeL1FeeSats;
+      final int available =
+          slot == ProfileSlot.shop ? shopBalanceSats : balanceSats;
+      if (amountSats + estFee > available) {
+        return WalletOperationResult(
+          success: false,
+          errorCode: 'WALLET_INSUFFICIENT_BALANCE',
+          message: 'Not enough Bitcoin balance for this payment.',
+          traceId: traceId,
+        );
+      }
+      if (estFee > maxFeeSats) {
+        return WalletOperationResult(
+          success: false,
+          errorCode: 'WALLET_FEE_EXCEEDS_CAP',
+          message: 'Network fee exceeded approved cap.',
+          traceId: traceId,
+        );
+      }
+      final int feeRatioBps = (estFee * 10000 + amountSats - 1) ~/ amountSats;
+      final bool dustWarn =
+          feeRatioBps > 2000 || available < estFee + 546;
+      if (dustWarn && !confirmedDustExitWarning) {
+        return WalletOperationResult(
+          success: false,
+          errorCode: 'WALLET_DUST_EXIT_WARNING',
+          message: 'Confirm high on-chain fee warning first.',
+          traceId: traceId,
+        );
+      }
     }
 
     final ClassifiedPayoutTarget classified;
@@ -5286,7 +5734,9 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
     int? relayPayoutTargetUpdatedAtUnix,
     String? confirmedTargetSha256,
     String? idempotencyKey,
+    int? maxFeeSats,
   }) {
+    lastZapMaxFeeSats = maxFeeSats;
     final String traceId = _nextTrace('zap');
     // Step 1: Web read-only, Decision A2 backup & slot-isolated Spend PIN
     if (isWebSurface) {
@@ -5305,6 +5755,16 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
         success: false,
         errorCode: blockCode,
         message: 'Back up your 12 recovery words before sending Bitcoin.',
+        traceId: traceId,
+      );
+    }
+    if (_effectiveLiveSparkEnabled &&
+        (!_effectiveLiveSparkConnected ||
+            (sparkSyncError != null && sparkSyncError!.trim().isNotEmpty))) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'WALLET_SSP_UNREACHABLE',
+        message: 'Wallet network unreachable.',
         traceId: traceId,
       );
     }
@@ -9311,6 +9771,7 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
     _personalSpendPinUnlockedAtUnix = null;
     _shopSpendPinUnlocked = false;
     _shopSpendPinUnlockedAtUnix = null;
+    _hasCustomSparkApiKeyOverride = false;
     _pendingPayoutConfirmations.clear();
     _recentZapAttempts.clear();
     _priorPersonalCommunityHandle = null;

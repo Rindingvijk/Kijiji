@@ -111,10 +111,10 @@ pub const REQUIRED_SUPPORTED_NIPS: &[u16] = &[
 /// Canonical NIP-11 circular economy profile version.
 pub const CIRCULAR_ECONOMY_PROFILE_VERSION: &str = "1.0";
 
-/// Canonical permanent Kijiji platform LNURL domain (`ADR-0006` §4.1 & §8 Amendment 1).
-/// Interim Staging/pilot domain `"rindingvijk.com"` — swapping to `<PENDING_FINAL_KIJIJI_DOMAIN>`
-/// requires editing ONLY this single line across the entire Rust, Relay, and Flutter workspace.
-pub const DEFAULT_FALLBACK_LNURL_DOMAIN: &str = "rindingvijk.com";
+/// Canonical permanent Kijiji platform LNURL domain (`ADR-0006` §4.1, §8 Amendment 1, & §18.1).
+/// Official permanent neutral brand domain `"getkijiji.com"` — propagated atomically across
+/// the Rust runtime, Relay server, and Flutter projections via [`DEFAULT_PLATFORM_LNURL_DOMAIN`].
+pub const DEFAULT_FALLBACK_LNURL_DOMAIN: &str = "getkijiji.com";
 
 /// Canonical platform LNURL domain alias pointing strictly to [`DEFAULT_FALLBACK_LNURL_DOMAIN`].
 pub const DEFAULT_PLATFORM_LNURL_DOMAIN: &str = DEFAULT_FALLBACK_LNURL_DOMAIN;

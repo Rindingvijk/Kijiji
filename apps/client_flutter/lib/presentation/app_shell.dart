@@ -117,6 +117,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
   ScreenSecurityController? _tabSecurityController;
   StreamSubscription<String>? _adminLoginDeepLinkSub;
   bool _adminLoginSheetOpen = false;
+  final Set<String> _zappingPostIds = <String>{};
 
   AdminLoginDeepLinkBridge get _deepLinkBridge =>
       widget.adminLoginDeepLinkBridge ?? AdminLoginDeepLinkBridge.shared;
@@ -1054,6 +1055,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
 
   Widget _buildHomeHeaderContent(BuildContext context, HomeSnapshot snapshot) {
     final bool locked = !snapshot.isWalletUnlocked;
+    final bool outagePaused = !locked && snapshot.isLiveSparkOutage;
     final int? balanceFiat = snapshot.balanceFiatMajor;
 
     return Column(
@@ -1110,9 +1112,11 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
                         Directionality(
                           textDirection: TextDirection.ltr,
                           child: Text(
-                            _hideBalance
-                                ? '•••••• sats'
-                                : '${formatGroupedInt(snapshot.balanceSats)} sats',
+                            outagePaused
+                                ? '— sats'
+                                : (_hideBalance
+                                    ? '•••••• sats'
+                                    : '${formatGroupedInt(snapshot.balanceSats)} sats'),
                             key: const Key('wallet_balance_ltr'),
                             style: const TextStyle(
                               fontSize: 26,
@@ -1123,7 +1127,17 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
                             ),
                           ),
                         ),
-                        if (balanceFiat != null)
+                        if (outagePaused)
+                          Text(
+                            AppStrings.t(_language, 'balance_paused'),
+                            key: const Key('home_header_balance_paused_label'),
+                            style: const TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w700,
+                              color: KijijiTokens.inkOnEspressoMuted,
+                            ),
+                          )
+                        else if (balanceFiat != null)
                           Directionality(
                             textDirection: TextDirection.ltr,
                             child: Text(
@@ -1960,67 +1974,92 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
             ),
           ),
         ] else ...<Widget>[
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.center,
-            children: <Widget>[
-              Expanded(
-                child: InkWell(
-                  key: const Key('wallet_balance_privacy_toggle'),
-                  onTap: () => setState(() => _hideBalance = !_hideBalance),
-                  borderRadius: BorderRadius.circular(10),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 2),
-                    child: Directionality(
-                      textDirection: TextDirection.ltr,
-                      child: FittedBox(
-                        fit: BoxFit.scaleDown,
-                        alignment: AlignmentDirectional.centerStart,
-                        child: Text(
-                          _hideBalance
-                              ? '•••••• sats'
-                              : '${formatGroupedInt(activeSats)} sats',
-                          key: const Key('wallet_tab_balance_ltr'),
-                          style: TextStyle(
-                            fontSize: 26,
-                            fontWeight: FontWeight.w800,
-                            color: primaryInk,
-                            letterSpacing: -0.4,
-                            fontFeatures: KijijiTokens.tabularFigures,
+          Builder(
+            builder: (BuildContext headerCtx) {
+              final bool outagePaused = snapshot.isLiveSparkOutage;
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.center,
+                    children: <Widget>[
+                      Expanded(
+                        child: InkWell(
+                          key: const Key('wallet_balance_privacy_toggle'),
+                          onTap: () =>
+                              setState(() => _hideBalance = !_hideBalance),
+                          borderRadius: BorderRadius.circular(10),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 2),
+                            child: Directionality(
+                              textDirection: TextDirection.ltr,
+                              child: FittedBox(
+                                fit: BoxFit.scaleDown,
+                                alignment: AlignmentDirectional.centerStart,
+                                child: Text(
+                                  outagePaused
+                                      ? '— sats'
+                                      : (_hideBalance
+                                          ? '•••••• sats'
+                                          : '${formatGroupedInt(activeSats)} sats'),
+                                  key: const Key('wallet_tab_balance_ltr'),
+                                  style: TextStyle(
+                                    fontSize: 26,
+                                    fontWeight: FontWeight.w800,
+                                    color: primaryInk,
+                                    letterSpacing: -0.4,
+                                    fontFeatures: KijijiTokens.tabularFigures,
+                                  ),
+                                ),
+                              ),
+                            ),
                           ),
                         ),
                       ),
-                    ),
+                      IconButton(
+                        key: const Key('wallet_hide_balance_toggle'),
+                        tooltip: _hideBalance ? 'Show balance' : 'Hide balance',
+                        constraints:
+                            const BoxConstraints(minWidth: 44, minHeight: 44),
+                        padding: EdgeInsets.zero,
+                        icon: KijijiStiftIcon(
+                          _hideBalance ? StiftIconId.eyeOff : StiftIconId.eye,
+                          color: toggleIconInk,
+                          size: 21,
+                        ),
+                        onPressed: () =>
+                            setState(() => _hideBalance = !_hideBalance),
+                      ),
+                    ],
                   ),
-                ),
-              ),
-              IconButton(
-                key: const Key('wallet_hide_balance_toggle'),
-                tooltip: _hideBalance ? 'Show balance' : 'Hide balance',
-                constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
-                padding: EdgeInsets.zero,
-                icon: KijijiStiftIcon(
-                  _hideBalance ? StiftIconId.eyeOff : StiftIconId.eye,
-                  color: toggleIconInk,
-                  size: 21,
-                ),
-                onPressed: () => setState(() => _hideBalance = !_hideBalance),
-              ),
-            ],
+                  if (outagePaused)
+                    Text(
+                      AppStrings.t(_language, 'balance_paused'),
+                      key: const Key('wallet_tab_balance_paused_label'),
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
+                        color: mutedInk,
+                      ),
+                    )
+                  else if (balanceFiat != null && !_hideBalance)
+                    Directionality(
+                      textDirection: TextDirection.ltr,
+                      child: Text(
+                        '≈ ${formatGroupedInt(balanceFiat)} ${snapshot.fiatCurrency}',
+                        key: const Key('wallet_tab_fiat_ltr'),
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                          color: mutedInk,
+                          fontFeatures: KijijiTokens.tabularFigures,
+                        ),
+                      ),
+                    ),
+                ],
+              );
+            },
           ),
-          if (balanceFiat != null && !_hideBalance)
-            Directionality(
-              textDirection: TextDirection.ltr,
-              child: Text(
-                '≈ ${formatGroupedInt(balanceFiat)} ${snapshot.fiatCurrency}',
-                key: const Key('wallet_tab_fiat_ltr'),
-                style: TextStyle(
-                  fontSize: 13,
-                  fontWeight: FontWeight.w600,
-                  color: mutedInk,
-                  fontFeatures: KijijiTokens.tabularFigures,
-                ),
-              ),
-            ),
           const SizedBox(height: 12),
           Row(
             children: <Widget>[
@@ -2657,6 +2696,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
                 _openGroupChatSheet(context, grp),
             onJoinGroup: (ChatGroupModel grp) =>
                 _handleJoinCommunityGroup(context, grp),
+            zappingPostIds: _zappingPostIds,
             onZapPost: (String postId) {
               _handleTownsquarePostZap(context, postId).ignore();
             },
@@ -2765,6 +2805,14 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
           onDismissFallbackNotice: () => setState(() {
             widget.facade.clearFallbackNotice();
           }),
+          onRefreshWalletBalance: () async {
+            await widget.facade.syncWalletBalance(
+              slot: snapshot.activeWalletSlot,
+            );
+            if (mounted) {
+              setState(() {});
+            }
+          },
           onCopyLud16: (_) =>
               _showWalletConfirmationToast(context, 'Address copied'),
           onSelectActivity: (WalletActivityItem tx) {
@@ -3002,6 +3050,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
       targetPreview: post.body,
       channelScope: post.channelScope,
       initialAmountSats: snapshot.quickZapDefaultSats,
+      language: _language,
     );
     if (!mounted || picked == null) {
       return;
@@ -3020,180 +3069,190 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
     int? amountSats,
     String comment = '',
   }) async {
-    final int effectiveAmountSats =
-        amountSats ?? widget.facade.quickZapDefaultSats;
-    final List<TownsquarePostItem> feed =
-        widget.facade.loadTownsquareFeed(scope: _townsquareScope);
-    final TownsquarePostItem? post = feed.cast<TownsquarePostItem?>().firstWhere(
-          (TownsquarePostItem? p) => p != null && p.id == postId,
-          orElse: () => null,
-        );
-    final UserProfileModel? authorProfile =
-        (post != null && post.authorPubkey != null)
-            ? widget.facade.loadPublicProfile(post.authorPubkey!)
-            : null;
-    final String postScope = (post?.isInternational ?? false)
-        ? 'PUBLIC_INTERNATIONAL'
-        : 'LOCAL_COMMUNITY';
-
-    WalletOperationResult res;
-    if (post != null &&
-        post.authorPubkey != null &&
-        authorProfile?.lud16 != null &&
-        authorProfile!.lud16!.isNotEmpty) {
-      res = widget.facade.sendNip57Zap(
-        recipientPubkey: post.authorPubkey!,
-        recipientLud16: authorProfile.lud16!,
-        amountSats: effectiveAmountSats,
-        comment: comment,
-        scope: postScope,
-        originScope: postScope,
-        targetEventId: post.id,
-        channelScope: post.channelScope,
-        relayPayoutTargetUpdatedAtUnix: authorProfile.payoutTargetUpdatedAtUnix,
-      );
-    } else {
-      res = widget.facade.zapTownsquarePost(
-        postId,
-        effectiveAmountSats,
-        relayPayoutTargetUpdatedAtUnix: authorProfile?.payoutTargetUpdatedAtUnix,
-      );
-    }
-
-    if (res.success) {
-      if (mounted) {
-        setState(() => _lastWalletOperation = res);
-      }
+    if (_zappingPostIds.contains(postId)) {
       return;
     }
-
-    if (res.requiresPayoutTargetChangeConfirmation &&
-        res.pendingConfirmTargetSha256 != null) {
-      final String pendingHash = res.pendingConfirmTargetSha256!;
-      final String recipientLabel =
-          authorProfile?.displayName ?? post?.authorName ?? 'this recipient';
-      final bool? confirmed = await showDialog<bool>(
-        context: context,
-        builder: (BuildContext dialogContext) {
-          return AlertDialog(
-            key: const Key('post_zap_payout_change_dialog'),
-            backgroundColor: KijijiTokens.surfaceCardWhite,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(22),
-            ),
-            title: const Text(
-              'Payment address changed recently',
-              style: TextStyle(
-                fontSize: 16,
-                fontWeight: FontWeight.w800,
-                color: KijijiTokens.inkPrimary,
-              ),
-            ),
-            content: Text(
-              'The payment address for $recipientLabel changed within the last 72 hours. Verify directly with them before sending $effectiveAmountSats sats.',
-              style: const TextStyle(
-                fontSize: 13.5,
-                height: 1.4,
-                color: KijijiTokens.inkSecondary,
-              ),
-            ),
-            actions: <Widget>[
-              TextButton(
-                key: const Key('post_zap_payout_change_cancel_btn'),
-                style: TextButton.styleFrom(minimumSize: const Size(44, 44)),
-                onPressed: () => Navigator.of(dialogContext).pop(false),
-                child: const Text('Cancel'),
-              ),
-              FilledButton(
-                key: const Key('post_zap_payout_change_confirm_btn'),
-                style: FilledButton.styleFrom(
-                  backgroundColor: KijijiTokens.statusCaution,
-                  foregroundColor: const Color(0xFFFFFFFF),
-                  minimumSize: const Size(44, 44),
-                ),
-                onPressed: () => Navigator.of(dialogContext).pop(true),
-                child: const Text('Confirm & Zap'),
-              ),
-            ],
+    setState(() => _zappingPostIds.add(postId));
+    try {
+      final int effectiveAmountSats =
+          amountSats ?? widget.facade.quickZapDefaultSats;
+      final List<TownsquarePostItem> feed =
+          widget.facade.loadTownsquareFeed(scope: _townsquareScope);
+      final TownsquarePostItem? post = feed.cast<TownsquarePostItem?>().firstWhere(
+            (TownsquarePostItem? p) => p != null && p.id == postId,
+            orElse: () => null,
           );
-        },
-      );
-      if (!mounted || confirmed != true) {
+      final UserProfileModel? authorProfile =
+          (post != null && post.authorPubkey != null)
+              ? widget.facade.loadPublicProfile(post.authorPubkey!)
+              : null;
+      final String postScope = (post?.isInternational ?? false)
+          ? 'PUBLIC_INTERNATIONAL'
+          : 'LOCAL_COMMUNITY';
+
+      WalletOperationResult res;
+      if (post != null &&
+          post.authorPubkey != null &&
+          authorProfile?.lud16 != null &&
+          authorProfile!.lud16!.isNotEmpty) {
+        res = widget.facade.sendNip57Zap(
+          recipientPubkey: post.authorPubkey!,
+          recipientLud16: authorProfile.lud16!,
+          amountSats: effectiveAmountSats,
+          comment: comment,
+          scope: postScope,
+          originScope: postScope,
+          targetEventId: post.id,
+          channelScope: post.channelScope,
+          relayPayoutTargetUpdatedAtUnix: authorProfile.payoutTargetUpdatedAtUnix,
+        );
+      } else {
+        res = widget.facade.zapTownsquarePost(
+          postId,
+          effectiveAmountSats,
+          relayPayoutTargetUpdatedAtUnix: authorProfile?.payoutTargetUpdatedAtUnix,
+        );
+      }
+
+      if (res.success) {
+        if (mounted) {
+          setState(() => _lastWalletOperation = res);
+          _showPostZapSuccessSnackBar(context, effectiveAmountSats);
+        }
         return;
       }
-      final WalletOperationResult retryRes = (post != null &&
-              post.authorPubkey != null &&
-              authorProfile?.lud16 != null &&
-              authorProfile!.lud16!.isNotEmpty)
-          ? widget.facade.sendNip57Zap(
-              recipientPubkey: post.authorPubkey!,
-              recipientLud16: authorProfile.lud16!,
-              amountSats: effectiveAmountSats,
-              comment: comment,
-              scope: postScope,
-              originScope: postScope,
-              targetEventId: post.id,
-              channelScope: post.channelScope,
-              relayPayoutTargetUpdatedAtUnix:
-                  authorProfile.payoutTargetUpdatedAtUnix,
-              confirmedTargetSha256: pendingHash,
-            )
-          : widget.facade.zapTownsquarePost(
-              postId,
-              effectiveAmountSats,
-              relayPayoutTargetUpdatedAtUnix:
-                  authorProfile?.payoutTargetUpdatedAtUnix,
-              confirmedTargetSha256: pendingHash,
+
+      if (res.requiresPayoutTargetChangeConfirmation &&
+          res.pendingConfirmTargetSha256 != null) {
+        final String pendingHash = res.pendingConfirmTargetSha256!;
+        final String recipientLabel =
+            authorProfile?.displayName ?? post?.authorName ?? 'this recipient';
+        // Clear in-flight spinner while awaiting modal user confirmation so no
+        // background spinner animates underneath the confirmation dialog.
+        if (mounted) {
+          setState(() => _zappingPostIds.remove(postId));
+        } else {
+          _zappingPostIds.remove(postId);
+        }
+        final bool? confirmed = await showDialog<bool>(
+          context: context,
+          builder: (BuildContext dialogContext) {
+            return AlertDialog(
+              key: const Key('post_zap_payout_change_dialog'),
+              backgroundColor: KijijiTokens.surfaceCardWhite,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(22),
+              ),
+              title: const Text(
+                'Payment address changed recently',
+                style: TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w800,
+                  color: KijijiTokens.inkPrimary,
+                ),
+              ),
+              content: Text(
+                'The payment address for $recipientLabel changed within the last 72 hours. Verify directly with them before sending $effectiveAmountSats sats.',
+                style: const TextStyle(
+                  fontSize: 13.5,
+                  height: 1.4,
+                  color: KijijiTokens.inkSecondary,
+                ),
+              ),
+              actions: <Widget>[
+                TextButton(
+                  key: const Key('post_zap_payout_change_cancel_btn'),
+                  style: TextButton.styleFrom(minimumSize: const Size(44, 44)),
+                  onPressed: () => Navigator.of(dialogContext).pop(false),
+                  child: const Text('Cancel'),
+                ),
+                FilledButton(
+                  key: const Key('post_zap_payout_change_confirm_btn'),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: KijijiTokens.statusCaution,
+                    foregroundColor: const Color(0xFFFFFFFF),
+                    minimumSize: const Size(44, 44),
+                  ),
+                  onPressed: () => Navigator.of(dialogContext).pop(true),
+                  child: const Text('Confirm & Zap'),
+                ),
+              ],
             );
+          },
+        );
+        if (!mounted || confirmed != true) {
+          return;
+        }
+        setState(() => _zappingPostIds.add(postId));
+        final WalletOperationResult retryRes = (post != null &&
+                post.authorPubkey != null &&
+                authorProfile?.lud16 != null &&
+                authorProfile!.lud16!.isNotEmpty)
+            ? widget.facade.sendNip57Zap(
+                recipientPubkey: post.authorPubkey!,
+                recipientLud16: authorProfile.lud16!,
+                amountSats: effectiveAmountSats,
+                comment: comment,
+                scope: postScope,
+                originScope: postScope,
+                targetEventId: post.id,
+                channelScope: post.channelScope,
+                relayPayoutTargetUpdatedAtUnix:
+                    authorProfile.payoutTargetUpdatedAtUnix,
+                confirmedTargetSha256: pendingHash,
+              )
+            : widget.facade.zapTownsquarePost(
+                postId,
+                effectiveAmountSats,
+                relayPayoutTargetUpdatedAtUnix:
+                    authorProfile?.payoutTargetUpdatedAtUnix,
+                confirmedTargetSha256: pendingHash,
+              );
+        if (mounted) {
+          setState(() => _lastWalletOperation = retryRes);
+          if (retryRes.success) {
+            _showPostZapSuccessSnackBar(context, effectiveAmountSats);
+          } else {
+            _showPostZapErrorSnackBar(context, retryRes);
+          }
+        }
+        return;
+      }
+
       if (mounted) {
-        setState(() => _lastWalletOperation = retryRes);
+        _showPostZapErrorSnackBar(context, res);
       }
-      if (!retryRes.success && mounted) {
-        _showPostZapErrorSnackBar(context, retryRes);
+    } finally {
+      if (mounted) {
+        setState(() => _zappingPostIds.remove(postId));
+      } else {
+        _zappingPostIds.remove(postId);
       }
-      return;
-    }
-
-    if (mounted) {
-      _showPostZapErrorSnackBar(context, res);
     }
   }
 
-  String _friendlyPostZapErrorMessage(WalletOperationResult res) {
-    switch (res.errorCode) {
-      case 'KEYSTORE_UNAVAILABLE':
-        return 'Your phone holds your Bitcoin wallet keys. Open the mobile app to send a zap.';
-      case 'WALLET_BACKUP_REQUIRED':
-        return 'Back up your 12 recovery words and complete the 3-word check first.';
-      case 'WALLET_INSUFFICIENT_BALANCE':
-        return 'Not enough Bitcoin balance for this zap.';
-      case 'PIN_LOCKED_COOLDOWN':
-        return 'Unlock your Spend PIN in Wallet or Settings to confirm sending.';
-      case 'WALLET_DUPLICATE_PAYMENT_GUARD':
-        return 'This exact zap was just sent. Wait a moment to avoid paying twice.';
-      case 'WALLET_PAYOUT_TARGET_RECENTLY_CHANGED':
-        return 'This payment address changed within the last 72 hours. Double-check directly with the recipient before sending.';
-      case 'WALLET_PLAINTEXT_HTTP_LNURL_BLOCKED':
-      case 'WALLET_LNURL_SSRF_BLOCKED':
-        return 'That payment address cannot be reached safely. Please verify the address.';
-      case 'RELAY_SCOPE_LEAK_BLOCKED':
-        return 'Community privacy protection kept this local zap inside your community.';
-      case 'WALLET_SSP_UNREACHABLE':
-      case 'RELAY_UNREACHABLE':
-        return 'Could not reach the recipient payment server right now. Please try again shortly.';
-      case 'WALLET_ZAP_RECEIPT_INVALID':
-      case 'WALLET_INVOICE_MALFORMED':
-      case 'WALLET_INVOICE_EXPIRED':
-      case 'WALLET_PAYMENT_TARGET_MISMATCH':
-        return 'Could not verify this payment request. Please check the recipient and try again.';
-      case 'PROFILE_METADATA_INVALID':
-        return 'Could not verify this recipient right now. Please try again.';
-      case 'ZERO_GPS_VIOLATION':
-        return 'For your privacy, exact location coordinates and map links are not allowed.';
-      default:
-        return 'Could not complete zap right now. Please try again.';
-    }
+  void _showPostZapSuccessSnackBar(BuildContext context, int amountSats) {
+    final String label = AppStrings.t(_language, 'zapped_n_sats')
+        .replaceAll('{sats}', formatGroupedInt(amountSats));
+    ScaffoldMessenger.maybeOf(context)
+      ?..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          key: const Key('post_zap_success_snackbar'),
+          content: Text(label),
+          behavior: SnackBarBehavior.floating,
+          duration: const Duration(seconds: 2),
+        ),
+      );
   }
+
+  String _friendlyPostZapErrorMessage(WalletOperationResult res) =>
+      friendlyWalletErrorMessage(
+        _language,
+        res.errorCode,
+        res.message,
+        true,
+      );
 
   void _showPostZapErrorSnackBar(
     BuildContext context,
@@ -3552,6 +3611,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
       initialAmountSats: initialAmountSats,
       initialOnChainTab: initialOnChainTab,
       payoutTargetChangedRecently: payoutTargetChangedRecently,
+      language: _language,
       onStateChanged: () => setState(() {}),
       onOpenBackupKit: () =>
           _openSovereignBackupSheet(context, widget.facade.loadHomeSnapshot()),

@@ -328,6 +328,8 @@ fn web_companion_runtime_enforces_dart_parity_and_forbids_seeds_and_nip04() {
                 relay_payout_target_updated_at_unix: None,
                 slot: ProfileSlot::Personal,
                 confirmed_shop_wallet: false,
+                max_fee_sats: None,
+                confirmed_dust_exit_warning: false,
             },
             "t-web-spark-send",
         ),
@@ -399,6 +401,8 @@ fn spark_wallet_runtime_end_to_end_backup_pin_send_duplicate_guard_reconcile_and
                 relay_payout_target_updated_at_unix: None,
                 slot: ProfileSlot::Personal,
                 confirmed_shop_wallet: false,
+                max_fee_sats: None,
+                confirmed_dust_exit_warning: false,
             },
             "t-s3-a2-send",
         ),
@@ -466,6 +470,8 @@ fn spark_wallet_runtime_end_to_end_backup_pin_send_duplicate_guard_reconcile_and
                 relay_payout_target_updated_at_unix: None,
                 slot: ProfileSlot::Personal,
                 confirmed_shop_wallet: false,
+                max_fee_sats: None,
+                confirmed_dust_exit_warning: false,
             },
             "t-s3-send-nopin",
         ),
@@ -493,6 +499,8 @@ fn spark_wallet_runtime_end_to_end_backup_pin_send_duplicate_guard_reconcile_and
         relay_payout_target_updated_at_unix: None,
                 slot: ProfileSlot::Personal,
                 confirmed_shop_wallet: false,
+                max_fee_sats: None,
+                confirmed_dust_exit_warning: false,
     };
     let send_dbg = format!("{send_cmd:?}");
     assert!(send_dbg.contains("<REDACTED_TARGET>"));
@@ -530,6 +538,8 @@ fn spark_wallet_runtime_end_to_end_backup_pin_send_duplicate_guard_reconcile_and
                 relay_payout_target_updated_at_unix: None,
                 slot: ProfileSlot::Personal,
                 confirmed_shop_wallet: false,
+                max_fee_sats: None,
+                confirmed_dust_exit_warning: false,
             },
             "t-s3-dup",
         ),
@@ -550,6 +560,8 @@ fn spark_wallet_runtime_end_to_end_backup_pin_send_duplicate_guard_reconcile_and
             relay_payout_target_updated_at_unix: None,
                 slot: ProfileSlot::Personal,
                 confirmed_shop_wallet: false,
+                max_fee_sats: None,
+                confirmed_dust_exit_warning: false,
         },
         "t-s3-replay",
     );
@@ -571,6 +583,8 @@ fn spark_wallet_runtime_end_to_end_backup_pin_send_duplicate_guard_reconcile_and
                 relay_payout_target_updated_at_unix: None,
                 slot: ProfileSlot::Personal,
                 confirmed_shop_wallet: false,
+                max_fee_sats: None,
+                confirmed_dust_exit_warning: false,
             },
             "t-s3-pend-spark",
         ),
@@ -588,6 +602,8 @@ fn spark_wallet_runtime_end_to_end_backup_pin_send_duplicate_guard_reconcile_and
                 relay_payout_target_updated_at_unix: None,
                 slot: ProfileSlot::Personal,
                 confirmed_shop_wallet: false,
+                max_fee_sats: None,
+                confirmed_dust_exit_warning: false,
             },
             "t-s3-pend-l1",
         ),
@@ -618,6 +634,8 @@ fn spark_wallet_runtime_end_to_end_backup_pin_send_duplicate_guard_reconcile_and
                 relay_payout_target_updated_at_unix: None,
                 slot: ProfileSlot::Personal,
                 confirmed_shop_wallet: false,
+                max_fee_sats: None,
+                confirmed_dust_exit_warning: false,
             },
             "t-s3-http",
         ),
@@ -635,6 +653,8 @@ fn spark_wallet_runtime_end_to_end_backup_pin_send_duplicate_guard_reconcile_and
                 relay_payout_target_updated_at_unix: None,
                 slot: ProfileSlot::Personal,
                 confirmed_shop_wallet: false,
+                max_fee_sats: None,
+                confirmed_dust_exit_warning: false,
             },
             "t-s3-dust",
         ),
@@ -664,6 +684,8 @@ fn spark_wallet_runtime_end_to_end_backup_pin_send_duplicate_guard_reconcile_and
                 relay_payout_target_updated_at_unix: None,
                 slot: ProfileSlot::Personal,
                 confirmed_shop_wallet: false,
+                max_fee_sats: None,
+                confirmed_dust_exit_warning: false,
             },
             "t-s3-post-wipe",
         ),
@@ -713,6 +735,8 @@ fn spark_wallet_test_harness_pending_settlement_mode_and_reconcile_parity() {
             relay_payout_target_updated_at_unix: None,
                 slot: ProfileSlot::Personal,
                 confirmed_shop_wallet: false,
+                max_fee_sats: None,
+                confirmed_dust_exit_warning: false,
         },
         "t-pend-send-1",
     );
@@ -762,6 +786,8 @@ fn spark_wallet_test_harness_pending_settlement_mode_and_reconcile_parity() {
             relay_payout_target_updated_at_unix: None,
                 slot: ProfileSlot::Personal,
                 confirmed_shop_wallet: false,
+                max_fee_sats: None,
+                confirmed_dust_exit_warning: false,
         },
         "t-pend-fail-send",
     );
@@ -1256,6 +1282,8 @@ fn slice4_backup_quiz_indices_nip49_townsquare_signing_merchant_pos_and_redactio
                 relay_payout_target_updated_at_unix: None,
                 slot: ProfileSlot::Personal,
                 confirmed_shop_wallet: false,
+                max_fee_sats: Some(500),
+                confirmed_dust_exit_warning: true,
             },
             "t-s4-b58-ok",
         ),
@@ -1273,6 +1301,8 @@ fn slice4_backup_quiz_indices_nip49_townsquare_signing_merchant_pos_and_redactio
                 relay_payout_target_updated_at_unix: None,
                 slot: ProfileSlot::Personal,
                 confirmed_shop_wallet: false,
+                max_fee_sats: None,
+                confirmed_dust_exit_warning: false,
             },
             "t-s4-b58-testnet",
         ),
@@ -1455,7 +1485,9 @@ fn slice4_sec_p4s4_02_caller_vault_ownership_blocks_spoofing_and_cross_actor_cla
     ));
 
     // 3. When `other_pk` claims `unclaimed_code` for ITSELF (`caller_pk == staff_pubkey`),
-    // it succeeds (proving the code was not burned) and can generate CashierPos invoices for itself!
+    // it succeeds (proving the code was not burned), and delegated CashierPos invoice creation
+    // MUST fail closed (`MerchantPosPayoutEditForbidden`, NEVER routing into staff's own wallet!)
+    // when the Merchant Owner has no pinned `lud16` (`SEC-FC-01` Critical)!
     assert!(matches!(
         rt.execute_command(
             RuntimeCommand::ClaimStaffPairing {
@@ -1479,7 +1511,8 @@ fn slice4_sec_p4s4_02_caller_vault_ownership_blocks_spoofing_and_cross_actor_cla
             },
             "t-sec02-self-pos-ok",
         ),
-        RuntimeCommandResponse::Ok { .. }
+        RuntimeCommandResponse::Err { error }
+            if error.code == ErrorCode::MerchantPosPayoutEditForbidden
     ));
 }
 
@@ -1516,8 +1549,8 @@ fn slice5_dual_vault_handles_profiles_communities_nip17_dms_reports_and_redacted
     };
     assert_eq!(res_json["slot"], "personal");
     assert_eq!(res_json["handle"], "grace_kimbo");
-    assert_eq!(res_json["domain"], "rindingvijk.com");
-    assert_eq!(res_json["lud16"], "grace_kimbo@rindingvijk.com");
+    assert_eq!(res_json["domain"], "getkijiji.com");
+    assert_eq!(res_json["lud16"], "grace_kimbo@getkijiji.com");
     assert!(res_json["active_lud16"].is_null());
     assert_eq!(res_json["state"], "RESERVED_PENDING_BACKUP");
     assert_eq!(res_json["address_rail_mode"], "shared_fallback_domain");
@@ -1526,7 +1559,7 @@ fn slice5_dual_vault_handles_profiles_communities_nip17_dms_reports_and_redacted
     assert!(pre_quiz_snap.personal_profile.lud16.is_none());
     assert_eq!(
         pre_quiz_snap.personal_profile.reserved_lud16.as_deref(),
-        Some("grace_kimbo@rindingvijk.com")
+        Some("grace_kimbo@getkijiji.com")
     );
     assert_eq!(
         pre_quiz_snap.personal_profile.lud16_state,
@@ -1564,7 +1597,7 @@ fn slice5_dual_vault_handles_profiles_communities_nip17_dms_reports_and_redacted
     );
     assert_eq!(
         prof_snap.personal_profile.lud16.as_deref(),
-        Some("grace_kimbo@rindingvijk.com")
+        Some("grace_kimbo@getkijiji.com")
     );
 
     // 4. Dual-Vault Spend PIN Isolation (`SEC-P4S5-05`):
@@ -1979,7 +2012,7 @@ fn slice5_remediation_shop_vault_strict_fail_closed_pin_isolation_cross_slot_and
     );
     assert_eq!(
         after_shop_quiz.shop_profile.lud16.as_deref(),
-        Some("shop_handle@rindingvijk.com")
+        Some("shop_handle@getkijiji.com")
     );
 
     // Unlock Personal PIN -> active Shop handle rename (`CR-P4S5-02`) AND Shop BYO MUST STILL fail with PinLockedCooldown!
@@ -2228,6 +2261,7 @@ fn slice6_send_nip57_zap_local_public_slot_isolation_comment_strip_dup_guard_and
         public_relays: vec![],
         confirmed_target_sha256: None,
         relay_payout_target_updated_at_unix: None,
+        max_fee_sats: None,
     };
     // Redacted Debug check (`SEC-P4S6-SPEC-11`)
     let dbg_str = format!("{shop_zap_cmd:?}");
@@ -2275,6 +2309,7 @@ fn slice6_send_nip57_zap_local_public_slot_isolation_comment_strip_dup_guard_and
             public_relays: vec![],
             confirmed_target_sha256: None,
             relay_payout_target_updated_at_unix: None,
+            max_fee_sats: None,
         },
         "t-s6-shop-ok",
     );
@@ -2324,6 +2359,7 @@ fn slice6_send_nip57_zap_local_public_slot_isolation_comment_strip_dup_guard_and
                 public_relays: vec![],
                 confirmed_target_sha256: None,
                 relay_payout_target_updated_at_unix: None,
+                max_fee_sats: None,
             },
             "t-s6-dup",
         ),
@@ -2349,6 +2385,7 @@ fn slice6_send_nip57_zap_local_public_slot_isolation_comment_strip_dup_guard_and
                 public_relays: vec!["wss://relay.damus.io".to_string()],
                 confirmed_target_sha256: None,
                 relay_payout_target_updated_at_unix: None,
+                max_fee_sats: None,
             },
             "t-s6-cross",
         ),
@@ -2378,6 +2415,7 @@ fn slice6_send_nip57_zap_local_public_slot_isolation_comment_strip_dup_guard_and
                     public_relays: vec![smuggled.to_string()],
                     confirmed_target_sha256: None,
                     relay_payout_target_updated_at_unix: None,
+                    max_fee_sats: None,
                 },
                 "t-s6-smug",
             ),
@@ -2425,6 +2463,7 @@ fn slice6_send_nip57_zap_local_public_slot_isolation_comment_strip_dup_guard_and
                 public_relays: vec![],
                 confirmed_target_sha256: None,
                 relay_payout_target_updated_at_unix: None,
+                max_fee_sats: None,
             },
             "t-s6-badpin",
         ),
@@ -2459,6 +2498,7 @@ fn slice6_send_nip57_zap_local_public_slot_isolation_comment_strip_dup_guard_and
             public_relays: vec![],
             confirmed_target_sha256: None,
             relay_payout_target_updated_at_unix: None,
+            max_fee_sats: None,
         },
         "t-s6-modea-ok",
     );
@@ -2500,6 +2540,7 @@ fn slice6_send_nip57_zap_local_public_slot_isolation_comment_strip_dup_guard_and
                 public_relays: vec!["wss://relay.damus.io".to_string()],
                 confirmed_target_sha256: None,
                 relay_payout_target_updated_at_unix: None,
+                max_fee_sats: None,
             },
             "t-s6-self",
         ),
@@ -2537,6 +2578,7 @@ fn slice6_send_nip57_zap_local_public_slot_isolation_comment_strip_dup_guard_and
                 public_relays: vec!["wss://relay.damus.io".to_string()],
                 confirmed_target_sha256: None,
                 relay_payout_target_updated_at_unix: None,
+                max_fee_sats: None,
             },
             "t-s6-badamt",
         ),
@@ -2573,6 +2615,7 @@ fn slice6_send_nip57_zap_local_public_slot_isolation_comment_strip_dup_guard_and
                 public_relays: vec!["wss://relay.damus.io".to_string()],
                 confirmed_target_sha256: None,
                 relay_payout_target_updated_at_unix: None,
+                max_fee_sats: None,
             },
             "t-s6-baddh",
         ),
@@ -2609,6 +2652,7 @@ fn slice6_send_nip57_zap_local_public_slot_isolation_comment_strip_dup_guard_and
                 public_relays: vec!["wss://relay.damus.io".to_string()],
                 confirmed_target_sha256: None,
                 relay_payout_target_updated_at_unix: None,
+                max_fee_sats: None,
             },
             "t-s6-exp",
         ),
@@ -2661,6 +2705,8 @@ fn slice6_customer_side_72h_anti_swap_pin_persistence_toctou_replay_wipe_restart
                 relay_payout_target_updated_at_unix: None,
                 slot: ProfileSlot::Personal,
                 confirmed_shop_wallet: false,
+                max_fee_sats: None,
+                confirmed_dust_exit_warning: false,
             },
             "t-as-1",
         ),
@@ -2683,6 +2729,8 @@ fn slice6_customer_side_72h_anti_swap_pin_persistence_toctou_replay_wipe_restart
                 relay_payout_target_updated_at_unix: None,
                 slot: ProfileSlot::Personal,
                 confirmed_shop_wallet: false,
+                max_fee_sats: None,
+                confirmed_dust_exit_warning: false,
             },
             "t-as-2",
         ),
@@ -2712,6 +2760,8 @@ fn slice6_customer_side_72h_anti_swap_pin_persistence_toctou_replay_wipe_restart
             relay_payout_target_updated_at_unix: Some(clock.now_unix() - 60),
                 slot: ProfileSlot::Personal,
                 confirmed_shop_wallet: false,
+                max_fee_sats: None,
+                confirmed_dust_exit_warning: false,
         },
         "t-as-b11-warn",
     ) {
@@ -2738,6 +2788,8 @@ fn slice6_customer_side_72h_anti_swap_pin_persistence_toctou_replay_wipe_restart
                 relay_payout_target_updated_at_unix: Some(clock.now_unix() - 60),
                 slot: ProfileSlot::Personal,
                 confirmed_shop_wallet: false,
+                max_fee_sats: None,
+                confirmed_dust_exit_warning: false,
             },
             "t-as-b11-ok",
         ),
@@ -2765,6 +2817,8 @@ fn slice6_customer_side_72h_anti_swap_pin_persistence_toctou_replay_wipe_restart
                 relay_payout_target_updated_at_unix: Some(clock.now_unix() - 10),
                 slot: ProfileSlot::Personal,
                 confirmed_shop_wallet: false,
+                max_fee_sats: None,
+                confirmed_dust_exit_warning: false,
             },
             "t-as-none-pk",
         ),
@@ -2784,6 +2838,8 @@ fn slice6_customer_side_72h_anti_swap_pin_persistence_toctou_replay_wipe_restart
                 relay_payout_target_updated_at_unix: None,
                 slot: ProfileSlot::Personal,
                 confirmed_shop_wallet: false,
+                max_fee_sats: None,
+                confirmed_dust_exit_warning: false,
             },
             "t-as-bad-pk",
         ),
@@ -2834,6 +2890,8 @@ fn slice6_customer_side_72h_anti_swap_pin_persistence_toctou_replay_wipe_restart
             relay_payout_target_updated_at_unix: None,
                 slot: ProfileSlot::Personal,
                 confirmed_shop_wallet: false,
+                max_fee_sats: None,
+                confirmed_dust_exit_warning: false,
         },
         "t-as-swap-blk",
     ) {
@@ -2863,6 +2921,8 @@ fn slice6_customer_side_72h_anti_swap_pin_persistence_toctou_replay_wipe_restart
                 relay_payout_target_updated_at_unix: None,
                 slot: ProfileSlot::Personal,
                 confirmed_shop_wallet: false,
+                max_fee_sats: None,
+                confirmed_dust_exit_warning: false,
             },
             "t-as-toctou",
         ),
@@ -2882,6 +2942,8 @@ fn slice6_customer_side_72h_anti_swap_pin_persistence_toctou_replay_wipe_restart
                 relay_payout_target_updated_at_unix: None,
                 slot: ProfileSlot::Personal,
                 confirmed_shop_wallet: false,
+                max_fee_sats: None,
+                confirmed_dust_exit_warning: false,
             },
             "t-as-swap-ok",
         ),
@@ -2902,6 +2964,8 @@ fn slice6_customer_side_72h_anti_swap_pin_persistence_toctou_replay_wipe_restart
                 relay_payout_target_updated_at_unix: None,
                 slot: ProfileSlot::Personal,
                 confirmed_shop_wallet: false,
+                max_fee_sats: None,
+                confirmed_dust_exit_warning: false,
             },
             "t-as-swap-replay",
         ),
@@ -2932,6 +2996,8 @@ fn slice6_customer_side_72h_anti_swap_pin_persistence_toctou_replay_wipe_restart
                 relay_payout_target_updated_at_unix: None,
                 slot: ProfileSlot::Personal,
                 confirmed_shop_wallet: false,
+                max_fee_sats: None,
+                confirmed_dust_exit_warning: false,
             },
             "t-as-post-72h",
         ),
@@ -2953,6 +3019,8 @@ fn slice6_customer_side_72h_anti_swap_pin_persistence_toctou_replay_wipe_restart
             relay_payout_target_updated_at_unix: None,
                 slot: ProfileSlot::Personal,
                 confirmed_shop_wallet: false,
+                max_fee_sats: None,
+                confirmed_dust_exit_warning: false,
         },
         "t-as-corrupt-1",
     ) {
@@ -2979,6 +3047,8 @@ fn slice6_customer_side_72h_anti_swap_pin_persistence_toctou_replay_wipe_restart
                 relay_payout_target_updated_at_unix: None,
                 slot: ProfileSlot::Personal,
                 confirmed_shop_wallet: false,
+                max_fee_sats: None,
+                confirmed_dust_exit_warning: false,
             },
             "t-as-corrupt-heal",
         ),
@@ -3269,6 +3339,8 @@ mod m21_native_storage_suite {
                         relay_payout_target_updated_at_unix: None,
                 slot: ProfileSlot::Personal,
                 confirmed_shop_wallet: false,
+                max_fee_sats: None,
+                confirmed_dust_exit_warning: false,
                     },
                     "t-m21-01-pay",
                 ),
@@ -3393,6 +3465,8 @@ mod m21_native_storage_suite {
                     relay_payout_target_updated_at_unix: None,
                 slot: ProfileSlot::Personal,
                 confirmed_shop_wallet: false,
+                max_fee_sats: None,
+                confirmed_dust_exit_warning: false,
                 },
                 "t-m21-01-swap",
             ),
@@ -3528,6 +3602,8 @@ mod m21_native_storage_suite {
                     relay_payout_target_updated_at_unix: None,
                 slot: ProfileSlot::Personal,
                 confirmed_shop_wallet: false,
+                max_fee_sats: None,
+                confirmed_dust_exit_warning: false,
                 },
                 "t-m21-02-pay",
             ),

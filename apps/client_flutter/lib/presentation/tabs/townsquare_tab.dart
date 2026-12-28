@@ -22,6 +22,7 @@ import '../widgets/photo_lightbox.dart';
 import '../widgets/stift_icon.dart';
 
 enum _PostOverflowAction {
+  customZap,
   sharePost,
   deleteOwn,
   pinToggle,
@@ -76,6 +77,7 @@ class TownsquareTabBody extends StatelessWidget {
     this.unreadCountForThread,
     this.onOpenGroupChat,
     this.onJoinGroup,
+    this.zappingPostIds = const <String>{},
   });
 
   final AppRuntimeFacade? facade;
@@ -121,6 +123,7 @@ class TownsquareTabBody extends StatelessWidget {
   final int Function(String threadId)? unreadCountForThread;
   final ValueChanged<ChatGroupModel>? onOpenGroupChat;
   final ValueChanged<ChatGroupModel>? onJoinGroup;
+  final Set<String> zappingPostIds;
 
   String? get _allowedBlossomOrigin =>
       scope == TownsquareScope.international ? null : activeBlossomOriginUrl;
@@ -525,10 +528,13 @@ class TownsquareTabBody extends StatelessWidget {
                       ),
                     ),
                   const SizedBox(width: 4),
-                  const KijijiStiftIcon(
-                    StiftIconId.chevronRight,
-                    size: 18,
-                    color: KijijiTokens.inkMuted,
+                  Transform.flip(
+                    flipX: language.isRtl,
+                    child: const KijijiStiftIcon(
+                      StiftIconId.chevronRight,
+                      size: 18,
+                      color: KijijiTokens.inkMuted,
+                    ),
                   ),
                 ],
               ],
@@ -782,10 +788,13 @@ class TownsquareTabBody extends StatelessWidget {
                             ),
                           ),
                         const SizedBox(width: 4),
-                        const KijijiStiftIcon(
-                          StiftIconId.chevronRight,
-                          size: 18,
-                          color: KijijiTokens.inkMuted,
+                        Transform.flip(
+                          flipX: language.isRtl,
+                          child: const KijijiStiftIcon(
+                            StiftIconId.chevronRight,
+                            size: 18,
+                            color: KijijiTokens.inkMuted,
+                          ),
                         ),
                       ],
                     ),
@@ -1033,6 +1042,8 @@ class TownsquareTabBody extends StatelessWidget {
       padding: EdgeInsets.zero,
       onSelected: (_PostOverflowAction action) {
         switch (action) {
+          case _PostOverflowAction.customZap:
+            onLongPressZapPost?.call(post);
           case _PostOverflowAction.sharePost:
             if (onSharePost != null) {
               onSharePost!(post);
@@ -1071,6 +1082,23 @@ class TownsquareTabBody extends StatelessWidget {
         }
       },
       itemBuilder: (_) => <PopupMenuEntry<_PostOverflowAction>>[
+        if (onLongPressZapPost != null)
+          PopupMenuItem<_PostOverflowAction>(
+            key: Key('post_menu_custom_zap_${post.id}'),
+            value: _PostOverflowAction.customZap,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                const KijijiStiftIcon(
+                  StiftIconId.bolt,
+                  size: 16,
+                  color: KijijiTokens.accentBitcoinInk,
+                ),
+                const SizedBox(width: 8),
+                Text(AppStrings.t(language, 'custom_zap')),
+              ],
+            ),
+          ),
         PopupMenuItem<_PostOverflowAction>(
           key: Key('post_menu_share_${post.id}'),
           value: _PostOverflowAction.sharePost,
@@ -2022,8 +2050,16 @@ class TownsquareTabBody extends StatelessWidget {
                     _PostActionChip(
                       key: Key('zap_post_${post.id}'),
                       icon: StiftIconId.bolt,
-                      iconColor: KijijiTokens.accentBitcoin,
+                      iconColor: KijijiTokens.accentBitcoinInk,
                       label: formatGroupedInt(post.zapsSats),
+                      isLoading: zappingPostIds.contains(post.id),
+                      loadingLabel: AppStrings.t(language, 'sending'),
+                      semanticLabel: AppStrings.t(language, 'zap_action_label')
+                          .replaceAll('{sats}', formatGroupedInt(post.zapsSats)),
+                      onTapHint: AppStrings.t(language, 'zap_tap_hint'),
+                      onLongPressHint: onLongPressZapPost != null
+                          ? AppStrings.t(language, 'zap_long_press_hint')
+                          : null,
                       onTap: () => onZapPost(post.id),
                       onLongPress: onLongPressZapPost != null
                           ? () => onLongPressZapPost!(post)
@@ -2185,6 +2221,11 @@ class _PostActionChip extends StatelessWidget {
     this.onLongPress,
     this.iconColor = KijijiTokens.inkSecondary,
     this.labelColor = KijijiTokens.inkSecondary,
+    this.isLoading = false,
+    this.loadingLabel = 'Sending…',
+    this.semanticLabel,
+    this.onTapHint,
+    this.onLongPressHint,
   });
 
   final StiftIconId icon;
@@ -2193,30 +2234,79 @@ class _PostActionChip extends StatelessWidget {
   final VoidCallback? onLongPress;
   final Color iconColor;
   final Color labelColor;
+  final bool isLoading;
+  final String loadingLabel;
+  final String? semanticLabel;
+  final String? onTapHint;
+  final String? onLongPressHint;
 
   @override
   Widget build(BuildContext context) {
-    return InkWell(
-      onTap: onTap,
-      onLongPress: onLongPress,
-      borderRadius: BorderRadius.circular(999),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            KijijiStiftIcon(icon, size: 17, color: iconColor),
-            const SizedBox(width: 4),
-            Text(
-              label,
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w700,
-                color: labelColor,
-                fontFeatures: KijijiTokens.tabularFigures,
-              ),
+    final bool reduceMotion = MediaQuery.disableAnimationsOf(context);
+    return Semantics(
+      button: true,
+      enabled: !isLoading,
+      label: semanticLabel ?? label,
+      onTapHint: onTapHint,
+      onLongPressHint: onLongPressHint,
+      child: InkWell(
+        onTap: isLoading ? null : onTap,
+        onLongPress: isLoading ? null : onLongPress,
+        borderRadius: BorderRadius.circular(999),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: <Widget>[
+                if (isLoading) ...<Widget>[
+                  if (reduceMotion)
+                    Text(
+                      loadingLabel,
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w700,
+                        color: iconColor,
+                      ),
+                    )
+                  else ...<Widget>[
+                    SizedBox(
+                      width: 14,
+                      height: 14,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: iconColor,
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    Text(
+                      label,
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                        color: labelColor,
+                        fontFeatures: KijijiTokens.tabularFigures,
+                      ),
+                    ),
+                  ],
+                ] else ...<Widget>[
+                  KijijiStiftIcon(icon, size: 17, color: iconColor),
+                  const SizedBox(width: 4),
+                  Text(
+                    label,
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      color: labelColor,
+                      fontFeatures: KijijiTokens.tabularFigures,
+                    ),
+                  ),
+                ],
+              ],
             ),
-          ],
+          ),
         ),
       ),
     );

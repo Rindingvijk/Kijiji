@@ -28,6 +28,205 @@ pub const DEFAULT_LNURL_MAX_SENDABLE_MSATS: u64 = 10_000_000_000;
 pub const MIN_ALLOWED_LNURL_SENDABLE_MSATS: u64 = 1_000;
 /// Hard upper ceiling on LNURL-pay sendable amount (`100_000_000_000` msat = 100M sats = 1 BTC).
 pub const MAX_ALLOWED_LNURL_SENDABLE_MSATS: u64 = 100_000_000_000;
+/// Default global handle cap in `PCA_SERVER_MODE=platform_nip05` (`ADR-0006` §18.4, `SEC-FC-11`).
+pub const DEFAULT_PLATFORM_MAX_HANDLES: u64 = 100_000;
+/// Lower bound on `PCA_PLATFORM_MAX_HANDLES`.
+pub const MIN_PLATFORM_MAX_HANDLES: u64 = 1;
+/// Upper bound on `PCA_PLATFORM_MAX_HANDLES`.
+pub const MAX_PLATFORM_MAX_HANDLES: u64 = 1_000_000;
+/// Default container listen address in `PCA_SERVER_MODE=platform_nip05` (`0.0.0.0:8080`).
+pub const DEFAULT_PLATFORM_BIND_PORT: u16 = 8080;
+
+/// Explicit operating mode selected via `PCA_SERVER_MODE` (`ADR-0006` §18.4, `SEC-FC-11`).
+/// Defaults to [`ServerMode::Relay`] when unset for 100% backward compatibility.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerMode {
+    Relay,
+    PlatformNip05,
+}
+
+/// Fail-closed parser for `PCA_SERVER_MODE` (`relay` default when unset, or `platform_nip05`).
+/// Any unrecognized, empty, whitespace, or non-UTF-8 value fails closed with
+/// [`ErrorCode::RelayFailClosedMisconfigured`] and ZERO raw environment echo (`SEC-FC-11`).
+pub fn parse_server_mode<F: Fn(&str) -> Option<String>>(
+    get_env: F,
+    trace_id: &str,
+) -> Result<ServerMode, DomainError> {
+    let Some(raw) = get_env("PCA_SERVER_MODE") else {
+        return Ok(ServerMode::Relay);
+    };
+    if !raw.is_ascii() || raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            "relay-server::startup_preflight",
+            trace_id,
+        )
+        .with_detail("PCA_SERVER_MODE must be strictly 'relay' or 'platform_nip05'"));
+    }
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "relay" => Ok(ServerMode::Relay),
+        "platform_nip05" => Ok(ServerMode::PlatformNip05),
+        _ => Err(DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            "relay-server::startup_preflight",
+            trace_id,
+        )
+        .with_detail("PCA_SERVER_MODE must be strictly 'relay' or 'platform_nip05'")),
+    }
+}
+
+/// Validated fail-closed boot configuration for `PCA_SERVER_MODE=platform_nip05` (`ADR-0006` §18.4).
+/// Deliberately excludes raw `PCA_DATABASE_URL` so `Debug` can never expose database credentials.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlatformNip05BootConfig {
+    pub platform_domain: String,
+    pub trusted_proxy_ip: IpAddr,
+    pub bind_addr: SocketAddr,
+    pub max_handles: u64,
+}
+
+/// Validates `PCA_PLATFORM_DOMAIN` as a strict public lowercase FQDN while banning
+/// `breez.tips`, `*.breez.tips`, `.example`, `.test`, `.invalid`, and `example.{com,net,org}`
+/// (`ADR-0003` §4.1 #2 Rev-2, `ADR-0006` §18.4, `SEC-FC-11`). Never echoes raw input.
+pub fn validate_platform_domain(raw: &str, trace_id: &str) -> Result<String, DomainError> {
+    let fail = || {
+        DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            "relay-server::startup_preflight",
+            trace_id,
+        )
+        .with_detail(
+            "PCA_PLATFORM_DOMAIN must be a valid public lowercase FQDN (forbids breez.tips and reserved test/example domains)",
+        )
+    };
+    if raw.is_empty()
+        || !raw.is_ascii()
+        || raw.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b'\\')
+        || raw.ends_with('.')
+    {
+        return Err(fail());
+    }
+    let lower = raw.to_ascii_lowercase();
+    if !is_valid_public_fqdn(&lower) {
+        return Err(fail());
+    }
+    let forbidden_domain = lower == "breez.tips"
+        || lower.ends_with(".breez.tips")
+        || lower.ends_with(".example")
+        || lower.ends_with(".test")
+        || lower.ends_with(".invalid")
+        || matches!(lower.as_str(), "example.com" | "example.net" | "example.org")
+        || lower.ends_with(".example.com")
+        || lower.ends_with(".example.net")
+        || lower.ends_with(".example.org");
+    if forbidden_domain {
+        return Err(fail());
+    }
+    Ok(lower)
+}
+
+/// Fail-closed preflight parser for `PCA_SERVER_MODE=platform_nip05` (`SEC-FC-11`):
+/// - Enforces [`validate_database_url_policy`] on mandatory `PCA_DATABASE_URL` (forbids `:memory:` SQLite!)
+/// - Validates mandatory `PCA_PLATFORM_DOMAIN` via [`validate_platform_domain`]
+/// - Validates mandatory `PCA_TRUSTED_PROXY_IP` via [`parse_trusted_proxy_ip`]
+/// - Validates optional `PCA_BIND_ADDR` (default `0.0.0.0:8080`, port `0` forbidden)
+/// - Validates optional `PCA_PLATFORM_MAX_HANDLES` (default `100_000`, bounded `1..=1_000_000`)
+/// - ZERO raw environment echo in any `DomainError::safe_detail`.
+pub fn parse_platform_nip05_boot_config<F: Fn(&str) -> Option<String>>(
+    get_env: F,
+    trace_id: &str,
+) -> Result<PlatformNip05BootConfig, DomainError> {
+    let db_url = get_env("PCA_DATABASE_URL").ok_or_else(|| {
+        DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            "relay-server::startup_preflight",
+            trace_id,
+        )
+        .with_detail("PCA_DATABASE_URL is required in platform_nip05 mode")
+    })?;
+    validate_database_url_policy(&db_url, trace_id)?;
+
+    let raw_domain = get_env("PCA_PLATFORM_DOMAIN").ok_or_else(|| {
+        DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            "relay-server::startup_preflight",
+            trace_id,
+        )
+        .with_detail("PCA_PLATFORM_DOMAIN is required in platform_nip05 mode")
+    })?;
+    let platform_domain = validate_platform_domain(&raw_domain, trace_id)?;
+
+    let trusted_proxy_ip = parse_trusted_proxy_ip(&get_env, trace_id)?.ok_or_else(|| {
+        DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            "relay-server::startup_preflight",
+            trace_id,
+        )
+        .with_detail("PCA_TRUSTED_PROXY_IP is required in platform_nip05 mode")
+    })?;
+
+    let bind_addr = match get_env("PCA_BIND_ADDR") {
+        None => SocketAddr::from((Ipv4Addr::UNSPECIFIED, DEFAULT_PLATFORM_BIND_PORT)),
+        Some(raw) => {
+            if raw.is_empty()
+                || !raw.is_ascii()
+                || raw != raw.trim()
+                || raw.bytes().any(|b| b <= 0x20 || b == 0x7f)
+            {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    "relay-server::startup_preflight",
+                    trace_id,
+                )
+                .with_detail("PCA_BIND_ADDR must be a valid IP:port socket address without whitespace"));
+            }
+            let parsed = raw.parse::<SocketAddr>().map_err(|_| {
+                DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    "relay-server::startup_preflight",
+                    trace_id,
+                )
+                .with_detail("PCA_BIND_ADDR must be a valid IP:port socket address")
+            })?;
+            if parsed.port() == 0 {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    "relay-server::startup_preflight",
+                    trace_id,
+                )
+                .with_detail("PCA_BIND_ADDR port must be non-zero"));
+            }
+            parsed
+        }
+    };
+
+    let max_handles = match get_env("PCA_PLATFORM_MAX_HANDLES") {
+        None => DEFAULT_PLATFORM_MAX_HANDLES,
+        Some(raw) => {
+            let val = parse_strict_u64(
+                &raw,
+                "PCA_PLATFORM_MAX_HANDLES must be an integer within 1..=1_000_000",
+                trace_id,
+            )?;
+            if !(MIN_PLATFORM_MAX_HANDLES..=MAX_PLATFORM_MAX_HANDLES).contains(&val) {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    "relay-server::startup_preflight",
+                    trace_id,
+                )
+                .with_detail("PCA_PLATFORM_MAX_HANDLES must be an integer within 1..=1_000_000"));
+            }
+            val
+        }
+    };
+
+    Ok(PlatformNip05BootConfig {
+        platform_domain,
+        trusted_proxy_ip,
+        bind_addr,
+        max_handles,
+    })
+}
 
 /// Complete validated runtime configuration for a Community Relay + Embedded Blossom node.
 #[derive(Debug, Clone)]
@@ -1614,7 +1813,7 @@ mod tests {
         // 2. Mode C inherits platform_lnurl_nostr_pubkey from PCA_LNURL_NOSTR_PUBKEY when unset
         let env_mode_c = env_from_pairs(&[
             ("PCA_LNURL_MODE", "mode_c"),
-            ("PCA_LNURL_DOMAIN", "rindingvijk.com"),
+            ("PCA_LNURL_DOMAIN", "getkijiji.com"),
             ("PCA_LNURL_NOSTR_PUBKEY", &plat_pk),
         ]);
         let parsed_c =
@@ -1673,5 +1872,180 @@ mod tests {
             run_startup_preflight(&base_relay_config(&owner_pk, parsed_a_col), "t-a-col-boot")
                 .unwrap_err();
         assert_eq!(err_a_col.code, ErrorCode::RelayFailClosedMisconfigured);
+    }
+
+    #[test]
+    fn server_mode_defaults_to_relay_accepts_platform_nip05_and_fails_closed_without_echo() {
+        let secret_canary = "SERVER_MODE_SECRET_CANARY_314159";
+        let empty: BTreeMap<String, String> = BTreeMap::new();
+        assert_eq!(
+            parse_server_mode(|k| empty.get(k).cloned(), "t-sm-def").unwrap(),
+            ServerMode::Relay
+        );
+
+        for (raw, expected) in [
+            ("relay", ServerMode::Relay),
+            ("RELAY", ServerMode::Relay),
+            (" platform_nip05 ", ServerMode::PlatformNip05),
+            ("PLATFORM_NIP05", ServerMode::PlatformNip05),
+        ] {
+            let env = env_from_pairs(&[("PCA_SERVER_MODE", raw)]);
+            assert_eq!(
+                parse_server_mode(|k| env.get(k).cloned(), "t-sm-ok").unwrap(),
+                expected
+            );
+        }
+
+        for bad in ["", "   ", "invalid", "nip05", "\u{FFFD}", secret_canary] {
+            let env = env_from_pairs(&[("PCA_SERVER_MODE", bad)]);
+            let err = parse_server_mode(|k| env.get(k).cloned(), "t-sm-bad").unwrap_err();
+            assert_eq!(err.code, ErrorCode::RelayFailClosedMisconfigured);
+            assert!(
+                !err.safe_detail
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains(secret_canary),
+                "safe_detail MUST NEVER echo raw PCA_SERVER_MODE value"
+            );
+        }
+    }
+
+    #[test]
+    fn platform_nip05_boot_config_enforces_db_policy_domain_proxy_bind_and_max_handles() {
+        let secret_canary = "PLATFORM_BOOT_SECRET_CANARY_271828";
+
+        // 1. Minimal valid config gets safe defaults (`0.0.0.0:8080`, `100_000` handles)
+        let ok_env = env_from_pairs(&[
+            ("PCA_DATABASE_URL", "sqlite:///var/lib/pca/platform-nip05.db"),
+            ("PCA_PLATFORM_DOMAIN", "GetKijiji.com"),
+            ("PCA_TRUSTED_PROXY_IP", "172.30.0.2"),
+        ]);
+        let cfg = parse_platform_nip05_boot_config(|k| ok_env.get(k).cloned(), "t-pn-ok").unwrap();
+        assert_eq!(cfg.platform_domain, "getkijiji.com");
+        assert_eq!(cfg.trusted_proxy_ip, "172.30.0.2".parse::<IpAddr>().unwrap());
+        assert_eq!(cfg.bind_addr, "0.0.0.0:8080".parse::<SocketAddr>().unwrap());
+        assert_eq!(cfg.max_handles, DEFAULT_PLATFORM_MAX_HANDLES);
+
+        // 2. Explicit valid overrides accepted
+        let custom_env = env_from_pairs(&[
+            ("PCA_DATABASE_URL", "sqlite:///var/lib/pca/platform-nip05.db"),
+            ("PCA_PLATFORM_DOMAIN", "getkijiji.com"),
+            ("PCA_TRUSTED_PROXY_IP", "127.0.0.1"),
+            ("PCA_BIND_ADDR", "127.0.0.1:8088"),
+            ("PCA_PLATFORM_MAX_HANDLES", "250000"),
+        ]);
+        let custom =
+            parse_platform_nip05_boot_config(|k| custom_env.get(k).cloned(), "t-pn-cust").unwrap();
+        assert_eq!(custom.bind_addr, "127.0.0.1:8088".parse::<SocketAddr>().unwrap());
+        assert_eq!(custom.max_handles, 250_000);
+
+        // 3. Ephemeral `:memory:` SQLite or missing DB URL rejected fail-closed
+        for bad_db in [None, Some(""), Some("sqlite::memory:"), Some("sqlite://:memory:")] {
+            let mut pairs = vec![
+                ("PCA_PLATFORM_DOMAIN", "getkijiji.com"),
+                ("PCA_TRUSTED_PROXY_IP", "172.30.0.2"),
+            ];
+            if let Some(url) = bad_db {
+                pairs.push(("PCA_DATABASE_URL", url));
+            }
+            let env = env_from_pairs(&pairs);
+            assert_eq!(
+                parse_platform_nip05_boot_config(|k| env.get(k).cloned(), "t-pn-db")
+                    .unwrap_err()
+                    .code,
+                ErrorCode::RelayFailClosedMisconfigured,
+                "bad_db={bad_db:?}"
+            );
+        }
+
+        // 4. Forbidden/invalid platform domains rejected (zero raw echo!)
+        for bad_domain in [
+            "",
+            "breez.tips",
+            "sub.breez.tips",
+            "foo.example",
+            "bar.test",
+            "baz.invalid",
+            "example.com",
+            "sub.example.com",
+            "example.net",
+            "example.org",
+            "getkijiji.com.",
+            "get\\kijiji.com",
+            "https://getkijiji.com",
+            "getkijiji.com:443",
+            "127.0.0.1",
+            "relay.local",
+            "hidden.onion",
+            "xn--bcher-kva.com",
+            secret_canary,
+        ] {
+            let env = env_from_pairs(&[
+                ("PCA_DATABASE_URL", "sqlite:///var/lib/pca/platform-nip05.db"),
+                ("PCA_PLATFORM_DOMAIN", bad_domain),
+                ("PCA_TRUSTED_PROXY_IP", "172.30.0.2"),
+            ]);
+            let err =
+                parse_platform_nip05_boot_config(|k| env.get(k).cloned(), "t-pn-dom").unwrap_err();
+            assert_eq!(
+                err.code,
+                ErrorCode::RelayFailClosedMisconfigured,
+                "bad_domain={bad_domain:?}"
+            );
+            assert!(
+                !err.safe_detail
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains(secret_canary)
+            );
+        }
+
+        // 5. Missing/invalid PCA_TRUSTED_PROXY_IP rejected
+        let missing_proxy = env_from_pairs(&[
+            ("PCA_DATABASE_URL", "sqlite:///var/lib/pca/platform-nip05.db"),
+            ("PCA_PLATFORM_DOMAIN", "getkijiji.com"),
+        ]);
+        assert_eq!(
+            parse_platform_nip05_boot_config(|k| missing_proxy.get(k).cloned(), "t-pn-mp")
+                .unwrap_err()
+                .code,
+            ErrorCode::RelayFailClosedMisconfigured
+        );
+
+        // 6. Invalid PCA_BIND_ADDR & out-of-bounds PCA_PLATFORM_MAX_HANDLES rejected
+        for bad_bind in ["", "0.0.0.0:0", "not-a-socket", " 0.0.0.0:8080 ", secret_canary] {
+            let env = env_from_pairs(&[
+                ("PCA_DATABASE_URL", "sqlite:///var/lib/pca/platform-nip05.db"),
+                ("PCA_PLATFORM_DOMAIN", "getkijiji.com"),
+                ("PCA_TRUSTED_PROXY_IP", "172.30.0.2"),
+                ("PCA_BIND_ADDR", bad_bind),
+            ]);
+            let err =
+                parse_platform_nip05_boot_config(|k| env.get(k).cloned(), "t-pn-bind").unwrap_err();
+            assert_eq!(err.code, ErrorCode::RelayFailClosedMisconfigured);
+            assert!(
+                !err.safe_detail
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains(secret_canary)
+            );
+        }
+        for bad_cap in ["", "0", "1000001", "-1", "abc", secret_canary] {
+            let env = env_from_pairs(&[
+                ("PCA_DATABASE_URL", "sqlite:///var/lib/pca/platform-nip05.db"),
+                ("PCA_PLATFORM_DOMAIN", "getkijiji.com"),
+                ("PCA_TRUSTED_PROXY_IP", "172.30.0.2"),
+                ("PCA_PLATFORM_MAX_HANDLES", bad_cap),
+            ]);
+            let err =
+                parse_platform_nip05_boot_config(|k| env.get(k).cloned(), "t-pn-cap").unwrap_err();
+            assert_eq!(err.code, ErrorCode::RelayFailClosedMisconfigured);
+            assert!(
+                !err.safe_detail
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains(secret_canary)
+            );
+        }
     }
 }

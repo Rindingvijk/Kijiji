@@ -47,7 +47,7 @@ void main() {
     await tester.tap(find.byKey(const Key('profile_reserve_handle_btn')));
     await tester.pumpAndSettle();
 
-    expect(find.text('grace_kimbo@rindingvijk.com'), findsOneWidget);
+    expect(find.text('grace_kimbo@getkijiji.com'), findsOneWidget);
     expect(find.text('Complete backup to activate'), findsOneWidget);
     expect(
       facade.loadOwnProfile(isShop: false).lud16State,

@@ -540,7 +540,7 @@ void main() {
 
   test(
       'Slice 4 Rust cdylib FFI parity: CSPRNG backup quiz indices, NIP-49 export, BIP-340 Townsquare + NIP-70 firewall, Decision A1 POS/Staff & Base58Check Mainnet L1',
-      () {
+      () async {
     final RustFfiRuntimeFacade facade = RustFfiRuntimeFacade.openVirtualForTest(
       initialUnix: 1700000000,
       isMerchantOrStaff: true,
@@ -722,6 +722,7 @@ void main() {
       );
 
       // 6. Base58Check Mainnet L1 P2PKH (`1...`) & P2SH (`3...`) validation via FFI
+      //    plus SEC-FC-06 fail-closed maxFeeSats enforcement on on-chain L1 sends.
       expect(
         facade.creditSettledReceiveForTest(
           idempotencyKey: 'l1-fund-1',
@@ -731,19 +732,47 @@ void main() {
         equals('ok'),
       );
 
+      final WalletOperationResult p2pkhNoCap = facade.executeSendPayment(
+        '1BoatSLRHtKNngkdXEeobR76b53LETtpyT',
+        1200,
+        memo: 'Mainnet P2PKH Missing Cap',
+        idempotencyKey: 'ffi-l1-p2pkh-nocap',
+      );
+      expect(p2pkhNoCap.success, isFalse);
+      expect(p2pkhNoCap.errorCode, equals('WALLET_FEE_EXCEEDS_CAP'));
+
+      final PaymentQuoteResult p2pkhQuote = await facade.preparePaymentQuote(
+        target: '1BoatSLRHtKNngkdXEeobR76b53LETtpyT',
+        amountSats: 1200,
+      );
+      expect(p2pkhQuote.success, isTrue);
+      expect(p2pkhQuote.quote, isNotNull);
+      expect(p2pkhQuote.quote!.isOnChainL1, isTrue);
+
       final WalletOperationResult p2pkhOk = facade.executeSendPayment(
         '1BoatSLRHtKNngkdXEeobR76b53LETtpyT',
         1200,
         memo: 'Mainnet P2PKH Exit',
         idempotencyKey: 'ffi-l1-p2pkh',
+        maxFeeSats: p2pkhQuote.quote!.recommendedMaxFeeSats,
+        confirmedDustExitWarning: p2pkhQuote.quote!.dustExitWarning,
       );
       expect(p2pkhOk.success, isTrue);
+
+      final PaymentQuoteResult p2shQuote = await facade.preparePaymentQuote(
+        target: '3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy',
+        amountSats: 1500,
+      );
+      expect(p2shQuote.success, isTrue);
+      expect(p2shQuote.quote, isNotNull);
 
       final WalletOperationResult p2shOk = facade.executeSendPayment(
         '3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy',
         1500,
         memo: 'Mainnet P2SH Exit',
         idempotencyKey: 'ffi-l1-p2sh',
+        maxFeeSats: p2shQuote.quote!.recommendedMaxFeeSats,
+        confirmedDustExitWarning: p2shQuote.quote!.dustExitWarning,
       );
       expect(p2shOk.success, isTrue);
 
@@ -752,6 +781,7 @@ void main() {
         1200,
         memo: 'Corrupted Base58Check',
         idempotencyKey: 'ffi-l1-bad-chk',
+        maxFeeSats: 2000,
       );
       expect(badChecksum.success, isFalse);
       expect(badChecksum.errorCode, equals('WALLET_ONCHAIN_ADDRESS_INVALID'));
@@ -1218,13 +1248,13 @@ void main() {
         handle: 'grace_kimbo',
       );
       expect(reserved.success, isTrue);
-      expect(reserved.lud16, equals('grace_kimbo@rindingvijk.com'));
+      expect(reserved.lud16, equals('grace_kimbo@getkijiji.com'));
       expect(reserved.lud16State, equals(Lud16States.reservedPendingBackup));
 
       // CR-P4S5-03 / QA-P4S5-01: reserved_lud16 displays cleanly on live FFI while nip05 remains null!
       final UserProfileModel lockedPersonal =
           facade.loadOwnProfile(isShop: false);
-      expect(lockedPersonal.lud16, equals('grace_kimbo@rindingvijk.com'));
+      expect(lockedPersonal.lud16, equals('grace_kimbo@getkijiji.com'));
       expect(lockedPersonal.nip05, isNull);
       expect(
         lockedPersonal.lud16State,
@@ -1330,14 +1360,14 @@ void main() {
         handle: 'mamagrace',
       );
       expect(shopReserveLocked.success, isTrue);
-      expect(shopReserveLocked.lud16, equals('mamagrace@rindingvijk.com'));
+      expect(shopReserveLocked.lud16, equals('mamagrace@getkijiji.com'));
       expect(
         shopReserveLocked.lud16State,
         equals(Lud16States.reservedPendingBackup),
       );
       final UserProfileModel lockedShopProfile =
           facade.loadOwnProfile(isShop: true);
-      expect(lockedShopProfile.lud16, equals('mamagrace@rindingvijk.com'));
+      expect(lockedShopProfile.lud16, equals('mamagrace@getkijiji.com'));
       expect(lockedShopProfile.nip05, isNull);
 
       final Map<String, dynamic> shopWordsResp = facade.getShopBackupWords();
@@ -1379,7 +1409,7 @@ void main() {
         handle: 'mamagrace_shop',
       );
       expect(shopRenameOk.success, isTrue);
-      expect(shopRenameOk.lud16, equals('mamagrace_shop@rindingvijk.com'));
+      expect(shopRenameOk.lud16, equals('mamagrace_shop@getkijiji.com'));
       expect(shopRenameOk.lud16State, equals(Lud16States.activeSparkBound));
 
       final ProfileOperationResult shopByoOk =
@@ -1562,7 +1592,7 @@ void main() {
       tester
           .widget<mui.Text>(find.byKey(const mui.Key('profile_current_lud16')))
           .data,
-      equals('grace_kimbo@rindingvijk.com'),
+      equals('grace_kimbo@getkijiji.com'),
     );
     expect(find.text('Complete backup to activate'), findsOneWidget);
     expect(facade.loadOwnProfile(isShop: false).nip05, isNull);
@@ -1606,12 +1636,12 @@ void main() {
       tester
           .widget<mui.Text>(find.byKey(const mui.Key('profile_current_lud16')))
           .data,
-      equals('grace_kimbo@rindingvijk.com'),
+      equals('grace_kimbo@getkijiji.com'),
     );
     expect(find.text('Ready to receive'), findsOneWidget);
     expect(
       facade.loadOwnProfile(isShop: false).nip05,
-      equals('grace_kimbo@rindingvijk.com'),
+      equals('grace_kimbo@getkijiji.com'),
     );
     expect(tester.takeException(), isNull);
   });

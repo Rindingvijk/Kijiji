@@ -19,6 +19,33 @@ import 'runtime_bootstrap_stub.dart'
     if (dart.library.ffi) 'runtime_bootstrap_native.dart'
     as platform_bootstrap;
 
+/// Optional compile-time Breez Spark API key injected strictly via
+/// `--dart-define=PCA_BREEZ_API_KEY=...` (empty by default for keyless FOSS builds; `SEC-FC-04`).
+const String kCompileTimeSparkApiKey =
+    String.fromEnvironment('PCA_BREEZ_API_KEY', defaultValue: '');
+
+/// Dispatches [compileTimeKey] into Rust RAM on native surfaces ONLY when non-empty
+/// AND the user has not explicitly saved or cleared a custom key override in Settings.
+///
+/// Security invariant (`SEC-FC-04`): NEVER persists to disk, NEVER logs, and NEVER echoes the key.
+void applyCompileTimeSparkApiKeyIfNeeded(
+  AppRuntimeFacade facade, {
+  String compileTimeKey = kCompileTimeSparkApiKey,
+}) {
+  if (facade.isWebSurface || facade.userExplicitlyManagedSparkApiKey) {
+    return;
+  }
+  final String trimmed = compileTimeKey.trim();
+  if (trimmed.isEmpty) {
+    return;
+  }
+  try {
+    facade.configureSparkApiKey(trimmed, isUserOverride: false);
+  } on Object {
+    // Non-fatal: runtime continues cleanly even if optional key injection fails.
+  }
+}
+
 /// Typed non-secret result parsed from Rust `configure_native_storage` JSON response
 /// (`ARCH-M2S1-001` §1.2 #4 — zero paths, zero key material).
 class NativeStorageInitResult {
@@ -220,6 +247,9 @@ Future<RuntimeBootstrapResult> bootstrapAndroidRuntimeWithInjectors({
             'Encrypted local storage could not be unlocked. Your keys remain protected.',
       );
     }
+
+    // SEC-FC-04: Apply optional compile-time Spark API key into Rust RAM on native startup/re-unlock.
+    applyCompileTimeSparkApiKeyIfNeeded(nativeFacade);
 
     success = true;
     return RuntimeBootstrapResult.ready(

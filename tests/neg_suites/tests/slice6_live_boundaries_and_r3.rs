@@ -275,6 +275,7 @@ fn neg_15_send_nip57_zap_slot_isolation_mode_bc_strip_scope_firewall_and_dup_gua
                 public_relays: vec![],
                 confirmed_target_sha256: None,
                 relay_payout_target_updated_at_unix: None,
+                max_fee_sats: None,
             },
             "t-n15-shop-missing",
         ),
@@ -308,6 +309,7 @@ fn neg_15_send_nip57_zap_slot_isolation_mode_bc_strip_scope_firewall_and_dup_gua
         public_relays: vec![],
         confirmed_target_sha256: None,
         relay_payout_target_updated_at_unix: None,
+        max_fee_sats: None,
     };
     let dbg_cmd = format!("{shop_cmd_redaction_check:?}");
     assert!(dbg_cmd.contains("<REDACTED_PUBKEY>"));
@@ -349,6 +351,7 @@ fn neg_15_send_nip57_zap_slot_isolation_mode_bc_strip_scope_firewall_and_dup_gua
             public_relays: vec![],
             confirmed_target_sha256: None,
             relay_payout_target_updated_at_unix: None,
+            max_fee_sats: None,
         },
         "t-n15-shop-modec",
     ) {
@@ -397,6 +400,7 @@ fn neg_15_send_nip57_zap_slot_isolation_mode_bc_strip_scope_firewall_and_dup_gua
                 public_relays: vec![],
                 confirmed_target_sha256: None,
                 relay_payout_target_updated_at_unix: None,
+                max_fee_sats: None,
             },
             "t-n15-dup",
         ),
@@ -445,6 +449,7 @@ fn neg_15_send_nip57_zap_slot_isolation_mode_bc_strip_scope_firewall_and_dup_gua
                 public_relays: vec![],
                 confirmed_target_sha256: None,
                 relay_payout_target_updated_at_unix: None,
+                max_fee_sats: None,
             },
             "t-n15-modeb-badpin",
         ),
@@ -479,6 +484,7 @@ fn neg_15_send_nip57_zap_slot_isolation_mode_bc_strip_scope_firewall_and_dup_gua
             public_relays: vec![],
             confirmed_target_sha256: None,
             relay_payout_target_updated_at_unix: None,
+            max_fee_sats: None,
         },
         "t-n15-modeb-ok",
     ) {
@@ -517,6 +523,7 @@ fn neg_15_send_nip57_zap_slot_isolation_mode_bc_strip_scope_firewall_and_dup_gua
                 public_relays: vec!["wss://relay.damus.io".to_string()],
                 confirmed_target_sha256: None,
                 relay_payout_target_updated_at_unix: None,
+                max_fee_sats: None,
             },
             "t-n15-cross",
         ),
@@ -539,6 +546,7 @@ fn neg_15_send_nip57_zap_slot_isolation_mode_bc_strip_scope_firewall_and_dup_gua
                 public_relays: vec!["wss://relay.damus.io".to_string()],
                 confirmed_target_sha256: None,
                 relay_payout_target_updated_at_unix: None,
+                max_fee_sats: None,
             },
             "t-n15-loc-pub",
         ),
@@ -577,6 +585,7 @@ fn neg_15_send_nip57_zap_slot_isolation_mode_bc_strip_scope_firewall_and_dup_gua
                 public_relays: vec!["wss://relay.damus.io".to_string()],
                 confirmed_target_sha256: None,
                 relay_payout_target_updated_at_unix: None,
+                max_fee_sats: None,
             },
             "t-n15-self",
         ),
@@ -644,6 +653,8 @@ fn neg_16_persistent_72h_anti_swap_canonicalization_toctou_replay_wipe_and_bolt1
                 relay_payout_target_updated_at_unix: None,
                 slot: ProfileSlot::Personal,
                 confirmed_shop_wallet: false,
+                max_fee_sats: None,
+                confirmed_dust_exit_warning: false,
             },
             "t-n16-1",
         ),
@@ -665,6 +676,8 @@ fn neg_16_persistent_72h_anti_swap_canonicalization_toctou_replay_wipe_and_bolt1
                 relay_payout_target_updated_at_unix: None,
                 slot: ProfileSlot::Personal,
                 confirmed_shop_wallet: false,
+                max_fee_sats: None,
+                confirmed_dust_exit_warning: false,
             },
             "t-n16-2",
         ),
@@ -697,6 +710,8 @@ fn neg_16_persistent_72h_anti_swap_canonicalization_toctou_replay_wipe_and_bolt1
             relay_payout_target_updated_at_unix: Some(clock.now_unix() - 30),
             slot: ProfileSlot::Personal,
             confirmed_shop_wallet: false,
+            max_fee_sats: None,
+            confirmed_dust_exit_warning: false,
         },
         "t-n16-b11-w",
     ) {
@@ -723,6 +738,8 @@ fn neg_16_persistent_72h_anti_swap_canonicalization_toctou_replay_wipe_and_bolt1
                 relay_payout_target_updated_at_unix: Some(clock.now_unix() - 30),
                 slot: ProfileSlot::Personal,
                 confirmed_shop_wallet: false,
+                max_fee_sats: None,
+                confirmed_dust_exit_warning: false,
             },
             "t-n16-b11-ok",
         ),
@@ -786,6 +803,7 @@ fn neg_16_persistent_72h_anti_swap_canonicalization_toctou_replay_wipe_and_bolt1
             public_relays: vec![],
             confirmed_target_sha256: None,
             relay_payout_target_updated_at_unix: None,
+            max_fee_sats: None,
         },
         "t-n16-zap-swap",
     ) {
@@ -819,6 +837,8 @@ fn neg_16_persistent_72h_anti_swap_canonicalization_toctou_replay_wipe_and_bolt1
                 relay_payout_target_updated_at_unix: None,
                 slot: ProfileSlot::Personal,
                 confirmed_shop_wallet: false,
+                max_fee_sats: None,
+                confirmed_dust_exit_warning: false,
             },
             "t-n16-toctou",
         ),
@@ -838,6 +858,8 @@ fn neg_16_persistent_72h_anti_swap_canonicalization_toctou_replay_wipe_and_bolt1
                 relay_payout_target_updated_at_unix: None,
                 slot: ProfileSlot::Personal,
                 confirmed_shop_wallet: false,
+                max_fee_sats: None,
+                confirmed_dust_exit_warning: false,
             },
             "t-n16-confirm",
         ),
@@ -858,6 +880,8 @@ fn neg_16_persistent_72h_anti_swap_canonicalization_toctou_replay_wipe_and_bolt1
                 relay_payout_target_updated_at_unix: None,
                 slot: ProfileSlot::Personal,
                 confirmed_shop_wallet: false,
+                max_fee_sats: None,
+                confirmed_dust_exit_warning: false,
             },
             "t-n16-replay",
         ),
@@ -887,6 +911,8 @@ fn neg_16_persistent_72h_anti_swap_canonicalization_toctou_replay_wipe_and_bolt1
                 relay_payout_target_updated_at_unix: None,
                 slot: ProfileSlot::Personal,
                 confirmed_shop_wallet: false,
+                max_fee_sats: None,
+                confirmed_dust_exit_warning: false,
             },
             "t-n16-post72h",
         ),
@@ -2250,4 +2276,141 @@ async fn neg_18_live_loopback_pos_display_sessions_revocation_rate_limit_oracle_
     for benign in ["position_0123456789abcdef0123456789abcdef", "pos_ok"] {
         assert!(!scrub_text_value(benign).had_leak());
     }
+}
+
+/// NEG-19 (Fase C — `ADR-0003` §4.1 #2 Rev-2 & `ADR-0006` §18):
+/// Verifies:
+/// - `SEC-FC-03`: All 5 Breez API key & proxy shared-secret markers are scrubbed at BOTH key and value level.
+/// - `SEC-FC-08`: `validate_spark_lnurl_domain` rejects `breez.tips`, `*.breez.tips`, `.example`, `.test`,
+///   `.invalid`, `example.{com,net,org}`, `\` and trailing `.` while accepting `getkijiji.com`.
+/// - `SEC-FC-06`: `evaluate_payment_fee_guard` rejects unapproved L1 `None` cap, `> 20%` L1 fee ratio, and `estimated_fee > cap`.
+/// - `SEC-FC-13`: `parse_bolt11_for_nip57_for_network` strictly separates Mainnet (`lnbc`) vs Regtest (`lnbcrt`).
+#[test]
+fn neg19_fase_c_redaction_lnurl_domain_fee_guard_and_nip57_network_isolation() {
+    use adapter_wallet_spark::{
+        evaluate_payment_fee_guard, validate_spark_lnurl_domain, PaymentQuoteRail,
+    };
+    use core_protocol_engine::nip57::{
+        encode_deterministic_bolt11_for_nip57_for_network, parse_bolt11_for_nip57_for_network,
+    };
+    use core_types::{BitcoinNetwork, DEFAULT_FALLBACK_LNURL_DOMAIN, DEFAULT_PLATFORM_LNURL_DOMAIN};
+
+    assert_eq!(DEFAULT_FALLBACK_LNURL_DOMAIN, "getkijiji.com");
+    assert_eq!(DEFAULT_PLATFORM_LNURL_DOMAIN, "getkijiji.com");
+
+    // 1. SEC-FC-03: Key + value redaction for all 5 Breez secret markers
+    let markers = [
+        "breez_api_key",
+        "pca_breez_api_key",
+        "breez_proxy_shared_secret",
+        "x_breez_reverse_proxy_shared_secret",
+        "x-breez-reverse-proxy-shared-secret",
+    ];
+    for m in markers {
+        assert_eq!(
+            classify_forbidden_key(m),
+            Some(RedactionClass::NostrSecretOrPin),
+            "expected Class 3 key classification for {m}"
+        );
+        let free_text = format!("header {m}: synthetic_secret_value_000");
+        let outcome = scrub_text_value(&free_text);
+        assert!(outcome.had_leak(), "expected value-level redaction for {m}");
+        assert_eq!(outcome.scrubbed, REDACTED_TOKEN);
+    }
+
+    // 2. SEC-FC-08: Hardened Spark lnurl_domain validator
+    assert_eq!(
+        validate_spark_lnurl_domain("getkijiji.com", "t-n19-dom-ok").unwrap(),
+        "getkijiji.com"
+    );
+    for forbidden in [
+        "breez.tips",
+        "sub.breez.tips",
+        "relay.kijiji.example",
+        "foo.test",
+        "bad.invalid",
+        "example.com",
+        "sub.example.org",
+        "getkijiji.com.",
+        "getkijiji.com\\evil",
+        "127.0.0.1",
+    ] {
+        let err = validate_spark_lnurl_domain(forbidden, "t-n19-dom-bad").unwrap_err();
+        assert_eq!(
+            err.code,
+            ErrorCode::WalletLnurlSsrfBlocked,
+            "expected WalletLnurlSsrfBlocked for {forbidden}"
+        );
+    }
+
+    // 3. SEC-FC-06: Fee cap & L1 >20% cooperative-exit fail-closed guards
+    assert_eq!(
+        evaluate_payment_fee_guard(
+            PaymentQuoteRail::OnchainL1,
+            10_000,
+            500,
+            50_000,
+            None,
+            false,
+            "t-n19-l1-nocap"
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::WalletFeeExceedsCap
+    );
+    assert_eq!(
+        evaluate_payment_fee_guard(
+            PaymentQuoteRail::OnchainL1,
+            1_000,
+            250,
+            50_000,
+            Some(400),
+            false,
+            "t-n19-l1-dust"
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::WalletDustExitWarning
+    );
+    assert_eq!(
+        evaluate_payment_fee_guard(
+            PaymentQuoteRail::Lightning,
+            1_000,
+            60,
+            50_000,
+            Some(40),
+            false,
+            "t-n19-ln-cap"
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::WalletFeeExceedsCap
+    );
+
+    // 4. SEC-FC-13: Network-aware NIP-57 BOLT11 strict separation (`lnbc` vs `lnbcrt`)
+    let desc = [0x11u8; 32];
+    let pay = [0x22u8; 32];
+    let sig65 = [0x33u8; 65];
+    let mainnet_inv = encode_deterministic_bolt11_for_nip57_for_network(
+        BitcoinNetwork::Mainnet,
+        Some(21_000),
+        1_750_000_000,
+        3_600,
+        &pay,
+        &desc,
+        &sig65,
+    );
+    let regtest_inv = encode_deterministic_bolt11_for_nip57_for_network(
+        BitcoinNetwork::Regtest,
+        Some(21_000),
+        1_750_000_000,
+        3_600,
+        &pay,
+        &desc,
+        &sig65,
+    );
+    assert!(parse_bolt11_for_nip57_for_network(&mainnet_inv, BitcoinNetwork::Mainnet, "t-n19-m").is_ok());
+    assert!(parse_bolt11_for_nip57_for_network(&regtest_inv, BitcoinNetwork::Regtest, "t-n19-r").is_ok());
+    assert!(parse_bolt11_for_nip57_for_network(&regtest_inv, BitcoinNetwork::Mainnet, "t-n19-cross1").is_err());
+    assert!(parse_bolt11_for_nip57_for_network(&mainnet_inv, BitcoinNetwork::Regtest, "t-n19-cross2").is_err());
 }

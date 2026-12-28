@@ -309,6 +309,7 @@ class SettingsTabBody extends StatelessWidget {
                     activeCommunityCurrency: activeCurrency,
                     isWebSurface: isWebSurface,
                     onStateChanged: onStateChanged,
+                    language: language,
                   ),
                 ),
             ],

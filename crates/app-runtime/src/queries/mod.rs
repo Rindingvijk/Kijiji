@@ -23,7 +23,11 @@ fn default_platform_lnurl_domain() -> String {
 }
 
 const fn default_bitcoin_network() -> BitcoinNetwork {
-    #[cfg(feature = "live-spark-sdk")]
+    #[cfg(feature = "live-spark-mainnet")]
+    {
+        BitcoinNetwork::Mainnet
+    }
+    #[cfg(all(feature = "live-spark-sdk", not(feature = "live-spark-mainnet")))]
     {
         BitcoinNetwork::Regtest
     }
@@ -45,13 +49,14 @@ fn default_market_categories() -> Vec<String> {
     default_market_listing_categories()
 }
 
-/// Resolves the honest wallet backend mode string (`H1`, `GC5-10` mainnet gate intact):
-/// - `"live_spark_mainnet"` ONLY when `is_live_spark_mainnet_enabled()` AND connected
+/// Resolves the honest wallet backend mode string (`H1`, `GC5-10` mainnet gate intact, `ADR-0006` §18.2):
+/// - `"live_spark_mainnet"` unconditionally when `is_live_spark_mainnet_enabled()` (never misreports
+///   Mainnet as Regtest on temporary disconnect; connectivity is shown via per-slot `live_spark_connected` + `spark_sync_error`)
 /// - `"live_spark_regtest"` when `is_live_spark_sdk_enabled()` and not mainnet
 /// - `"offline_pilot_preview"` when compiled without `live-spark-sdk`
 #[must_use]
-pub fn resolve_wallet_backend_mode(live_spark_connected: bool) -> String {
-    if adapter_wallet_spark::is_live_spark_mainnet_enabled() && live_spark_connected {
+pub fn resolve_wallet_backend_mode(_live_spark_connected: bool) -> String {
+    if adapter_wallet_spark::is_live_spark_mainnet_enabled() {
         "live_spark_mainnet".to_string()
     } else if adapter_wallet_spark::is_live_spark_sdk_enabled() {
         "live_spark_regtest".to_string()
@@ -170,6 +175,25 @@ pub struct WalletSnapshotDto {
     pub wallet_backend_mode: String,
     #[serde(default)]
     pub live_lnurl_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spark_sync_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spark_lnurl_domain: Option<String>,
+}
+
+/// Pre-broadcast Bitcoin-only payment fee quote DTO returned by `RuntimeCommand::PreparePaymentQuote`
+/// (`ADR-0006` §18.2 #4, `SEC-FC-06`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaymentQuoteDto {
+    pub rail: String,
+    pub amount_sats: u64,
+    pub estimated_fee_sats: u64,
+    pub fee_ratio_bps: u64,
+    pub dust_exit_warning: bool,
+    pub max_fee_sats_default: u64,
+    pub l1_address_chunks: Vec<String>,
+    pub available_balance_sats: u64,
+    pub fee_is_upper_bound_estimate: bool,
 }
 
 /// Projects a read-only `WalletSnapshotDto` with strictly Zero-GPS city-level weather metadata
@@ -213,6 +237,8 @@ pub fn build_wallet_snapshot(
         active_wallet_slot: ProfileSlot::Personal,
         wallet_backend_mode: resolve_wallet_backend_mode(false),
         live_lnurl_enabled: cfg!(feature = "live-network"),
+        spark_sync_error: None,
+        spark_lnurl_domain: None,
     }
 }
 

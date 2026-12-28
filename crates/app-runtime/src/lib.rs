@@ -27,7 +27,8 @@ pub use network::{
     MapMerchantPinWire, MapMerchantSourceWire, MapMerchantsWireResponse,
     MemberSelfProfileWireResult, MerchantClaimMeWireResponse, MerchantClaimSubmitWireOutcome,
     MerchantClaimWithdrawWireResponse, MerchantVerificationClaimWire, Nip11PreviewResponseDto,
-    PendingAdminSignRequestWire, PendingAdminSignRequestsWireResponse, PublicBtcFiatRateQuote,
+    PendingAdminSignRequestWire, PendingAdminSignRequestsWireResponse,
+    PlatformNip05DeleteWireResponse, PlatformNip05PutWireResponse, PublicBtcFiatRateQuote,
     RedactedInviteCode, SyncActiveCommunityResponseDto, SyncConnectivity, SyncStatusDto,
     UploadBlossomImageResponseDto,
 };
@@ -35,22 +36,30 @@ use adapter_admission::AdmissionAdapter;
 use adapter_blossom_security::strip_image_metadata_strict;
 use adapter_merchant_delegation::{MerchantDelegationAdapter, MerchantOperation};
 use adapter_relay_sync::http_client::{
-    build_handle_put_request_body, detect_image_magic_mime, sha256_hex,
-    validate_blossom_origin_for_https, validate_external_avatar_https_url,
-    validate_http_header_value_strict, validate_relay_origin_for_https,
-    EXTERNAL_AVATAR_DEFAULT_TIMEOUT_SECS, PUBLIC_BLOSSOM_IMAGE_MAX_BYTES,
+    build_handle_put_request_body, build_platform_nip05_put_request_body, detect_image_magic_mime,
+    sha256_hex, validate_blossom_origin_for_https, validate_external_avatar_https_url,
+    validate_http_header_value_strict, validate_platform_nip05_domain,
+    validate_relay_origin_for_https, EXTERNAL_AVATAR_DEFAULT_TIMEOUT_SECS,
+    PUBLIC_BLOSSOM_IMAGE_MAX_BYTES,
 };
 #[cfg(feature = "live-spark-sdk")]
 use adapter_wallet_spark::live_spark::{
-    LiveSparkConfig, LiveSparkNetwork, LiveSparkWalletAdapter,
+    LiveSparkBalanceSnapshot, LiveSparkConfig, LiveSparkNetwork, LiveSparkWalletAdapter,
 };
 use adapter_wallet_spark::lnurl_http::{
     fetch_lnurl_callback_invoice, fetch_lnurl_pay_metadata, PinnedLnurlHttpsClient,
+    LNURL_MAX_RESPONSE_BYTES,
 };
 #[cfg(feature = "test-ffi-harness")]
 use adapter_wallet_spark::SparkSettlementMode;
+#[cfg(not(feature = "live-spark-sdk"))]
 use adapter_wallet_spark::{
-    validate_bitcoin_payment_target, BoundLightningAddressRecord, SparkWalletAdapter,
+    evaluate_payment_fee_guard, sha256_target_hex, validate_bitcoin_payment_target,
+    IdempotencyStageOutcome, PersistedIdempotencyStatus,
+};
+use adapter_wallet_spark::{
+    validate_optional_spark_lnurl_domain, BoundLightningAddressRecord, PaymentIdempotencyStore,
+    SparkPaymentQuote, SparkWalletAdapter,
 };
 use core_custody::{
     build_unsigned_nip59_rumor, create_double_ephemeral_confidential_report_gift_wrap,
@@ -95,13 +104,15 @@ use core_protocol_engine::{
     nip42::canonicalize_wss_relay_url,
     nip57::{
         is_valid_local_zap_receipt_wrapper, is_zappable_addressable_kind, parse_addressable_coord,
-        parse_bolt11_for_nip57, validate_local_zap_request_9734, validate_public_wss_relay_url,
-        validate_public_zap_request_9734, KIND_ZAP_RECEIPT, KIND_ZAP_REQUEST,
+        parse_bolt11_for_nip57_for_network, validate_bolt11_amount_sats_for_network,
+        validate_local_zap_request_9734, validate_public_wss_relay_url,
+        validate_public_zap_request_9734, verify_local_zap_receipt_envelope_for_network,
+        verify_public_zap_receipt_envelope_for_network, KIND_ZAP_RECEIPT, KIND_ZAP_REQUEST,
         MAX_BOLT11_AMOUNT_SATS, MAX_PUBLIC_ZAP_RELAYS, MAX_ZAP_COMMENT_CHARS,
     },
     receipt::format_escpos_receipt,
     scope_firewall::validate_outbound_scope,
-    ssrf::is_valid_public_fqdn,
+    ssrf::{is_valid_public_fqdn, validate_lnurl_https_url},
 };
 use core_redaction::contains_gps_pattern;
 use core_types::{
@@ -123,6 +134,8 @@ use core_types::{
 use k256::schnorr::SigningKey;
 #[cfg(feature = "live-network")]
 use network::RustlsLiveNetworkTransport;
+#[cfg(feature = "live-spark-sdk")]
+use network::prepare_isolated_spark_slot_dir;
 use network::{
     build_nip50_search_relay_list, build_profile_hydration_relay_list,
     purge_private_media_b1_and_staging, read_bounded_staged_file, validate_staged_file_path,
@@ -140,9 +153,10 @@ use queries::{
     AgendaEventSummaryDto, CityWeatherCode, ClassroomCertificateDto, ClassroomCourseDto,
     ClassroomHomeworkSubmissionResultDto, ClassroomLessonCompletionResultDto, ClassroomLessonDto,
     ClassroomOverviewDto, CommunityStateDto, HomeSnapshotDto, HomeTileDto, HomeTilesSnapshotDto,
-    MarketListingDto, PersistedWalletPrefsDto, PrivateDmRecordDto, ProfileSlotSnapshotDto,
-    ProfileStateSnapshotDto, RateHistoryPointDto, ReceivedConfidentialReportDto,
-    SyncedProfileSnapshotDto, UnreadDmSenderSummaryDto, WalletContactDto, WalletSnapshotDto,
+    MarketListingDto, PaymentQuoteDto, PersistedWalletPrefsDto, PrivateDmRecordDto,
+    ProfileSlotSnapshotDto, ProfileStateSnapshotDto, RateHistoryPointDto,
+    ReceivedConfidentialReportDto, SyncedProfileSnapshotDto, UnreadDmSenderSummaryDto,
+    WalletContactDto, WalletSnapshotDto,
 };
 pub use queries::{ReceivedConfidentialReportDto as ReceivedConfidentialReport, WalletContactDto as WalletContact};
 use security::{
@@ -586,6 +600,8 @@ pub struct TownsquareFeedEntryDto {
     pub author_picture_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author_banner_url: Option<String>,
+    #[serde(default)]
+    pub zaps_sats: u64,
 }
 
 /// Read-only response payload serialized inside `RuntimeCommandResponse::Ok { message }`
@@ -668,6 +684,10 @@ pub enum RuntimeCommand {
         slot: ProfileSlot,
         #[serde(default)]
         confirmed_shop_wallet: bool,
+        #[serde(default)]
+        max_fee_sats: Option<u64>,
+        #[serde(default)]
+        confirmed_dust_exit_warning: bool,
     },
     /// Signed NIP-57 Zap execution (`SEC-P4S5-CODE-06` (a), `LIGHTNING_ADDRESS_AND_NIP57_ZAPS.md` §5).
     SendNip57Zap {
@@ -695,6 +715,8 @@ pub enum RuntimeCommand {
         confirmed_target_sha256: Option<String>,
         #[serde(default)]
         relay_payout_target_updated_at_unix: Option<i64>,
+        #[serde(default)]
+        max_fee_sats: Option<u64>,
     },
     ReconcilePendingPayment {
         idempotency_key: String,
@@ -1276,6 +1298,37 @@ pub enum RuntimeCommand {
         tags: Vec<Vec<String>>,
         content: String,
     },
+    /// Explicitly syncs the live Spark wallet balance & payment history for `slot` (`Personal` | `Shop`),
+    /// updates per-slot RAM snapshot cache, triggers best-effort post-sync zap receipt drain, and
+    /// returns the updated `WalletSnapshotDto` JSON (`ADR-0006` §18.2, `SEC-FC-09`, `0` new C-ABI exports!).
+    SyncWalletBalance {
+        #[serde(default)]
+        slot: ProfileSlot,
+    },
+    /// Prepares a read-only Bitcoin-only pre-broadcast payment fee quote (`PaymentQuoteDto`) without
+    /// consuming Spend PIN (`ADR-0006` §18.2 #4, `SEC-FC-06`, `0` new C-ABI exports!).
+    PreparePaymentQuote {
+        #[serde(default)]
+        slot: ProfileSlot,
+        target: String,
+        #[serde(default)]
+        amount_sats: Option<u64>,
+    },
+    /// Synchronizes a slot-scoped `@getkijiji.com` NIP-05 mapping via path-bound
+    /// `PUT https://getkijiji.com/api/v1/platform/nip05/{slot}` (`ADR-0006` §18.2 #7, `SEC-FC-11`, `0` new C-ABI exports!).
+    SyncPlatformNip05 {
+        #[serde(default)]
+        slot: ProfileSlot,
+        handle: String,
+        #[serde(default)]
+        expose_public_nip05: bool,
+    },
+    /// Releases a slot-scoped `@getkijiji.com` NIP-05 mapping via path-bound
+    /// `DELETE https://getkijiji.com/api/v1/platform/nip05/{slot}` (`ADR-0006` §18.2 #7, `SEC-FC-11`, `0` new C-ABI exports!).
+    ReleasePlatformNip05 {
+        #[serde(default)]
+        slot: ProfileSlot,
+    },
     LockAndWipeSession,
 }
 
@@ -1309,6 +1362,8 @@ impl fmt::Debug for RuntimeCommand {
                 relay_payout_target_updated_at_unix,
                 slot,
                 confirmed_shop_wallet,
+                max_fee_sats,
+                confirmed_dust_exit_warning,
                 ..
             } => f
                 .debug_struct("ExecuteSendPayment")
@@ -1318,6 +1373,8 @@ impl fmt::Debug for RuntimeCommand {
                 .field("label", &"<REDACTED_LABEL>")
                 .field("slot", slot)
                 .field("confirmed_shop_wallet", confirmed_shop_wallet)
+                .field("max_fee_sats", max_fee_sats)
+                .field("confirmed_dust_exit_warning", confirmed_dust_exit_warning)
                 .field(
                     "merchant_pubkey",
                     &merchant_pubkey.as_ref().map(|_| "<REDACTED_PUBKEY>"),
@@ -1342,6 +1399,7 @@ impl fmt::Debug for RuntimeCommand {
                 is_restricted_channel,
                 public_relays,
                 confirmed_target_sha256,
+                max_fee_sats,
                 ..
             } => f
                 .debug_struct("SendNip57Zap")
@@ -1361,6 +1419,7 @@ impl fmt::Debug for RuntimeCommand {
                     "has_confirmed_target_sha256",
                     &confirmed_target_sha256.is_some(),
                 )
+                .field("max_fee_sats", max_fee_sats)
                 .finish(),
             Self::ReconcilePendingPayment {
                 idempotency_key,
@@ -1935,6 +1994,32 @@ impl fmt::Debug for RuntimeCommand {
                 .field("kind", kind)
                 .field("tags_len", &tags.len())
                 .field("content", &"<REDACTED_CONTENT>")
+                .finish(),
+            Self::SyncWalletBalance { slot } => f
+                .debug_struct("SyncWalletBalance")
+                .field("slot", slot)
+                .finish(),
+            Self::PreparePaymentQuote {
+                slot, amount_sats, ..
+            } => f
+                .debug_struct("PreparePaymentQuote")
+                .field("slot", slot)
+                .field("target", &"<REDACTED_TARGET>")
+                .field("amount_sats", amount_sats)
+                .finish(),
+            Self::SyncPlatformNip05 {
+                slot,
+                expose_public_nip05,
+                ..
+            } => f
+                .debug_struct("SyncPlatformNip05")
+                .field("slot", slot)
+                .field("handle", &"<REDACTED_HANDLE>")
+                .field("expose_public_nip05", expose_public_nip05)
+                .finish(),
+            Self::ReleasePlatformNip05 { slot } => f
+                .debug_struct("ReleasePlatformNip05")
+                .field("slot", slot)
                 .finish(),
             Self::LockAndWipeSession => f.write_str("LockAndWipeSession"),
         }
@@ -3027,6 +3112,18 @@ enum ExternalAvatarMirrorOutcome {
     FailedTransient,
 }
 
+/// Per-slot volatile Spark connectivity, sync error, pinned LNURL domain, and last live
+/// balance snapshot cache (`SEC-FC-09` — isolated between `Personal` and `Shop`).
+#[derive(Debug, Default, Clone)]
+struct LiveSparkSlotRuntimeState {
+    #[cfg_attr(not(feature = "live-spark-sdk"), allow(dead_code))]
+    connected: bool,
+    sync_error: Option<String>,
+    lnurl_domain: Option<String>,
+    #[cfg(feature = "live-spark-sdk")]
+    cached_snapshot: Option<LiveSparkBalanceSnapshot>,
+}
+
 /// Single runtime entrypoint instantiated by Flutter (Mobile/Desktop/Web) and headless parity tests.
 pub struct AppRuntime {
     security: Arc<RuntimeSecurityBoundary>,
@@ -3036,8 +3133,14 @@ pub struct AppRuntime {
     live_personal_spark: RwLock<Option<Arc<LiveSparkWalletAdapter>>>,
     #[cfg(feature = "live-spark-sdk")]
     live_shop_spark: RwLock<Option<Arc<LiveSparkWalletAdapter>>>,
-    #[cfg(feature = "live-spark-sdk")]
-    live_spark_connected: AtomicBool,
+    /// Per-slot Spark connectivity, last sync error, pinned `lnurl_domain`, and live balance cache (`SEC-FC-09`).
+    live_spark_slot_state: Mutex<BTreeMap<ProfileSlot, LiveSparkSlotRuntimeState>>,
+    /// Per-slot crash-safe payment idempotency store hydrated from `NS_APP_STATE / payment_idempotency_{personal,shop}_v1`
+    /// for offline R3/default builds (live Spark adapters own their own SQLite-persisted store — `SEC-FC-02`).
+    offline_payment_idempotency: Mutex<BTreeMap<ProfileSlot, PaymentIdempotencyStore>>,
+    /// Optional pinned authoritative `nostrPubkey` for the neutral platform domain (`getkijiji.com`)
+    /// observed from LNURL-pay metadata or configured explicitly (`SEC-FC-05`).
+    pinned_platform_lnurl_nostr_pubkey: RwLock<Option<String>>,
     /// Opt-in runtime-configured Breez Spark API key strictly in RAM (`Zeroizing<String>`, never
     /// persisted to disk, never logged, zeroized on lock/wipe/reset/drop — `H1`).
     runtime_spark_api_key: Mutex<Option<Zeroizing<String>>>,
@@ -3200,8 +3303,9 @@ impl AppRuntime {
             live_personal_spark: RwLock::new(None),
             #[cfg(feature = "live-spark-sdk")]
             live_shop_spark: RwLock::new(None),
-            #[cfg(feature = "live-spark-sdk")]
-            live_spark_connected: AtomicBool::new(false),
+            live_spark_slot_state: Mutex::new(BTreeMap::new()),
+            offline_payment_idempotency: Mutex::new(BTreeMap::new()),
+            pinned_platform_lnurl_nostr_pubkey: RwLock::new(None),
             runtime_spark_api_key: Mutex::new(None),
             admission,
             merchant_delegation: MerchantDelegationAdapter::new(entropy.clone()),
@@ -4986,6 +5090,11 @@ impl AppRuntime {
                 zeroize_envelope(&mut ev);
                 ingested
             }
+            KIND_ZAP_RECEIPT => {
+                let ingested = self.ingest_synced_zap_receipt_9735(scope, &ev, trace_id);
+                zeroize_envelope(&mut ev);
+                ingested
+            }
             1 if ev.first_tag_value("e").is_some() => {
                 let ingested = if scope == RelayScope::PublicInternational
                     && !is_readable_public_international_note(&ev)
@@ -6128,6 +6237,28 @@ impl AppRuntime {
             }
         }
 
+        // SEC-FC-02: Hydrate per-slot crash-safe payment idempotency records from encrypted SQLite
+        // (`NS_APP_STATE / payment_idempotency_{personal,shop}_v1`) strictly BEFORE opening commands.
+        let hydrated_personal_idem = PaymentIdempotencyStore::load_from_persistence(
+            ProfileSlot::Personal,
+            store.as_ref(),
+            NS_APP_STATE,
+            trace_id,
+        )?;
+        let hydrated_shop_idem = PaymentIdempotencyStore::load_from_persistence(
+            ProfileSlot::Shop,
+            store.as_ref(),
+            NS_APP_STATE,
+            trace_id,
+        )?;
+        {
+            let mut idem_guard = self.offline_payment_idempotency.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            idem_guard.insert(ProfileSlot::Personal, hydrated_personal_idem);
+            idem_guard.insert(ProfileSlot::Shop, hydrated_shop_idem);
+        }
+
         // SEC-M22-SPEC-03: Unconditionally purge Class B-1 private cache & staging leftovers on cold start!
         purge_private_media_b1_and_staging(&canon_root);
         {
@@ -6180,6 +6311,34 @@ impl AppRuntime {
         self.shop_wallet.wipe_session_state();
         #[cfg(feature = "live-spark-sdk")]
         self.wipe_live_spark_slots();
+        {
+            let mut slot_state = self
+                .live_spark_slot_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slot_state.clear();
+        }
+        {
+            // SEC-FC-02 / SEC-FC-04: Zeroize RAM idempotency mirrors on lock/wipe while preserving
+            // encrypted SQLite `payment_idempotency_{personal,shop}_v1` across lock/restart!
+            let mut idem = self
+                .offline_payment_idempotency
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for store in idem.values_mut() {
+                store.zeroize_and_clear();
+            }
+            idem.clear();
+        }
+        {
+            let mut pin_pk = self
+                .pinned_platform_lnurl_nostr_pubkey
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(mut pk) = pin_pk.take() {
+                pk.zeroize();
+            }
+        }
         self.wipe_runtime_spark_api_key();
         self.admission.wipe_session_state();
         self.merchant_delegation.wipe_session_state();
@@ -6282,7 +6441,17 @@ impl AppRuntime {
         api_key: &RedactedSecretString,
         trace_id: &str,
     ) -> Result<String, DomainError> {
-        self.security.guard_native_loaded_vault(trace_id)?;
+        // SEC-FC-04: Permit runtime-only RAM injection on native surfaces strictly PRIOR to vault
+        // creation/hydration (e.g. cold-start bootstrap before onboarding), while still unconditionally
+        // rejecting Web Companion (`KeystoreUnavailable`), never persisting to SQLite, and wiping on lock/reset!
+        if self.security.is_web_surface() {
+            return Err(DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("Web Companion forbids native Spark API key injection"));
+        }
         let trimmed = api_key.as_str().trim();
         let configured = if trimmed.is_empty() {
             self.wipe_runtime_spark_api_key();
@@ -6490,74 +6659,91 @@ impl AppRuntime {
             let p_guard = self.profiles.lock().map_err(|_| {
                 DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
             })?;
+            let ts_guard = self.townsquare_chat.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
             events
                 .into_iter()
-                .map(|event| match scope {
-                    RelayScope::PublicInternational => {
-                        let rec = p_guard.international_profiles.get(&event.pubkey);
-                        let author_name =
-                            rec.and_then(|r| preferred_profile_name(&r.display_name, &r.name));
-                        let author_picture_url = rec
-                            .and_then(|r| r.picture.as_deref())
-                            .and_then(|u| {
-                                validate_international_profile_media_url(u, &private_hosts, trace_id)
-                            });
-                        let author_banner_url = rec
-                            .and_then(|r| r.banner.as_deref())
-                            .and_then(|u| {
-                                validate_international_profile_media_url(u, &private_hosts, trace_id)
-                            });
-                        TownsquareFeedEntryDto {
-                            event,
-                            author_name,
-                            author_picture_url,
-                            author_banner_url,
+                .map(|event| {
+                    let zaps_sats = ts_guard.zap_total_sats(scope, &event.id);
+                    match scope {
+                        RelayScope::PublicInternational => {
+                            let rec = p_guard.international_profiles.get(&event.pubkey);
+                            let author_name =
+                                rec.and_then(|r| preferred_profile_name(&r.display_name, &r.name));
+                            let author_picture_url = rec
+                                .and_then(|r| r.picture.as_deref())
+                                .and_then(|u| {
+                                    validate_international_profile_media_url(
+                                        u,
+                                        &private_hosts,
+                                        trace_id,
+                                    )
+                                });
+                            let author_banner_url = rec
+                                .and_then(|r| r.banner.as_deref())
+                                .and_then(|u| {
+                                    validate_international_profile_media_url(
+                                        u,
+                                        &private_hosts,
+                                        trace_id,
+                                    )
+                                });
+                            TownsquareFeedEntryDto {
+                                event,
+                                author_name,
+                                author_picture_url,
+                                author_banner_url,
+                                zaps_sats,
+                            }
                         }
-                    }
-                    RelayScope::LocalCommunity => {
-                        let (author_name, author_picture_url, author_banner_url) =
-                            if own_shop_pk.as_deref() == Some(event.pubkey.as_str()) {
-                                p_guard
-                                    .by_slot
-                                    .get(&ProfileSlot::Shop)
-                                    .map(|(m, _)| {
-                                        (
-                                            preferred_profile_name(&m.display_name, &m.name),
-                                            m.picture.clone(),
-                                            m.banner.clone(),
-                                        )
-                                    })
-                                    .unwrap_or((None, None, None))
-                            } else if own_personal_pk.as_deref() == Some(event.pubkey.as_str()) {
-                                p_guard
-                                    .by_slot
-                                    .get(&ProfileSlot::Personal)
-                                    .map(|(m, _)| {
-                                        (
-                                            preferred_profile_name(&m.display_name, &m.name),
-                                            m.picture.clone(),
-                                            m.banner.clone(),
-                                        )
-                                    })
-                                    .unwrap_or((None, None, None))
-                            } else {
-                                p_guard
-                                    .synced_by_pubkey
-                                    .get(&event.pubkey)
-                                    .map(|r| {
-                                        (
-                                            preferred_profile_name(&r.display_name, &r.name),
-                                            r.picture.clone(),
-                                            r.banner.clone(),
-                                        )
-                                    })
-                                    .unwrap_or((None, None, None))
-                            };
-                        TownsquareFeedEntryDto {
-                            event,
-                            author_name,
-                            author_picture_url,
-                            author_banner_url,
+                        RelayScope::LocalCommunity => {
+                            let (author_name, author_picture_url, author_banner_url) =
+                                if own_shop_pk.as_deref() == Some(event.pubkey.as_str()) {
+                                    p_guard
+                                        .by_slot
+                                        .get(&ProfileSlot::Shop)
+                                        .map(|(m, _)| {
+                                            (
+                                                preferred_profile_name(&m.display_name, &m.name),
+                                                m.picture.clone(),
+                                                m.banner.clone(),
+                                            )
+                                        })
+                                        .unwrap_or((None, None, None))
+                                } else if own_personal_pk.as_deref() == Some(event.pubkey.as_str())
+                                {
+                                    p_guard
+                                        .by_slot
+                                        .get(&ProfileSlot::Personal)
+                                        .map(|(m, _)| {
+                                            (
+                                                preferred_profile_name(&m.display_name, &m.name),
+                                                m.picture.clone(),
+                                                m.banner.clone(),
+                                            )
+                                        })
+                                        .unwrap_or((None, None, None))
+                                } else {
+                                    p_guard
+                                        .synced_by_pubkey
+                                        .get(&event.pubkey)
+                                        .map(|r| {
+                                            (
+                                                preferred_profile_name(&r.display_name, &r.name),
+                                                r.picture.clone(),
+                                                r.banner.clone(),
+                                            )
+                                        })
+                                        .unwrap_or((None, None, None))
+                                };
+                            TownsquareFeedEntryDto {
+                                event,
+                                author_name,
+                                author_picture_url,
+                                author_banner_url,
+                                zaps_sats,
+                            }
                         }
                     }
                 })
@@ -7030,6 +7216,12 @@ impl AppRuntime {
                 self.sync_promoted_handles_to_profiles(&promoted);
                 self.persist_profiles_state_if_configured(trace_id)?;
                 self.promote_handles_live_best_effort(&promoted, trace_id);
+                #[cfg(feature = "live-spark-sdk")]
+                self.register_promoted_spark_addresses_best_effort(
+                    ProfileSlot::Shop,
+                    &promoted,
+                    trace_id,
+                );
             }
         }
         Ok(state)
@@ -7096,6 +7288,12 @@ impl AppRuntime {
                 self.sync_promoted_handles_to_profiles(&promoted);
                 self.persist_profiles_state_if_configured(trace_id)?;
                 self.promote_handles_live_best_effort(&promoted, trace_id);
+                #[cfg(feature = "live-spark-sdk")]
+                self.register_promoted_spark_addresses_best_effort(
+                    ProfileSlot::Personal,
+                    &promoted,
+                    trace_id,
+                );
             }
         }
         Ok(state)
@@ -7590,30 +7788,89 @@ impl AppRuntime {
         amount_sats: u64,
         trace_id: &str,
     ) -> Result<PaymentReceipt, DomainError> {
-        match slot {
-            ProfileSlot::Personal => self.security.guard_wallet_receive(amount_sats, trace_id)?,
-            ProfileSlot::Shop => {
-                let _ = self.security.loaded_slot_vault_pubkey(slot, trace_id)?;
-                if amount_sats == 0 {
+        // SEC-FC-01 Site #10: Live Spark builds strictly reject synthetic mock balance injection!
+        #[cfg(feature = "live-spark-sdk")]
+        {
+            let _ = (slot, idempotency_key, label, amount_sats);
+            return Err(DomainError::new(
+                ErrorCode::WalletInvoiceMalformed,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail(
+                "synthetic mock credit_settled_receive is disabled when live-spark-sdk is enabled",
+            ));
+        }
+        #[cfg(not(feature = "live-spark-sdk"))]
+        {
+            match slot {
+                ProfileSlot::Personal => self.security.guard_wallet_receive(amount_sats, trace_id)?,
+                ProfileSlot::Shop => {
+                    let _ = self.security.loaded_slot_vault_pubkey(slot, trace_id)?;
+                    if amount_sats == 0 {
+                        return Err(DomainError::new(
+                            ErrorCode::WalletInvoiceMalformed,
+                            "app-runtime",
+                            trace_id,
+                        )
+                        .with_detail("receive amount must be > 0 sats"));
+                    }
+                    if self.security.slot_backup_state(slot) != WalletBackupState::Active {
+                        return Err(DomainError::new(
+                            ErrorCode::WalletBackupRequired,
+                            "app-runtime",
+                            trace_id,
+                        ));
+                    }
+                }
+            }
+            self.wallet_for_slot(slot)
+                .credit_incoming_payment(
+                    idempotency_key,
+                    label,
+                    amount_sats,
+                    self.security.now_unix(),
+                )
+                .map_err(|err| stamp_trace(err, trace_id))
+        }
+    }
+
+    /// Configures or clears the pinned authoritative `nostrPubkey` for the neutral platform domain
+    /// (`getkijiji.com`) used to verify inbound `LocalCommunity` zap receipts (`SEC-FC-05`).
+    pub fn configure_platform_lnurl_nostr_pubkey(
+        &self,
+        pubkey: Option<String>,
+        trace_id: &str,
+    ) -> Result<(), DomainError> {
+        let cleaned = match pubkey {
+            Some(pk) => {
+                let norm = pk.trim().to_ascii_lowercase();
+                if !is_canonical_hex64(&norm) {
                     return Err(DomainError::new(
-                        ErrorCode::WalletInvoiceMalformed,
+                        ErrorCode::ProfileMetadataInvalid,
                         "app-runtime",
                         trace_id,
                     )
-                    .with_detail("receive amount must be > 0 sats"));
-                }
-                if self.security.slot_backup_state(slot) != WalletBackupState::Active {
-                    return Err(DomainError::new(
-                        ErrorCode::WalletBackupRequired,
-                        "app-runtime",
-                        trace_id,
+                    .with_detail(
+                        "platform_lnurl_nostr_pubkey must be canonical 64-char lowercase hex",
                     ));
                 }
+                Some(norm)
             }
-        }
-        self.wallet_for_slot(slot)
-            .credit_incoming_payment(idempotency_key, label, amount_sats, self.security.now_unix())
-            .map_err(|err| stamp_trace(err, trace_id))
+            None => None,
+        };
+        let mut guard = self.pinned_platform_lnurl_nostr_pubkey.write().map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+        })?;
+        *guard = cleaned;
+        Ok(())
+    }
+
+    pub(crate) fn pinned_platform_lnurl_nostr_pubkey(&self) -> Option<String> {
+        self.pinned_platform_lnurl_nostr_pubkey
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
     }
 
     /// Configures the active community's NIP-11 LNURL deployment mode, public FQDN domain, and
@@ -7674,10 +7931,17 @@ impl AppRuntime {
         Ok(updated)
     }
 
-    /// Returns the active Bitcoin network (`Regtest` under opt-in `live-spark-sdk`, `Mainnet` otherwise).
+    /// Returns the active Bitcoin network (`ADR-0006` §18.2):
+    /// - `Mainnet` when `live-spark-mainnet` is enabled (strictly beats bare `live-spark-sdk`),
+    /// - `Regtest` when bare `live-spark-sdk` (without `live-spark-mainnet`) is enabled,
+    /// - `Mainnet` in default offline/R3 builds.
     #[must_use]
     pub const fn active_bitcoin_network(&self) -> BitcoinNetwork {
-        #[cfg(feature = "live-spark-sdk")]
+        #[cfg(feature = "live-spark-mainnet")]
+        {
+            BitcoinNetwork::Mainnet
+        }
+        #[cfg(all(feature = "live-spark-sdk", not(feature = "live-spark-mainnet")))]
         {
             BitcoinNetwork::Regtest
         }
@@ -7737,41 +8001,37 @@ impl AppRuntime {
         let rate_delta_bps =
             compute_rate_delta_bps(&history, rate_freshness, fiat_display_suppressed_by_user);
 
-        let wallet = self.wallet_for_slot(slot);
+        let slot_state = self
+            .live_spark_slot_state
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&slot).cloned())
+            .unwrap_or_default();
+
         let (balance_sats, available_balance_sats, activities, live_spark_connected) = {
             #[cfg(feature = "live-spark-sdk")]
             {
-                let connected = self.live_spark_connected.load(Ordering::SeqCst);
-                if let Some(live) = self.live_spark_for_slot(slot) {
-                    if let Ok(live_snap) = live.sync_balance_and_payments("q-wallet-live") {
-                        (
-                            live_snap.balance_sats,
-                            live_snap.available_balance_sats,
-                            live_snap.activities,
-                            true,
-                        )
-                    } else {
-                        (
-                            wallet.balance_sats(),
-                            wallet.available_balance_sats(),
-                            wallet.activities(),
-                            connected,
-                        )
-                    }
-                } else {
+                // SEC-FC-01 Site #8 & SEC-FC-09: Project STRICTLY from per-slot live RAM snapshot
+                // cache (never reading fake mock `self.wallet` / `self.shop_wallet`, and never
+                // blocking read-only snapshot projection on network I/O!).
+                if let Some(ref snap) = slot_state.cached_snapshot {
                     (
-                        wallet.balance_sats(),
-                        wallet.available_balance_sats(),
-                        wallet.activities(),
-                        connected,
+                        snap.balance_sats,
+                        snap.available_balance_sats,
+                        snap.activities.clone(),
+                        slot_state.connected,
                     )
+                } else {
+                    (0, 0, Vec::new(), slot_state.connected)
                 }
             }
             #[cfg(not(feature = "live-spark-sdk"))]
             {
+                let wallet = self.wallet_for_slot(slot);
+                let extra_reserved = self.offline_extra_pending_reserved_sats(slot);
                 (
                     wallet.balance_sats(),
-                    wallet.available_balance_sats(),
+                    wallet.available_balance_sats().saturating_sub(extra_reserved),
                     wallet.activities(),
                     false,
                 )
@@ -7795,6 +8055,8 @@ impl AppRuntime {
         dto.bitcoin_network = self.active_bitcoin_network();
         dto.live_spark_enabled = cfg!(feature = "live-spark-sdk");
         dto.live_spark_connected = live_spark_connected;
+        dto.spark_sync_error = slot_state.sync_error;
+        dto.spark_lnurl_domain = slot_state.lnurl_domain;
         dto.fiat_display_suppressed_by_user = fiat_display_suppressed_by_user;
         dto.preferred_currency_override = prefs.preferred_currency;
         dto.quick_zap_default_sats = prefs.quick_zap_default_sats;
@@ -7847,6 +8109,8 @@ impl AppRuntime {
                 relay_payout_target_updated_at_unix,
                 slot,
                 confirmed_shop_wallet,
+                max_fee_sats,
+                confirmed_dust_exit_warning,
             } => {
                 let outcome = self.execute_send_payment_inner(
                     slot,
@@ -7858,6 +8122,8 @@ impl AppRuntime {
                     merchant_pubkey.as_deref(),
                     confirmed_target_sha256.as_deref(),
                     relay_payout_target_updated_at_unix,
+                    max_fee_sats,
+                    confirmed_dust_exit_warning,
                     trace_id,
                 );
                 target.zeroize();
@@ -7882,6 +8148,7 @@ impl AppRuntime {
                 public_relays,
                 mut confirmed_target_sha256,
                 relay_payout_target_updated_at_unix,
+                max_fee_sats,
             } => {
                 let outcome = self.execute_send_nip57_zap(
                     &idempotency_key,
@@ -7898,6 +8165,7 @@ impl AppRuntime {
                     &public_relays,
                     confirmed_target_sha256.as_deref(),
                     relay_payout_target_updated_at_unix,
+                    max_fee_sats,
                     trace_id,
                 );
                 recipient_lud16.zeroize();
@@ -8060,48 +8328,13 @@ impl AppRuntime {
                 actor_role,
                 staff_pubkey,
                 amount_sats,
-            } => self
-                .security
-                .guard_wallet_receive(amount_sats, trace_id)
-                .and_then(|()| self.security.loaded_vault_pubkey(trace_id))
-                .and_then(|caller_pk| {
-                    if actor_role == CommunityRole::VerifiedMerchant {
-                        if caller_pk != shop_pubkey {
-                            return Err(DomainError::new(
-                                ErrorCode::RelayMembershipDenied,
-                                "app-runtime",
-                                trace_id,
-                            )
-                            .with_detail(
-                                "merchant_owner POS invoice requires caller vault to match shop_pubkey",
-                            ));
-                        }
-                    } else if actor_role.is_merchant_staff()
-                        && caller_pk != shop_pubkey
-                        && staff_pubkey.as_deref() != Some(caller_pk.as_str())
-                    {
-                        return Err(DomainError::new(
-                            ErrorCode::RelayMembershipDenied,
-                            "app-runtime",
-                            trace_id,
-                        )
-                        .with_detail(
-                            "staff POS invoice requires staff_pubkey to match caller vault pubkey",
-                        ));
-                    }
-                    self.merchant_delegation.authorize_pos_operation(
-                        &shop_pubkey,
-                        actor_role,
-                        staff_pubkey.as_deref(),
-                        MerchantOperation::GeneratePosInvoice,
-                        trace_id,
-                    )
-                })
-                .and_then(|()| {
-                    self.wallet
-                        .create_receive_invoice(amount_sats, self.security.now_unix())
-                        .map_err(|err| stamp_trace(err, trace_id))
-                }),
+            } => self.create_pos_invoice_inner(
+                &shop_pubkey,
+                actor_role,
+                staff_pubkey.as_deref(),
+                amount_sats,
+                trace_id,
+            ),
             RuntimeCommand::PairWebNip46 { encryption_scheme } => self
                 .security
                 .pair_web_via_nip46(&encryption_scheme, trace_id)
@@ -8873,6 +9106,36 @@ impl AppRuntime {
                 req_id.zeroize();
                 outcome
             }
+            RuntimeCommand::SyncWalletBalance { slot } => {
+                self.sync_wallet_balance_inner(slot, trace_id)
+            }
+            RuntimeCommand::PreparePaymentQuote {
+                slot,
+                mut target,
+                amount_sats,
+            } => {
+                let outcome =
+                    self.prepare_payment_quote_inner(slot, &target, amount_sats, trace_id);
+                target.zeroize();
+                outcome
+            }
+            RuntimeCommand::SyncPlatformNip05 {
+                slot,
+                mut handle,
+                expose_public_nip05,
+            } => {
+                let outcome = self.sync_platform_nip05_inner(
+                    slot,
+                    &handle,
+                    expose_public_nip05,
+                    trace_id,
+                );
+                handle.zeroize();
+                outcome
+            }
+            RuntimeCommand::ReleasePlatformNip05 { slot } => {
+                self.release_platform_nip05_inner(slot, trace_id)
+            }
             RuntimeCommand::LockAndWipeSession => {
                 self.wipe_all_volatile_state();
                 Ok("session-wiped".to_string())
@@ -9354,6 +9617,21 @@ impl AppRuntime {
                     backup_state,
                 )
             };
+
+        // CR-FC-B5: When Active on a Spark-managed domain (`@getkijiji.com` or Mode-B custom domain),
+        // register on live Spark strictly BEFORE mutating local `ActiveSparkBound` / profile state!
+        #[cfg(feature = "live-spark-sdk")]
+        if effective_backup_state == WalletBackupState::Active
+            && effective_mode != CommunityLnurlMode::SelfHostedCommunityLnurl
+        {
+            self.disconnect_live_spark_slot_if_domain_changed(slot, trace_id);
+            self.register_spark_lightning_address_on_domain(
+                slot,
+                &effective_handle,
+                &effective_domain,
+                trace_id,
+            )?;
+        }
 
         let now = self.security.now_unix();
         let rec = self
@@ -12641,6 +12919,27 @@ impl AppRuntime {
         include_x_tag: bool,
         trace_id: &str,
     ) -> Result<String, DomainError> {
+        self.sign_nip98_http_auth_json_for_slot(
+            ProfileSlot::Personal,
+            method,
+            full_url,
+            payload_sha256,
+            include_x_tag,
+            trace_id,
+        )
+    }
+
+    /// Signs a slot-isolated (`Personal` vs `Shop`) NIP-98 `kind: 27235` HTTP auth event bound
+    /// strictly to `(method, full_url, optional payload sha256)` (`SEC-FC-11`, `SEC-M22-SPEC-02`).
+    fn sign_nip98_http_auth_json_for_slot(
+        &self,
+        slot: ProfileSlot,
+        method: &str,
+        full_url: &str,
+        payload_sha256: Option<&str>,
+        include_x_tag: bool,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
         let mut tags = vec![
             vec!["method".to_string(), method.to_string()],
             vec!["u".to_string(), full_url.to_string()],
@@ -12651,7 +12950,8 @@ impl AppRuntime {
                 tags.push(vec!["x".to_string(), sha.to_string()]);
             }
         }
-        let auth_ev = self.security.sign_and_validate_egress_event(
+        let auth_ev = self.security.sign_and_validate_egress_event_for_slot(
+            slot,
             RelayScope::LocalCommunity,
             RelayScope::LocalCommunity,
             &[],
@@ -13938,6 +14238,9 @@ impl AppRuntime {
                     epoch,
                     trace_id,
                 );
+                // SEC-FC-05: Best-effort post-sync drain of received Spark `kind:9735` zap receipts
+                // into the active community / public outboxes. Never fails community sync!
+                self.drain_received_zap_receipts_best_effort_all_active_slots(trace_id);
             }
             Some(err) => {
                 let effective_err = if active_comm.relay_url.is_empty()
@@ -14851,6 +15154,8 @@ impl AppRuntime {
         merchant_pubkey: Option<&str>,
         confirmed_target_sha256: Option<&str>,
         relay_payout_target_updated_at_unix: Option<i64>,
+        max_fee_sats: Option<u64>,
+        confirmed_dust_exit_warning: bool,
         trace_id: &str,
     ) -> Result<String, DomainError> {
         match slot {
@@ -14896,82 +15201,264 @@ impl AppRuntime {
         let spend_auth = Zeroizing::new(format!("runtime-spend-auth-{now}"));
 
         #[cfg(feature = "live-spark-sdk")]
-        let live_adapter = self.ensure_live_spark_connected(slot, trace_id);
-        #[cfg(feature = "live-spark-sdk")]
-        let has_live_adapter = live_adapter.is_some();
-        #[cfg(not(feature = "live-spark-sdk"))]
-        let has_live_adapter = false;
-
-        let effective_network = if has_live_adapter {
-            self.active_bitcoin_network()
-        } else {
-            // Validate Bitcoin-only Mainnet payment target first so canonical rail/L1/dust errors fire unchanged.
-            let _ = validate_bitcoin_payment_target(target, amount_sats, trace_id)
-                .map_err(|err| stamp_trace(err, trace_id))?;
-            BitcoinNetwork::Mainnet
-        };
-
-        // SEC-M23-01 / CR-M23-02: Classify target and enforce 72h customer-side anti-swap pin
-        // strictly BEFORE any live or offline wallet spend dispatch!
-        let classified =
-            classify_and_hash_payout_target_for_network(target, effective_network, trace_id)?;
-        let pending_pin = self.verify_merchant_payout_pin_before_spend(
-            merchant_pubkey,
-            &classified,
-            relay_payout_target_updated_at_unix,
-            confirmed_target_sha256,
-            now,
-            trace_id,
-        )?;
-
-        #[cfg(feature = "live-spark-sdk")]
-        let receipt = if let Some(live) = live_adapter {
-            live.execute_payment(
-                idempotency_key,
-                target,
-                amount_sats,
-                Some(spend_auth.as_str()),
+        let receipt = {
+            let _ = label;
+            // SEC-FC-01 Site #1: Live Spark builds fail closed with ZERO silent fallback to mock!
+            let live = self.ensure_live_spark_connected(slot, trace_id)?;
+            let effective_network = self.active_bitcoin_network();
+            let classified =
+                classify_and_hash_payout_target_for_network(target, effective_network, trace_id)?;
+            let pending_pin = self.verify_merchant_payout_pin_before_spend(
+                merchant_pubkey,
+                &classified,
+                relay_payout_target_updated_at_unix,
+                confirmed_target_sha256,
                 now,
-            )
-            .map_err(|err| stamp_trace(err, trace_id))?
-        } else {
-            self.wallet_for_slot(slot)
-                .execute_payment_with_label(
+                trace_id,
+            )?;
+            let receipt = live
+                .execute_payment_with_fee_guard(
                     idempotency_key,
                     target,
                     amount_sats,
-                    label,
                     Some(spend_auth.as_str()),
+                    max_fee_sats,
+                    confirmed_dust_exit_warning,
                     now,
                 )
-                .map_err(|err| stamp_trace(err, trace_id))?
+                .map_err(|err| stamp_trace(err, trace_id))?;
+            if matches!(
+                receipt.status,
+                PaymentStatus::Settled | PaymentStatus::PendingVerification
+            ) {
+                self.commit_merchant_payout_pin_after_spend(pending_pin, trace_id)?;
+            }
+            let _ = self.refresh_cached_live_spark_snapshot_best_effort(slot, &live, trace_id);
+            receipt
         };
+
         #[cfg(not(feature = "live-spark-sdk"))]
-        let receipt = self
-            .wallet_for_slot(slot)
-            .execute_payment_with_label(
+        let receipt = {
+            // Validate Bitcoin-only Mainnet payment target first so canonical rail/L1/dust errors fire unchanged.
+            let _ = validate_bitcoin_payment_target(target, amount_sats, trace_id)
+                .map_err(|err| stamp_trace(err, trace_id))?;
+            let classified = classify_and_hash_payout_target_for_network(
+                target,
+                BitcoinNetwork::Mainnet,
+                trace_id,
+            )?;
+            let pending_pin = self.verify_merchant_payout_pin_before_spend(
+                merchant_pubkey,
+                &classified,
+                relay_payout_target_updated_at_unix,
+                confirmed_target_sha256,
+                now,
+                trace_id,
+            )?;
+            let receipt = self.execute_offline_payment_with_fee_guard_and_idempotency(
+                slot,
                 idempotency_key,
                 target,
                 amount_sats,
                 label,
                 Some(spend_auth.as_str()),
+                max_fee_sats,
+                confirmed_dust_exit_warning,
                 now,
-            )
-            .map_err(|err| stamp_trace(err, trace_id))?;
-
-        if matches!(
-            receipt.status,
-            PaymentStatus::Settled | PaymentStatus::PendingVerification
-        ) {
-            self.commit_merchant_payout_pin_after_spend(pending_pin, trace_id)?;
-        }
+                trace_id,
+            )?;
+            if matches!(
+                receipt.status,
+                PaymentStatus::Settled | PaymentStatus::PendingVerification
+            ) {
+                self.commit_merchant_payout_pin_after_spend(pending_pin, trace_id)?;
+            }
+            receipt
+        };
 
         encode_receipt(&receipt, trace_id)
     }
 
+    #[cfg(not(feature = "live-spark-sdk"))]
+    fn offline_extra_pending_reserved_sats(&self, slot: ProfileSlot) -> u64 {
+        let wallet = self.wallet_for_slot(slot);
+        let in_mem_pending = wallet
+            .balance_sats()
+            .saturating_sub(wallet.available_balance_sats());
+        let persisted_pending = self
+            .offline_payment_idempotency
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&slot).map(PaymentIdempotencyStore::pending_reserved_sats))
+            .unwrap_or(0);
+        persisted_pending.saturating_sub(in_mem_pending)
+    }
+
+    #[cfg(not(feature = "live-spark-sdk"))]
+    #[allow(clippy::too_many_arguments)]
+    fn execute_offline_payment_with_fee_guard_and_idempotency(
+        &self,
+        slot: ProfileSlot,
+        idempotency_key: &str,
+        target: &str,
+        amount_sats: u64,
+        label: &str,
+        spend_auth: Option<&str>,
+        max_fee_sats: Option<u64>,
+        confirmed_dust_exit_warning: bool,
+        now_unix: i64,
+        trace_id: &str,
+    ) -> Result<PaymentReceipt, DomainError> {
+        let canonical_key = idempotency_key.trim();
+        if canonical_key.is_empty()
+            || canonical_key.len() > MAX_IDEMPOTENCY_KEY_LEN
+            || canonical_key.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        {
+            return Err(
+                DomainError::new(ErrorCode::WalletInvoiceMalformed, "app-runtime", trace_id)
+                    .with_detail("idempotency_key must be 1..=128 printable ASCII graphic bytes"),
+            );
+        }
+        let validated = validate_bitcoin_payment_target(target, amount_sats, trace_id)
+            .map_err(|err| stamp_trace(err, trace_id))?;
+        let target_sha256 = sha256_target_hex(&validated.canonical_target);
+
+        // 1. Check crash-safe persisted idempotency store BEFORE quoting or debiting (`SEC-FC-02`).
+        {
+            let guard = self.offline_payment_idempotency.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            if let Some(store) = guard.get(&slot) {
+                if let Some(receipt) = store.check_preflight(
+                    canonical_key,
+                    &target_sha256,
+                    amount_sats,
+                    now_unix,
+                    trace_id,
+                )? {
+                    return Ok(receipt);
+                }
+            }
+        }
+
+        // 2. Enforce pre-broadcast fee cap + L1 >20% cooperative-exit guard (`SEC-FC-06`).
+        let extra_reserved = self.offline_extra_pending_reserved_sats(slot);
+        let quote = self
+            .wallet_for_slot(slot)
+            .prepare_offline_payment_quote(target, Some(amount_sats), extra_reserved, trace_id)
+            .map_err(|err| stamp_trace(err, trace_id))?;
+        let _effective_max_fee = evaluate_payment_fee_guard(
+            quote.rail,
+            quote.amount_sats,
+            quote.estimated_fee_sats,
+            quote.available_balance_sats,
+            max_fee_sats,
+            confirmed_dust_exit_warning,
+            trace_id,
+        )?;
+
+        // 3. Write-ahead SQLite persistence barrier STRICTLY BEFORE wallet debit (`SEC-FC-02`).
+        let staged_snapshot = {
+            let mut guard = self.offline_payment_idempotency.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            let store = guard
+                .entry(slot)
+                .or_insert_with(|| PaymentIdempotencyStore::new(slot));
+            match store.stage_pending(
+                canonical_key,
+                &target_sha256,
+                amount_sats,
+                quote.estimated_fee_sats,
+                now_unix,
+                trace_id,
+            )? {
+                IdempotencyStageOutcome::Replay(receipt) => return Ok(receipt),
+                IdempotencyStageOutcome::Staged { .. } => store.clone(),
+            }
+        };
+        if self.is_native_storage_configured() {
+            if let Err(err) = staged_snapshot.save_to_persistence(
+                self.persistence_port().as_ref(),
+                NS_APP_STATE,
+                trace_id,
+            ) {
+                if let Ok(mut guard) = self.offline_payment_idempotency.lock() {
+                    if let Some(store) = guard.get_mut(&slot) {
+                        store.rollback_staged(canonical_key);
+                    }
+                }
+                return Err(stamp_trace(err, trace_id));
+            }
+        }
+
+        // 4. Execute offline wallet debit.
+        let outcome = self
+            .wallet_for_slot(slot)
+            .execute_payment_with_label(
+                canonical_key,
+                target,
+                amount_sats,
+                label,
+                spend_auth,
+                now_unix,
+            )
+            .map_err(|err| stamp_trace(err, trace_id));
+
+        // 5. Persist terminal or pending outcome cleanly into encrypted SQLite (`SEC-FC-02`).
+        match outcome {
+            Ok(receipt) => {
+                let updated_snapshot = {
+                    let mut guard = self.offline_payment_idempotency.lock().map_err(|_| {
+                        DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                    })?;
+                    let store = guard
+                        .entry(slot)
+                        .or_insert_with(|| PaymentIdempotencyStore::new(slot));
+                    store.mark_status(
+                        canonical_key,
+                        None,
+                        None,
+                        PersistedIdempotencyStatus::from_payment_status(receipt.status),
+                        now_unix,
+                    );
+                    store.clone()
+                };
+                if self.is_native_storage_configured() {
+                    let _ = updated_snapshot.save_to_persistence(
+                        self.persistence_port().as_ref(),
+                        NS_APP_STATE,
+                        trace_id,
+                    );
+                }
+                Ok(receipt)
+            }
+            Err(err) => {
+                let updated_snapshot = {
+                    let mut guard = self.offline_payment_idempotency.lock().map_err(|_| {
+                        DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                    })?;
+                    let store = guard
+                        .entry(slot)
+                        .or_insert_with(|| PaymentIdempotencyStore::new(slot));
+                    store.rollback_staged(canonical_key);
+                    store.clone()
+                };
+                if self.is_native_storage_configured() {
+                    let _ = updated_snapshot.save_to_persistence(
+                        self.persistence_port().as_ref(),
+                        NS_APP_STATE,
+                        trace_id,
+                    );
+                }
+                Err(err)
+            }
+        }
+    }
+
     // =========================================================================
     // Milestone 2 · Slice M2.3 Live Spark, Primary Rates, Modular Home & Wallet
-    // (`ARCH-M2S3-001` §§1–6)
+    // (`ARCH-M2S3-001` §§1–6) & Fase C Custody Hardening (`ADR-0006` §18)
     // =========================================================================
 
     #[cfg(feature = "live-spark-sdk")]
@@ -14986,41 +15473,247 @@ impl AppRuntime {
             .map(Arc::clone)
     }
 
+    /// Pure Spark SDK `lnurl_domain` policy resolver (`SEC-FC-08`, `CR-FC-B3`, `SEC-FC-POST-01`).
+    /// Compiles and is directly unit-tested under BOTH default offline and `live-spark-mainnet` builds:
+    /// - `is_mainnet == false` (`Regtest`): always returns `Ok(None)`.
+    /// - `is_mainnet == true`: selects validated `community_alias_domain` ONLY when the active
+    ///   community uses `BreezManagedCustomDomain` AND the slot explicitly opted into
+    ///   `ActiveLightningAddressSource::CommunityAlias` on that domain; otherwise returns
+    ///   validated `Some("getkijiji.com")` (`DEFAULT_PLATFORM_LNURL_DOMAIN`).
+    #[cfg_attr(not(any(test, feature = "live-spark-sdk")), allow(dead_code))]
+    pub(crate) fn resolve_desired_spark_lnurl_domain(
+        is_mainnet: bool,
+        active_comm: &CommunityStateDto,
+        bound_record: Option<&BoundLightningAddressRecord>,
+        trace_id: &str,
+    ) -> Result<Option<String>, DomainError> {
+        if !is_mainnet {
+            return Ok(None);
+        }
+        if active_comm.address_rail_mode == CommunityLnurlMode::BreezManagedCustomDomain {
+            if let Some(rec) = bound_record {
+                if rec.active_address_source == ActiveLightningAddressSource::CommunityAlias {
+                    if let Some(alias_dom) = rec.community_alias_domain.as_deref() {
+                        if alias_dom.eq_ignore_ascii_case(active_comm.lnurl_domain.trim()) {
+                            return validate_optional_spark_lnurl_domain(Some(alias_dom), trace_id);
+                        }
+                    }
+                }
+            }
+        }
+        validate_optional_spark_lnurl_domain(Some(DEFAULT_PLATFORM_LNURL_DOMAIN), trace_id)
+    }
+
+    #[cfg(feature = "live-spark-sdk")]
+    fn desired_spark_lnurl_domain(
+        &self,
+        slot: ProfileSlot,
+        trace_id: &str,
+    ) -> Result<Option<String>, DomainError> {
+        let active_comm = self
+            .communities
+            .lock()
+            .ok()
+            .map(|g| g.active())
+            .unwrap_or_else(|| self.default_communities_state().active());
+        let bound = self.wallet_for_slot(slot).bound_address(slot);
+        Self::resolve_desired_spark_lnurl_domain(
+            cfg!(feature = "live-spark-mainnet"),
+            &active_comm,
+            bound.as_ref(),
+            trace_id,
+        )
+    }
+
+    #[cfg(feature = "live-spark-sdk")]
+    fn record_live_spark_slot_state(
+        &self,
+        slot: ProfileSlot,
+        connected: bool,
+        sync_error: Option<String>,
+        lnurl_domain: Option<String>,
+        snapshot: Option<LiveSparkBalanceSnapshot>,
+    ) {
+        if let Ok(mut guard) = self.live_spark_slot_state.lock() {
+            let entry = guard.entry(slot).or_default();
+            entry.connected = connected;
+            entry.sync_error = sync_error;
+            if lnurl_domain.is_some() || !connected {
+                entry.lnurl_domain = lnurl_domain;
+            }
+            if let Some(snap) = snapshot {
+                entry.cached_snapshot = Some(snap);
+            }
+        }
+    }
+
+    #[cfg(feature = "live-spark-sdk")]
+    fn disconnect_live_spark_slot(&self, slot: ProfileSlot) {
+        let lock = match slot {
+            ProfileSlot::Personal => &self.live_personal_spark,
+            ProfileSlot::Shop => &self.live_shop_spark,
+        };
+        let taken = {
+            let mut w = lock
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            w.take()
+        };
+        if let Some(adapter) = taken {
+            adapter.wipe_session_state();
+            let _ = adapter.disconnect("slot-disconnect");
+            drop(adapter);
+        }
+        if let Ok(mut guard) = self.live_spark_slot_state.lock() {
+            if let Some(st) = guard.get_mut(&slot) {
+                st.connected = false;
+            }
+        }
+    }
+
+    #[cfg(feature = "live-spark-sdk")]
+    fn disconnect_live_spark_slot_if_domain_changed(&self, slot: ProfileSlot, trace_id: &str) {
+        let Ok(desired) = self.desired_spark_lnurl_domain(slot, trace_id) else {
+            return;
+        };
+        if let Some(existing) = self.live_spark_for_slot(slot) {
+            if existing.lnurl_domain() != desired.as_deref() {
+                self.disconnect_live_spark_slot(slot);
+            }
+        }
+    }
+
+    #[cfg(feature = "live-spark-sdk")]
+    fn refresh_cached_live_spark_snapshot_best_effort(
+        &self,
+        slot: ProfileSlot,
+        live: &LiveSparkWalletAdapter,
+        trace_id: &str,
+    ) -> Result<LiveSparkBalanceSnapshot, DomainError> {
+        match live.sync_balance_and_payments(trace_id) {
+            Ok(snap) => {
+                self.record_live_spark_slot_state(
+                    slot,
+                    true,
+                    None,
+                    live.lnurl_domain().map(str::to_string),
+                    Some(snap.clone()),
+                );
+                Ok(snap)
+            }
+            Err(err) => {
+                let stamped = stamp_trace(err, trace_id);
+                self.record_live_spark_slot_state(
+                    slot,
+                    false,
+                    Some(stamped.code.as_str().to_string()),
+                    live.lnurl_domain().map(str::to_string),
+                    None,
+                );
+                Err(stamped)
+            }
+        }
+    }
+
     #[cfg(feature = "live-spark-sdk")]
     fn ensure_live_spark_connected(
         &self,
         slot: ProfileSlot,
         trace_id: &str,
-    ) -> Option<Arc<LiveSparkWalletAdapter>> {
-        if let Some(existing) = self.live_spark_for_slot(slot) {
-            return Some(existing);
-        }
+    ) -> Result<Arc<LiveSparkWalletAdapter>, DomainError> {
+        let desired_domain = self.desired_spark_lnurl_domain(slot, trace_id)?;
+        self.ensure_live_spark_connected_with_domain(slot, desired_domain, trace_id)
+    }
+
+    #[cfg(feature = "live-spark-sdk")]
+    fn ensure_live_spark_connected_with_domain(
+        &self,
+        slot: ProfileSlot,
+        desired_domain: Option<String>,
+        trace_id: &str,
+    ) -> Result<Arc<LiveSparkWalletAdapter>, DomainError> {
         if self.security.is_web_surface() {
-            return None;
+            return Err(DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("Web Companion forbids native live Spark SDK custody"));
         }
-        let root = self.storage_root_dir_opt()?;
+        // SEC-FC-04: Hard Decision A2 guard — NEVER connect live Spark SDK while LockedUnbacked!
+        if self.security.slot_backup_state(slot) != WalletBackupState::Active {
+            return Err(DomainError::new(
+                ErrorCode::WalletBackupRequired,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("slot backup quiz must be Active before connecting live Spark SDK"));
+        }
+
+        if let Some(existing) = self.live_spark_for_slot(slot) {
+            if existing.lnurl_domain() == desired_domain.as_deref() {
+                existing.set_backup_state(WalletBackupState::Active);
+                return Ok(existing);
+            }
+            // SEC-FC-08: Cleanly disconnect & wipe before reconnecting on a switched LNURL domain.
+            self.disconnect_live_spark_slot(slot);
+        }
+
+        let root = self.storage_root_dir_opt().ok_or_else(|| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("native storage must be configured before connecting live Spark SDK")
+        })?;
         let vault_rec = self
             .security
-            .export_persisted_vault_record(slot, trace_id)
-            .ok()??;
+            .export_persisted_vault_record(slot, trace_id)?
+            .ok_or_else(|| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                    .with_detail("slot vault is not provisioned")
+            })?;
+        if vault_rec.backup_state != WalletBackupState::Active {
+            return Err(DomainError::new(
+                ErrorCode::WalletBackupRequired,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("vault backup_state must be Active before connecting live Spark SDK"));
+        }
         let mnemonic = Zeroizing::new(vault_rec.wallet_mnemonic_words.join(" "));
-        let backup_state = vault_rec.backup_state;
         let slot_dir = match slot {
             ProfileSlot::Personal => "personal",
             ProfileSlot::Shop => "shop",
         };
-        let spark_dir = root.join("spark").join(slot_dir);
+        #[cfg(feature = "live-spark-mainnet")]
+        let (live_network, network_dir) = (LiveSparkNetwork::Mainnet, "mainnet");
+        #[cfg(not(feature = "live-spark-mainnet"))]
+        let (live_network, network_dir) = (LiveSparkNetwork::Regtest, "regtest");
+
+        let spark_dir = prepare_isolated_spark_slot_dir(&root, network_dir, slot_dir, trace_id)?;
         let runtime_key = self
             .runtime_spark_api_key
             .lock()
             .ok()
             .and_then(|g| g.clone());
         let cfg = match runtime_key {
-            Some(key) => LiveSparkConfig::new(LiveSparkNetwork::Regtest, Some(key), spark_dir),
-            None => LiveSparkConfig::from_env(LiveSparkNetwork::Regtest, spark_dir),
-        };
-        match LiveSparkWalletAdapter::connect(cfg, mnemonic, backup_state, trace_id) {
+            Some(key) => LiveSparkConfig::new(live_network, Some(key), spark_dir),
+            None => LiveSparkConfig::from_env(live_network, spark_dir),
+        }
+        .with_lnurl_domain(desired_domain.clone());
+
+        let persistence = self
+            .is_native_storage_configured()
+            .then(|| (self.persistence_port(), NS_APP_STATE.to_string()));
+
+        match LiveSparkWalletAdapter::connect_with_persistence(
+            slot,
+            cfg,
+            mnemonic,
+            WalletBackupState::Active,
+            persistence,
+            trace_id,
+        ) {
             Ok(adapter) => {
+                let pinned_dom = adapter.lnurl_domain().map(str::to_string);
                 let arc = Arc::new(adapter);
                 let lock = match slot {
                     ProfileSlot::Personal => &self.live_personal_spark,
@@ -15029,31 +15722,126 @@ impl AppRuntime {
                 if let Ok(mut w) = lock.write() {
                     *w = Some(Arc::clone(&arc));
                 }
-                self.live_spark_connected.store(true, Ordering::SeqCst);
-                Some(arc)
+                self.record_live_spark_slot_state(slot, true, None, pinned_dom, None);
+                Ok(arc)
             }
-            Err(_) => {
-                self.live_spark_connected.store(false, Ordering::SeqCst);
-                None
+            Err(err) => {
+                let stamped = stamp_trace(err, trace_id);
+                self.record_live_spark_slot_state(
+                    slot,
+                    false,
+                    Some(stamped.code.as_str().to_string()),
+                    desired_domain,
+                    None,
+                );
+                Err(stamped)
             }
+        }
+    }
+
+    /// Registers `norm_handle@expected_domain` on live Spark strictly BEFORE mutating local
+    /// `ActiveSparkBound` state (`CR-FC-B5`). On Regtest (`!live-spark-mainnet`), Spark has no
+    /// hosted LNURL domain so this is an explicit no-op returning `Ok(())`.
+    #[cfg(feature = "live-spark-sdk")]
+    fn register_spark_lightning_address_on_domain(
+        &self,
+        slot: ProfileSlot,
+        norm_handle: &str,
+        expected_domain: &str,
+        trace_id: &str,
+    ) -> Result<(), DomainError> {
+        if !cfg!(feature = "live-spark-mainnet") {
+            let _ = (slot, norm_handle, expected_domain, trace_id);
+            return Ok(());
+        }
+        let validated_dom =
+            validate_optional_spark_lnurl_domain(Some(expected_domain), trace_id)?;
+        let Some(dom) = validated_dom else {
+            return Ok(());
+        };
+        let live = self.ensure_live_spark_connected_with_domain(slot, Some(dom.clone()), trace_id)?;
+        let expected_lud16 = format!("{norm_handle}@{dom}");
+        if live
+            .get_lightning_address(trace_id)?
+            .is_some_and(|existing| existing.eq_ignore_ascii_case(&expected_lud16))
+        {
+            return Ok(());
+        }
+        let registered = live
+            .register_lightning_address(norm_handle, Some("Kijiji"), trace_id)
+            .map_err(|err| stamp_trace(err, trace_id))?;
+        if !registered.eq_ignore_ascii_case(&expected_lud16) {
+            return Err(DomainError::new(
+                ErrorCode::RelayFailClosedMisconfigured,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail(
+                "Spark register_lightning_address returned an address mismatching expected domain/handle",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Idempotent retryable Spark Lightning Address reconciliation for `slot` (`CR-FC-B5`, `SEC-FC-10`):
+    /// ensures any locally promoted `ActiveSparkBound` handle (e.g. unlocked offline during backup quiz)
+    /// is registered on the live Spark LNURL server on next sync without failing balance sync.
+    #[cfg(feature = "live-spark-sdk")]
+    fn ensure_spark_lightning_addresses_registered_for_slot(
+        &self,
+        slot: ProfileSlot,
+        live: &LiveSparkWalletAdapter,
+        trace_id: &str,
+    ) {
+        let Some(active_dom) = live.lnurl_domain() else {
+            return;
+        };
+        let Some(rec) = self.wallet_for_slot(slot).bound_address(slot) else {
+            return;
+        };
+        if rec.state != LightningAddressState::ActiveSparkBound
+            || rec.address_rail_mode == CommunityLnurlMode::SelfHostedCommunityLnurl
+            || !rec.domain.eq_ignore_ascii_case(active_dom)
+        {
+            return;
+        }
+        let Ok(norm_handle) = normalize_and_validate_handle(&rec.handle, trace_id) else {
+            return;
+        };
+        let already_registered = live
+            .get_lightning_address(trace_id)
+            .ok()
+            .flatten()
+            .is_some_and(|existing| existing.eq_ignore_ascii_case(&rec.lud16));
+        if !already_registered {
+            let _ = live.register_lightning_address(&norm_handle, Some("Kijiji"), trace_id);
+        }
+    }
+
+    /// Best-effort idempotent registration of locally promoted Spark Lightning addresses strictly
+    /// AFTER Decision A2 `Active` backup completion (`SEC-FC-10`, `CR-FC-B5`). Offline/SSP outages
+    /// never fail local backup completion and remain retryable on next `SyncWalletBalance`!
+    #[cfg(feature = "live-spark-sdk")]
+    fn register_promoted_spark_addresses_best_effort(
+        &self,
+        slot: ProfileSlot,
+        promoted: &[BoundLightningAddressRecord],
+        trace_id: &str,
+    ) {
+        if !promoted.iter().any(|r| r.slot == slot) {
+            return;
+        }
+        if let Ok(live) = self.ensure_live_spark_connected(slot, trace_id) {
+            self.ensure_spark_lightning_addresses_registered_for_slot(slot, &live, trace_id);
         }
     }
 
     #[cfg(feature = "live-spark-sdk")]
     fn wipe_live_spark_slots(&self) {
-        self.live_spark_connected.store(false, Ordering::SeqCst);
-        for lock in [&self.live_personal_spark, &self.live_shop_spark] {
-            let taken = {
-                let mut w = lock
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                w.take()
-            };
-            if let Some(adapter) = taken {
-                adapter.wipe_session_state();
-                let _ = adapter.disconnect("session-wipe");
-                drop(adapter);
-            }
+        self.disconnect_live_spark_slot(ProfileSlot::Personal);
+        self.disconnect_live_spark_slot(ProfileSlot::Shop);
+        if let Ok(mut guard) = self.live_spark_slot_state.lock() {
+            guard.clear();
         }
     }
 
@@ -15166,13 +15954,15 @@ impl AppRuntime {
     }
 
     fn apply_automatic_safe_fallback_for_active_community(&self, trace_id: &str) {
-        let active_alias_dom = self
+        let active_comm = self
             .communities
             .lock()
             .ok()
-            .and_then(|g| Self::community_optional_alias_domain(&g.active()));
+            .map(|g| g.active())
+            .unwrap_or_else(|| self.default_communities_state().active());
+        let active_alias_dom = Self::community_optional_alias_domain(&active_comm);
         let now = self.security.now_unix();
-        let mut any_updated = false;
+        let mut reverted_slots: Vec<ProfileSlot> = Vec::new();
         for slot in [ProfileSlot::Personal, ProfileSlot::Shop] {
             if let Some(restored) = self
                 .wallet_for_slot(slot)
@@ -15184,11 +15974,19 @@ impl AppRuntime {
                     entry.0.lud16 = Some(restored.lud16.clone());
                     entry.0.nip05 = Some(restored.lud16.clone());
                 }
-                any_updated = true;
+                reverted_slots.push(slot);
             }
         }
-        if any_updated {
+        if !reverted_slots.is_empty() {
             let _ = self.persist_profiles_state_if_configured(trace_id);
+            for slot in reverted_slots {
+                // SEC-FC-10: Re-publish updated `kind:0` on automatic safe fallback!
+                if self.security.loaded_slot_vault_pubkey(slot, trace_id).is_ok() {
+                    let _ = self.enqueue_updated_kind0_for_slot(slot, &active_comm, trace_id);
+                }
+                #[cfg(feature = "live-spark-sdk")]
+                self.disconnect_live_spark_slot_if_domain_changed(slot, trace_id);
+            }
         }
     }
 
@@ -15230,15 +16028,268 @@ impl AppRuntime {
     ) -> Result<String, DomainError> {
         self.guard_slot_wallet_receive(slot, amount_sats, trace_id)?;
         let now = self.security.now_unix();
+        // SEC-FC-01 Site #2: Live Spark builds fail closed with ZERO silent fallback to mock!
         #[cfg(feature = "live-spark-sdk")]
-        if let Some(live) = self.ensure_live_spark_connected(slot, trace_id) {
-            return live
-                .create_receive_invoice(amount_sats, now)
-                .map_err(|err| stamp_trace(err, trace_id));
+        {
+            let live = self.ensure_live_spark_connected(slot, trace_id)?;
+            live.create_receive_invoice(amount_sats, now)
+                .map_err(|err| stamp_trace(err, trace_id))
         }
-        self.wallet_for_slot(slot)
-            .create_receive_invoice(amount_sats, now)
-            .map_err(|err| stamp_trace(err, trace_id))
+        #[cfg(not(feature = "live-spark-sdk"))]
+        {
+            self.wallet_for_slot(slot)
+                .create_receive_invoice(amount_sats, now)
+                .map_err(|err| stamp_trace(err, trace_id))
+        }
+    }
+
+    /// Generates a Merchant POS BOLT11 invoice (`SEC-FC-01` Critical Site #7):
+    /// - If `shop_pubkey` matches the caller's loaded `Shop` vault -> routes strictly to `ProfileSlot::Shop`.
+    /// - Else if `shop_pubkey` matches the caller's loaded `Personal` vault -> routes strictly to `ProfileSlot::Personal`.
+    /// - Else (delegated `ShopManager` / `CashierPos`) -> NEVER calls `ensure_live_spark_connected` or
+    ///   `self.wallet` on staff's seed! Resolves the Merchant Owner's pinned LNURL-pay target (`lud16`
+    ///   verified against `NS_MERCHANT_PAYOUT_PINS`) and fetches a cryptographically amount/network-bound
+    ///   BOLT11 invoice via `self.lnurl_client`, failing closed with `MerchantPosPayoutEditForbidden` or
+    ///   `WalletSspUnreachable`!
+    fn create_pos_invoice_inner(
+        &self,
+        shop_pubkey: &str,
+        actor_role: CommunityRole,
+        staff_pubkey: Option<&str>,
+        amount_sats: u64,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        self.security.guard_native_loaded_vault(trace_id)?;
+        if amount_sats == 0 || amount_sats > MAX_BOLT11_AMOUNT_SATS {
+            return Err(
+                DomainError::new(ErrorCode::WalletInvoiceMalformed, "app-runtime", trace_id)
+                    .with_detail("POS invoice amount_sats must be within 1..=100_000_000 sats"),
+            );
+        }
+        let caller_personal_pk = self.security.loaded_vault_pubkey(trace_id)?;
+        let caller_shop_pk = self.security.loaded_shop_vault_pubkey();
+
+        let owner_slot: Option<ProfileSlot> = if caller_shop_pk.as_deref() == Some(shop_pubkey) {
+            Some(ProfileSlot::Shop)
+        } else if caller_personal_pk == shop_pubkey {
+            Some(ProfileSlot::Personal)
+        } else {
+            None
+        };
+
+        if let Some(slot) = owner_slot {
+            self.merchant_delegation.authorize_pos_operation(
+                shop_pubkey,
+                actor_role,
+                staff_pubkey,
+                MerchantOperation::GeneratePosInvoice,
+                trace_id,
+            )?;
+            return self.create_receive_invoice_for_slot_inner(slot, amount_sats, trace_id);
+        }
+
+        // Caller does NOT own `shop_pubkey`: enforce strict staff delegation checks!
+        if actor_role == CommunityRole::VerifiedMerchant {
+            return Err(DomainError::new(
+                ErrorCode::RelayMembershipDenied,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail(
+                "merchant_owner POS invoice requires caller vault to match shop_pubkey",
+            ));
+        }
+        if actor_role.is_merchant_staff() && staff_pubkey != Some(caller_personal_pk.as_str()) {
+            return Err(DomainError::new(
+                ErrorCode::RelayMembershipDenied,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("staff POS invoice requires staff_pubkey to match caller vault pubkey"));
+        }
+        self.merchant_delegation.authorize_pos_operation(
+            shop_pubkey,
+            actor_role,
+            staff_pubkey,
+            MerchantOperation::GeneratePosInvoice,
+            trace_id,
+        )?;
+
+        // SEC-FC-01 Critical: Delegated staff NEVER touches staff's own Spark wallet!
+        // Resolve Merchant Owner's pinned LNURL-pay target and fetch a verified owner invoice.
+        let owner_lud16 = self
+            .profiles
+            .lock()
+            .ok()
+            .and_then(|p| {
+                p.synced_by_pubkey
+                    .get(shop_pubkey)
+                    .and_then(|r| r.lud16.clone())
+            })
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                DomainError::new(
+                    ErrorCode::MerchantPosPayoutEditForbidden,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail(
+                    "delegated staff POS requires an owner-pinned Lightning Address on the Merchant Owner profile",
+                )
+            })?;
+
+        let (_, canonical_lnurlp_url, owner_target_sha256) =
+            canonicalize_lnurl_recipient(&owner_lud16, trace_id).map_err(|_| {
+                DomainError::new(
+                    ErrorCode::MerchantPosPayoutEditForbidden,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail("owner-pinned Lightning Address is malformed")
+            })?;
+
+        // Verify against any stored `NS_MERCHANT_PAYOUT_PINS` entry for `shop_pubkey`.
+        if let Some(pin_bytes) = self
+            .persistence_port()
+            .get(NS_MERCHANT_PAYOUT_PINS, shop_pubkey)
+            .map_err(|err| stamp_trace(err, trace_id))?
+        {
+            let pin_rec = decode_and_verify_payout_pin_record(&pin_bytes, shop_pubkey).map_err(
+                |_| {
+                    DomainError::new(
+                        ErrorCode::MerchantPosPayoutEditForbidden,
+                        "app-runtime",
+                        trace_id,
+                    )
+                    .with_detail("stored merchant payout pin record is corrupt or tampered")
+                },
+            )?;
+            if pin_rec.target_sha256 != owner_target_sha256 {
+                return Err(DomainError::new(
+                    ErrorCode::MerchantPosPayoutEditForbidden,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail(
+                    "owner Lightning Address disagrees with pinned merchant payout target",
+                ));
+            }
+        }
+
+        self.fetch_pos_lnurl_invoice_via_client(&canonical_lnurlp_url, amount_sats, trace_id)
+    }
+
+    /// Fetches a standard LUD-06/LUD-16 amount-bound BOLT11 invoice for delegated Merchant POS
+    /// via the SSRF-pinned `LnurlHttpClientPort` and validates exact BOLT11 amount & Bitcoin network.
+    fn fetch_pos_lnurl_invoice_via_client(
+        &self,
+        lnurlp_url: &str,
+        amount_sats: u64,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        let amount_msat = amount_sats.checked_mul(1_000).ok_or_else(|| {
+            DomainError::new(ErrorCode::WalletInvoiceMalformed, "app-runtime", trace_id)
+                .with_detail("POS amount_msat overflow")
+        })?;
+        let _ = validate_lnurl_https_url(lnurlp_url, trace_id)?;
+        let mut resp = self
+            .lnurl_client
+            .get_https_json(lnurlp_url, trace_id)
+            .map_err(|err| {
+                if matches!(
+                    err.code,
+                    ErrorCode::WalletPlaintextHttpLnurlBlocked | ErrorCode::WalletLnurlSsrfBlocked
+                ) {
+                    stamp_trace(err, trace_id)
+                } else {
+                    DomainError::new(ErrorCode::WalletSspUnreachable, "app-runtime", trace_id)
+                        .with_detail("Merchant Owner LNURL-pay endpoint unreachable for POS invoice")
+                }
+            })?;
+        if resp.status_code != 200 {
+            resp.body.zeroize();
+            return Err(
+                DomainError::new(ErrorCode::WalletSspUnreachable, "app-runtime", trace_id)
+                    .with_detail("Merchant Owner LNURL-pay endpoint returned non-200 status"),
+            );
+        }
+        if resp.body.len() > LNURL_MAX_RESPONSE_BYTES {
+            resp.body.zeroize();
+            return Err(
+                DomainError::new(ErrorCode::WalletLnurlSsrfBlocked, "app-runtime", trace_id)
+                    .with_detail("Merchant Owner LNURL-pay payload exceeded 32 KiB cap"),
+            );
+        }
+        let parsed_res = serde_json::from_slice::<serde_json::Value>(&resp.body);
+        resp.body.zeroize();
+        let parsed = parsed_res.map_err(|_| {
+            DomainError::new(ErrorCode::WalletInvoiceMalformed, "app-runtime", trace_id)
+                .with_detail("Merchant Owner LNURL-pay payload is not valid JSON")
+        })?;
+        let obj = parsed.as_object().ok_or_else(|| {
+            DomainError::new(ErrorCode::WalletInvoiceMalformed, "app-runtime", trace_id)
+                .with_detail("Merchant Owner LNURL-pay root must be a JSON object")
+        })?;
+        if obj
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("ERROR"))
+        {
+            return Err(
+                DomainError::new(ErrorCode::WalletSspUnreachable, "app-runtime", trace_id)
+                    .with_detail("Merchant Owner LNURL-pay server returned error status"),
+            );
+        }
+        if obj.get("tag").and_then(serde_json::Value::as_str) != Some("payRequest") {
+            return Err(
+                DomainError::new(ErrorCode::WalletInvoiceMalformed, "app-runtime", trace_id)
+                    .with_detail("Merchant Owner LNURL-pay tag must equal payRequest"),
+            );
+        }
+        let min_sendable = obj
+            .get("minSendable")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| {
+                DomainError::new(ErrorCode::WalletInvoiceMalformed, "app-runtime", trace_id)
+                    .with_detail("Merchant Owner LNURL-pay missing minSendable")
+            })?;
+        let max_sendable = obj
+            .get("maxSendable")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| {
+                DomainError::new(ErrorCode::WalletInvoiceMalformed, "app-runtime", trace_id)
+                    .with_detail("Merchant Owner LNURL-pay missing maxSendable")
+            })?;
+        if amount_msat < min_sendable || amount_msat > max_sendable {
+            return Err(
+                DomainError::new(ErrorCode::WalletInvoiceMalformed, "app-runtime", trace_id)
+                    .with_detail("POS invoice amount outside Merchant Owner LNURL min/max bounds"),
+            );
+        }
+        let callback = obj
+            .get("callback")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                DomainError::new(ErrorCode::WalletInvoiceMalformed, "app-runtime", trace_id)
+                    .with_detail("Merchant Owner LNURL-pay missing callback")
+            })?;
+        let _ = validate_lnurl_https_url(callback, trace_id)?;
+        let sep = if callback.contains('?') { '&' } else { '?' };
+        let callback_url = Zeroizing::new(format!("{callback}{sep}amount={amount_msat}"));
+        let pr = fetch_lnurl_callback_invoice(
+            self.lnurl_client.as_ref(),
+            callback_url.as_str(),
+            trace_id,
+        )
+        .map_err(|err| stamp_trace(err, trace_id))?;
+
+        validate_bolt11_amount_sats_for_network(
+            pr.as_str(),
+            amount_sats,
+            self.active_bitcoin_network(),
+            trace_id,
+        )?;
+        Ok(pr.as_str().to_string())
     }
 
     fn reconcile_pending_payment_for_slot_inner(
@@ -15250,7 +16301,9 @@ impl AppRuntime {
         match slot {
             ProfileSlot::Personal => self.security.guard_wallet_native_active(trace_id)?,
             ProfileSlot::Shop => {
-                let _ = self.security.loaded_slot_vault_pubkey(ProfileSlot::Shop, trace_id)?;
+                let _ = self
+                    .security
+                    .loaded_slot_vault_pubkey(ProfileSlot::Shop, trace_id)?;
                 if self.security.slot_backup_state(ProfileSlot::Shop) != WalletBackupState::Active {
                     return Err(DomainError::new(
                         ErrorCode::WalletBackupRequired,
@@ -15260,18 +16313,371 @@ impl AppRuntime {
                 }
             }
         }
+        // SEC-FC-01 Site #3: Live Spark builds connect on cold start and NEVER fall back to mock!
         #[cfg(feature = "live-spark-sdk")]
-        if let Some(live) = self.live_spark_for_slot(slot) {
+        {
+            let live = self.ensure_live_spark_connected(slot, trace_id)?;
             let receipt = live
                 .reconcile_pending_payment(idempotency_key)
                 .map_err(|err| stamp_trace(err, trace_id))?;
-            return encode_receipt(&receipt, trace_id);
+            let _ = self.refresh_cached_live_spark_snapshot_best_effort(slot, &live, trace_id);
+            encode_receipt(&receipt, trace_id)
         }
-        let receipt = self
-            .wallet_for_slot(slot)
-            .reconcile_pending_payment(idempotency_key)
-            .map_err(|err| stamp_trace(err, trace_id))?;
-        encode_receipt(&receipt, trace_id)
+        #[cfg(not(feature = "live-spark-sdk"))]
+        {
+            let now = self.security.now_unix();
+            let canonical_key = idempotency_key.trim();
+            let receipt = match self
+                .wallet_for_slot(slot)
+                .reconcile_pending_payment(canonical_key)
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    // Support cold-restart reconciliation of hydrated SQLite idempotency records!
+                    let mut guard = self.offline_payment_idempotency.lock().map_err(|_| {
+                        DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                    })?;
+                    let Some(store) = guard.get_mut(&slot) else {
+                        return Err(stamp_trace(err, trace_id));
+                    };
+                    let Some(existing) = store.lookup(canonical_key).cloned() else {
+                        return Err(stamp_trace(err, trace_id));
+                    };
+                    match existing.status {
+                        PersistedIdempotencyStatus::PendingVerification => {
+                            store.mark_status(
+                                canonical_key,
+                                None,
+                                None,
+                                PersistedIdempotencyStatus::Settled,
+                                now,
+                            );
+                            let snap = store.clone();
+                            drop(guard);
+                            if self.is_native_storage_configured() {
+                                snap.save_to_persistence(
+                                    self.persistence_port().as_ref(),
+                                    NS_APP_STATE,
+                                    trace_id,
+                                )?;
+                            }
+                            let mut settled = existing.receipt();
+                            settled.status = PaymentStatus::Settled;
+                            return encode_receipt(&settled, trace_id);
+                        }
+                        PersistedIdempotencyStatus::Settled
+                        | PersistedIdempotencyStatus::Failed => {
+                            return encode_receipt(&existing.receipt(), trace_id);
+                        }
+                    }
+                }
+            };
+            let updated_snapshot = {
+                let mut guard = self.offline_payment_idempotency.lock().map_err(|_| {
+                    DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                })?;
+                if let Some(store) = guard.get_mut(&slot) {
+                    if store.lookup(canonical_key).is_some() {
+                        store.mark_status(
+                            canonical_key,
+                            None,
+                            None,
+                            PersistedIdempotencyStatus::from_payment_status(receipt.status),
+                            now,
+                        );
+                        Some(store.clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(snap) = updated_snapshot {
+                if self.is_native_storage_configured() {
+                    let _ = snap.save_to_persistence(
+                        self.persistence_port().as_ref(),
+                        NS_APP_STATE,
+                        trace_id,
+                    );
+                }
+            }
+            encode_receipt(&receipt, trace_id)
+        }
+    }
+
+    fn sync_wallet_balance_inner(
+        &self,
+        slot: ProfileSlot,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        self.security.guard_native_loaded_vault(trace_id)?;
+        if slot == ProfileSlot::Shop && !self.security.has_loaded_shop_vault() {
+            return Err(DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("Shop vault is not provisioned"));
+        }
+        if self.security.slot_backup_state(slot) != WalletBackupState::Active {
+            return Err(DomainError::new(
+                ErrorCode::WalletBackupRequired,
+                "app-runtime",
+                trace_id,
+            ));
+        }
+
+        #[cfg(feature = "live-spark-sdk")]
+        {
+            let live = self.ensure_live_spark_connected(slot, trace_id)?;
+            let _ = self.refresh_cached_live_spark_snapshot_best_effort(slot, &live, trace_id)?;
+            // CR-FC-B5: Idempotently reconcile any offline-promoted ActiveSparkBound Lightning Address.
+            self.ensure_spark_lightning_addresses_registered_for_slot(slot, &live, trace_id);
+        }
+
+        // SEC-FC-05: Best-effort post-sync drain of received `kind:9735` zap receipts.
+        let _ = self.drain_received_zap_receipts_inner(slot, trace_id);
+
+        let snap = self.query_wallet_snapshot_for_slot(slot);
+        serde_json::to_string(&snap).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode WalletSnapshotDto JSON")
+        })
+    }
+
+    fn prepare_payment_quote_inner(
+        &self,
+        slot: ProfileSlot,
+        target: &str,
+        amount_sats: Option<u64>,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        self.security.guard_native_loaded_vault(trace_id)?;
+        if slot == ProfileSlot::Shop && !self.security.has_loaded_shop_vault() {
+            return Err(DomainError::new(
+                ErrorCode::KeystoreUnavailable,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("Shop vault is not provisioned"));
+        }
+        if self.security.slot_backup_state(slot) != WalletBackupState::Active {
+            return Err(DomainError::new(
+                ErrorCode::WalletBackupRequired,
+                "app-runtime",
+                trace_id,
+            ));
+        }
+
+        let quote: SparkPaymentQuote = {
+            #[cfg(feature = "live-spark-sdk")]
+            {
+                let live = self.ensure_live_spark_connected(slot, trace_id)?;
+                live.prepare_payment_quote(target, amount_sats, self.security.now_unix(), trace_id)
+                    .map_err(|err| stamp_trace(err, trace_id))?
+            }
+            #[cfg(not(feature = "live-spark-sdk"))]
+            {
+                let extra_reserved = self.offline_extra_pending_reserved_sats(slot);
+                self.wallet_for_slot(slot)
+                    .prepare_offline_payment_quote(target, amount_sats, extra_reserved, trace_id)
+                    .map_err(|err| stamp_trace(err, trace_id))?
+            }
+        };
+
+        let dto = PaymentQuoteDto {
+            rail: quote.rail.as_str().to_string(),
+            amount_sats: quote.amount_sats,
+            estimated_fee_sats: quote.estimated_fee_sats,
+            fee_ratio_bps: quote.fee_ratio_bps,
+            dust_exit_warning: quote.dust_exit_warning,
+            max_fee_sats_default: quote.max_fee_sats_default,
+            l1_address_chunks: quote.l1_address_chunks,
+            available_balance_sats: quote.available_balance_sats,
+            fee_is_upper_bound_estimate: quote.fee_is_upper_bound_estimate,
+        };
+        serde_json::to_string(&dto).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode PaymentQuoteDto JSON")
+        })
+    }
+
+    fn sync_platform_nip05_inner(
+        &self,
+        slot: ProfileSlot,
+        handle: &str,
+        expose_public_nip05: bool,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        self.security.guard_native_loaded_vault(trace_id)?;
+        let _ = self.security.loaded_slot_vault_pubkey(slot, trace_id)?;
+        if self.security.slot_backup_state(slot) != WalletBackupState::Active {
+            return Err(DomainError::new(
+                ErrorCode::WalletBackupRequired,
+                "app-runtime",
+                trace_id,
+            ));
+        }
+        let norm_handle = normalize_and_validate_handle(handle, trace_id)?;
+        let platform_domain =
+            validate_platform_nip05_domain(DEFAULT_PLATFORM_LNURL_DOMAIN, trace_id)?;
+        let slot_str = match slot {
+            ProfileSlot::Personal => "personal",
+            ProfileSlot::Shop => "shop",
+        };
+        let url = format!("https://{platform_domain}/api/v1/platform/nip05/{slot_str}");
+        let body = build_platform_nip05_put_request_body(&norm_handle, expose_public_nip05);
+        let body_sha = sha256_hex(body.as_bytes());
+        let auth_json = self.sign_nip98_http_auth_json_for_slot(
+            slot,
+            "PUT",
+            &url,
+            Some(&body_sha),
+            false,
+            trace_id,
+        )?;
+
+        let synced_live = if self.network.is_live_enabled() {
+            let epoch = self.session_epoch.load(Ordering::SeqCst);
+            let cancel_rx = self.cancel_tx.subscribe();
+            let net = Arc::clone(&self.network);
+            let dom_owned = platform_domain.clone();
+            let slot_owned = slot_str.to_string();
+            let handle_owned = norm_handle.clone();
+            let auth_owned = auth_json;
+            let tid = trace_id.to_string();
+            let wire = self.run_async(trace_id, async move {
+                net.put_platform_nip05(
+                    &dom_owned,
+                    &slot_owned,
+                    &handle_owned,
+                    expose_public_nip05,
+                    &auth_owned,
+                    cancel_rx,
+                    &tid,
+                )
+                .await
+            })?;
+            self.ensure_epoch_unchanged(epoch, trace_id)?;
+            if !wire.handle.eq_ignore_ascii_case(&norm_handle)
+                || !wire.domain.eq_ignore_ascii_case(&platform_domain)
+                || wire.slot != slot_str
+                || wire.expose_public_nip05 != expose_public_nip05
+            {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail(
+                    "platform NIP-05 PUT response failed strict slot/handle/domain/visibility echo pinning",
+                ));
+            }
+            true
+        } else {
+            false
+        };
+
+        let effective_nip05 = expose_public_nip05.then(|| format!("{norm_handle}@{platform_domain}"));
+        let suffix = format!("@{platform_domain}");
+        if let Ok(mut p_guard) = self.profiles.lock() {
+            let entry = p_guard.by_slot.entry(slot).or_default();
+            if let Some(ref nip) = effective_nip05 {
+                entry.0.nip05 = Some(nip.clone());
+            } else if entry
+                .0
+                .nip05
+                .as_deref()
+                .is_some_and(|existing| existing.to_ascii_lowercase().ends_with(&suffix))
+            {
+                entry.0.nip05 = None;
+            }
+        }
+        self.persist_profiles_state_if_configured(trace_id)?;
+
+        let payload = serde_json::json!({
+            "slot": slot_str,
+            "handle_normalized": norm_handle,
+            "nip05": effective_nip05,
+            "domain": platform_domain,
+            "expose_public_nip05": expose_public_nip05,
+            "synced_live": synced_live,
+        });
+        serde_json::to_string(&payload).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode SyncPlatformNip05 JSON")
+        })
+    }
+
+    fn release_platform_nip05_inner(
+        &self,
+        slot: ProfileSlot,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        self.security.guard_native_loaded_vault(trace_id)?;
+        let _ = self.security.loaded_slot_vault_pubkey(slot, trace_id)?;
+        let platform_domain =
+            validate_platform_nip05_domain(DEFAULT_PLATFORM_LNURL_DOMAIN, trace_id)?;
+        let slot_str = match slot {
+            ProfileSlot::Personal => "personal",
+            ProfileSlot::Shop => "shop",
+        };
+        let url = format!("https://{platform_domain}/api/v1/platform/nip05/{slot_str}");
+        let auth_json =
+            self.sign_nip98_http_auth_json_for_slot(slot, "DELETE", &url, None, false, trace_id)?;
+
+        let (released, synced_live) = if self.network.is_live_enabled() {
+            let epoch = self.session_epoch.load(Ordering::SeqCst);
+            let cancel_rx = self.cancel_tx.subscribe();
+            let net = Arc::clone(&self.network);
+            let dom_owned = platform_domain.clone();
+            let slot_owned = slot_str.to_string();
+            let auth_owned = auth_json;
+            let tid = trace_id.to_string();
+            let wire = self.run_async(trace_id, async move {
+                net.delete_platform_nip05(&dom_owned, &slot_owned, &auth_owned, cancel_rx, &tid)
+                    .await
+            })?;
+            self.ensure_epoch_unchanged(epoch, trace_id)?;
+            if wire.slot != slot_str {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail("platform NIP-05 DELETE response failed slot echo pinning"));
+            }
+            (wire.released, true)
+        } else {
+            (true, false)
+        };
+
+        let suffix = format!("@{platform_domain}");
+        if let Ok(mut p_guard) = self.profiles.lock() {
+            if let Some(entry) = p_guard.by_slot.get_mut(&slot) {
+                if entry
+                    .0
+                    .nip05
+                    .as_deref()
+                    .is_some_and(|existing| existing.to_ascii_lowercase().ends_with(&suffix))
+                {
+                    entry.0.nip05 = None;
+                }
+            }
+        }
+        self.persist_profiles_state_if_configured(trace_id)?;
+
+        let payload = serde_json::json!({
+            "slot": slot_str,
+            "released": released,
+            "domain": platform_domain,
+            "synced_live": synced_live,
+        });
+        serde_json::to_string(&payload).map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                .with_detail("failed to encode ReleasePlatformNip05 JSON")
+        })
     }
 
     fn set_active_wallet_slot_inner(
@@ -15737,24 +17143,28 @@ impl AppRuntime {
         };
 
         let mut source = "cache";
+        // SEC-FC-01 Site #9 & SEC-FC-04: Never connect live Spark while Personal slot is LockedUnbacked;
+        // handle `Result` cleanly and fall back ONLY to the public BTC fiat feed!
         #[cfg(feature = "live-spark-sdk")]
-        if let Some(live) = self.ensure_live_spark_connected(ProfileSlot::Personal, trace_id) {
-            if let Ok(quotes) = live.fetch_fiat_rates(now_unix, trace_id) {
-                if let Ok(mut cache) = self.fiat_rates_cache.lock() {
-                    for q in quotes {
-                        cache.insert(
-                            q.currency_code.clone(),
-                            ExchangeRateSnapshot {
-                                currency_code: q.currency_code,
-                                sats_per_major_unit_x100: q.sats_per_major_unit_x100,
-                                fetched_at_unix: q.fetched_at_unix,
-                                divergence_guard_active: false,
-                            },
-                        );
+        if self.security.slot_backup_state(ProfileSlot::Personal) == WalletBackupState::Active {
+            if let Ok(live) = self.ensure_live_spark_connected(ProfileSlot::Personal, trace_id) {
+                if let Ok(quotes) = live.fetch_fiat_rates(now_unix, trace_id) {
+                    if let Ok(mut cache) = self.fiat_rates_cache.lock() {
+                        for q in quotes {
+                            cache.insert(
+                                q.currency_code.clone(),
+                                ExchangeRateSnapshot {
+                                    currency_code: q.currency_code,
+                                    sats_per_major_unit_x100: q.sats_per_major_unit_x100,
+                                    fetched_at_unix: q.fetched_at_unix,
+                                    divergence_guard_active: false,
+                                },
+                            );
+                        }
                     }
+                    source = "spark";
+                    let _ = self.persist_fiat_rates_cache_if_configured(trace_id);
                 }
-                source = "spark";
-                let _ = self.persist_fiat_rates_cache_if_configured(trace_id);
             }
         }
 
@@ -15926,8 +17336,10 @@ impl AppRuntime {
         }
 
         let now = self.security.now_unix();
+        // SEC-FC-01 Site #6: Live Spark builds fail closed with ZERO silent fallback to synthetic addresses!
         #[cfg(feature = "live-spark-sdk")]
-        if let Some(live) = self.ensure_live_spark_connected(slot, trace_id) {
+        {
+            let live = self.ensure_live_spark_connected(slot, trace_id)?;
             let address = match rail_norm.as_str() {
                 "bitcoin_l1" => live
                     .create_onchain_receive_address(now, trace_id)
@@ -15948,36 +17360,39 @@ impl AppRuntime {
 
         // CRIT-01 (Fund-Safety): NEVER fall back to unspendable synthetic `bc1q...` / `spark1...`
         // burn addresses when live networking is enabled and no live Spark node is connected!
-        if self.is_live_network_enabled() {
-            return Err(DomainError::new(
-                ErrorCode::WalletSspUnreachable,
-                "app-runtime",
-                trace_id,
-            )
-            .with_detail(
-                "live Bitcoin wallet node is not connected; refusing unowned receive address",
-            ));
-        }
+        #[cfg(not(feature = "live-spark-sdk"))]
+        {
+            if self.is_live_network_enabled() {
+                return Err(DomainError::new(
+                    ErrorCode::WalletSspUnreachable,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail(
+                    "live Bitcoin wallet node is not connected; refusing unowned receive address",
+                ));
+            }
 
-        let address = self
-            .wallet_for_slot(slot)
-            .create_deterministic_receive_address(
-                slot,
-                &rail_norm,
-                self.active_bitcoin_network(),
-                now,
-                backup_state,
-                trace_id,
-            )
-            .map_err(|e| stamp_trace(e, trace_id))?;
-        let payload = serde_json::json!({
-            "slot": slot,
-            "rail": rail_norm,
-            "address": address,
-        });
-        serde_json::to_string(&payload).map_err(|_| {
-            DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
-        })
+            let address = self
+                .wallet_for_slot(slot)
+                .create_deterministic_receive_address(
+                    slot,
+                    &rail_norm,
+                    self.active_bitcoin_network(),
+                    now,
+                    backup_state,
+                    trace_id,
+                )
+                .map_err(|e| stamp_trace(e, trace_id))?;
+            let payload = serde_json::json!({
+                "slot": slot,
+                "rail": rail_norm,
+                "address": address,
+            });
+            serde_json::to_string(&payload).map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })
+        }
     }
 
     fn claim_community_lnurl_alias_inner(
@@ -16051,6 +17466,18 @@ impl AppRuntime {
         }
         let (effective_handle, effective_domain) = (norm_handle, alias_domain);
 
+        // CR-FC-B5: For Mode-B BreezManagedCustomDomain aliases, register on live Spark strictly
+        // BEFORE mutating local wallet/profile state!
+        #[cfg(feature = "live-spark-sdk")]
+        if active_comm.address_rail_mode == CommunityLnurlMode::BreezManagedCustomDomain {
+            self.register_spark_lightning_address_on_domain(
+                slot,
+                &effective_handle,
+                &effective_domain,
+                trace_id,
+            )?;
+        }
+
         let now = self.security.now_unix();
         let rec = self
             .wallet_for_slot(slot)
@@ -16077,6 +17504,13 @@ impl AppRuntime {
             if self.network.is_live_enabled() && !active_comm.relay_url.is_empty() {
                 self.enqueue_updated_kind0_for_slot(slot, &active_comm, trace_id)?;
             }
+            #[cfg(feature = "live-spark-sdk")]
+            self.disconnect_live_spark_slot_if_domain_changed(slot, trace_id);
+        } else {
+            // If claiming an inactive Mode-B alias switched the live adapter domain during registration,
+            // cleanly disconnect so the slot reconnects to its active domain on next operation.
+            #[cfg(feature = "live-spark-sdk")]
+            self.disconnect_live_spark_slot_if_domain_changed(slot, trace_id);
         }
 
         let slot_dto = self.build_profile_slot_snapshot(slot, &active_comm, now);
@@ -16132,6 +17566,10 @@ impl AppRuntime {
             entry.0.nip05 = Some(rec.lud16.clone());
         }
         self.persist_profiles_state_if_configured(trace_id)?;
+        // SEC-FC-10: Immediately enqueue updated signed `kind:0` on explicit active address switch!
+        self.enqueue_updated_kind0_for_slot(slot, &active_comm, trace_id)?;
+        #[cfg(feature = "live-spark-sdk")]
+        self.disconnect_live_spark_slot_if_domain_changed(slot, trace_id);
 
         let slot_dto = self.build_profile_slot_snapshot(slot, &active_comm, now);
         serde_json::to_string(&slot_dto).map_err(|_| {
@@ -16154,6 +17592,200 @@ impl AppRuntime {
         serde_json::to_string(&payload).map_err(|_| {
             DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
         })
+    }
+
+    fn drain_received_zap_receipts_best_effort_all_active_slots(&self, trace_id: &str) {
+        if self.security.is_web_surface() || !self.security.has_loaded_vault() {
+            return;
+        }
+        if self.security.slot_backup_state(ProfileSlot::Personal) == WalletBackupState::Active {
+            let _ = self.drain_received_zap_receipts_inner(ProfileSlot::Personal, trace_id);
+        }
+        if self.security.has_loaded_shop_vault()
+            && self.security.slot_backup_state(ProfileSlot::Shop) == WalletBackupState::Active
+        {
+            let _ = self.drain_received_zap_receipts_inner(ProfileSlot::Shop, trace_id);
+        }
+    }
+
+    /// Routes a drained `kind:9735` zap receipt UNMODIFIED (zero outer tag mutation — `SEC-FC-05`,
+    /// `SEC-FC-POST-02`) strictly to either `LocalCommunity` or `PublicInternational`, enforcing
+    /// FULL cryptographic + network-aware BOLT11 + anti-spoofing envelope verification strictly
+    /// BEFORE enqueuing into any outbox (dropping fail-closed with `0` outbox entries on any mismatch!).
+    #[cfg_attr(not(any(test, feature = "live-spark-sdk")), allow(dead_code))]
+    fn route_and_enqueue_drained_zap_receipt(
+        &self,
+        ev: NostrEventEnvelope,
+        active_comm: &CommunityStateDto,
+        known_private_origins: &[String],
+        configured_public_relays: &[String],
+        trace_id: &str,
+    ) -> Option<String> {
+        if ev.kind != KIND_ZAP_RECEIPT
+            || !is_canonical_hex64(&ev.pubkey)
+            || verify_nostr_event_signature(&ev, trace_id).is_err()
+        {
+            return None;
+        }
+        if enforce_zero_gps_on_event(&ev, trace_id).is_err() {
+            return None;
+        }
+        let desc_raw = ev.first_tag_value("description")?;
+        let inner: NostrEventEnvelope = serde_json::from_str(desc_raw).ok()?;
+        if inner.kind != KIND_ZAP_REQUEST
+            || verify_nostr_event_signature(&inner, trace_id).is_err()
+        {
+            return None;
+        }
+
+        let network = self.active_bitcoin_network();
+
+        // Route A: LocalCommunity — requires valid local wrapper + FULL `verify_local_zap_receipt_envelope_for_network`
+        // (including pinned LNURL `nostrPubkey`, BOLT11 network/amount/description_hash/preimage, bidirectional tags,
+        // and inner `9734` `relays == active_comm.relay_url`) strictly BEFORE outbox enqueue (`SEC-FC-POST-02`)!
+        let is_local_protected = is_valid_local_zap_receipt_wrapper(&ev)
+            || ev.has_nip70_protected_tag()
+            || inner.has_nip70_protected_tag();
+        if is_local_protected {
+            if !is_valid_local_zap_receipt_wrapper(&ev) || active_comm.relay_url.is_empty() {
+                return None;
+            }
+            let pinned_platform_pk = self.pinned_platform_lnurl_nostr_pubkey();
+            let comm_pk = active_comm.authoritative_lnurl_nostr_pubkey.as_deref();
+            let expected_lnurl_pk: &str = if comm_pk.is_some() || pinned_platform_pk.is_some() {
+                if comm_pk.is_some_and(|pk| pk == ev.pubkey) {
+                    comm_pk?
+                } else if pinned_platform_pk.as_deref().is_some_and(|pk| pk == ev.pubkey) {
+                    pinned_platform_pk.as_deref()?
+                } else {
+                    return None;
+                }
+            } else {
+                // Even without a configured pin yet, enforce anti-self-spoof (`receipt.pubkey != p` & `!= inner.pubkey`).
+                let recip_p = ev.first_tag_value("p")?;
+                if ev.pubkey == recip_p || ev.pubkey == inner.pubkey {
+                    return None;
+                }
+                &ev.pubkey
+            };
+            let is_external_lnurl =
+                active_comm.address_rail_mode != CommunityLnurlMode::SelfHostedCommunityLnurl;
+            if verify_local_zap_receipt_envelope_for_network(
+                &ev,
+                expected_lnurl_pk,
+                &active_comm.relay_url,
+                false,
+                is_external_lnurl,
+                network,
+                trace_id,
+            )
+            .is_err()
+            {
+                return None;
+            }
+
+            let _ = self.ingest_synced_zap_receipt_9735(RelayScope::LocalCommunity, &ev, trace_id);
+            let id = ev.id.clone();
+            if self
+                .enqueue_signed_event_to_outbox(
+                    RelayScope::LocalCommunity,
+                    &active_comm.relay_url,
+                    ev,
+                    trace_id,
+                )
+                .unwrap_or(false)
+            {
+                return Some(id);
+            }
+            return None;
+        }
+
+        // Route B: PublicInternational — enforce FULL `verify_public_zap_receipt_envelope_for_network`
+        // (outer+inner BIP-340 sigs, anti-self-spoof, BOLT11 network/amount/description_hash/preimage,
+        // bidirectional tags, Zero-GPS, private-relay firewall) strictly BEFORE local `e`-tag collision
+        // check and outbox enqueue (`SEC-FC-POST-02`)!
+        let known_priv_refs: Vec<&str> = known_private_origins.iter().map(String::as_str).collect();
+        let Ok((verified_pub, verified_inner, _bolt11)) =
+            verify_public_zap_receipt_envelope_for_network(&ev, &known_priv_refs, network, trace_id)
+        else {
+            return None;
+        };
+        let target_e = verified_pub
+            .target_event_id
+            .as_deref()
+            .or_else(|| verified_inner.first_tag_value("e"));
+        if let Some(eid) = target_e {
+            let exists_locally = self
+                .townsquare_feed
+                .lock()
+                .ok()
+                .is_some_and(|feed| {
+                    feed.iter()
+                        .any(|(sc, item)| *sc == RelayScope::LocalCommunity && item.id == eid)
+                })
+                || self
+                    .cached_local_events
+                    .lock()
+                    .ok()
+                    .is_some_and(|cache| cache.iter().any(|item| item.id == eid));
+            if exists_locally {
+                return None;
+            }
+        }
+
+        let mut target_public_relays: Vec<String> = Vec::new();
+        if let Some(relays_tag) = verified_inner
+            .tags
+            .iter()
+            .find(|t| t.first().map(String::as_str) == Some("relays"))
+        {
+            for raw in relays_tag.iter().skip(1) {
+                if let Ok(clean) = validate_public_wss_relay_url(raw, trace_id) {
+                    if !known_priv_refs
+                        .iter()
+                        .any(|priv_r| priv_r.eq_ignore_ascii_case(&clean))
+                        && !target_public_relays.contains(&clean)
+                    {
+                        target_public_relays.push(clean);
+                    }
+                }
+            }
+        }
+        if target_public_relays.is_empty() {
+            for raw in configured_public_relays {
+                if let Ok(clean) = validate_public_wss_relay_url(raw, trace_id) {
+                    if !known_priv_refs
+                        .iter()
+                        .any(|priv_r| priv_r.eq_ignore_ascii_case(&clean))
+                        && !target_public_relays.contains(&clean)
+                    {
+                        target_public_relays.push(clean);
+                    }
+                }
+            }
+        }
+        if target_public_relays.is_empty() {
+            return None;
+        }
+
+        let _ =
+            self.ingest_synced_zap_receipt_9735(RelayScope::PublicInternational, &ev, trace_id);
+        let id = ev.id.clone();
+        let mut enqueued_any = false;
+        for relay_url in &target_public_relays {
+            if self
+                .enqueue_signed_event_to_outbox(
+                    RelayScope::PublicInternational,
+                    relay_url,
+                    ev.clone(),
+                    trace_id,
+                )
+                .unwrap_or(false)
+            {
+                enqueued_any = true;
+            }
+        }
+        enqueued_any.then_some(id)
     }
 
     fn drain_received_zap_receipts_inner(
@@ -16180,35 +17812,32 @@ impl AppRuntime {
 
         #[cfg_attr(not(feature = "live-spark-sdk"), allow(unused_mut))]
         let mut receipt_ids: Vec<String> = Vec::new();
+        // SEC-FC-01 Site #5 & SEC-FC-05: Live Spark fails closed & forwards unmodified `kind:9735`
+        // strictly to validated LocalCommunity or PublicInternational relays!
         #[cfg(feature = "live-spark-sdk")]
-        if let Some(live) = self.ensure_live_spark_connected(slot, trace_id) {
-            let active_relay_url = self
+        {
+            let live = self.ensure_live_spark_connected(slot, trace_id)?;
+            let (active_comm, known_private_origins) = self
                 .communities
                 .lock()
-                .map(|g| g.active().relay_url)
-                .unwrap_or_default();
-            if !active_relay_url.is_empty() {
-                let drained = live
-                    .drain_received_zap_receipts(trace_id)
-                    .map_err(|e| stamp_trace(e, trace_id))?;
-                for ev in drained {
-                    if !is_local_community_zap_receipt_protected(&ev)
-                        || verify_nostr_event_signature(&ev, trace_id).is_err()
-                    {
-                        continue;
-                    }
-                    let id = ev.id.clone();
-                    if self
-                        .enqueue_signed_event_to_outbox(
-                            RelayScope::LocalCommunity,
-                            &active_relay_url,
-                            ev,
-                            trace_id,
-                        )
-                        .unwrap_or(false)
-                    {
-                        receipt_ids.push(id);
-                    }
+                .map(|g| (g.active(), g.known_private_origins()))
+                .unwrap_or_else(|_| {
+                    let d = self.default_communities_state();
+                    (d.active(), d.known_private_origins())
+                });
+            let configured_public_relays = self.query_public_relays();
+            let drained = live
+                .drain_received_zap_receipts(trace_id)
+                .map_err(|e| stamp_trace(e, trace_id))?;
+            for ev in drained {
+                if let Some(id) = self.route_and_enqueue_drained_zap_receipt(
+                    ev,
+                    &active_comm,
+                    &known_private_origins,
+                    &configured_public_relays,
+                    trace_id,
+                ) {
+                    receipt_ids.push(id);
                 }
             }
         }
@@ -16222,7 +17851,8 @@ impl AppRuntime {
         })
     }
 
-    /// Executes the full fail-closed 8-step `NIP-57` Zap flow (`SEC-P4S5-CODE-06` (a), Contract §1.2).
+    /// Executes the full fail-closed 8-step `NIP-57` Zap flow (`SEC-P4S5-CODE-06` (a), Contract §1.2,
+    /// `SEC-FC-06` fee guard, `SEC-FC-13` network-aware BOLT11).
     #[allow(clippy::too_many_arguments)]
     fn execute_send_nip57_zap(
         &self,
@@ -16240,6 +17870,7 @@ impl AppRuntime {
         public_relays: &[String],
         confirmed_target_sha256: Option<&str>,
         relay_payout_target_updated_at_unix: Option<i64>,
+        max_fee_sats: Option<u64>,
         trace_id: &str,
     ) -> Result<String, DomainError> {
         // Step 1: Native surface, Decision A2 backup & slot-isolated Spend PIN gate (`SEC-P4S6-SPEC-02`)
@@ -16529,6 +18160,23 @@ impl AppRuntime {
                     ));
                 }
             }
+            // SEC-FC-05: Enforce / pin platform LNURL `nostrPubkey` for `@getkijiji.com`.
+            if recipient_domain == DEFAULT_PLATFORM_LNURL_DOMAIN {
+                if let Some(pinned_pk) = self.pinned_platform_lnurl_nostr_pubkey() {
+                    if metadata.nostr_pubkey != pinned_pk {
+                        return Err(DomainError::new(
+                            ErrorCode::WalletZapReceiptInvalid,
+                            "app-runtime",
+                            trace_id,
+                        )
+                        .with_detail(
+                            "LNURL nostrPubkey disagrees with pinned platform nostrPubkey",
+                        ));
+                    }
+                } else if let Ok(mut w) = self.pinned_platform_lnurl_nostr_pubkey.write() {
+                    *w = Some(metadata.nostr_pubkey.clone());
+                }
+            }
 
             if !effective_comment.is_empty() {
                 let allowed_len = metadata.comment_allowed.unwrap_or(0) as usize;
@@ -16567,8 +18215,12 @@ impl AppRuntime {
             )
             .map_err(|err| stamp_trace(err, trace_id))?;
 
-            // 6c: BOLT11 cryptographic binding verification
-            let parsed = parse_bolt11_for_nip57(pr.as_str(), trace_id)?;
+            // 6c: Network-aware BOLT11 cryptographic binding verification (`SEC-FC-13`)
+            let parsed = parse_bolt11_for_nip57_for_network(
+                pr.as_str(),
+                self.active_bitcoin_network(),
+                trace_id,
+            )?;
             if parsed.amount_msat != Some(amount_msat) {
                 return Err(DomainError::new(
                     ErrorCode::WalletPaymentTargetMismatch,
@@ -16607,43 +18259,42 @@ impl AppRuntime {
             }
         };
 
-        // Step 7: Slot-isolated Spark wallet debit (`SEC-P4S6-SPEC-02`, `CR-M23-02` — NEVER hardcoding `self.wallet`!)
+        // Step 7: Slot-isolated Spark wallet debit through fee-guard + write-ahead idempotency
+        // (`SEC-FC-01` Site #4, `SEC-FC-02`, `SEC-FC-06` — ZERO silent mock fallback!).
         let spend_auth = Zeroizing::new(format!("runtime-spend-auth-{now_unix}"));
-        let sanitized_label = format!("Zap · {}", &recipient_pubkey[..8]);
         #[cfg(feature = "live-spark-sdk")]
-        let payment_receipt = if let Some(live) = self.ensure_live_spark_connected(slot, trace_id) {
-            live.execute_payment(
-                idem,
-                pr.as_str(),
-                amount_sats,
-                Some(spend_auth.as_str()),
-                now_unix,
-            )
-            .map_err(|err| stamp_trace(err, trace_id))?
-        } else {
-            self.wallet_for_slot(slot)
-                .execute_payment_with_label(
+        let payment_receipt = {
+            let live = self.ensure_live_spark_connected(slot, trace_id)?;
+            let receipt = live
+                .execute_payment_with_fee_guard(
                     idem,
                     pr.as_str(),
                     amount_sats,
-                    &sanitized_label,
                     Some(spend_auth.as_str()),
+                    max_fee_sats,
+                    false,
                     now_unix,
                 )
-                .map_err(|err| stamp_trace(err, trace_id))?
+                .map_err(|err| stamp_trace(err, trace_id))?;
+            let _ = self.refresh_cached_live_spark_snapshot_best_effort(slot, &live, trace_id);
+            receipt
         };
         #[cfg(not(feature = "live-spark-sdk"))]
-        let payment_receipt = self
-            .wallet_for_slot(slot)
-            .execute_payment_with_label(
+        let payment_receipt = {
+            let sanitized_label = format!("Zap · {}", &recipient_pubkey[..8]);
+            self.execute_offline_payment_with_fee_guard_and_idempotency(
+                slot,
                 idem,
                 pr.as_str(),
                 amount_sats,
                 &sanitized_label,
                 Some(spend_auth.as_str()),
+                max_fee_sats,
+                false,
                 now_unix,
-            )
-            .map_err(|err| stamp_trace(err, trace_id))?;
+                trace_id,
+            )?
+        };
 
         // Step 8: Commit customer-side payout pin ONLY after payment succeeds & return DTO
         if matches!(
@@ -20710,9 +22361,9 @@ mod tests {
         let prof_p = rt.query_profile_state().personal_profile;
         assert_eq!(
             prof_p.permanent_lud16.as_deref(),
-            Some("grace@rindingvijk.com")
+            Some("grace@getkijiji.com")
         );
-        assert_eq!(prof_p.lud16.as_deref(), Some("grace@rindingvijk.com"));
+        assert_eq!(prof_p.lud16.as_deref(), Some("grace@getkijiji.com"));
         assert_eq!(
             prof_p.active_address_source,
             ActiveLightningAddressSource::PermanentKijiji
@@ -20733,7 +22384,7 @@ mod tests {
         let prof_p_alias = rt.query_profile_state().personal_profile;
         assert_eq!(
             prof_p_alias.permanent_lud16.as_deref(),
-            Some("grace@rindingvijk.com")
+            Some("grace@getkijiji.com")
         );
         assert_eq!(
             prof_p_alias.community_alias_lud16.as_deref(),
@@ -20832,7 +22483,7 @@ mod tests {
         let prof_after = rt.query_profile_state();
         assert_eq!(
             prof_after.personal_profile.lud16.as_deref(),
-            Some("grace@rindingvijk.com")
+            Some("grace@getkijiji.com")
         );
         assert_eq!(
             prof_after.personal_profile.active_address_source,
@@ -20841,7 +22492,7 @@ mod tests {
         assert!(prof_after.personal_profile.fallback_notice.is_some());
         assert_eq!(
             prof_after.shop_profile.lud16.as_deref(),
-            Some("mamagrace@rindingvijk.com")
+            Some("mamagrace@getkijiji.com")
         );
         assert_eq!(
             prof_after.shop_profile.active_address_source,
@@ -21177,7 +22828,7 @@ mod tests {
             rt.execute_command(
                 RuntimeCommand::ExecuteSendPayment {
                     idempotency_key: "idem-shop-send-unconfirmed".to_string(),
-                    target: "grace@rindingvijk.com".to_string(),
+                    target: "grace@getkijiji.com".to_string(),
                     amount_sats: 500,
                     label: "Supplier".to_string(),
                     merchant_pubkey: None,
@@ -21185,6 +22836,8 @@ mod tests {
                     relay_payout_target_updated_at_unix: None,
                     slot: ProfileSlot::Shop,
                     confirmed_shop_wallet: false,
+                    max_fee_sats: None,
+                    confirmed_dust_exit_warning: false,
                 },
                 "t-m23-shop-unconf"
             ),
@@ -21194,7 +22847,7 @@ mod tests {
             rt.execute_command(
                 RuntimeCommand::ExecuteSendPayment {
                     idempotency_key: "idem-shop-send-nopin".to_string(),
-                    target: "grace@rindingvijk.com".to_string(),
+                    target: "grace@getkijiji.com".to_string(),
                     amount_sats: 500,
                     label: "Supplier".to_string(),
                     merchant_pubkey: None,
@@ -21202,6 +22855,8 @@ mod tests {
                     relay_payout_target_updated_at_unix: None,
                     slot: ProfileSlot::Shop,
                     confirmed_shop_wallet: true,
+                    max_fee_sats: None,
+                    confirmed_dust_exit_warning: false,
                 },
                 "t-m23-shop-nopin"
             ),
@@ -21222,7 +22877,7 @@ mod tests {
             rt.execute_command(
                 RuntimeCommand::ExecuteSendPayment {
                     idempotency_key: "idem-shop-send-ok".to_string(),
-                    target: "grace@rindingvijk.com".to_string(),
+                    target: "grace@getkijiji.com".to_string(),
                     amount_sats: 500,
                     label: "Supplier".to_string(),
                     merchant_pubkey: None,
@@ -21230,6 +22885,8 @@ mod tests {
                     relay_payout_target_updated_at_unix: None,
                     slot: ProfileSlot::Shop,
                     confirmed_shop_wallet: true,
+                    max_fee_sats: None,
+                    confirmed_dust_exit_warning: false,
                 },
                 "t-m23-shop-ok"
             ),
@@ -21247,7 +22904,7 @@ mod tests {
             fiat_currency: Some("KES".to_string()),
             fiat_major_label: Some("KES 50.00".to_string()),
             payment_method_label: "Lightning".to_string(),
-            public_merchant_qr_text: Some("mamagrace@rindingvijk.com".to_string()),
+            public_merchant_qr_text: Some("mamagrace@getkijiji.com".to_string()),
             thank_you_line: "Thank you!".to_string(),
         };
         let rcpt_resp = match rt.execute_command(
@@ -21278,7 +22935,7 @@ mod tests {
         assert!(matches!(
             rt.execute_command(
                 RuntimeCommand::ClassifyPaymentTarget {
-                    target: "http://rindingvijk.com/.well-known/lnurlp/grace".to_string(),
+                    target: "http://getkijiji.com/.well-known/lnurlp/grace".to_string(),
                 },
                 "t-m23-cls-http"
             ),
@@ -21353,8 +23010,8 @@ mod tests {
         .unwrap();
 
         let merchant_pk = "b".repeat(64);
-        let target_a = "mamagrace@rindingvijk.com";
-        let target_b = "attacker@rindingvijk.com";
+        let target_a = "mamagrace@getkijiji.com";
+        let target_b = "attacker@getkijiji.com";
 
         // 1. Recently updated merchant (< 72h) without explicit confirmed_target_sha256 MUST fail closed BEFORE debit!
         let err_72h = rt.execute_command(
@@ -21368,6 +23025,8 @@ mod tests {
                 merchant_pubkey: Some(merchant_pk.clone()),
                 confirmed_target_sha256: None,
                 relay_payout_target_updated_at_unix: Some(now - 3_600),
+                max_fee_sats: None,
+                confirmed_dust_exit_warning: false,
             },
             "t-sec01-72h",
         );
@@ -21391,6 +23050,8 @@ mod tests {
                     merchant_pubkey: Some(merchant_pk.clone()),
                     confirmed_target_sha256: None,
                     relay_payout_target_updated_at_unix: Some(now - 300_000),
+                    max_fee_sats: None,
+                    confirmed_dust_exit_warning: false,
                 },
                 "t-sec01-ok1"
             ),
@@ -21410,6 +23071,8 @@ mod tests {
                 merchant_pubkey: Some(merchant_pk),
                 confirmed_target_sha256: None,
                 relay_payout_target_updated_at_unix: Some(now - 300_000),
+                max_fee_sats: None,
+                confirmed_dust_exit_warning: false,
             },
             "t-sec01-swap",
         );
@@ -21710,7 +23373,7 @@ mod tests {
             "name": "Legacy Hub",
             "relay_url": "wss://relay.legacy.example",
             "blossom_url": "https://media.legacy.example",
-            "lnurl_domain": "rindingvijk.com",
+            "lnurl_domain": "getkijiji.com",
             "address_rail_mode": "shared_fallback_domain",
             "fiat_currency": "KES",
             "city_weather_code": "sunny",
@@ -26815,13 +28478,17 @@ mod tests {
         // 1. Default runtime reports honest backend mode & live_lnurl_enabled matching feature/transport
         let rt_default = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone());
         let snap_default = rt_default.query_wallet_snapshot();
-        let expected_mode = if cfg!(feature = "live-spark-sdk") {
+        let expected_mode = if cfg!(feature = "live-spark-mainnet") {
+            "live_spark_mainnet"
+        } else if cfg!(feature = "live-spark-sdk") {
             "live_spark_regtest"
         } else {
             "offline_pilot_preview"
         };
         assert_eq!(snap_default.wallet_backend_mode, expected_mode);
-        assert_ne!(snap_default.wallet_backend_mode, "live_spark_mainnet");
+        if !cfg!(feature = "live-spark-mainnet") {
+            assert_ne!(snap_default.wallet_backend_mode, "live_spark_mainnet");
+        }
         assert_eq!(snap_default.live_lnurl_enabled, cfg!(feature = "live-network"));
 
         // Explicit offline transport -> live_lnurl_enabled=false; mock live transport -> true
@@ -26844,16 +28511,25 @@ mod tests {
             RuntimeCommandResponse::Err { error } if error.code == ErrorCode::KeystoreUnavailable
         ));
 
-        // 3. Unloaded native vault rejects ConfigureSparkApiKey fail-closed
-        assert!(matches!(
-            rt_off.execute_command(
-                RuntimeCommand::ConfigureSparkApiKey {
-                    api_key: RedactedSecretString::new("breez_test_key_never_leaked"),
-                },
-                "t-c1-unloaded-key"
-            ),
-            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::KeystoreUnavailable
-        ));
+        // 3. SEC-FC-04: Native unloaded vault PERMITS pre-vault RAM-only ConfigureSparkApiKey
+        //    (needed during cold-start bootstrap before onboarding!), never echoes the secret,
+        //    and wipes cleanly on LockAndWipeSession!
+        let pre_vault_msg = match rt_off.execute_command(
+            RuntimeCommand::ConfigureSparkApiKey {
+                api_key: RedactedSecretString::new("breez_test_key_never_leaked"),
+            },
+            "t-c1-unloaded-key",
+        ) {
+            RuntimeCommandResponse::Ok { message } => message,
+            other => panic!("expected Ok pre-vault ConfigureSparkApiKey on native, got {other:?}"),
+        };
+        assert!(!pre_vault_msg.contains("breez_test_key_never_leaked"));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&pre_vault_msg).unwrap()["configured"],
+            serde_json::Value::Bool(true)
+        );
+        rt_off.wipe_all_volatile_state();
+        assert!(rt_off.runtime_spark_api_key.lock().unwrap().is_none());
 
         // 4. Debug output redacts API key unconditionally
         let dbg_cmd = format!(
@@ -32221,5 +33897,1186 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    // =========================================================================
+    // Fase C Tests (`ADR-0003` §4.1 #2 Rev-2, `ADR-0006` §18 Amendment 11)
+    // =========================================================================
+
+    #[test]
+    fn fase_c_quote_fee_cap_l1_dust_exit_and_sqlite_idempotency_cold_restart() {
+        let clock = Arc::new(VirtualClock::new(1_750_000_000));
+        let rng = Arc::new(SeededDeterministicRng::new(9801));
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "kijiji_fase_c_idem_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db_path = tmp_dir.join("kijiji.db");
+        let msk = "a".repeat(64);
+
+        let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+            .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::ConfigureNativeStorage {
+                    storage_root_dir: tmp_dir.to_string_lossy().to_string(),
+                    db_path: db_path.to_string_lossy().to_string(),
+                    master_storage_key_hex: RedactedMskHex::from(msk.as_str()),
+                },
+                "t-fc-cfg-1",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        let _pk = rt
+            .provision_native_account(rng.as_ref(), "135790", "t-fc-prov")
+            .unwrap();
+        let words = rt
+            .security()
+            .wallet_words_for_backup("t-fc-words")
+            .unwrap()
+            .words()
+            .to_vec();
+        rt.complete_backup_quiz([0, 1, 2], [&words[0], &words[1], &words[2]], "t-fc-quiz")
+            .unwrap();
+        rt.credit_settled_receive_for_slot(
+            ProfileSlot::Personal,
+            "in-fc-seed",
+            "Seed",
+            50_000,
+            "t-fc-seed",
+        )
+        .unwrap();
+
+        // 1. PreparePaymentQuote is read-only (works BEFORE UnlockSpendPin!) across Spark, Lightning, and L1
+        let l1_addr = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+        let q_l1: PaymentQuoteDto = match rt.execute_command(
+            RuntimeCommand::PreparePaymentQuote {
+                slot: ProfileSlot::Personal,
+                target: l1_addr.to_string(),
+                amount_sats: Some(1_000),
+            },
+            "t-fc-q-l1",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected L1 quote Ok, got {other:?}"),
+        };
+        assert_eq!(q_l1.rail, "onchain_l1");
+        assert_eq!(q_l1.amount_sats, 1_000);
+        assert_eq!(q_l1.estimated_fee_sats, 350);
+        assert!(q_l1.fee_ratio_bps > 2_000);
+        assert!(q_l1.dust_exit_warning);
+        assert!(!q_l1.l1_address_chunks.is_empty());
+        assert_eq!(q_l1.l1_address_chunks.concat(), l1_addr);
+
+        let q_ln: PaymentQuoteDto = match rt.execute_command(
+            RuntimeCommand::PreparePaymentQuote {
+                slot: ProfileSlot::Personal,
+                target: "grace@getkijiji.com".to_string(),
+                amount_sats: Some(2_000),
+            },
+            "t-fc-q-ln",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected LN quote Ok, got {other:?}"),
+        };
+        assert_eq!(q_ln.rail, "lightning");
+        assert_eq!(q_ln.estimated_fee_sats, 10);
+        assert_eq!(q_ln.max_fee_sats_default, 40);
+        assert!(!q_ln.dust_exit_warning);
+
+        // Unlock Spend PIN
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::UnlockSpendPin {
+                    pin: RedactedPin::from("135790"),
+                },
+                "t-fc-pin",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+
+        // 2. Fee cap exceeded -> WalletFeeExceedsCap
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::ExecuteSendPayment {
+                    idempotency_key: "idem-fc-cap".to_string(),
+                    target: "grace@getkijiji.com".to_string(),
+                    amount_sats: 2_000,
+                    label: "Cap test".to_string(),
+                    merchant_pubkey: None,
+                    confirmed_target_sha256: None,
+                    relay_payout_target_updated_at_unix: None,
+                    slot: ProfileSlot::Personal,
+                    confirmed_shop_wallet: false,
+                    max_fee_sats: Some(5),
+                    confirmed_dust_exit_warning: false,
+                },
+                "t-fc-cap-fail",
+            ),
+            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::WalletFeeExceedsCap
+        ));
+
+        // 3. On-Chain L1 without explicit max_fee_sats fails closed -> WalletFeeExceedsCap
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::ExecuteSendPayment {
+                    idempotency_key: "idem-fc-l1-nocap".to_string(),
+                    target: l1_addr.to_string(),
+                    amount_sats: 1_000,
+                    label: "L1 no cap".to_string(),
+                    merchant_pubkey: None,
+                    confirmed_target_sha256: None,
+                    relay_payout_target_updated_at_unix: None,
+                    slot: ProfileSlot::Personal,
+                    confirmed_shop_wallet: false,
+                    max_fee_sats: None,
+                    confirmed_dust_exit_warning: false,
+                },
+                "t-fc-l1-nocap",
+            ),
+            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::WalletFeeExceedsCap
+        ));
+
+        // 4. On-Chain L1 > 20% fee ratio without confirmed_dust_exit_warning -> WalletDustExitWarning
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::ExecuteSendPayment {
+                    idempotency_key: "idem-fc-l1-warn".to_string(),
+                    target: l1_addr.to_string(),
+                    amount_sats: 1_000,
+                    label: "L1 warn".to_string(),
+                    merchant_pubkey: None,
+                    confirmed_target_sha256: None,
+                    relay_payout_target_updated_at_unix: None,
+                    slot: ProfileSlot::Personal,
+                    confirmed_shop_wallet: false,
+                    max_fee_sats: Some(500),
+                    confirmed_dust_exit_warning: false,
+                },
+                "t-fc-l1-warn",
+            ),
+            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::WalletDustExitWarning
+        ));
+
+        // 5. Confirmed L1 withdrawal succeeds and persists crash-safe idempotency record to SQLite!
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::ExecuteSendPayment {
+                    idempotency_key: "idem-fc-l1-ok".to_string(),
+                    target: l1_addr.to_string(),
+                    amount_sats: 1_000,
+                    label: "L1 ok".to_string(),
+                    merchant_pubkey: None,
+                    confirmed_target_sha256: None,
+                    relay_payout_target_updated_at_unix: None,
+                    slot: ProfileSlot::Personal,
+                    confirmed_shop_wallet: false,
+                    max_fee_sats: Some(500),
+                    confirmed_dust_exit_warning: true,
+                },
+                "t-fc-l1-ok",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+
+        // 6. LockAndWipeSession wipes RAM but PRESERVES encrypted SQLite `payment_idempotency_personal_v1`!
+        rt.wipe_all_volatile_state();
+        drop(rt);
+
+        // Cold restart: reopen SQLite on a brand-new AppRuntime!
+        let rt2 = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+            .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+        assert!(matches!(
+            rt2.execute_command(
+                RuntimeCommand::ConfigureNativeStorage {
+                    storage_root_dir: tmp_dir.to_string_lossy().to_string(),
+                    db_path: db_path.to_string_lossy().to_string(),
+                    master_storage_key_hex: RedactedMskHex::from(msk.as_str()),
+                },
+                "t-fc-cfg-2",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        assert!(matches!(
+            rt2.execute_command(
+                RuntimeCommand::UnlockSpendPin {
+                    pin: RedactedPin::from("135790"),
+                },
+                "t-fc-pin-2",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+        // Same idempotency key + same target/amount replays Settled receipt cleanly across cold restart (0 new debit)!
+        let replay_msg = match rt2.execute_command(
+            RuntimeCommand::ExecuteSendPayment {
+                idempotency_key: "idem-fc-l1-ok".to_string(),
+                target: l1_addr.to_string(),
+                amount_sats: 1_000,
+                label: "L1 replay".to_string(),
+                merchant_pubkey: None,
+                confirmed_target_sha256: None,
+                relay_payout_target_updated_at_unix: None,
+                slot: ProfileSlot::Personal,
+                confirmed_shop_wallet: false,
+                max_fee_sats: Some(500),
+                confirmed_dust_exit_warning: true,
+            },
+            "t-fc-l1-replay",
+        ) {
+            RuntimeCommandResponse::Ok { message } => message,
+            other => panic!("expected Ok cold-restart replay, got {other:?}"),
+        };
+        let replay_rcpt: PaymentReceipt = serde_json::from_str(&replay_msg).unwrap();
+        assert_eq!(replay_rcpt.idempotency_key, "idem-fc-l1-ok");
+        assert_eq!(replay_rcpt.status, PaymentStatus::Settled);
+
+        // Same idempotency key with DIFFERENT amount fails closed -> WalletPaymentTargetMismatch!
+        assert!(matches!(
+            rt2.execute_command(
+                RuntimeCommand::ExecuteSendPayment {
+                    idempotency_key: "idem-fc-l1-ok".to_string(),
+                    target: l1_addr.to_string(),
+                    amount_sats: 2_000,
+                    label: "Tampered".to_string(),
+                    merchant_pubkey: None,
+                    confirmed_target_sha256: None,
+                    relay_payout_target_updated_at_unix: None,
+                    slot: ProfileSlot::Personal,
+                    confirmed_shop_wallet: false,
+                    max_fee_sats: Some(500),
+                    confirmed_dust_exit_warning: true,
+                },
+                "t-fc-l1-mismatch",
+            ),
+            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::WalletPaymentTargetMismatch
+        ));
+
+        // Different idempotency key to SAME target/amount within 120s across cold restart -> WalletDuplicatePaymentGuard!
+        assert!(matches!(
+            rt2.execute_command(
+                RuntimeCommand::ExecuteSendPayment {
+                    idempotency_key: "idem-fc-l1-dup-cold".to_string(),
+                    target: l1_addr.to_string(),
+                    amount_sats: 1_000,
+                    label: "Dup".to_string(),
+                    merchant_pubkey: None,
+                    confirmed_target_sha256: None,
+                    relay_payout_target_updated_at_unix: None,
+                    slot: ProfileSlot::Personal,
+                    confirmed_shop_wallet: false,
+                    max_fee_sats: Some(500),
+                    confirmed_dust_exit_warning: true,
+                },
+                "t-fc-l1-dup-cold",
+            ),
+            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::WalletDuplicatePaymentGuard
+        ));
+
+        // SyncWalletBalance + SyncPlatformNip05 + ReleasePlatformNip05 succeed cleanly
+        let sync_snap: WalletSnapshotDto = match rt2.execute_command(
+            RuntimeCommand::SyncWalletBalance {
+                slot: ProfileSlot::Personal,
+            },
+            "t-fc-sync-bal",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected Ok SyncWalletBalance, got {other:?}"),
+        };
+        assert_eq!(sync_snap.platform_lnurl_domain, "getkijiji.com");
+        assert_eq!(sync_snap.slot, ProfileSlot::Personal);
+
+        let nip05_sync: serde_json::Value = match rt2.execute_command(
+            RuntimeCommand::SyncPlatformNip05 {
+                slot: ProfileSlot::Personal,
+                handle: "Grace".to_string(),
+                expose_public_nip05: true,
+            },
+            "t-fc-nip05-put",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected Ok SyncPlatformNip05, got {other:?}"),
+        };
+        assert_eq!(nip05_sync["slot"], "personal");
+        assert_eq!(nip05_sync["handle_normalized"], "grace");
+        assert_eq!(nip05_sync["nip05"], "grace@getkijiji.com");
+        assert_eq!(nip05_sync["domain"], "getkijiji.com");
+        assert_eq!(nip05_sync["expose_public_nip05"], true);
+
+        let nip05_rel: serde_json::Value = match rt2.execute_command(
+            RuntimeCommand::ReleasePlatformNip05 {
+                slot: ProfileSlot::Personal,
+            },
+            "t-fc-nip05-del",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected Ok ReleasePlatformNip05, got {other:?}"),
+        };
+        assert_eq!(nip05_rel["released"], true);
+        assert_eq!(nip05_rel["domain"], "getkijiji.com");
+
+        drop(rt2);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn fase_c_sec_fc_01_delegated_staff_pos_routes_strictly_to_owner_lnurl_never_staff_wallet() {
+        use core_ports::LnurlHttpResponse;
+        use core_protocol_engine::nip57::encode_deterministic_bolt11_for_nip57_for_network;
+
+        struct StubPosLnurlClient {
+            expected_amount_sats: u64,
+            fail_outage: AtomicBool,
+            calls: Mutex<Vec<String>>,
+        }
+        impl LnurlHttpClientPort for StubPosLnurlClient {
+            fn get_https_json(
+                &self,
+                url: &str,
+                trace_id: &str,
+            ) -> Result<LnurlHttpResponse, DomainError> {
+                self.calls.lock().unwrap().push(url.to_string());
+                if self.fail_outage.load(Ordering::SeqCst) {
+                    return Err(DomainError::new(
+                        ErrorCode::WalletSspUnreachable,
+                        "stub-lnurl",
+                        trace_id,
+                    ));
+                }
+                if url.contains("/.well-known/lnurlp/") {
+                    let body = serde_json::json!({
+                        "tag": "payRequest",
+                        "callback": "https://getkijiji.com/lnurlp/mamagrace/callback",
+                        "minSendable": 1000,
+                        "maxSendable": 100_000_000_000u64,
+                        "metadata": "[[\"text/plain\",\"Mama Grace Shop\"]]"
+                    })
+                    .to_string()
+                    .into_bytes();
+                    Ok(LnurlHttpResponse {
+                        status_code: 200,
+                        body,
+                    })
+                } else {
+                    let desc_hash = [0x44u8; 32];
+                    let pay_hash = [0x55u8; 32];
+                    let sig65 = [0x11u8; 65];
+                    let bolt11 = encode_deterministic_bolt11_for_nip57_for_network(
+                        BitcoinNetwork::Mainnet,
+                        Some(self.expected_amount_sats * 1_000),
+                        1_750_000_000,
+                        3_600,
+                        &pay_hash,
+                        &desc_hash,
+                        &sig65,
+                    );
+                    let body = serde_json::json!({ "pr": bolt11 }).to_string().into_bytes();
+                    Ok(LnurlHttpResponse {
+                        status_code: 200,
+                        body,
+                    })
+                }
+            }
+        }
+
+        let clock = Arc::new(VirtualClock::new(1_750_000_000));
+        let rng = Arc::new(SeededDeterministicRng::new(9802));
+        let stub = Arc::new(StubPosLnurlClient {
+            expected_amount_sats: 1_500,
+            fail_outage: AtomicBool::new(false),
+            calls: Mutex::new(Vec::new()),
+        });
+        let rt = AppRuntime::new_with_ports(
+            false,
+            clock.clone(),
+            rng.clone(),
+            Arc::new(VolatilePersistenceStore::default()),
+            stub.clone(),
+        )
+        .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+
+        // 1. Provision Merchant Owner (`owner_pk`) + issue CashierPos pairing code
+        let owner_pk = rt
+            .provision_native_account(rng.as_ref(), "111111", "t-pos-own-prov")
+            .unwrap();
+        let own_words = rt
+            .security()
+            .wallet_words_for_backup("t-pos-own-w")
+            .unwrap()
+            .words()
+            .to_vec();
+        rt.complete_backup_quiz(
+            [0, 1, 2],
+            [&own_words[0], &own_words[1], &own_words[2]],
+            "t-pos-own-q",
+        )
+        .unwrap();
+        let code = match rt.execute_command(
+            RuntimeCommand::IssueStaffPairing {
+                shop_pubkey: owner_pk.clone(),
+                role: CommunityRole::CashierPos,
+            },
+            "t-pos-issue",
+        ) {
+            RuntimeCommandResponse::Ok { message } => message,
+            other => panic!("expected pairing code, got {other:?}"),
+        };
+
+        // 2. Replace vault with delegated Staff (`staff_pk`) and claim CashierPos pairing!
+        rt.security.lock_and_wipe_session();
+        let staff_pk = rt
+            .provision_native_account(rng.as_ref(), "222222", "t-pos-staff-prov")
+            .unwrap();
+        assert_ne!(staff_pk, owner_pk);
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::ClaimStaffPairing {
+                    pairing_code: code,
+                    staff_pubkey: staff_pk.clone(),
+                },
+                "t-pos-claim",
+            ),
+            RuntimeCommandResponse::Ok { .. }
+        ));
+
+        // 3. Without a synced owner Lightning Address, delegated staff POS MUST fail closed (`MerchantPosPayoutEditForbidden`)
+        //    and NEVER generate an invoice from staff's own wallet!
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::CreatePosInvoice {
+                    shop_pubkey: owner_pk.clone(),
+                    actor_role: CommunityRole::CashierPos,
+                    staff_pubkey: Some(staff_pk.clone()),
+                    amount_sats: 1_500,
+                },
+                "t-pos-unpinned",
+            ),
+            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::MerchantPosPayoutEditForbidden
+        ));
+        assert!(rt.wallet.pending_invoices().is_empty());
+
+        // 4. Sync Merchant Owner's `lud16` -> delegated staff POS fetches live owner BOLT11 via LNURL
+        //    with ZERO invoice created on staff's own wallet!
+        rt.profiles.lock().unwrap().synced_by_pubkey.insert(
+            owner_pk.clone(),
+            SyncedProfileRecord {
+                name: "mamagrace".to_string(),
+                display_name: "Mama Grace".to_string(),
+                about: String::new(),
+                picture: None,
+                banner: None,
+                lud16: Some("mamagrace@getkijiji.com".to_string()),
+                nip05: None,
+                website: None,
+                is_shop_profile: true,
+                role_badge: None,
+                neighborhood_label: None,
+                linked_owner_pubkey: None,
+                event_id: "c".repeat(64),
+                updated_at_unix: 1_750_000_000,
+            },
+        );
+        let owner_pr = match rt.execute_command(
+            RuntimeCommand::CreatePosInvoice {
+                shop_pubkey: owner_pk.clone(),
+                actor_role: CommunityRole::CashierPos,
+                staff_pubkey: Some(staff_pk.clone()),
+                amount_sats: 1_500,
+            },
+            "t-pos-lnurl-ok",
+        ) {
+            RuntimeCommandResponse::Ok { message } => message,
+            other => panic!("expected owner LNURL POS invoice Ok, got {other:?}"),
+        };
+        assert!(owner_pr.starts_with("lnbc15000n1"));
+        assert!(
+            rt.wallet.pending_invoices().is_empty(),
+            "SEC-FC-01: delegated staff wallet MUST NEVER issue invoices for shop revenue!"
+        );
+        assert_eq!(stub.calls.lock().unwrap().len(), 2);
+
+        // 5. Amount mismatch from malicious LNURL server MUST fail closed!
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::CreatePosInvoice {
+                    shop_pubkey: owner_pk.clone(),
+                    actor_role: CommunityRole::CashierPos,
+                    staff_pubkey: Some(staff_pk.clone()),
+                    amount_sats: 2_000, // stub still returns 1_500 sats!
+                },
+                "t-pos-lnurl-amt-mismatch",
+            ),
+            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::WalletPaymentTargetMismatch
+        ));
+
+        // 6. Owner LNURL server outage MUST fail closed -> WalletSspUnreachable (NEVER staff wallet!)
+        stub.fail_outage.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::CreatePosInvoice {
+                    shop_pubkey: owner_pk,
+                    actor_role: CommunityRole::CashierPos,
+                    staff_pubkey: Some(staff_pk),
+                    amount_sats: 1_500,
+                },
+                "t-pos-lnurl-outage",
+            ),
+            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::WalletSspUnreachable
+        ));
+        assert!(rt.wallet.pending_invoices().is_empty());
+    }
+
+    #[test]
+    fn fase_c_sec_fc_05_unmodified_zap_receipt_routing_and_inbound_townsquare_projection() {
+        use core_protocol_engine::nip57::encode_deterministic_bolt11_for_nip57_for_network;
+
+        fn sign_ev(
+            sk: &SigningKey,
+            created_at: i64,
+            kind: u16,
+            tags: Vec<Vec<String>>,
+            content: String,
+        ) -> NostrEventEnvelope {
+            let pubkey = hex::encode(sk.verifying_key().to_bytes());
+            let serialized =
+                serde_json::json!([0, pubkey, created_at, kind, tags, content]).to_string();
+            let id_bytes: [u8; 32] = Sha256::digest(serialized.as_bytes()).into();
+            let aux = [0x5Au8; 32];
+            let sig = sk
+                .sign_prehash_with_aux_rand(&id_bytes, &aux)
+                .expect("schnorr sign");
+            NostrEventEnvelope {
+                id: hex::encode(id_bytes),
+                pubkey,
+                created_at,
+                kind,
+                tags,
+                content,
+                sig: hex::encode(sig.to_bytes()),
+            }
+        }
+
+        let clock = Arc::new(VirtualClock::new(1_750_100_000));
+        let rng = Arc::new(SeededDeterministicRng::new(9805));
+        let rt = AppRuntime::new_with_entropy(false, clock, rng.clone())
+            .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+        let personal_pk = rt
+            .provision_native_account(rng.as_ref(), "135790", "t-zap-prov")
+            .unwrap();
+        let words = rt
+            .security()
+            .wallet_words_for_backup("t-zap-w")
+            .unwrap()
+            .words()
+            .to_vec();
+        rt.complete_backup_quiz([0, 1, 2], [&words[0], &words[1], &words[2]], "t-zap-q")
+            .unwrap();
+
+        // Publish a LocalCommunity Townsquare post so we have a real target `e`-tag!
+        let post_id = match rt.execute_command(
+            RuntimeCommand::PublishTownsquarePost {
+                scope: RelayScope::LocalCommunity,
+                channel_h: "general".to_string(),
+                content: "Fresh coffee beans!".to_string(),
+                discount_percent: None,
+                origin_scope: None,
+                post_kind: None,
+                author_slot: None,
+                image_refs: vec![],
+                linked_listing_id: None,
+                discount_expires_at_unix: None,
+                event_title: None,
+                event_start_unix: None,
+                event_location_label: None,
+                pin_announcement: false,
+                reply_to_post_id: None,
+                reply_to_author_pubkey: None,
+            },
+            "t-zap-post",
+        ) {
+            RuntimeCommandResponse::Ok { message } => {
+                serde_json::from_str::<NostrEventEnvelope>(&message)
+                    .unwrap()
+                    .id
+            }
+            other => panic!("expected Ok post, got {other:?}"),
+        };
+
+        let lnurl_sk = SigningKey::from_bytes(&[0x41u8; 32]).unwrap();
+        let lnurl_pk = hex::encode(lnurl_sk.verifying_key().to_bytes());
+        let sender_sk = SigningKey::from_bytes(&[0x42u8; 32]).unwrap();
+        let sender_pk = hex::encode(sender_sk.verifying_key().to_bytes());
+        let active_comm = rt.communities.lock().unwrap().active();
+        rt.configure_active_community_lnurl_profile(
+            CommunityLnurlMode::SelfHostedCommunityLnurl,
+            "kijiji.example",
+            Some(lnurl_pk),
+            "t-zap-pin-comm",
+        )
+        .unwrap();
+
+        // Build valid signed LocalCommunity kind:9734 -> kind:9735 with exact BOLT11 description_hash & preimage
+        let inner_local = sign_ev(
+            &sender_sk,
+            1_750_100_000,
+            KIND_ZAP_REQUEST,
+            vec![
+                vec!["-".to_string()],
+                vec!["relays".to_string(), active_comm.relay_url.clone()],
+                vec!["amount".to_string(), "250000".to_string()],
+                vec!["p".to_string(), personal_pk.clone()],
+                vec!["e".to_string(), post_id.clone()],
+            ],
+            "Asante!".to_string(),
+        );
+        let inner_json = serde_json::to_string(&inner_local).unwrap();
+        let desc_hash: [u8; 32] = Sha256::digest(inner_json.as_bytes()).into();
+        let preimage = [0x99u8; 32];
+        let pay_hash: [u8; 32] = Sha256::digest(preimage).into();
+        let sig65 = [0x11u8; 65];
+        let bolt11 = encode_deterministic_bolt11_for_nip57_for_network(
+            BitcoinNetwork::Mainnet,
+            Some(250_000),
+            1_750_100_000,
+            3_600,
+            &pay_hash,
+            &desc_hash,
+            &sig65,
+        );
+        let receipt_local = sign_ev(
+            &lnurl_sk,
+            1_750_100_001,
+            KIND_ZAP_RECEIPT,
+            vec![
+                vec!["p".to_string(), personal_pk.clone()],
+                vec!["e".to_string(), post_id.clone()],
+                vec!["P".to_string(), sender_pk],
+                vec!["bolt11".to_string(), bolt11],
+                vec!["description".to_string(), inner_json],
+                vec!["preimage".to_string(), hex::encode(preimage)],
+            ],
+            String::new(),
+        );
+
+        // 1. Route drained receipt UNMODIFIED to LocalCommunity outbox & verify live zaps_sats == 250!
+        let known_priv = rt.communities.lock().unwrap().known_private_origins();
+        let routed_id = rt
+            .route_and_enqueue_drained_zap_receipt(
+                receipt_local.clone(),
+                &active_comm,
+                &known_priv,
+                &[],
+                "t-zap-route-local",
+            )
+            .expect("valid local zap receipt must route cleanly");
+        assert_eq!(routed_id, receipt_local.id);
+
+        // Verify unmodified outbox envelope has ZERO mutated outer tags and valid BIP-340 sig!
+        let outbox_ev = rt
+            .outbox
+            .lock()
+            .unwrap()
+            .snapshot()
+            .entries
+            .into_iter()
+            .find(|e| e.event.id == receipt_local.id)
+            .expect("routed 9735 must be queued in LocalCommunity outbox");
+        assert_eq!(outbox_ev.event.tags, receipt_local.tags);
+        verify_nostr_event_signature(&outbox_ev.event, "t-zap-sig-unmod").unwrap();
+
+        // Verify QueryTownsquareFeed & LoadTownsquareState project `zaps_sats == 250`!
+        let feed_dto: QueryTownsquareFeedResponseDto = match rt.execute_command(
+            RuntimeCommand::QueryTownsquareFeed {
+                scope: RelayScope::LocalCommunity,
+            },
+            "t-zap-q-feed",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected Ok feed, got {other:?}"),
+        };
+        let post_entry = feed_dto
+            .events
+            .iter()
+            .find(|e| e.event.id == post_id)
+            .expect("post present");
+        assert_eq!(post_entry.zaps_sats, 250);
+
+        // Re-ingesting the SAME payment_hash MUST deduplicate (stay 250, never 500)!
+        assert!(!rt.ingest_synced_zap_receipt_9735(
+            RelayScope::LocalCommunity,
+            &receipt_local,
+            "t-zap-dedup"
+        ));
+        assert_eq!(
+            rt.townsquare_chat
+                .lock()
+                .unwrap()
+                .zap_total_sats(RelayScope::LocalCommunity, &post_id),
+            250
+        );
+
+        // 2. Public zap receipt targeting a LocalCommunity post `e`-tag MUST be dropped fail-closed (NEG-01)!
+        let inner_leak = sign_ev(
+            &sender_sk,
+            1_750_100_010,
+            KIND_ZAP_REQUEST,
+            vec![
+                vec!["relays".to_string(), "wss://relay.damus.io".to_string()],
+                vec!["amount".to_string(), "50000".to_string()],
+                vec!["p".to_string(), personal_pk.clone()],
+                vec!["e".to_string(), post_id.clone()],
+            ],
+            "Leak attempt".to_string(),
+        );
+        let inner_leak_json = serde_json::to_string(&inner_leak).unwrap();
+        let desc_hash_leak: [u8; 32] = Sha256::digest(inner_leak_json.as_bytes()).into();
+        let preimage_leak = [0x88u8; 32];
+        let pay_hash_leak: [u8; 32] = Sha256::digest(preimage_leak).into();
+        let bolt11_leak = encode_deterministic_bolt11_for_nip57_for_network(
+            BitcoinNetwork::Mainnet,
+            Some(50_000),
+            1_750_100_010,
+            3_600,
+            &pay_hash_leak,
+            &desc_hash_leak,
+            &sig65,
+        );
+        let receipt_leak = sign_ev(
+            &lnurl_sk,
+            1_750_100_011,
+            KIND_ZAP_RECEIPT,
+            vec![
+                vec!["p".to_string(), personal_pk],
+                vec!["e".to_string(), post_id],
+                vec!["bolt11".to_string(), bolt11_leak],
+                vec!["description".to_string(), inner_leak_json],
+                vec!["preimage".to_string(), hex::encode(preimage_leak)],
+            ],
+            String::new(),
+        );
+        assert!(
+            rt.route_and_enqueue_drained_zap_receipt(
+                receipt_leak,
+                &active_comm,
+                &known_priv,
+                &["wss://relay.damus.io".to_string()],
+                "t-zap-route-leak",
+            )
+            .is_none(),
+            "public zap receipt targeting a LocalCommunity post MUST be dropped fail-closed"
+        );
+    }
+
+    #[test]
+    fn cr_fc_b3_resolve_desired_spark_lnurl_domain_mainnet_and_regtest() {
+        let mut comm = CommunityRegistryState::seeded().active();
+        comm.address_rail_mode = CommunityLnurlMode::BreezManagedCustomDomain;
+        comm.lnurl_domain = "pay.kilifi-coop.org".to_string();
+
+        let alias_rec = BoundLightningAddressRecord {
+            slot: ProfileSlot::Personal,
+            handle: "grace".to_string(),
+            domain: "pay.kilifi-coop.org".to_string(),
+            lud16: "grace@pay.kilifi-coop.org".to_string(),
+            state: LightningAddressState::ActiveSparkBound,
+            address_rail_mode: CommunityLnurlMode::BreezManagedCustomDomain,
+            reserved_until_unix: None,
+            updated_at_unix: 1_750_000_000,
+            payout_target_changed_at_unix: None,
+            prior_community_handle: Some("grace".to_string()),
+            permanent_lud16: Some("grace@getkijiji.com".to_string()),
+            community_alias_lud16: Some("grace@pay.kilifi-coop.org".to_string()),
+            community_alias_domain: Some("pay.kilifi-coop.org".to_string()),
+            community_alias_mode: Some(CommunityLnurlMode::BreezManagedCustomDomain),
+            active_address_source: ActiveLightningAddressSource::CommunityAlias,
+            fallback_notice: None,
+        };
+
+        // 1. Regtest (`is_mainnet == false`) ALWAYS resolves to None
+        assert_eq!(
+            AppRuntime::resolve_desired_spark_lnurl_domain(
+                false,
+                &comm,
+                Some(&alias_rec),
+                "t-b3-regtest"
+            )
+            .unwrap(),
+            None
+        );
+
+        // 2. Mainnet + Mode-B + opted-in CommunityAlias -> validated community domain
+        assert_eq!(
+            AppRuntime::resolve_desired_spark_lnurl_domain(
+                true,
+                &comm,
+                Some(&alias_rec),
+                "t-b3-modeb"
+            )
+            .unwrap(),
+            Some("pay.kilifi-coop.org".to_string())
+        );
+
+        // 3. Mainnet + PermanentKijiji active -> pinned neutral platform domain ("getkijiji.com")
+        let mut perm_rec = alias_rec.clone();
+        perm_rec.active_address_source = ActiveLightningAddressSource::PermanentKijiji;
+        assert_eq!(
+            AppRuntime::resolve_desired_spark_lnurl_domain(
+                true,
+                &comm,
+                Some(&perm_rec),
+                "t-b3-perm"
+            )
+            .unwrap(),
+            Some("getkijiji.com".to_string())
+        );
+
+        // 4. Mainnet + Mode-A SelfHostedCommunityLnurl -> NEVER overrides Spark SDK lnurl_domain (stays "getkijiji.com")
+        let mut mode_a_comm = comm.clone();
+        mode_a_comm.address_rail_mode = CommunityLnurlMode::SelfHostedCommunityLnurl;
+        assert_eq!(
+            AppRuntime::resolve_desired_spark_lnurl_domain(
+                true,
+                &mode_a_comm,
+                Some(&alias_rec),
+                "t-b3-modea"
+            )
+            .unwrap(),
+            Some("getkijiji.com".to_string())
+        );
+
+        // 5. Mainnet + Mode-B attempting hosted `breez.tips` -> fails closed (`WalletLnurlSsrfBlocked`)
+        let mut evil_comm = comm;
+        evil_comm.lnurl_domain = "breez.tips".to_string();
+        let mut evil_rec = alias_rec;
+        evil_rec.community_alias_domain = Some("breez.tips".to_string());
+        assert_eq!(
+            AppRuntime::resolve_desired_spark_lnurl_domain(
+                true,
+                &evil_comm,
+                Some(&evil_rec),
+                "t-b3-breeztips"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::WalletLnurlSsrfBlocked
+        );
+    }
+
+    #[test]
+    fn sec_fc_post_02_route_and_enqueue_drained_zap_receipt_rejects_all_5_malformed_or_spoofed_vectors()
+    {
+        use core_protocol_engine::nip57::encode_deterministic_bolt11_for_nip57_for_network;
+
+        fn sign_ev(
+            sk: &SigningKey,
+            created_at: i64,
+            kind: u16,
+            tags: Vec<Vec<String>>,
+            content: String,
+        ) -> NostrEventEnvelope {
+            let pubkey = hex::encode(sk.verifying_key().to_bytes());
+            let serialized =
+                serde_json::json!([0, pubkey, created_at, kind, tags, content]).to_string();
+            let id_bytes: [u8; 32] = Sha256::digest(serialized.as_bytes()).into();
+            let aux = [0x6Bu8; 32];
+            let sig = sk
+                .sign_prehash_with_aux_rand(&id_bytes, &aux)
+                .expect("schnorr sign");
+            NostrEventEnvelope {
+                id: hex::encode(id_bytes),
+                pubkey,
+                created_at,
+                kind,
+                tags,
+                content,
+                sig: hex::encode(sig.to_bytes()),
+            }
+        }
+
+        let clock = Arc::new(VirtualClock::new(1_750_200_000));
+        let rng = Arc::new(SeededDeterministicRng::new(9812));
+        let rt = AppRuntime::new_with_entropy(false, clock, rng.clone())
+            .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+        let recip_sk = SigningKey::from_bytes(&[0x51u8; 32]).unwrap();
+        let recip_pk = hex::encode(recip_sk.verifying_key().to_bytes());
+        let lnurl_sk = SigningKey::from_bytes(&[0x52u8; 32]).unwrap();
+        let lnurl_pk = hex::encode(lnurl_sk.verifying_key().to_bytes());
+        let sender_sk = SigningKey::from_bytes(&[0x53u8; 32]).unwrap();
+        let sender_pk = hex::encode(sender_sk.verifying_key().to_bytes());
+
+        let _own_pk = rt
+            .provision_native_account(rng.as_ref(), "135790", "t-p02-prov")
+            .unwrap();
+        let words = rt
+            .security()
+            .wallet_words_for_backup("t-p02-w")
+            .unwrap()
+            .words()
+            .to_vec();
+        rt.complete_backup_quiz([0, 1, 2], [&words[0], &words[1], &words[2]], "t-p02-q")
+            .unwrap();
+        let active_comm = rt
+            .configure_active_community_lnurl_profile(
+                CommunityLnurlMode::SelfHostedCommunityLnurl,
+                "kijiji.example",
+                Some(lnurl_pk),
+                "t-p02-pin",
+            )
+            .unwrap();
+        let known_priv = rt.communities.lock().unwrap().known_private_origins();
+        let pub_relays = vec!["wss://relay.damus.io".to_string()];
+        let target_e = "a".repeat(64);
+        let wrong_e = "b".repeat(64);
+        let sig65 = [0x22u8; 65];
+        let preimage = [0x77u8; 32];
+        let pay_hash: [u8; 32] = Sha256::digest(preimage).into();
+
+        // Helper for building LocalCommunity inner 9734
+        let inner_local = sign_ev(
+            &sender_sk,
+            1_750_200_000,
+            KIND_ZAP_REQUEST,
+            vec![
+                vec!["-".to_string()],
+                vec!["relays".to_string(), active_comm.relay_url.clone()],
+                vec!["amount".to_string(), "250000".to_string()],
+                vec!["p".to_string(), recip_pk.clone()],
+                vec!["e".to_string(), target_e.clone()],
+            ],
+            "Local zap".to_string(),
+        );
+        let inner_local_json = serde_json::to_string(&inner_local).unwrap();
+        let inner_local_hash: [u8; 32] = Sha256::digest(inner_local_json.as_bytes()).into();
+
+        // (a) Mismatched BOLT11 description_hash -> dropped (None, 0 outbox entries)
+        let bad_desc_hash = [0xEEu8; 32];
+        let bolt11_bad_desc = encode_deterministic_bolt11_for_nip57_for_network(
+            BitcoinNetwork::Mainnet,
+            Some(250_000),
+            1_750_200_000,
+            3_600,
+            &pay_hash,
+            &bad_desc_hash,
+            &sig65,
+        );
+        let rcpt_bad_desc = sign_ev(
+            &lnurl_sk,
+            1_750_200_001,
+            KIND_ZAP_RECEIPT,
+            vec![
+                vec!["p".to_string(), recip_pk.clone()],
+                vec!["e".to_string(), target_e.clone()],
+                vec!["P".to_string(), sender_pk.clone()],
+                vec!["bolt11".to_string(), bolt11_bad_desc],
+                vec!["description".to_string(), inner_local_json.clone()],
+                vec!["preimage".to_string(), hex::encode(preimage)],
+            ],
+            String::new(),
+        );
+        assert!(rt
+            .route_and_enqueue_drained_zap_receipt(
+                rcpt_bad_desc,
+                &active_comm,
+                &known_priv,
+                &pub_relays,
+                "t-p02-a",
+            )
+            .is_none());
+        assert_eq!(rt.outbox.lock().unwrap().len(), 0);
+
+        // (b) Sub-sat amount_msat < 1_000 (500 msat) -> dropped (None, 0 outbox entries)
+        let inner_subsat = sign_ev(
+            &sender_sk,
+            1_750_200_002,
+            KIND_ZAP_REQUEST,
+            vec![
+                vec!["-".to_string()],
+                vec!["relays".to_string(), active_comm.relay_url.clone()],
+                vec!["amount".to_string(), "500".to_string()],
+                vec!["p".to_string(), recip_pk.clone()],
+                vec!["e".to_string(), target_e.clone()],
+            ],
+            String::new(),
+        );
+        let inner_subsat_json = serde_json::to_string(&inner_subsat).unwrap();
+        let inner_subsat_hash: [u8; 32] = Sha256::digest(inner_subsat_json.as_bytes()).into();
+        let bolt11_subsat = encode_deterministic_bolt11_for_nip57_for_network(
+            BitcoinNetwork::Mainnet,
+            Some(500),
+            1_750_200_002,
+            3_600,
+            &pay_hash,
+            &inner_subsat_hash,
+            &sig65,
+        );
+        let rcpt_subsat = sign_ev(
+            &lnurl_sk,
+            1_750_200_003,
+            KIND_ZAP_RECEIPT,
+            vec![
+                vec!["p".to_string(), recip_pk.clone()],
+                vec!["e".to_string(), target_e.clone()],
+                vec!["bolt11".to_string(), bolt11_subsat],
+                vec!["description".to_string(), inner_subsat_json],
+                vec!["preimage".to_string(), hex::encode(preimage)],
+            ],
+            String::new(),
+        );
+        assert!(rt
+            .route_and_enqueue_drained_zap_receipt(
+                rcpt_subsat,
+                &active_comm,
+                &known_priv,
+                &pub_relays,
+                "t-p02-b",
+            )
+            .is_none());
+        assert_eq!(rt.outbox.lock().unwrap().len(), 0);
+
+        // (c) Wrong-network Regtest `lnbcrt` BOLT11 on Mainnet -> dropped (None, 0 outbox entries)
+        let bolt11_regtest = encode_deterministic_bolt11_for_nip57_for_network(
+            BitcoinNetwork::Regtest,
+            Some(250_000),
+            1_750_200_000,
+            3_600,
+            &pay_hash,
+            &inner_local_hash,
+            &sig65,
+        );
+        let rcpt_wrong_net = sign_ev(
+            &lnurl_sk,
+            1_750_200_004,
+            KIND_ZAP_RECEIPT,
+            vec![
+                vec!["p".to_string(), recip_pk.clone()],
+                vec!["e".to_string(), target_e.clone()],
+                vec!["bolt11".to_string(), bolt11_regtest],
+                vec!["description".to_string(), inner_local_json.clone()],
+                vec!["preimage".to_string(), hex::encode(preimage)],
+            ],
+            String::new(),
+        );
+        assert!(rt
+            .route_and_enqueue_drained_zap_receipt(
+                rcpt_wrong_net,
+                &active_comm,
+                &known_priv,
+                &pub_relays,
+                "t-p02-c",
+            )
+            .is_none());
+        assert_eq!(rt.outbox.lock().unwrap().len(), 0);
+
+        // (d) Mismatched outer vs inner `e` tag -> dropped (None, 0 outbox entries)
+        let bolt11_local_ok = encode_deterministic_bolt11_for_nip57_for_network(
+            BitcoinNetwork::Mainnet,
+            Some(250_000),
+            1_750_200_000,
+            3_600,
+            &pay_hash,
+            &inner_local_hash,
+            &sig65,
+        );
+        let rcpt_bad_e = sign_ev(
+            &lnurl_sk,
+            1_750_200_005,
+            KIND_ZAP_RECEIPT,
+            vec![
+                vec!["p".to_string(), recip_pk.clone()],
+                vec!["e".to_string(), wrong_e],
+                vec!["bolt11".to_string(), bolt11_local_ok],
+                vec!["description".to_string(), inner_local_json],
+                vec!["preimage".to_string(), hex::encode(preimage)],
+            ],
+            String::new(),
+        );
+        assert!(rt
+            .route_and_enqueue_drained_zap_receipt(
+                rcpt_bad_e,
+                &active_comm,
+                &known_priv,
+                &pub_relays,
+                "t-p02-d",
+            )
+            .is_none());
+        assert_eq!(rt.outbox.lock().unwrap().len(), 0);
+
+        // (e) Self-spoofed `receipt.pubkey == recipient_pubkey` on PublicInternational -> dropped (None, 0 outbox entries)
+        let inner_pub = sign_ev(
+            &sender_sk,
+            1_750_200_006,
+            KIND_ZAP_REQUEST,
+            vec![
+                vec!["relays".to_string(), "wss://relay.damus.io".to_string()],
+                vec!["amount".to_string(), "50000".to_string()],
+                vec!["p".to_string(), recip_pk.clone()],
+                vec!["e".to_string(), target_e.clone()],
+            ],
+            "Public zap".to_string(),
+        );
+        let inner_pub_json = serde_json::to_string(&inner_pub).unwrap();
+        let inner_pub_hash: [u8; 32] = Sha256::digest(inner_pub_json.as_bytes()).into();
+        let bolt11_pub = encode_deterministic_bolt11_for_nip57_for_network(
+            BitcoinNetwork::Mainnet,
+            Some(50_000),
+            1_750_200_006,
+            3_600,
+            &pay_hash,
+            &inner_pub_hash,
+            &sig65,
+        );
+        let rcpt_self_spoof = sign_ev(
+            &recip_sk, // receipt.pubkey == recipient_pubkey!
+            1_750_200_007,
+            KIND_ZAP_RECEIPT,
+            vec![
+                vec!["p".to_string(), recip_pk.clone()],
+                vec!["e".to_string(), target_e.clone()],
+                vec!["P".to_string(), sender_pk.clone()],
+                vec!["bolt11".to_string(), bolt11_pub.clone()],
+                vec!["description".to_string(), inner_pub_json.clone()],
+                vec!["preimage".to_string(), hex::encode(preimage)],
+            ],
+            String::new(),
+        );
+        assert!(rt
+            .route_and_enqueue_drained_zap_receipt(
+                rcpt_self_spoof,
+                &active_comm,
+                &known_priv,
+                &pub_relays,
+                "t-p02-e",
+            )
+            .is_none());
+        assert_eq!(rt.outbox.lock().unwrap().len(), 0);
+
+        // Positive control: genuine non-self-signed PublicInternational zap receipt targeting a non-local `e`-tag
+        // passes full verification and routes unmodified to `wss://relay.damus.io` (`len == 1`)!
+        let rcpt_pub_ok = sign_ev(
+            &lnurl_sk,
+            1_750_200_008,
+            KIND_ZAP_RECEIPT,
+            vec![
+                vec!["p".to_string(), recip_pk],
+                vec!["e".to_string(), target_e],
+                vec!["P".to_string(), sender_pk],
+                vec!["bolt11".to_string(), bolt11_pub],
+                vec!["description".to_string(), inner_pub_json],
+                vec!["preimage".to_string(), hex::encode(preimage)],
+            ],
+            String::new(),
+        );
+        let ok_id = rt
+            .route_and_enqueue_drained_zap_receipt(
+                rcpt_pub_ok.clone(),
+                &active_comm,
+                &known_priv,
+                &pub_relays,
+                "t-p02-pub-ok",
+            )
+            .expect("genuine PublicInternational zap receipt must route cleanly");
+        assert_eq!(ok_id, rcpt_pub_ok.id);
+        assert_eq!(rt.outbox.lock().unwrap().len(), 1);
     }
 }

@@ -15,9 +15,11 @@ use relay_server::{
     db::{init_relay_db_pool, validate_database_url_policy},
     map_merchants::{OsmOverpassSyncPort, PinnedHttpsOsmOverpassSync},
     map_tiles::{PinnedHttpsTileUpstream, RelayMapConfig, UnavailableTileUpstream},
+    platform_nip05::{build_platform_nip05_router, PlatformNip05State},
     startup_preflight::{
         parse_feature_flags_env_config, parse_lnurl_env_config, parse_metrics_bind_addr,
-        parse_trusted_proxy_ip, RelayServerConfig,
+        parse_platform_nip05_boot_config, parse_server_mode, parse_trusted_proxy_ip,
+        RelayServerConfig, ServerMode,
     },
     ws_transport::{
         build_metrics_router, build_router, parse_blossom_storage_env_config, RelayAppState,
@@ -284,9 +286,47 @@ fn build_boot_tile_upstream(
     }
 }
 
+/// Rejects `--issue-invite` CLI invocations unconditionally when `PCA_SERVER_MODE=platform_nip05`
+/// (`ADR-0006` §18.4, `SEC-FC-11`).
+fn reject_issue_invite_in_platform_mode(
+    mode: ServerMode,
+    cli_args: &[String],
+    trace_id: &str,
+) -> Result<(), DomainError> {
+    if mode == ServerMode::PlatformNip05 && cli_args.iter().any(|a| a == "--issue-invite") {
+        return Err(DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            "relay-server::main",
+            trace_id,
+        )
+        .with_detail("--issue-invite CLI is forbidden when PCA_SERVER_MODE=platform_nip05"));
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli_args: Vec<String> = env::args().skip(1).collect();
+
+    // ADR-0006 §18.4 / SEC-FC-11: Parse PCA_SERVER_MODE (default "relay") fail-closed with zero raw echo!
+    let server_mode = match parse_server_mode(get_env_fail_closed, "boot") {
+        Ok(mode) => mode,
+        Err(e) => {
+            emit_boot_error(
+                e.code,
+                "invalid PCA_SERVER_MODE configuration (expected 'relay' or 'platform_nip05')",
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if let Err(e) = reject_issue_invite_in_platform_mode(server_mode, &cli_args, "boot") {
+        emit_boot_error(
+            e.code,
+            "--issue-invite CLI is forbidden when PCA_SERVER_MODE=platform_nip05",
+        );
+        return ExitCode::FAILURE;
+    }
 
     // Slice M2.2b (`ARCH-M2S2B-001` §2.4): `--issue-invite` CLI subcommand (also rejects `--healthcheck` + `--issue-invite`!)
     match parse_issue_invite_cli(&cli_args, get_env_fail_closed) {
@@ -358,6 +398,66 @@ async fn main() -> ExitCode {
         } else {
             ExitCode::FAILURE
         };
+    }
+
+    // ADR-0006 §18.4 / SEC-FC-11: Dedicated neutral `platform_nip05` mode (`0` WS relay, `0` Blossom, `0` Admin API)
+    if server_mode == ServerMode::PlatformNip05 {
+        let platform_cfg = match parse_platform_nip05_boot_config(get_env_fail_closed, "boot") {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                emit_boot_error(
+                    e.code,
+                    "invalid platform_nip05 boot configuration (fail-closed pre-DB/pre-bind exit)",
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+        let Some(db_url) = get_env_fail_closed("PCA_DATABASE_URL") else {
+            emit_boot_error(
+                ErrorCode::RelayFailClosedMisconfigured,
+                "PCA_DATABASE_URL is required in platform_nip05 mode",
+            );
+            return ExitCode::FAILURE;
+        };
+        let pool = match init_relay_db_pool(&db_url, "boot").await {
+            Ok(p) => p,
+            Err(e) => {
+                emit_boot_error(e.code, "failed initializing platform_nip05 database pool");
+                return ExitCode::FAILURE;
+            }
+        };
+        let bind_addr = platform_cfg.bind_addr;
+        let state = PlatformNip05State::new(
+            pool.clone(),
+            platform_cfg,
+            Arc::new(RedactionGate::new()),
+            Arc::new(SystemClock),
+        );
+        let Ok(listener) = tokio::net::TcpListener::bind(bind_addr).await else {
+            pool.close().await;
+            emit_boot_error(
+                ErrorCode::RelayUnreachable,
+                "failed binding platform_nip05 TCP listener",
+            );
+            return ExitCode::FAILURE;
+        };
+        let (_shutdown_tx, shutdown_rx) = spawn_shutdown_signal();
+        let app = build_platform_nip05_router(state);
+        let serve_result = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(wait_for_shutdown(shutdown_rx))
+        .await;
+        pool.close().await;
+        if serve_result.is_err() {
+            emit_boot_error(
+                ErrorCode::RelayUnreachable,
+                "platform_nip05 Axum server exited with error",
+            );
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
     }
 
     let bind_addr = match get_env_fail_closed("PCA_BIND_ADDR") {
@@ -938,5 +1038,26 @@ mod tests {
                 ErrorCode::RelayFailClosedMisconfigured
             );
         }
+    }
+
+    #[test]
+    fn issue_invite_cli_is_rejected_in_platform_nip05_mode_and_permitted_in_relay_mode() {
+        let invite_args = vec![
+            "--issue-invite".to_string(),
+            "--role".to_string(),
+            "neighbor".to_string(),
+        ];
+        assert!(reject_issue_invite_in_platform_mode(ServerMode::Relay, &invite_args, "t-1").is_ok());
+        assert_eq!(
+            reject_issue_invite_in_platform_mode(ServerMode::PlatformNip05, &invite_args, "t-2")
+                .unwrap_err()
+                .code,
+            ErrorCode::RelayFailClosedMisconfigured
+        );
+        let health_args = vec!["--healthcheck".to_string()];
+        assert!(
+            reject_issue_invite_in_platform_mode(ServerMode::PlatformNip05, &health_args, "t-3")
+                .is_ok()
+        );
     }
 }

@@ -87,6 +87,8 @@ class _TrackingBatch1Facade extends FakeAppRuntimeFacade {
     String? idempotencyKey,
     ProfileSlot slot = ProfileSlot.personal,
     bool confirmedShopWallet = false,
+    int? maxFeeSats,
+    bool confirmedDustExitWarning = false,
   }) {
     if (requireSpendPinOnSend) {
       return const WalletOperationResult(
@@ -106,6 +108,8 @@ class _TrackingBatch1Facade extends FakeAppRuntimeFacade {
       idempotencyKey: idempotencyKey,
       slot: slot,
       confirmedShopWallet: confirmedShopWallet,
+      maxFeeSats: maxFeeSats,
+      confirmedDustExitWarning: confirmedDustExitWarning,
     );
   }
 
@@ -174,6 +178,7 @@ class _TrackingBatch1Facade extends FakeAppRuntimeFacade {
     int? relayPayoutTargetUpdatedAtUnix,
     String? confirmedTargetSha256,
     String? idempotencyKey,
+    int? maxFeeSats,
   }) {
     lastZapAmountSats = amountSats;
     lastZapComment = comment;
@@ -191,6 +196,7 @@ class _TrackingBatch1Facade extends FakeAppRuntimeFacade {
       relayPayoutTargetUpdatedAtUnix: relayPayoutTargetUpdatedAtUnix,
       confirmedTargetSha256: confirmedTargetSha256,
       idempotencyKey: idempotencyKey,
+      maxFeeSats: maxFeeSats,
     );
   }
 }
@@ -904,12 +910,12 @@ void main() {
         expect(find.textContaining('Spark'), findsNothing);
 
         // Simulate app restart where bytes are null but persisted pinned Blossom pictureUrl/bannerUrl exist
-        // AND verify `@rindingvijk.com` renders `'Permanent Kijiji Address (always yours)'` (`COND-02`)!
+        // AND verify `@getkijiji.com` renders `'Permanent Kijiji Address (always yours)'` (`COND-02`)!
         final UserProfileModel basePersonal = facade.loadOwnProfile(isShop: false);
         facade.overrideOwnPersonalProfile = basePersonal.copyWith(
           clearPictureBytes: true,
           clearBannerBytes: true,
-          lud16: 'member@rindingvijk.com',
+          lud16: 'member@getkijiji.com',
           lud16State: Lud16States.activeSparkBound,
           pictureUrl:
               'https://media.kijiji.example/blossom/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',
@@ -1311,8 +1317,10 @@ void main() {
           find.byKey(const Key('settings_advanced_wallet_toggle')),
         );
         await tester.pumpAndSettle();
-        // Expanded on Personal slot -> still 0 sensitive locks!
-        expect(security.activeSensitiveLocks, equals(0));
+        // DC-FC3-06: Expanded Advanced Wallet Settings holds FLAG_SECURE on BOTH
+        // Personal AND Shop slots (protects Spark API Key Override + Shop Spend PIN)!
+        expect(security.activeSensitiveLocks, equals(1));
+        expect(transport.calls.last, isTrue);
 
         await tester.scrollUntilVisible(
           find.byKey(const Key('settings_external_ln_slot_shop')),
@@ -1343,15 +1351,23 @@ void main() {
         expect(security.activeSensitiveLocks, equals(1));
         expect(transport.calls.last, isTrue);
 
-        // Switch back to Personal slot -> releases FLAG_SECURE immediately!
+        // Switch back to Personal slot -> retains FLAG_SECURE while Spark API key override is open (`DC-FC3-06`)!
+        await tester.ensureVisible(
+          find.byKey(const Key('settings_external_ln_slot_personal')),
+        );
+        await tester.pumpAndSettle();
         await tester.tap(
           find.byKey(const Key('settings_external_ln_slot_personal')),
         );
         await tester.pumpAndSettle();
-        expect(security.activeSensitiveLocks, equals(0));
-        expect(transport.calls.last, isFalse);
+        expect(security.activeSensitiveLocks, equals(1));
+        expect(transport.calls.last, isTrue);
 
-        // Switch back to Shop slot -> re-acquires, then collapse card -> releases!
+        // Switch back to Shop slot -> stays protected, then collapse card -> releases cleanly!
+        await tester.ensureVisible(
+          find.byKey(const Key('settings_external_ln_slot_shop')),
+        );
+        await tester.pumpAndSettle();
         await tester.tap(
           find.byKey(const Key('settings_external_ln_slot_shop')),
         );
@@ -1361,7 +1377,11 @@ void main() {
 
         await tester.drag(
           find.byType(Scrollable).last,
-          const Offset(0, 180),
+          const Offset(0, 260),
+        );
+        await tester.pumpAndSettle();
+        await tester.ensureVisible(
+          find.byKey(const Key('settings_advanced_wallet_toggle')),
         );
         await tester.pumpAndSettle();
         await tester.tap(

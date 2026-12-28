@@ -18,6 +18,7 @@ import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
+import '../../l10n/app_strings.dart';
 import '../theme.dart';
 import '../widgets/blossom_image.dart';
 import '../widgets/photo_lightbox.dart';
@@ -595,6 +596,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
     final ScaffoldMessengerState? messenger =
         ScaffoldMessenger.maybeOf(rootContext);
     if (messenger != null) {
+      final AppLanguage lang = resolveAppLanguage(rootContext);
       messenger
         ..hideCurrentSnackBar()
         ..showSnackBar(
@@ -606,8 +608,16 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
             ),
             content: Text(
               res.success
-                  ? 'Zapped ${formatGroupedInt(picked.amountSats)} sats to ${profile.displayName}'
-                  : res.message,
+                  ? AppStrings.t(lang, 'zapped_n_sats').replaceAll(
+                      '{sats}',
+                      formatGroupedInt(picked.amountSats),
+                    )
+                  : friendlyWalletErrorMessage(
+                      lang,
+                      res.errorCode,
+                      res.message,
+                      true,
+                    ),
             ),
           ),
         );

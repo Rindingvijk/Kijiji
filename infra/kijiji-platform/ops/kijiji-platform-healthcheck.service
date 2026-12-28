@@ -1,0 +1,27 @@
+# Kijiji Neutral Platform VPS (`getkijiji.com`) — 5-Minute Non-Spending Healthcheck Service
+# Install on Ubuntu 24.04 VPS:
+#   sudo install -m 0750 infra/kijiji-platform/ops/kijiji-platform-healthcheck.sh /usr/local/sbin/kijiji-platform-healthcheck.sh
+#   sudo install -m 0644 infra/kijiji-platform/ops/kijiji-platform-healthcheck.{service,timer} /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now kijiji-platform-healthcheck.timer
+
+[Unit]
+Description=Kijiji Platform Non-Spending Healthcheck (/readyz, NIP-05, Docs, TLS >= 14d)
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/kijiji-platform/ops.env
+ExecStart=/usr/local/sbin/kijiji-platform-healthcheck.sh
+TimeoutStartSec=60s
+Nice=10
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+StandardOutput=journal
+StandardError=journal
