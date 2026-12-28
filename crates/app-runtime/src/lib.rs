@@ -7792,14 +7792,14 @@ impl AppRuntime {
         #[cfg(feature = "live-spark-sdk")]
         {
             let _ = (slot, idempotency_key, label, amount_sats);
-            return Err(DomainError::new(
+            Err(DomainError::new(
                 ErrorCode::WalletInvoiceMalformed,
                 "app-runtime",
                 trace_id,
             )
             .with_detail(
                 "synthetic mock credit_settled_receive is disabled when live-spark-sdk is enabled",
-            ));
+            ))
         }
         #[cfg(not(feature = "live-spark-sdk"))]
         {
@@ -17375,9 +17375,9 @@ impl AppRuntime {
                 "rail": rail_norm,
                 "address": address,
             });
-            return serde_json::to_string(&payload).map_err(|_| {
+            serde_json::to_string(&payload).map_err(|_| {
                 DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
-            });
+            })
         }
 
         // CRIT-01 (Fund-Safety): NEVER fall back to unspendable synthetic `bc1q...` / `spark1...`
@@ -20841,7 +20841,7 @@ fn stamp_trace(mut err: DomainError, trace_id: &str) -> DomainError {
 /// (`SEC-M23-07`, `LIGHTNING_ADDRESS_AND_NIP57_ZAPS.md` §2.1 #3):
 /// external Breez-signed `kind: 9735` receipts omit outer `["-"]` and instead carry `["-"]` inside
 /// their embedded `description` (`kind: 9734`) with a canonical community `relays` tag.
-#[cfg_attr(not(any(test, feature = "live-spark-sdk")), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 #[must_use]
 pub(crate) fn is_local_community_zap_receipt_protected(ev: &NostrEventEnvelope) -> bool {
     if ev.kind != KIND_ZAP_RECEIPT {
