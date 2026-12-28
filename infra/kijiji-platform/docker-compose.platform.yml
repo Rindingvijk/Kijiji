@@ -86,6 +86,7 @@ services:
       BREEZ_PROXY_SHARED_SECRET: "${BREEZ_PROXY_SHARED_SECRET:?set BREEZ_PROXY_SHARED_SECRET in .env.platform}"
     volumes:
       - ./Caddyfile.platform:/etc/caddy/Caddyfile:ro
+      - ${KIJIJI_WEBSITE_ROOT_DIR:-/srv/kijiji/website}:/srv/website:ro
       - ${KIJIJI_DOCS_ROOT_DIR:-/srv/kijiji/docs-site}:/srv/docs-site:ro
       - ${KIJIJI_DOWNLOAD_DIR:-/srv/kijiji/download}:/srv/download:ro
       - platform_caddy_data:/data

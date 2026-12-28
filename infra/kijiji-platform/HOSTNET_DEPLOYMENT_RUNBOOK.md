@@ -94,12 +94,14 @@ Create the static host directories and out-of-Git environment file with `0600` p
 
 ```bash
 sudo install -d -m 0700 /etc/kijiji-platform
-sudo install -d -m 0755 /srv/kijiji/docs-site/releases /srv/kijiji/download
+sudo install -d -m 0755 /srv/kijiji/website/releases /srv/kijiji/docs-site/releases /srv/kijiji/download
 sudo install -d -m 0700 /var/backups/kijiji-platform
 
-# Create an initial placeholder docs release using a RELATIVE symlink inside the parent mount
-# (`/srv/kijiji/docs-site:/srv/docs-site:ro`) so atomic flips take effect without restarting Caddy
-sudo install -d -m 0755 /srv/kijiji/docs-site/releases/initial
+# Create initial placeholder releases using RELATIVE symlinks inside the parent mounts
+# (`/srv/kijiji/website:/srv/website:ro` and `/srv/kijiji/docs-site:/srv/docs-site:ro`)
+# so atomic symlink flips take effect without restarting Caddy (`OPS-FC-01`)
+sudo install -d -m 0755 /srv/kijiji/website/releases/initial /srv/kijiji/docs-site/releases/initial
+sudo ln -sfn releases/initial /srv/kijiji/website/dist
 sudo ln -sfn releases/initial /srv/kijiji/docs-site/dist
 
 # Copy template strictly outside Git
@@ -164,23 +166,32 @@ sudo docker logs --tail 20 "$(sudo docker ps -q --filter status=running --filter
 
 ---
 
-## 4. Atomic Astro `docs-site/dist/` Rollout (`https://docs.getkijiji.com`)
+## 4. Atomic Astro Website & `docs-site/dist/` Rollout (`https://getkijiji.com/` & `https://docs.getkijiji.com/`)
 
-Deploy the initial static Astro `docs-site/dist/` bundle **before** running the first `kijiji-platform-healthcheck.service` verification so `https://docs.getkijiji.com/` immediately serves `HTTP 200`. Build `docs-site/dist/` cleanly offline on a build workstation, then publish atomically using timestamped release directories and a **relative** symlink (`dist -> releases/<REL_ID>`) inside `/srv/kijiji/docs-site` (zero partial-write windows, zero Caddy restart required):
+Deploy the static Kijiji website (`/srv/kijiji/website/dist`) and Astro Starlight docs (`/srv/kijiji/docs-site/dist`) **before** running the first `kijiji-platform-healthcheck.service` verification so both origins immediately serve `HTTP 200`. Build each static `dist/` bundle cleanly offline on a build workstation, then publish atomically using timestamped release directories and **relative** symlinks (`dist -> releases/<REL_ID>`) inside their mounted parent directories (zero partial-write windows, zero Caddy restart required):
 
 ```bash
 REL_ID="$(date -u +%Y%m%dT%H%M%SZ)"
-TARGET_DIR="/srv/kijiji/docs-site/releases/${REL_ID}"
 
-sudo install -d -m 0755 "${TARGET_DIR}"
-sudo rsync -a --delete --chmod=Du=rwx,Dg=rx,Do=rx,Fu=rw,Fg=r,Fo=r ./docs-site/dist/ "${TARGET_DIR}/"
+# 1. Static Kijiji Website (`https://getkijiji.com/`)
+WEB_TARGET="/srv/kijiji/website/releases/${REL_ID}"
+sudo install -d -m 0755 "${WEB_TARGET}"
+sudo rsync -a --delete --chmod=Du=rwx,Dg=rx,Do=rx,Fu=rw,Fg=r,Fo=r ./website-dist/ "${WEB_TARGET}/"
+sudo ln -sfn "releases/${REL_ID}" /srv/kijiji/website/dist
+curl -fsSI https://getkijiji.com/ | head -n 10
 
-# Atomic relative symlink flip (Caddy follows `/srv/docs-site/dist` dynamically without container restart)
+# 2. Static Astro Starlight Docs (`https://docs.getkijiji.com/`)
+DOCS_TARGET="/srv/kijiji/docs-site/releases/${REL_ID}"
+sudo install -d -m 0755 "${DOCS_TARGET}"
+sudo rsync -a --delete --chmod=Du=rwx,Dg=rx,Do=rx,Fu=rw,Fg=r,Fo=r ./docs-site/dist/ "${DOCS_TARGET}/"
 sudo ln -sfn "releases/${REL_ID}" /srv/kijiji/docs-site/dist
 curl -fsSI https://docs.getkijiji.com/ | head -n 10
 ```
 
-Retain the last 3 release directories under `/srv/kijiji/docs-site/releases/` for instant `< 1 s` relative-symlink rollback.
+> [!NOTE]
+> **Hash-Pinned CSP Maintenance (Zero `'unsafe-inline'` in `script-src`):** `Caddyfile.platform` pins exact SHA-256 hashes for every inline `<script>` and `<style>` block emitted by the static website (`@website_get`) and Astro Starlight docs (`docs.getkijiji.com`, plus `'wasm-unsafe-eval'` + `worker-src 'self'` for Pagefind WASM search). Whenever a website or docs rebuild changes any inline `<script>` or `<style>` block, recompute the exact SHA-256 CSP hashes, update `Caddyfile.platform`, validate via `caddy validate`, and reload `platform-edge-caddy`.
+
+Retain the last 3 release directories under `/srv/kijiji/website/releases/` and `/srv/kijiji/docs-site/releases/` for instant `< 1 s` relative-symlink rollback.
 
 ---
 
@@ -256,8 +267,9 @@ curl -fsSI "https://getkijiji.com/download/${APK_FILE}" | grep -iE '^(HTTP/|cont
   sudo docker compose -f infra/kijiji-platform/docker-compose.platform.yml \
     --env-file /etc/kijiji-platform/.env.platform up -d --no-build
   ```
-- **Rollback Astro `docs-site/dist/` (`< 1 s`, zero container restart):** flip the relative symlink back to the previous timestamped release directory:
+- **Rollback Static Website or Astro `docs-site/dist/` (`< 1 s`, zero container restart):** flip the relative symlink back to the previous timestamped release directory:
   ```bash
-  sudo ln -sfn "releases/<PREVIOUS_REL_ID>" /srv/kijiji/docs-site/dist
+  sudo ln -sfn "releases/<PREVIOUS_WEB_REL_ID>" /srv/kijiji/website/dist
+  sudo ln -sfn "releases/<PREVIOUS_DOCS_REL_ID>" /srv/kijiji/docs-site/dist
   ```
 - **Exit Sovereignty Escape Hatch (Mode B -> Mode A Self-Hosted `breez-lnurl`):** uncomment the 4-line `reverse_proxy breez-lnurl:8081` block in `Caddyfile.platform`, comment out `reverse_proxy https://breez.tips`, validate with `caddy validate`, and reload `platform-edge-caddy` with zero client downtime or handle migration!

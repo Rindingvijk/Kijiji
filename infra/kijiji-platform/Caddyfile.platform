@@ -123,14 +123,41 @@ https://{$PCA_PLATFORM_DOMAIN:getkijiji.com} {
 		file_server
 	}
 
-	# Fail-closed 404 on every unmatched path or disallowed method
-	handle {
+	# Block any disallowed `/download/*` path/method before static website fallback
+	@blocked_download_rest {
+		path /download /download/*
+	}
+	handle @blocked_download_rest {
 		respond 404
+	}
+
+	# Block dotfiles & path traversal (`/.git*`, `/.env*`, `/.htaccess`, other `/.well-known/*`, `..`)
+	# Placed strictly AFTER `@breez_lnurl` (`/.well-known/lnurlp/*`) and `@platform_nip05` (`/.well-known/nostr.json`).
+	@blocked_dotfiles {
+		path /.* /*/.* /*..*
+	}
+	handle @blocked_dotfiles {
+		respond 404
+	}
+
+	# Static Kijiji Marketing Website (`https://getkijiji.com/`): GET/HEAD only, hash-pinned CSP (zero `'unsafe-inline'` in `script-src`)
+	@website_get {
+		method GET HEAD
+	}
+	handle @website_get {
+		header Content-Security-Policy "default-src 'self'; script-src 'self' 'sha256-XdBXO/olaObvBtsiuYSzpd7afRAG/WoZaOoyHB4H9gE=' 'sha256-Rnc2Re34wmxmYmW+CBxp6rXopGKrK5rpT8x3uU3FDxs=' 'sha256-npFt2aFMudHjO32pSL2lz47K24CBiNK8iVEQa+miJ4k=' 'sha256-Ocv0DbKPNmoA2r2GfJ0M7vx1roZOnOPuSF8lU49L/iU=' 'sha256-FB3Ag4TWmJDk+i1cxiwwSMNwco/T6rr9UUAXLWLxGGc=' 'sha256-0G1d54EioD5I6nojXfYgkxhNsPIc7yKC3FTA6ocIy+Y=' 'sha256-guGscHZ6tG0r07jfyu3tLg15WXPpzNBaIZIZxG4RrzQ='; style-src 'self' 'sha256-5w16ky/Hae2gAPMRdhFnBNNQwNo8BYsV0w0ouhwkhkY='; style-src-attr 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+		root * /srv/website/dist
+		file_server
+	}
+
+	# Fail-closed 405 on disallowed methods for unmatched paths
+	handle {
+		respond 405
 	}
 }
 
 # ---------------------------------------------------------------------------
-# 2. Static Astro Documentation Portal (`https://docs.getkijiji.com`)
+# 2. Static Astro Starlight Documentation Portal (`https://docs.getkijiji.com`)
 # ---------------------------------------------------------------------------
 https://docs.{$PCA_PLATFORM_DOMAIN:getkijiji.com} {
 	import r3_privacy_access_log
@@ -141,12 +168,19 @@ https://docs.{$PCA_PLATFORM_DOMAIN:getkijiji.com} {
 
 	header {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
-		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+		Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'sha256-VWo5Wp4aqSj6nSgMpeAp9cKieaoIfwFUAunAVugI5gA=' 'sha256-f/zAUE74ucc3JYp4r4QQvkJofoQdkOIhHYK+jeZ6eko=' 'sha256-GkZBRnvSuhtx/cvzvukVkX2JJZW+DdPlVr7BX8Tefqo=' 'sha256-ijttFDel9I45Iy4QIFEAjeSz8jIoT+BkBu2/ERAo6DY=' 'sha256-w78n7W12c94ck4KhBCBA4NrjqkbDvSutqee+u+no0Tg=' 'sha256-8JLcQFZQruxl3jMUwogr3y5/GMmZPAc+j2mNi7gywmw=' 'sha256-9YPKRPlDWSzDLTFd2ymgbR36hwtVSzb6TjfD00W5B3Y=' 'sha256-wX2yOADeV+NMngflD5uYi3vl50SHC4sfM1EmylVjlX4=' 'sha256-7eCV4jtsr4t4knb3c4FCRPeu7GGZeOUGE3XvWix0XOQ='; worker-src 'self'; style-src 'self' 'sha256-5ko8CcJKr1L/cU/OQRJrg+1zLK7+t1AFie+mxQ34EYQ='; style-src-attr 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
 		Referrer-Policy "no-referrer"
 		X-Content-Type-Options "nosniff"
 		Permissions-Policy "geolocation=(), camera=(), microphone=(), payment=(), usb=()"
 	}
 	header -Server
+
+	@docs_blocked_dotfiles {
+		path /.* /*/.* /*..*
+	}
+	handle @docs_blocked_dotfiles {
+		respond 404
+	}
 
 	@docs_methods {
 		method GET HEAD
