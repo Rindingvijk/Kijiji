@@ -19,7 +19,8 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { verifyExportBuffer } from "./check_prod_ffi_exports.mjs";
 
-export const MAX_APK_BYTES = 35 * 1024 * 1024; // 35 MB per-ABI budget (ADR-0002 §7 #6)
+export const MAX_APK_BYTES = 35 * 1024 * 1024; // 35 MiB offline per-ABI budget (ADR-0002 §7 #6)
+export const MAX_SPARK_APK_BYTES = 50 * 1024 * 1024; // 50 MiB Spark regtest/mainnet per-ABI budget (Option B, uncompressed 16 KiB .so)
 export const REQUIRED_ABIS = Object.freeze(["arm64-v8a", "armeabi-v7a"]);
 
 const EOCD_SIG = 0x06054b50;
@@ -589,13 +590,19 @@ export function scanDexBufferForForbiddenClasses(dexBuf, entryName = "classes.de
 
 /**
  * Audits parsed APK entries for zero GMS/Firebase/Play blobs, strictly unsigned status,
- * required Flutter + Rust FFI binaries for `expectedAbi`, and `<= 35 MB` size cap.
+ * required Flutter + Rust FFI binaries for `expectedAbi`, and tiered size cap
+ * (`<= 35 MiB` offline baseline; `<= 50 MiB` Spark `regtest`/`mainnet`).
  */
 export function auditApkEntries(entries, expectedAbi, sizeOrOptions = 0, maybeOptions = {}) {
   const isObj = typeof sizeOrOptions === "object" && sizeOrOptions !== null;
   const totalApkBytes = isObj ? (sizeOrOptions.sizeBytes ?? 0) : sizeOrOptions;
   const options = isObj ? sizeOrOptions : maybeOptions;
   const hasApkSigBlock = Boolean(options.hasApkSigBlock || options.hasApkSigBlockV2Plus);
+  const maxApkBytes =
+    typeof options.maxApkBytes === "number" && options.maxApkBytes > 0
+      ? options.maxApkBytes
+      : MAX_APK_BYTES;
+  const budgetMiB = Math.round(maxApkBytes / (1024 * 1024));
 
   const errors = [];
   const names = new Set();
@@ -606,9 +613,9 @@ export function auditApkEntries(entries, expectedAbi, sizeOrOptions = 0, maybeOp
     );
   }
 
-  if (totalApkBytes > MAX_APK_BYTES) {
+  if (totalApkBytes > maxApkBytes) {
     errors.push(
-      `APK for ${expectedAbi} size (${totalApkBytes} B) exceeds 35 MB budget (${MAX_APK_BYTES} B)`,
+      `APK for ${expectedAbi} size (${totalApkBytes} B) exceeds ${budgetMiB} MiB (${budgetMiB} MB) budget (${maxApkBytes} B)`,
     );
   }
 
@@ -641,16 +648,17 @@ export function auditApkEntries(entries, expectedAbi, sizeOrOptions = 0, maybeOp
 
 /**
  * Full binary APK audit (`SEC-P5S4D-01`):
- *   1. ZIP Central Directory + unsigned v1/v2/v3/v4 + `<= 35 MB` + required entries
+ *   1. ZIP Central Directory + unsigned v1/v2/v3/v4 + tiered size cap (`<= 35 MiB` offline / `<= 50 MiB` Spark) + required entries
  *   2. Extracts EVERY `classes*.dex` (stored or deflated) and scans bytecode descriptors
  *   3. Extracts `lib/<expectedAbi>/libapp_runtime.so` and verifies genuine ELF64/ELF32
  *      dynamic export table (`17` prod / `0` test / `0` undeclared `pca_runtime_*` symbols)
  */
-export function auditApkBuffer(buf, expectedAbi, label = expectedAbi) {
+export function auditApkBuffer(buf, expectedAbi, label = expectedAbi, maxApkBytes = MAX_APK_BYTES) {
   const { entries, hasApkSigBlock, totalApkBytes } = parseZipCentralDirectory(buf);
   const entryAudit = auditApkEntries(entries, expectedAbi, {
     sizeBytes: totalApkBytes,
     hasApkSigBlockV2Plus: hasApkSigBlock,
+    maxApkBytes,
   });
   const errors = [...entryAudit.errors];
 
@@ -661,7 +669,7 @@ export function auditApkBuffer(buf, expectedAbi, label = expectedAbi) {
   } else {
     for (const dexEntry of dexEntries) {
       try {
-        const dexBuf = extractZipEntryBuffer(buf, dexEntry, MAX_APK_BYTES);
+        const dexBuf = extractZipEntryBuffer(buf, dexEntry, maxApkBytes);
         const dexScan = scanDexBufferForForbiddenClasses(dexBuf, `${label}:${dexEntry.name}`);
         if (!dexScan.ok) {
           errors.push(...dexScan.errors);
@@ -680,7 +688,7 @@ export function auditApkBuffer(buf, expectedAbi, label = expectedAbi) {
   const soEntry = entries.find((e) => e.name === expectedSoName);
   if (soEntry) {
     try {
-      const soBuf = extractZipEntryBuffer(buf, soEntry, MAX_APK_BYTES);
+      const soBuf = extractZipEntryBuffer(buf, soEntry, maxApkBytes);
       const elfRes = verifyExportBuffer(soBuf);
       elfFormat = elfRes.format;
       if (!elfRes.ok) {
@@ -711,12 +719,12 @@ export function auditApkBuffer(buf, expectedAbi, label = expectedAbi) {
 }
 
 /** Parses and fully audits an APK file on disk (ZIP + DEX bytecode + embedded ELF export table). */
-export function auditApkFile(apkPath, expectedAbi) {
+export function auditApkFile(apkPath, expectedAbi, maxApkBytes = MAX_APK_BYTES) {
   if (!fs.existsSync(apkPath)) {
     return { ok: false, entryCount: 0, dexCount: 0, elfFormat: null, errors: [`APK file not found: ${apkPath}`] };
   }
   const buf = fs.readFileSync(apkPath);
-  return auditApkBuffer(buf, expectedAbi, path.basename(apkPath));
+  return auditApkBuffer(buf, expectedAbi, path.basename(apkPath), maxApkBytes);
 }
 
 /**
@@ -908,6 +916,9 @@ export function auditNoCiSigningKeys(repoRoot) {
     if (!/\bPCA_REPRODUCIBLE_FOSS_MODE\b/.test(buildSh) || !/\bPCA_BREEZ_API_KEY\b/.test(buildSh)) {
       errors.push(".ci/reproducible-apk/build_reproducible_apk.sh must enforce the keyless GC5-09 PCA_BREEZ_API_KEY guard");
     }
+    if (!/\bMAX_APK_BYTES=36700160\b/.test(buildSh) || !/\bMAX_APK_BYTES=52428800\b/.test(buildSh)) {
+      errors.push(".ci/reproducible-apk/build_reproducible_apk.sh must enforce tiered Option B APK size ceilings (36700160 offline / 52428800 Spark)");
+    }
   }
 
   return { ok: errors.length === 0, scannedCount, errors };
@@ -984,7 +995,12 @@ function sleepSyncMs(ms) {
  *   - Byte-for-byte `SHA256SUMS.unsigned.txt` parity whenever present (or required)
  *   - Full binary audit (ZIP + every `classes*.dex` bytecode scan + embedded ELF64/ELF32 17-export check)
  */
-export function verifyTwoDirs(repoRoot, dirA, dirB, { requireManifest = false } = {}) {
+export function verifyTwoDirs(
+  repoRoot,
+  dirA,
+  dirB,
+  { requireManifest = false, maxApkBytes = MAX_APK_BYTES } = {},
+) {
   const staticAudit = auditNoCiSigningKeys(repoRoot);
   const digestCheck = compareBuildDigests(dirA, dirB);
   const apkErrors = [];
@@ -1025,7 +1041,7 @@ export function verifyTwoDirs(repoRoot, dirA, dirB, { requireManifest = false } 
     ]) {
       const apkPath = path.join(dir, fileName);
       if (fs.existsSync(apkPath)) {
-        const audit = auditApkFile(apkPath, abi);
+        const audit = auditApkFile(apkPath, abi, maxApkBytes);
         if (label === "build_A") {
           apkAudits[abi] = audit;
         }
@@ -1124,6 +1140,8 @@ function runDualDockerReproVerification(repoRoot, options) {
     );
   };
 
+  const maxApkBytes = options.sparkBuildMode === "offline" ? MAX_APK_BYTES : MAX_SPARK_APK_BYTES;
+
   try {
     // Run strictly sequentially to bound RAM/CPU and prove wall-clock independence (2s offset).
     runContainer("build_A", "repro-build-a", "/src-run-a", dirA);
@@ -1131,11 +1149,12 @@ function runDualDockerReproVerification(repoRoot, options) {
     runContainer("build_B", "repro-build-b", "/src-run-b", dirB);
 
     return {
-      ...verifyTwoDirs(repoRoot, dirA, dirB, { requireManifest: true }),
+      ...verifyTwoDirs(repoRoot, dirA, dirB, { requireManifest: true, maxApkBytes }),
       outRoot,
       dirA,
       dirB,
       sourceDateEpoch,
+      maxApkBytes,
     };
   } finally {
     if (autoCreatedOutRoot) {
@@ -1210,8 +1229,11 @@ if (isMain) {
       process.exit(0);
     }
 
+    const maxApkBytes = opts.sparkBuildMode === "offline" ? MAX_APK_BYTES : MAX_SPARK_APK_BYTES;
+    const budgetMiB = Math.round(maxApkBytes / (1024 * 1024));
+
     const res = opts.verifyDirs
-      ? verifyTwoDirs(repoRoot, opts.verifyDirs[0], opts.verifyDirs[1])
+      ? verifyTwoDirs(repoRoot, opts.verifyDirs[0], opts.verifyDirs[1], { maxApkBytes })
       : runDualDockerReproVerification(repoRoot, opts);
 
     if (!res.ok) {
@@ -1222,10 +1244,10 @@ if (isMain) {
     for (const abi of REQUIRED_ABIS) {
       const d = res.digestCheck.digests[abi];
       const a = res.apkAudits?.[abi];
-      const mb = (d.bytesA / (1024 * 1024)).toFixed(2);
+      const mib = (d.bytesA / (1024 * 1024)).toFixed(2);
       const dexInfo = a ? `, ${a.dexCount} DEX scanned, ${a.elfFormat} 17/0 exports` : "";
       console.log(
-        `PASS [GC5-09 ${abi}]: SHA-256(A) == SHA-256(B) == ${d.shaA} (${mb} MB <= 35 MB, 0 GMS/FCM, unsigned${dexInfo})`,
+        `PASS [GC5-09 ${abi}]: SHA-256(A) == SHA-256(B) == ${d.shaA} (${mib} MiB <= ${budgetMiB} MiB, 0 GMS/FCM, unsigned${dexInfo})`,
       );
     }
     if (res.manifestVerified) {

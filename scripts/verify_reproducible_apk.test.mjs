@@ -9,6 +9,7 @@ import { REQUIRED_PROD_EXPORTS, FORBIDDEN_TEST_EXPORTS } from "./check_prod_ffi_
 import {
   ALLOWED_FLUTTER_COMPILE_ONLY_PLAY_STUBS,
   MAX_APK_BYTES,
+  MAX_SPARK_APK_BYTES,
   assertKeylessFossEnvironment,
   auditApkBuffer,
   auditApkEntries,
@@ -364,6 +365,25 @@ test("auditApkEntries accepts clean unsigned FOSS APK and rejects GMS/Firebase, 
   const oversized = auditApkEntries(cleanEntriesForAbi("armeabi-v7a"), "armeabi-v7a", MAX_APK_BYTES + 1);
   assert.equal(oversized.ok, false);
   assert.match(oversized.errors[0], /35 MB/);
+
+  // Option B tiered Spark regtest/mainnet budget: accepts 46.5 MB (<= 50 MiB), fails closed on > 50 MiB
+  assert.equal(MAX_SPARK_APK_BYTES, 50 * 1024 * 1024);
+  const sparkWithinBudget = auditApkEntries(
+    cleanEntriesForAbi("arm64-v8a"),
+    "arm64-v8a",
+    46_540_000,
+    { maxApkBytes: MAX_SPARK_APK_BYTES },
+  );
+  assert.equal(sparkWithinBudget.ok, true, sparkWithinBudget.errors.join("; "));
+
+  const sparkOversized = auditApkEntries(
+    cleanEntriesForAbi("arm64-v8a"),
+    "arm64-v8a",
+    MAX_SPARK_APK_BYTES + 1,
+    { maxApkBytes: MAX_SPARK_APK_BYTES },
+  );
+  assert.equal(sparkOversized.ok, false);
+  assert.match(sparkOversized.errors[0], /50 MiB/);
 });
 
 test("SEC-P5S4D-01 Option A: auditApkBuffer enforces fail-closed DEX class_defs + exact 11-stub Set + ELF64/ELF32 exports", () => {

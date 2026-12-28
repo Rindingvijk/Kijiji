@@ -43,20 +43,20 @@ The Tier-1 hermetic container builder (`.ci/reproducible-apk/Dockerfile`, target
 
 ### 1.1.1 `PCA_SPARK_BUILD_MODE` Matrix, Keyless `GC5-09` FOSS Lane vs. Official Mainnet Lane (`CR-P3-07`, `SEC-FC-07`)
 
-`.ci/reproducible-apk/build_reproducible_apk.sh` enforces a strict fail-closed build-mode selector and `<= 35 MB` (`36,700,160` bytes) per-ABI APK size budget (`ADR-0002` §7 #6) on BOTH `arm64-v8a` and `armeabi-v7a`:
+`.ci/reproducible-apk/build_reproducible_apk.sh` enforces a strict fail-closed build-mode selector and Founder-approved **Option B tiered per-ABI APK size budget** (`ADR-0002` §7 #6, keeping `useLegacyPackaging = false` for Android 15+ 16 KiB `.so` page alignment) on BOTH `arm64-v8a` and `armeabi-v7a`: **`<= 35 MiB`** (`36,700,160` bytes) for `offline` builds and **`<= 50 MiB`** (`52,428,800` bytes) for Spark-enabled `regtest`/`mainnet` builds (`breez-sdk-spark 0.29.0` uncompressed `.so` libs):
 
-| `PCA_SPARK_BUILD_MODE` | Rust `app-runtime` Features | Required Confirmation Gate | `PCA_BREEZ_API_KEY` Policy (`CR-P3-07`) | Intended Use |
-|---|---|---|---|---|
-| **`offline`** *(default)* | `--features live-network` (`0` Spark crates) | None | **MUST be unset/empty** (fails closed if set) | Baseline `GC5-09` hermetic reproducible FOSS verification & Slice 5.4d parity |
-| **`regtest`** | `--features live-spark-sdk` (`LiveSparkNetwork::Regtest`, `0` real Mainnet sats) | None | Optional runtime env injected silently via `--dart-define` ONLY when `PCA_REPRODUCIBLE_FOSS_MODE=0`; **MUST be empty** when `PCA_REPRODUCIBLE_FOSS_MODE=1` | `GC5-05` Regtest 12-word recovery & Lightning/Zap sideload drills |
-| **`mainnet`** | `--features live-spark-mainnet` (`LiveSparkNetwork::Mainnet`) | **Fails closed unless `PCA_CONFIRM_GC5_10_MAINNET_BUILD=YES`** | Optional runtime env injected silently via `--dart-define` ONLY when `PCA_REPRODUCIBLE_FOSS_MODE=0`; **MUST be empty** in keyless `GC5-09` / F-Droid rebuilds | Post-`GC5-10` Human-approved official Mainnet RC release |
-| *Any other value* | *(none — aborts immediately)* | Fails closed (`exit 1`, zero raw env echo) | Forbidden | Fail-closed misconfiguration protection |
+| `PCA_SPARK_BUILD_MODE` | Rust `app-runtime` Features | Per-ABI Size Ceiling (`useLegacyPackaging = false`) | Required Confirmation Gate | `PCA_BREEZ_API_KEY` Policy (`CR-P3-07`) | Intended Use |
+|---|---|---|---|---|---|
+| **`offline`** *(default)* | `--features live-network` (`0` Spark crates) | **`<= 35 MiB`** (`36,700,160 B`) | None | **MUST be unset/empty** (fails closed if set) | Baseline `GC5-09` hermetic reproducible FOSS verification & Slice 5.4d parity |
+| **`regtest`** | `--features live-spark-sdk` (`LiveSparkNetwork::Regtest`, `0` real Mainnet sats) | **`<= 50 MiB`** (`52,428,800 B`) | None | Optional runtime env injected silently via `--dart-define` ONLY when `PCA_REPRODUCIBLE_FOSS_MODE=0`; **MUST be empty** when `PCA_REPRODUCIBLE_FOSS_MODE=1` | `GC5-05` Regtest 12-word recovery & Lightning/Zap sideload drills |
+| **`mainnet`** | `--features live-spark-mainnet` (`LiveSparkNetwork::Mainnet`) | **`<= 50 MiB`** (`52,428,800 B`) | **Fails closed unless `PCA_CONFIRM_GC5_10_MAINNET_BUILD=YES`** | Optional runtime env injected silently via `--dart-define` ONLY when `PCA_REPRODUCIBLE_FOSS_MODE=0`; **MUST be empty** in keyless `GC5-09` / F-Droid rebuilds | Post-`GC5-10` Human-approved official Mainnet RC release |
+| *Any other value* | *(none — aborts immediately)* | N/A | Fails closed (`exit 1`, zero raw env echo) | Forbidden | Fail-closed misconfiguration protection |
 
 > [!IMPORTANT]
 > **Keyless Reproducible FOSS (`GC5-09`) vs. Official `--dart-define` Mainnet Lane (`CR-P3-07`):**
 > - **Keyless Reproducible FOSS Lane (`PCA_REPRODUCIBLE_FOSS_MODE=1`, `scripts/verify_reproducible_apk.mjs`):** Fails closed if `PCA_BREEZ_API_KEY` is non-empty, guaranteeing **bit-for-bit reproducibility** by F-Droid and any independent rebuilder without needing a Breez API key. Users may supply or override their own Breez API key at runtime under **Settings -> Advanced Wallet** (RAM-only `Zeroizing<String>`, never persisted to SQLite/logs) or connect a sovereign `NIP-47` NWC wallet (`NIP-44`-only).
 > - **Official Signed Mainnet Release Lane (Optional `--dart-define`):** When the maintainer passes a runtime `PCA_BREEZ_API_KEY` during an explicit `PCA_SPARK_BUILD_MODE=mainnet` + `PCA_CONFIRM_GC5_10_MAINNET_BUILD=YES` build (`PCA_REPRODUCIBLE_FOSS_MODE=0`), `build_reproducible_apk.sh` forwards `--dart-define=PCA_BREEZ_API_KEY=...` silently to `flutter build apk` (NEVER committed to Git, NEVER baked into `Dockerfile` `ARG`/`ENV` or Docker layers, NEVER echoed to stdout/stderr/logs). Be transparent in release notes that `--dart-define` embeds this non-custodial client rate-limit token into compiled AOT `libapp.so` and remains runtime-overridable in Settings.
-> - **Per-ABI Size Budget (`<= 35 MB`):** Both `build_reproducible_apk.sh` and `scripts/verify_reproducible_apk.mjs` fail closed if either `foss-arm64-v8a-unsigned.apk` or `foss-armeabi-v7a-unsigned.apk` exceeds `36,700,160` bytes (`35 MiB`), including when compiled with `breez-sdk-spark`.
+> - **Option B Tiered Per-ABI Size Budget (`<= 35 MiB` offline / `<= 50 MiB` Spark):** Both `build_reproducible_apk.sh` and `scripts/verify_reproducible_apk.mjs` preserve `useLegacyPackaging = false` (16 KiB `.so` page alignment) and fail closed if either `foss-arm64-v8a-unsigned.apk` or `foss-armeabi-v7a-unsigned.apk` exceeds `36,700,160` bytes (`35 MiB`) in `offline` mode or `52,428,800` bytes (`50 MiB`) in Spark-enabled `regtest`/`mainnet` mode (`breez-sdk-spark 0.29.0`).
 
 ### 1.2 Sovereign `foss` Android Flavor Security Contract (`ADR-0002` §4)
 
@@ -66,7 +66,7 @@ Every `foss` release APK built under `apps/client_flutter/android/` MUST enforce
 3. **Key Custody & Anti-Extraction Manifest Hardening:** `android:allowBackup="false"`, `android:fullBackupContent="false"`, `android:usesCleartextTraffic="false"`, hardware-backed Android Keystore / StrongBox (`flutter_secure_storage`), and **`WindowManager.LayoutParams.FLAG_SECURE`** enforced on seed backup, recovery, and Spend PIN screens.
 4. **Unsigned Output Strictly Enforced in Builder:** `signingConfig = null` on the hermetic `foss` unsigned release build so the container emits `foss-arm64-v8a-unsigned.apk` and `foss-armeabi-v7a-unsigned.apk` with **`0` signature blocks**.
 5. **Production FFI Export Hygiene (`QA-FT2-06`, `SEC-P4S3-01`):** Embedded `lib/arm64-v8a/libapp_runtime.so` and `lib/armeabi-v7a/libapp_runtime.so` MUST export strictly **`17` production** symbols and **`0` test-only (`test_ffi_*`)** symbols.
-6. **Emerging-Market Per-ABI Size Budget (`ADR-0002` §7 #6):** Each split-ABI APK (`arm64-v8a` and `armeabi-v7a`) MUST stay **`<= 35 MB`** (`36,700,160` bytes) for 2G/3G distribution on `$60–$120` Android handsets.
+6. **Emerging-Market Tiered Per-ABI Size Budget (`ADR-0002` §7 #6, Founder-Approved Option B):** Each split-ABI APK (`arm64-v8a` and `armeabi-v7a`, with `useLegacyPackaging = false` for 16 KiB `.so` alignment) MUST stay **`<= 35 MiB`** (`36,700,160` bytes) in `offline` mode and **`<= 50 MiB`** (`52,428,800` bytes) in Spark-enabled `regtest`/`mainnet` mode (`breez-sdk-spark 0.29.0`).
 
 ---
 
@@ -86,7 +86,7 @@ To prove that two independent builds on different machines, directories, hostnam
 just verify-reproducible-apk
 ```
 
-`scripts/verify_reproducible_apk.mjs` automates the sequential `--network=none` dual-container runs (`--cap-drop=ALL --security-opt no-new-privileges:true`), compares `SHA-256(build_A) == SHA-256(build_B)` for both split-ABI APKs, enforces `<= 35 MB` per ABI and `0` v1/v2/v3/v4 signing blocks, scans decompressed `classes*.dex` bytecode for zero GMS/Firebase/MLKit/Play Core descriptors, and extracts/audits embedded `lib/<abi>/libapp_runtime.so` ELF64/ELF32 dynamic export tables (`17` prod / `0` test-harness exports) directly on the host.
+`scripts/verify_reproducible_apk.mjs` automates the sequential `--network=none` dual-container runs (`--cap-drop=ALL --security-opt no-new-privileges:true`), compares `SHA-256(build_A) == SHA-256(build_B)` for both split-ABI APKs, enforces the Option B tiered per-ABI budget (`<= 35 MiB` `offline` / `<= 50 MiB` Spark `regtest`/`mainnet`) and `0` v1/v2/v3/v4 signing blocks, scans decompressed `classes*.dex` bytecode for zero GMS/Firebase/MLKit/Play Core descriptors, and extracts/audits embedded `lib/<abi>/libapp_runtime.so` ELF64/ELF32 dynamic export tables (`17` prod / `0` test-harness exports) directly on the host.
 
 ### 2.3 Exact Manual Two-Container Verification Steps (Equivalent Under the Hood)
 
@@ -148,10 +148,12 @@ just verify-reproducible-apk
      echo "${abi}: build_A=${sha_a}  build_B=${sha_b}"
      test "${sha_a}" = "${sha_b}"
 
-     # 2. Per-ABI size budget <= 35 MB (36,700,160 bytes)
+     # 2. Option B tiered per-ABI size budget: <= 35 MiB (36,700,160 B) offline; <= 50 MiB (52,428,800 B) Spark regtest/mainnet
+     max_bytes=36700160
+     if [ "${PCA_SPARK_BUILD_MODE:-offline}" != "offline" ]; then max_bytes=52428800; fi
      bytes="$(wc -c < "out/repro/build_A/${apk}")"
-     echo "${abi}: size=${bytes} bytes (budget <= 36700160)"
-     test "${bytes}" -le 36700160
+     echo "${abi}: size=${bytes} bytes (budget <= ${max_bytes})"
+     test "${bytes}" -le "${max_bytes}"
    done
 
    # 3. Extract & inspect embedded lib/<abi>/libapp_runtime.so ELF64/ELF32 dynamic symbol tables

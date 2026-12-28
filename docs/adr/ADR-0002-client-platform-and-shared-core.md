@@ -1,6 +1,6 @@
 # ADR-0002: Client Platform, Multi-Surface Distribution & Shared Rust Core
 
-- **Status:** `Accepted` *(Phase 3 Gate Unanimous PASS; Approved by Human Operator Ramon Korpel — 2026-12-10)*
+- **Status:** `Accepted` *(Phase 3 Gate Unanimous PASS; Approved by Human Operator Ramon Korpel — 2026-12-10; Phase 5 Fase C §7 #6 Spark Per-ABI APK Size Budget Option B Addendum Approved by Human Operator Ramon Korpel — 2026-12-28)*
 - **Date:** `2026-12-10`
 - **Authors:** `architect`
 - **Reviewers:** `security-auditor`, `qa-strategist`, `deploy-ops`, `code-reviewer`, `design`
@@ -98,4 +98,4 @@ Evaluated transparently in [`PHASE_3_STACK_EVALUATION_MATRIX.md`](../planning/PH
 3. **FOSS APK Purity Audit (`SEC-EXP-04`):** Automated APK inspection confirms `foss` build contains `0` `com.google.android.gms` / Firebase / MLKit classes and boots cleanly on de-Googled Android with UnifiedPush or push-disabled.
 4. **Urdu RTL (Bundled Fonts — Zero `Ahem`) & WCAG AA Widget Tests (`QA-P3-02`):** Headless `flutter test --no-pub --concurrency=4` loads **bundled Urdu Nastaliq/Naskh + Latin test fonts** (strictly **no `Ahem` fallback**) and asserts `Directionality.rtl` mirroring + `TextDirection.ltr` isolation on sats/fiat, `lnbc...`, `npub...`, BIP-39 words, and bech32 addresses, `>= 44px` dock hit targets, and `>= 4.5:1` / `>= 3.0:1` contrast across all curated themes.
 5. **Compile-Time Acyclic DAG & Non-Clickable AI Output (`NEG-14` / `SEC-EXP-03`):** `cargo-tree` and Dart `import_lint` fail CI if `workshop`/`ai` modules touch any Tier-1 crate; widget test confirms `lightning:`/`nostr:`/`https://` strings inside `answer_plain_text` produce `0` interactive tap handlers.
-6. **Per-ABI Size Budget:** Release `arm64-v8a` and `armeabi-v7a` FOSS APKs stay `<= 35 MB` with Rust `opt-level = "z"`, `lto = true`, `strip = true`.
+6. **Per-ABI Size Budget (`Phase 5 Fase C Option B Addendum`, Approved by Human Operator Ramon Korpel — 2026-12-28):** Retaining `useLegacyPackaging = false` (uncompressed 16 KiB Android 15 direct `mmap` alignment with zero Play Store / extraction friction) and Rust `opt-level = "z"`, `lto = true`, `strip = true`: release `arm64-v8a` and `armeabi-v7a` FOSS APKs stay **`<= 35 MiB` (`36,700,160` bytes)** for `PCA_SPARK_BUILD_MODE=offline` builds, and **`<= 50 MiB` (`52,428,800` bytes)** per ABI for Spark-enabled (`PCA_SPARK_BUILD_MODE=regtest` and `mainnet`) builds compiling `breez-sdk-spark 0.29.0` *(live hermetic `--network=none` `GC5-09` measurement: `arm64-v8a` `46.54 MB` / `44.38 MiB` and `armeabi-v7a` `39.3 MB` with `17 prod / 0 test` ELF exports, where the three uncompressed native `.so` libraries `libapp_runtime.so` `17.09 MB` + `libflutter.so` `10.82 MB` + `libapp.so` `9.00 MB` alone total `36.91 MB`)*.

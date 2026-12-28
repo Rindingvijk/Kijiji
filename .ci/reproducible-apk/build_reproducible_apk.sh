@@ -17,23 +17,27 @@ PCA_OUT_DIR="${PCA_OUT_DIR:-/out}"
 PCA_SPARK_BUILD_MODE="${PCA_SPARK_BUILD_MODE:-offline}"
 PCA_REPRODUCIBLE_FOSS_MODE="${PCA_REPRODUCIBLE_FOSS_MODE:-0}"
 PCA_CONFIRM_GC5_10_MAINNET_BUILD="${PCA_CONFIRM_GC5_10_MAINNET_BUILD:-}"
-MAX_APK_BYTES=36700160
 WORK_DIR="/tmp/pca-work"
 GRADLE_TMP="/tmp/gradle-home"
 NDK_LLVM_BIN="/opt/android-sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
 ZIPALIGN="/opt/android-sdk/build-tools/36.0.0/zipalign"
 
-# Fail-closed PCA_SPARK_BUILD_MODE selector (`ADR-0006` §18.4, `SEC-FC-07`):
-#   - `offline` (default): `--features live-network` (`0` Spark crates; Slice 5.4d baseline)
-#   - `regtest`:           `--features live-spark-sdk` (`LiveSparkNetwork::Regtest`, GC5-05 drills)
-#   - `mainnet`:           FAILS CLOSED unless `PCA_CONFIRM_GC5_10_MAINNET_BUILD=YES` -> `--features live-spark-mainnet`
+# Fail-closed PCA_SPARK_BUILD_MODE selector & Option B tiered per-ABI APK size budget
+# (`ADR-0002` §7 #6, `ADR-0006` §18.4, `SEC-FC-07`):
+#   - `offline` (default): `--features live-network` (`0` Spark crates; <= 35 MiB / 36,700,160 B)
+#   - `regtest`:           `--features live-spark-sdk` (`LiveSparkNetwork::Regtest`, <= 50 MiB / 52,428,800 B)
+#   - `mainnet`:           FAILS CLOSED unless `PCA_CONFIRM_GC5_10_MAINNET_BUILD=YES` -> `--features live-spark-mainnet` (<= 50 MiB / 52,428,800 B)
 #   - anything else:       FAILS CLOSED (zero raw echo)
 case "${PCA_SPARK_BUILD_MODE}" in
   offline)
     RUST_FEATURES="live-network"
+    MAX_APK_BYTES=36700160
+    MAX_APK_MB_LABEL="35 MiB"
     ;;
   regtest)
     RUST_FEATURES="live-spark-sdk"
+    MAX_APK_BYTES=52428800
+    MAX_APK_MB_LABEL="50 MiB"
     ;;
   mainnet)
     if [[ "${PCA_CONFIRM_GC5_10_MAINNET_BUILD}" != "YES" ]]; then
@@ -41,6 +45,8 @@ case "${PCA_SPARK_BUILD_MODE}" in
       exit 1
     fi
     RUST_FEATURES="live-spark-mainnet"
+    MAX_APK_BYTES=52428800
+    MAX_APK_MB_LABEL="50 MiB"
     ;;
   *)
     echo "FATAL: unrecognized PCA_SPARK_BUILD_MODE (expected 'offline', 'regtest', or 'mainnet')" >&2
@@ -82,6 +88,7 @@ echo "PCA_SRC_DIR=${PCA_SRC_DIR}"
 echo "PCA_OUT_DIR=${PCA_OUT_DIR}"
 echo "PCA_SPARK_BUILD_MODE=${PCA_SPARK_BUILD_MODE}"
 echo "RUST_FEATURES=${RUST_FEATURES}"
+echo "MAX_APK_BUDGET=${MAX_APK_MB_LABEL} (${MAX_APK_BYTES} B)"
 echo "PCA_REPRODUCIBLE_FOSS_MODE=${PCA_REPRODUCIBLE_FOSS_MODE}"
 echo "BREEZ_KEY_INJECTED=${BREEZ_KEY_INJECTED}"
 echo "SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}"
@@ -199,7 +206,7 @@ for ABI in arm64-v8a armeabi-v7a; do
   "$ZIPALIGN" -c -P 16 4 "$FINAL_APK"
   APK_BYTES="$(wc -c < "$FINAL_APK")"
   if (( APK_BYTES > MAX_APK_BYTES )); then
-    echo "FATAL: ${ABI} APK size (${APK_BYTES} B) exceeds 35 MB budget (${MAX_APK_BYTES} B)" >&2
+    echo "FATAL: ${ABI} APK size (${APK_BYTES} B) exceeds ${MAX_APK_MB_LABEL} budget (${MAX_APK_BYTES} B)" >&2
     exit 1
   fi
   chmod 0644 "$FINAL_APK"
