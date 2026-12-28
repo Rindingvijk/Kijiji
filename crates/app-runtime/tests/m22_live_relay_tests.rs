@@ -207,6 +207,7 @@ struct LoopbackTransportState {
     sync_barrier_gate: Option<(
         tokio::sync::watch::Sender<bool>,
         tokio::sync::watch::Receiver<bool>,
+        tokio::sync::watch::Sender<bool>,
     )>,
 }
 
@@ -281,10 +282,16 @@ impl LoopbackLiveTransport {
         std::mem::take(&mut self.state.lock().unwrap().observed_pub_since)
     }
 
-    fn install_sync_gate(&self) -> tokio::sync::watch::Sender<bool> {
+    fn install_sync_gate(
+        &self,
+    ) -> (
+        tokio::sync::watch::Sender<bool>,
+        tokio::sync::watch::Receiver<bool>,
+    ) {
         let (tx, rx) = tokio::sync::watch::channel(false);
-        self.state.lock().unwrap().sync_barrier_gate = Some((tx.clone(), rx));
-        tx
+        let (entered_tx, entered_rx) = tokio::sync::watch::channel(false);
+        self.state.lock().unwrap().sync_barrier_gate = Some((tx.clone(), rx, entered_tx));
+        (tx, entered_rx)
     }
 
     fn lookup_http(&self, host: &str, trace_id: &str) -> Result<SocketAddr, DomainError> {
@@ -490,14 +497,16 @@ impl LiveNetworkTransport for LoopbackLiveTransport {
                 .observed_comm_since
                 .push((wss.clone(), since_unix));
             // Optional barrier gate to test mid-flight LockAndWipeSession epoch cancellation!
-            let gate_rx = self
+            let gate = self
                 .state
                 .lock()
                 .unwrap()
                 .sync_barrier_gate
                 .as_ref()
-                .map(|(_, rx)| rx.clone());
-            if let Some(mut rx) = gate_rx {
+                .map(|(_, rx, entered_tx)| (rx.clone(), entered_tx.clone()));
+            if let Some((mut rx, entered_tx)) = gate {
+                let initial_epoch = *cancel_rx.borrow();
+                let _ = entered_tx.send(true);
                 let mut wait_gate = std::pin::pin!(async {
                     while !*rx.borrow() {
                         if rx.changed().await.is_err() {
@@ -505,7 +514,12 @@ impl LiveNetworkTransport for LoopbackLiveTransport {
                         }
                     }
                 });
-                let mut wait_cancel = std::pin::pin!(cancel_rx.changed());
+                let mut wait_cancel = std::pin::pin!(async {
+                    if *cancel_rx.borrow() != initial_epoch {
+                        return;
+                    }
+                    let _ = cancel_rx.changed().await;
+                });
                 let cancelled = std::future::poll_fn(|cx| {
                     if wait_cancel.as_mut().poll(cx).is_ready() {
                         return std::task::Poll::Ready(true);
@@ -1577,7 +1591,7 @@ async fn neg_m22_03_admission_redeem_closed_purge_inbound_dos_and_epoch_cancel()
     // 6. Session Epoch mid-flight lock cancellation (`SEC-M22-SPEC-04`)
     let slow_transport = Arc::new(LoopbackLiveTransport::new());
     slow_transport.bind_ws_host("kilifi.circular.example", addr);
-    let _gate_tx = slow_transport.install_sync_gate();
+    let (_gate_tx, mut entered_rx) = slow_transport.install_sync_gate();
     let rt_cancel = Arc::new(
         AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
             .with_network_transport(slow_transport),
@@ -1607,14 +1621,24 @@ async fn neg_m22_03_admission_redeem_closed_purge_inbound_dos_and_epoch_cancel()
             "t-can-sync",
         )
     });
-    tokio::task::yield_now().await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        entered_rx.wait_for(|&entered| entered),
+    )
+    .await
+    .expect("timed out waiting for sync_community_relay_extended to enter barrier gate")
+    .expect("sync barrier entered watch channel closed unexpectedly");
     // LockAndWipeSession cancels the in-flight sync immediately and advances session_epoch!
     assert!(matches!(
         rt_cancel.execute_command(RuntimeCommand::LockAndWipeSession, "t-can-lock"),
         RuntimeCommandResponse::Ok { .. }
     ));
     assert!(rt_cancel.session_epoch() > epoch_before);
-    match sync_task.await.unwrap() {
+    match tokio::time::timeout(std::time::Duration::from_secs(5), sync_task)
+        .await
+        .expect("in-flight sync task MUST cancel within 5s after LockAndWipeSession")
+        .unwrap()
+    {
         RuntimeCommandResponse::Err { error } => {
             assert_eq!(error.code, ErrorCode::KeystoreUnavailable);
         }

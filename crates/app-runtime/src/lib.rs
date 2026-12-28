@@ -12266,6 +12266,9 @@ impl AppRuntime {
 
         let batch = if !pub_relays.is_empty() {
             let cancel_rx = self.cancel_tx.subscribe();
+            // SEC-M22-SPEC-04: Re-check session_epoch strictly AFTER subscribe() so a concurrent
+            // LockAndWipeSession cannot slip between `epoch` load and `cancel_tx.subscribe()`!
+            self.ensure_epoch_unchanged(epoch, trace_id)?;
             let net = Arc::clone(&self.network);
             let relays_owned = pub_relays.clone();
             let seed_ids_owned = seed_ids;
@@ -12611,6 +12614,9 @@ impl AppRuntime {
         let search_relays = build_nip50_search_relay_list(&known_priv, trace_id);
         let fetched_events = if !search_relays.is_empty() {
             let cancel_rx = self.cancel_tx.subscribe();
+            // SEC-M22-SPEC-04: Re-check session_epoch strictly AFTER subscribe() so a concurrent
+            // LockAndWipeSession cannot slip between `epoch` load and `cancel_tx.subscribe()`!
+            self.ensure_epoch_unchanged(epoch, trace_id)?;
             let net = Arc::clone(&self.network);
             let q_owned = trimmed.to_string();
             let tid = trace_id.to_string();
@@ -13911,6 +13917,9 @@ impl AppRuntime {
             };
 
             let cancel_rx = self.cancel_tx.subscribe();
+            // SEC-M22-SPEC-04: Re-check session_epoch strictly AFTER subscribe() so a concurrent
+            // LockAndWipeSession cannot slip between `epoch` load and `cancel_tx.subscribe()`!
+            self.ensure_epoch_unchanged(epoch, trace_id)?;
             let net = Arc::clone(&self.network);
             let relay_url = active_comm.relay_url.clone();
             let signer = self.make_nip42_signer(trace_id);
@@ -14038,6 +14047,7 @@ impl AppRuntime {
                     None
                 };
                 let c_rx = self.cancel_tx.subscribe();
+                self.ensure_epoch_unchanged(epoch, trace_id)?;
                 let n = Arc::clone(&self.network);
                 let p_url = pub_url.clone();
                 let p_tid = trace_id.to_string();
@@ -14050,8 +14060,8 @@ impl AppRuntime {
                 }
                 // ADR-0006 §14.3: Pull `kinds:[1]` filtered by followed public authors (<= 200) so `Following` tab shows real posts!
                 if !intl_followed_authors.is_empty() {
-                    self.ensure_epoch_unchanged(epoch, trace_id)?;
                     let c_rx_f = self.cancel_tx.subscribe();
+                    self.ensure_epoch_unchanged(epoch, trace_id)?;
                     let n_f = Arc::clone(&self.network);
                     let p_url_f = pub_url.clone();
                     let authors_owned = intl_followed_authors.clone();
@@ -14851,6 +14861,9 @@ impl AppRuntime {
 
         if publish_immediately_best_effort {
             let cancel_rx = self.cancel_tx.subscribe();
+            // SEC-M22-SPEC-04: Re-check session_epoch strictly AFTER subscribe() so a concurrent
+            // LockAndWipeSession cannot slip between `epoch` load and `cancel_tx.subscribe()`!
+            self.ensure_epoch_unchanged(epoch, trace_id).ok()?;
             let net = Arc::clone(&self.network);
             let relay_url = active_comm.relay_url.clone();
             let ev_clone = envelope.clone();
@@ -16541,6 +16554,9 @@ impl AppRuntime {
         let synced_live = if self.network.is_live_enabled() {
             let epoch = self.session_epoch.load(Ordering::SeqCst);
             let cancel_rx = self.cancel_tx.subscribe();
+            // SEC-M22-SPEC-04: Re-check session_epoch strictly AFTER subscribe() so a concurrent
+            // LockAndWipeSession cannot slip between `epoch` load and `cancel_tx.subscribe()`!
+            self.ensure_epoch_unchanged(epoch, trace_id)?;
             let net = Arc::clone(&self.network);
             let dom_owned = platform_domain.clone();
             let slot_owned = slot_str.to_string();
@@ -16630,6 +16646,9 @@ impl AppRuntime {
         let (released, synced_live) = if self.network.is_live_enabled() {
             let epoch = self.session_epoch.load(Ordering::SeqCst);
             let cancel_rx = self.cancel_tx.subscribe();
+            // SEC-M22-SPEC-04: Re-check session_epoch strictly AFTER subscribe() so a concurrent
+            // LockAndWipeSession cannot slip between `epoch` load and `cancel_tx.subscribe()`!
+            self.ensure_epoch_unchanged(epoch, trace_id)?;
             let net = Arc::clone(&self.network);
             let dom_owned = platform_domain.clone();
             let slot_owned = slot_str.to_string();
@@ -17173,6 +17192,9 @@ impl AppRuntime {
         if source != "spark" && self.network.is_live_enabled() {
             let epoch = self.session_epoch.load(Ordering::SeqCst);
             let cancel_rx = self.cancel_tx.subscribe();
+            // SEC-M22-SPEC-04: Re-check session_epoch strictly AFTER subscribe() so a concurrent
+            // LockAndWipeSession cannot slip between `epoch` load and `cancel_tx.subscribe()`!
+            self.ensure_epoch_unchanged(epoch, trace_id)?;
             let net = Arc::clone(&self.network);
             let tid = trace_id.to_string();
             if let Ok(quotes) = self.run_async(trace_id, async move {
