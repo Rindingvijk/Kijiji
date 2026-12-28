@@ -2683,6 +2683,19 @@ mod sdk_bridge {
                 }
             };
 
+            // GC5-05 / SEC-FC-06: Fail closed with `0` SSP roundtrips when an L1 cooperative exit
+            // omits an explicit user-approved `max_fee_sats` ceiling!
+            if validated.kind == LiveSparkTargetKind::BitcoinL1 && max_fee_sats.is_none() {
+                return Err(DomainError::new(
+                    ErrorCode::WalletFeeExceedsCap,
+                    MODULE_BOUNDARY,
+                    &canonical_key,
+                )
+                .with_detail(
+                    "L1 cooperative exit requires an explicit user-approved max_fee_sats ceiling",
+                ));
+            }
+
             let sdk = self.sdk_ref(&canonical_key)?;
 
             // 2. Atomic re-prepare immediately BEFORE write-ahead & broadcast (`SEC-FC-06`).
@@ -3070,15 +3083,16 @@ mod sdk_bridge {
         }
     }
 
-    enum RawSdkOutcome<T> {
+    pub(super) enum RawSdkOutcome<T> {
         Ok(T),
         SdkErr(breez_sdk_spark::SdkError),
         BoundaryErr(DomainError),
     }
 
-    fn run_on_owned_runtime_raw<F, T>(
+    pub(super) fn run_on_owned_runtime_raw_with_timeout<F, T>(
         runtime: &BackgroundShutdownRuntime,
         fut: F,
+        timeout: Duration,
         trace_id: &str,
     ) -> RawSdkOutcome<T>
     where
@@ -3089,8 +3103,10 @@ mod sdk_bridge {
             Ok(rt) => rt,
             Err(err) => return RawSdkOutcome::BoundaryErr(err),
         };
-        let timeout = Duration::from_secs(LIVE_SDK_CALL_TIMEOUT_SECS);
-        let exec = || match rt.block_on(tokio::time::timeout(timeout, fut)) {
+        // GC5-05: Construct `tokio::time::timeout(...)` strictly INSIDE `rt.block_on(async move { ... })`
+        // so synchronous non-Tokio callers (e.g. Dart/C-ABI FFI threads with no ambient Tokio reactor)
+        // never panic with "there is no reactor running"!
+        let exec = || match rt.block_on(async move { tokio::time::timeout(timeout, fut).await }) {
             Ok(Ok(val)) => RawSdkOutcome::Ok(val),
             Ok(Err(sdk_err)) => RawSdkOutcome::SdkErr(sdk_err),
             Err(_) => RawSdkOutcome::BoundaryErr(
@@ -3119,6 +3135,23 @@ mod sdk_bridge {
                 })
             })
         }
+    }
+
+    pub(super) fn run_on_owned_runtime_raw<F, T>(
+        runtime: &BackgroundShutdownRuntime,
+        fut: F,
+        trace_id: &str,
+    ) -> RawSdkOutcome<T>
+    where
+        F: std::future::Future<Output = Result<T, breez_sdk_spark::SdkError>> + Send,
+        T: Send,
+    {
+        run_on_owned_runtime_raw_with_timeout(
+            runtime,
+            fut,
+            Duration::from_secs(LIVE_SDK_CALL_TIMEOUT_SECS),
+            trace_id,
+        )
     }
 
     fn run_on_owned_runtime<F, T>(
@@ -4815,6 +4848,57 @@ mod tests {
             )
             .unwrap_err();
             assert_eq!(empty_err.code, ErrorCode::KeystoreUnavailable);
+        }
+
+        #[test]
+        fn gc5_05_run_on_owned_runtime_raw_works_on_plain_non_tokio_sync_thread() {
+            // Must execute on a plain synchronous OS thread (identical to Flutter C-ABI FFI)
+            // with NO ambient Tokio reactor!
+            assert!(
+                tokio::runtime::Handle::try_current().is_err(),
+                "test must run outside any ambient Tokio runtime"
+            );
+            let rt = sdk_bridge::BackgroundShutdownRuntime::new("t-gc5-sync-rt").unwrap();
+
+            // 1. Immediate Ok returns cleanly without panicking.
+            let ok_res = sdk_bridge::run_on_owned_runtime_raw(
+                &rt,
+                async { Ok::<u64, breez_sdk_spark::SdkError>(42) },
+                "t-gc5-sync-ok",
+            );
+            assert!(matches!(ok_res, sdk_bridge::RawSdkOutcome::Ok(42)));
+
+            // 2. Immediate SdkError propagates cleanly without panicking.
+            let err_res = sdk_bridge::run_on_owned_runtime_raw(
+                &rt,
+                async {
+                    Err::<u64, breez_sdk_spark::SdkError>(breez_sdk_spark::SdkError::InvalidInput(
+                        "synthetic-sync-err".to_string(),
+                    ))
+                },
+                "t-gc5-sync-err",
+            );
+            assert!(matches!(
+                err_res,
+                sdk_bridge::RawSdkOutcome::SdkErr(breez_sdk_spark::SdkError::InvalidInput(_))
+            ));
+
+            // 3. Bounded timeout executes inside `rt.block_on(async move { ... })` without
+            //    panicking and fails closed with `WalletSspUnreachable`.
+            let timeout_res = sdk_bridge::run_on_owned_runtime_raw_with_timeout(
+                &rt,
+                async {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    Ok::<u64, breez_sdk_spark::SdkError>(99)
+                },
+                std::time::Duration::from_millis(25),
+                "t-gc5-sync-timeout",
+            );
+            assert!(matches!(
+                timeout_res,
+                sdk_bridge::RawSdkOutcome::BoundaryErr(ref err)
+                    if err.code == ErrorCode::WalletSspUnreachable
+            ));
         }
     }
 }
