@@ -793,7 +793,9 @@ fn spark_wallet_test_harness_pending_settlement_mode_and_reconcile_parity() {
     );
     assert!(matches!(f_resp, RuntimeCommandResponse::Ok { .. }));
     assert_eq!(rt.query_wallet_snapshot().balance_sats, 38_000);
-    assert_eq!(rt.query_wallet_snapshot().available_balance_sats, 30_000);
+    // SEC-FC-02: Lightning PendingVerification reserves amount (8_000) + quoted fee (10) = 8_010 sats
+    // until reconciliation resolves to DefinitelyFailed and restores full 38_000 available_balance_sats.
+    assert_eq!(rt.query_wallet_snapshot().available_balance_sats, 29_990);
 
     let rf = rt.execute_command(
         RuntimeCommand::ReconcilePendingPayment {
