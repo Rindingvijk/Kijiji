@@ -20,6 +20,7 @@ import '../../application/app_runtime_facade.dart';
 import '../../application/classroom/lesson_audio_service.dart';
 import '../../application/classroom/lesson_markdown_parser.dart';
 import '../../application/screen_security_controller.dart';
+import '../../l10n/app_strings.dart';
 import '../theme.dart';
 import '../widgets/blossom_image.dart';
 import '../widgets/classroom_video_card.dart';
@@ -227,6 +228,9 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
       _syncedWithEducator = false;
       _unlockedCertificate = null;
       _pdfNotice = null;
+    } else if (oldWidget.course != widget.course) {
+      _liveCourse = widget.loadLatestCourse?.call(widget.lesson.courseId) ??
+          widget.course;
     }
   }
 
@@ -484,6 +488,9 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
               child: Row(
                 children: <Widget>[
                   Container(
+                    key: (liveCourse?.savedOffline ?? false)
+                        ? const Key('classroom_offline_lesson_badge')
+                        : const Key('classroom_lesson_badge'),
                     padding: const EdgeInsets.symmetric(
                       horizontal: 9,
                       vertical: 4,
@@ -492,9 +499,14 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
                       color: KijijiTokens.surfaceEditorialTint,
                       borderRadius: BorderRadius.circular(999),
                     ),
-                    child: const Text(
-                      'OFFLINE LESSON',
-                      style: TextStyle(
+                    child: Text(
+                      (liveCourse?.savedOffline ?? false)
+                          ? AppStrings.t(
+                              resolveAppLanguage(context),
+                              'offline_lesson_badge',
+                            )
+                          : 'LESSON',
+                      style: const TextStyle(
                         fontSize: 10,
                         fontWeight: FontWeight.w800,
                         letterSpacing: 0.6,
@@ -1161,7 +1173,7 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
               const KijijiStiftIcon(
                 StiftIconId.headphones,
                 size: 16,
-                color: KijijiTokens.accentBitcoin,
+                color: KijijiTokens.accentBitcoinInk,
               ),
               const SizedBox(width: 6),
               Expanded(
@@ -1393,7 +1405,7 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
                 child: const KijijiStiftIcon(
                   StiftIconId.file,
                   size: 20,
-                  color: KijijiTokens.accentBitcoin,
+                  color: KijijiTokens.accentBitcoinInk,
                 ),
               ),
               const SizedBox(width: 10),
@@ -1584,6 +1596,7 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
     required bool isSingleQuestion,
   }) {
     final String? selectedId = _selectedAnswers[question.id];
+    final bool isLockedPassed = _quizPassed;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
@@ -1597,54 +1610,126 @@ class _ClassroomLessonSheetState extends State<ClassroomLessonSheet> {
             color: KijijiTokens.inkPrimary,
           ),
         ),
+        if (isLockedPassed && qIdx == 0) ...<Widget>[
+          const SizedBox(height: 4),
+          Text(
+            AppStrings.t(resolveAppLanguage(context), 'quiz_locked_passed'),
+            key: const Key('classroom_quiz_locked_caption'),
+            style: const TextStyle(
+              fontSize: 11.5,
+              fontWeight: FontWeight.w700,
+              color: KijijiTokens.statusPositiveInk,
+            ),
+          ),
+        ],
         const SizedBox(height: 8),
         for (int cIdx = 0; cIdx < question.choices.length; cIdx++)
-          Padding(
-            padding: const EdgeInsets.only(bottom: 8),
-            child: Material(
-              color: selectedId == question.choices[cIdx].id
-                  ? KijijiTokens.surfaceSunGold
-                  : KijijiTokens.surfaceCardWhite,
-              borderRadius: BorderRadius.circular(12),
-              child: InkWell(
-                key: isSingleQuestion
-                    ? Key('classroom_choice_$cIdx')
-                    : Key('classroom_q_${qIdx}_choice_$cIdx'),
-                onTap: () => setState(() {
-                  _selectedAnswers[question.id] = question.choices[cIdx].id;
-                  _submittedWrong = false;
-                }),
-                borderRadius: BorderRadius.circular(12),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 10,
-                  ),
-                  child: Row(
-                    children: <Widget>[
-                      KijijiStiftIcon(
-                        selectedId == question.choices[cIdx].id
-                            ? StiftIconId.radioChecked
-                            : StiftIconId.radioOff,
-                        size: 18,
-                        color: KijijiTokens.surfaceEspresso,
+          Builder(
+            builder: (BuildContext _) {
+              final ClassroomQuizChoiceModel choice = question.choices[cIdx];
+              final bool isSelected = selectedId == choice.id;
+              final bool isCorrectChoice =
+                  choice.id == question.correctChoiceId;
+              final bool showCorrectHighlight =
+                  (isLockedPassed && isCorrectChoice) ||
+                      (_submittedWrong && isSelected && isCorrectChoice);
+              final bool showWrongHighlight =
+                  _submittedWrong && isSelected && !isCorrectChoice;
+
+              final Color tileBg = showCorrectHighlight
+                  ? KijijiTokens.statusPositiveTint
+                  : (showWrongHighlight
+                      ? KijijiTokens.statusDangerTint
+                      : (isSelected
+                          ? KijijiTokens.surfaceSunGold
+                          : KijijiTokens.surfaceCardWhite));
+              final StiftIconId leadingIcon = showCorrectHighlight
+                  ? StiftIconId.check
+                  : (showWrongHighlight
+                      ? StiftIconId.close
+                      : (isSelected
+                          ? StiftIconId.radioChecked
+                          : StiftIconId.radioOff));
+              final Color leadingColor = showCorrectHighlight
+                  ? KijijiTokens.statusPositiveInk
+                  : (showWrongHighlight
+                      ? KijijiTokens.statusDanger
+                      : KijijiTokens.surfaceEspresso);
+
+              return Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Material(
+                  color: tileBg,
+                  borderRadius: BorderRadius.circular(12),
+                  child: InkWell(
+                    key: isSingleQuestion
+                        ? Key('classroom_choice_$cIdx')
+                        : Key('classroom_q_${qIdx}_choice_$cIdx'),
+                    onTap: isLockedPassed
+                        ? null
+                        : () => setState(() {
+                              _selectedAnswers[question.id] = choice.id;
+                              _submittedWrong = false;
+                            }),
+                    borderRadius: BorderRadius.circular(12),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 10,
                       ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Text(
-                          question.choices[cIdx].text,
-                          style: const TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600,
-                            color: KijijiTokens.inkPrimary,
+                      child: Row(
+                        children: <Widget>[
+                          KijijiStiftIcon(
+                            leadingIcon,
+                            size: 18,
+                            color: leadingColor,
                           ),
-                        ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Text(
+                              choice.text,
+                              style: TextStyle(
+                                fontSize: 13,
+                                fontWeight: (showCorrectHighlight || isSelected)
+                                    ? FontWeight.w800
+                                    : FontWeight.w600,
+                                color: showWrongHighlight
+                                    ? KijijiTokens.statusDanger
+                                    : KijijiTokens.inkPrimary,
+                              ),
+                            ),
+                          ),
+                          if (showCorrectHighlight)
+                            Text(
+                              'Correct',
+                              key: Key(
+                                'classroom_q_${qIdx}_choice_${cIdx}_correct',
+                              ),
+                              style: const TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w800,
+                                color: KijijiTokens.statusPositiveInk,
+                              ),
+                            )
+                          else if (showWrongHighlight)
+                            Text(
+                              'Try again',
+                              key: Key(
+                                'classroom_q_${qIdx}_choice_${cIdx}_wrong',
+                              ),
+                              style: const TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w800,
+                                color: KijijiTokens.statusDanger,
+                              ),
+                            ),
+                        ],
                       ),
-                    ],
+                    ),
                   ),
                 ),
-              ),
-            ),
+              );
+            },
           ),
       ],
     );

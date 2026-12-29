@@ -406,8 +406,8 @@ class _HomeTabBodyState extends State<HomeTabBody> {
             key: const Key('home_backup_required_cta_btn'),
             onPressed: widget.onOpenBackupKit,
             style: FilledButton.styleFrom(
-              minimumSize: const Size(44, 40),
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              minimumSize: const Size(44, 44),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
             ),
             child: const Text(
               'Back Up',
@@ -450,7 +450,7 @@ class _HomeTabBodyState extends State<HomeTabBody> {
                 child: const KijijiStiftIcon(
                   StiftIconId.chatBubble,
                   size: 19,
-                  color: KijijiTokens.accentBitcoin,
+                  color: KijijiTokens.accentBitcoinInk,
                 ),
               ),
               const SizedBox(width: 12),

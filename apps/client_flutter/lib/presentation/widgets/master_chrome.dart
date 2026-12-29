@@ -522,9 +522,23 @@ class FloatingCappuccinoDock extends StatelessWidget {
               : (isNarrow ? 42.0 : 48.0);
           final double medallionRise = showLabels ? -4.0 : -11.0;
 
-          return Padding(
-            padding: outerMargin,
-            child: Container(
+          return DecoratedBox(
+            key: const Key('floating_dock_bottom_scrim'),
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: <Color>[
+                  KijijiTokens.surfacePaper.withValues(alpha: 0.0),
+                  KijijiTokens.surfacePaper.withValues(alpha: 0.88),
+                  KijijiTokens.surfacePaper,
+                ],
+                stops: const <double>[0.0, 0.48, 1.0],
+              ),
+            ),
+            child: Padding(
+              padding: outerMargin,
+              child: Container(
               key: const Key('pubky_mobile_dock'),
               height: dockHeight,
               padding: innerPadding,
@@ -606,14 +620,18 @@ class FloatingCappuccinoDock extends StatelessWidget {
                                   ),
                                 if (showLabels)
                                   Padding(
-                                    padding: const EdgeInsets.only(top: 1),
+                                    padding: const EdgeInsets.only(
+                                      top: 1,
+                                      left: 1,
+                                      right: 1,
+                                    ),
                                     child: Text(
                                       label,
                                       maxLines: 1,
                                       softWrap: false,
                                       overflow: TextOverflow.ellipsis,
                                       style: TextStyle(
-                                        fontSize: 10,
+                                        fontSize: 9.5,
                                         height: 1.1,
                                         fontWeight: selected
                                             ? FontWeight.w800
@@ -632,6 +650,7 @@ class FloatingCappuccinoDock extends StatelessWidget {
                   );
                 }).toList(),
               ),
+            ),
             ),
           );
         },
@@ -760,6 +779,24 @@ class KijijiSyncStatusPill extends StatelessWidget {
       return const SizedBox.shrink();
     }
 
+    final int localCount = status.pendingLocalOutboxCount;
+    final int publicCount = status.pendingPublicOutboxCount;
+    final bool hasSplitCounts = localCount > 0 || publicCount > 0;
+    final String splitQueuedLabel = !hasSplitCounts
+        ? '${status.pendingOutboxCount}'
+        : (localCount > 0 && publicCount > 0
+            ? '$localCount+$publicCount'
+            : (publicCount > 0
+                ? 'Public · $publicCount'
+                : 'Community · $localCount'));
+    final String splitQueuedSemantic = !hasSplitCounts
+        ? '${status.pendingOutboxCount} queued'
+        : (localCount > 0 && publicCount > 0
+            ? '$localCount community, $publicCount public queued'
+            : (publicCount > 0
+                ? '$publicCount public relay queued'
+                : '$localCount community relay queued'));
+
     final StiftIconId icon;
     final Color accentColor;
     final String label;
@@ -769,23 +806,29 @@ class KijijiSyncStatusPill extends StatelessWidget {
       case SyncConnectivityState.online:
         icon = StiftIconId.sync;
         accentColor = KijijiTokens.accentBitcoin;
-        label = '${status.pendingOutboxCount}';
-        semanticDescription = 'Syncing ${status.pendingOutboxCount} queued';
+        label = splitQueuedLabel;
+        semanticDescription = 'Syncing $splitQueuedSemantic';
       case SyncConnectivityState.syncing:
         icon = StiftIconId.sync;
         accentColor = KijijiTokens.accentBitcoin;
         label = status.pendingOutboxCount > 0
-            ? 'Syncing · ${status.pendingOutboxCount}'
+            ? (hasSplitCounts
+                ? splitQueuedLabel
+                : 'Syncing · ${status.pendingOutboxCount}')
             : 'Syncing';
-        semanticDescription = label;
+        semanticDescription = status.pendingOutboxCount > 0
+            ? 'Syncing $splitQueuedSemantic'
+            : 'Syncing';
       case SyncConnectivityState.offline:
         icon = StiftIconId.wifiOff;
         accentColor = KijijiTokens.surfaceSunGold;
         label = status.pendingOutboxCount > 0
-            ? 'Offline · ${status.pendingOutboxCount}'
+            ? (publicCount > 0 && localCount == 0
+                ? 'Public · $publicCount'
+                : 'Offline · ${status.pendingOutboxCount}')
             : 'Offline';
         semanticDescription = status.pendingOutboxCount > 0
-            ? 'Offline, ${status.pendingOutboxCount} queued'
+            ? 'Offline, $splitQueuedSemantic'
             : 'Offline';
       case SyncConnectivityState.disconnected:
         icon = StiftIconId.cloudOff;
@@ -805,39 +848,52 @@ class KijijiSyncStatusPill extends StatelessWidget {
           liveRegion: true,
           label: 'Sync status: $semanticDescription',
           child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 112),
-            child: Material(
-              color: KijijiTokens.surfaceEspressoElevated,
-              borderRadius: BorderRadius.circular(999),
-              child: InkWell(
-                key: const Key('kijiji_sync_status_pill'),
-                onTap: onTap,
+            constraints: const BoxConstraints(
+              minWidth: 44,
+              minHeight: 44,
+              maxWidth: 132,
+            ),
+            child: Center(
+              widthFactor: 1.0,
+              child: Material(
+                color: KijijiTokens.surfaceEspressoElevated,
                 borderRadius: BorderRadius.circular(999),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 6,
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: <Widget>[
-                      KijijiStiftIcon(icon, size: 14, color: accentColor),
-                      const SizedBox(width: 4),
-                      Flexible(
-                        child: Text(
-                          label,
-                          maxLines: 1,
-                          softWrap: false,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w700,
-                            color: KijijiTokens.inkOnEspresso,
-                            fontFeatures: KijijiTokens.tabularFigures,
-                          ),
-                        ),
+                child: InkWell(
+                  key: const Key('kijiji_sync_status_pill'),
+                  onTap: onTap,
+                  borderRadius: BorderRadius.circular(999),
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(
+                      minWidth: 44,
+                      minHeight: 44,
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 6,
                       ),
-                    ],
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          KijijiStiftIcon(icon, size: 14, color: accentColor),
+                          const SizedBox(width: 4),
+                          Flexible(
+                            child: Text(
+                              label,
+                              maxLines: 1,
+                              softWrap: false,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w700,
+                                color: KijijiTokens.inkOnEspresso,
+                                fontFeatures: KijijiTokens.tabularFigures,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
                   ),
                 ),
               ),

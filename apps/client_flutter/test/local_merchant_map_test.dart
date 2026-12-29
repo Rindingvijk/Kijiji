@@ -478,7 +478,11 @@ void main() {
         equals('Ruiru Bitcoin Roastery'),
       );
       expect(find.text('OpenStreetMap · No Kijiji account'), findsOneWidget);
-      expect(find.byKey(const Key('map_regional_unverified_notice')), findsOneWidget);
+      // P2: Deduplicated OSM disclaimer — no redundant second notice box on external OSM pins!
+      expect(
+        find.byKey(const Key('map_regional_unverified_notice')),
+        findsNothing,
+      );
       expect(find.byKey(const Key('map_selected_view_shop_btn')), findsNothing);
       expect(find.byKey(const Key('map_selected_pay_btn')), findsNothing);
 

@@ -398,6 +398,11 @@ void main() {
       );
       await tester.tap(find.byKey(const Key('market_price_unit_toggle_btn')));
       await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const Key('market_product_price_input')),
+        '3500',
+      );
+      await tester.pumpAndSettle();
       expect(
         find.byKey(const Key('market_sats_volatility_notice')),
         findsOneWidget,
@@ -1061,6 +1066,13 @@ void main() {
         find.byKey(const Key('market_product_name_input')),
         'Cargo Bike Rack',
       );
+      await tester.ensureVisible(
+        find.byKey(const Key('market_product_price_input')),
+      );
+      await tester.enterText(
+        find.byKey(const Key('market_product_price_input')),
+        '450',
+      );
       await tester.pumpAndSettle();
 
       // Submit WITHOUT selecting a category -> blocked with inline error!
@@ -1156,6 +1168,13 @@ void main() {
       await tester.ensureVisible(find.byKey(const Key('market_cat_solar_kits')));
       await tester.tap(find.byKey(const Key('market_cat_solar_kits')));
       await tester.pumpAndSettle();
+      await tester.ensureVisible(
+        find.byKey(const Key('market_product_price_input')),
+      );
+      await tester.enterText(
+        find.byKey(const Key('market_product_price_input')),
+        '1500',
+      );
       await tester.ensureVisible(
         find.byKey(const Key('market_publish_product_btn')),
       );

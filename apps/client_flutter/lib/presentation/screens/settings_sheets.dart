@@ -21,9 +21,379 @@ import '../../l10n/app_strings.dart';
 import '../theme.dart';
 import '../widgets/empty_state_sticker.dart';
 import '../widgets/pin_numpad_sheet.dart';
+import '../widgets/qr_code_view.dart';
 import '../widgets/recovery_mnemonic_reveal_sheet.dart';
 import '../widgets/rounded_sheet.dart';
 import '../widgets/stift_icon.dart';
+
+/// Fixed `12px` field label positioned cleanly above settings text inputs (`P1-4`).
+Widget _settingsFieldLabel(String text) {
+  return Padding(
+    padding: const EdgeInsets.only(bottom: 6),
+    child: Text(
+      text,
+      style: const TextStyle(
+        fontSize: 12,
+        fontWeight: FontWeight.w700,
+        color: KijijiTokens.inkSecondary,
+      ),
+    ),
+  );
+}
+
+/// Modal dialog showing the user's public Kijiji ID (QR + canonical `npub1…` + Copy) (`P1-6`).
+Future<void> showMyKijijiIdDialog({
+  required BuildContext context,
+  required AppRuntimeFacade facade,
+  AppLanguage? language,
+}) {
+  final AppLanguage lang = resolveAppLanguage(context, language);
+  final UserProfileModel own = facade.loadOwnProfile(isShop: false);
+  final String canonicalNpub =
+      ExternalMediaLinkSanitizer.encodeHex64ToNip19Npub(own.pubkey) ??
+          own.pubkey;
+  return showDialog<void>(
+    context: context,
+    builder: (BuildContext dialogContext) {
+      return AlertDialog(
+        key: const Key('my_kijiji_id_dialog'),
+        backgroundColor: KijijiTokens.surfaceCardWhite,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        title: Row(
+          children: <Widget>[
+            const KijijiStiftIcon(
+              StiftIconId.idCard,
+              size: 20,
+              color: KijijiTokens.surfaceEspresso,
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                AppStrings.t(lang, 'my_kijiji_id_title'),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w800,
+                  color: KijijiTokens.inkPrimary,
+                ),
+              ),
+            ),
+          ],
+        ),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Text(
+                AppStrings.t(lang, 'my_kijiji_id_subtitle'),
+                style: const TextStyle(
+                  fontSize: 12.5,
+                  height: 1.4,
+                  color: KijijiTokens.inkSecondary,
+                ),
+              ),
+              const SizedBox(height: 14),
+              Center(
+                child: Container(
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFFFFFFF),
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(color: KijijiTokens.hairlineWarm),
+                  ),
+                  child: QrCodeView(
+                    key: const Key('my_kijiji_id_qr'),
+                    data: canonicalNpub,
+                    size: 184,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: KijijiTokens.surfacePaper,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Directionality(
+                  textDirection: TextDirection.ltr,
+                  child: SelectableText(
+                    canonicalNpub,
+                    key: const Key('my_kijiji_id_npub_text'),
+                    style: const TextStyle(
+                      fontSize: 11.5,
+                      fontFamily: 'monospace',
+                      fontWeight: FontWeight.w700,
+                      color: KijijiTokens.inkPrimary,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 14),
+              FilledButton.icon(
+                key: const Key('my_kijiji_id_copy_btn'),
+                style: FilledButton.styleFrom(
+                  minimumSize: const Size(double.infinity, 44),
+                ),
+                onPressed: () {
+                  Clipboard.setData(ClipboardData(text: canonicalNpub))
+                      .ignore();
+                  ScaffoldMessenger.maybeOf(dialogContext)
+                    ?..hideCurrentSnackBar()
+                    ..showSnackBar(
+                      SnackBar(
+                        key: const Key('my_kijiji_id_copied_snackbar'),
+                        content: Text(AppStrings.t(lang, 'id_copied_toast')),
+                        behavior: SnackBarBehavior.floating,
+                        duration: const Duration(seconds: 2),
+                      ),
+                    );
+                },
+                icon: const KijijiStiftIcon(
+                  StiftIconId.copy,
+                  size: 16,
+                  color: Color(0xFFFFFFFF),
+                ),
+                label: Text(AppStrings.t(lang, 'copy_id_btn')),
+              ),
+            ],
+          ),
+        ),
+        actions: <Widget>[
+          TextButton(
+            key: const Key('my_kijiji_id_close_btn'),
+            style: TextButton.styleFrom(minimumSize: const Size(44, 44)),
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const Text('Close'),
+          ),
+        ],
+      );
+    },
+  );
+}
+
+/// Inspectable non-secret Outbox Queue bottom sheet triggered from the top sync pill (`P1-7`).
+Future<void> showOutboxQueueInspectorSheet({
+  required BuildContext context,
+  required AppRuntimeFacade facade,
+  VoidCallback? onChanged,
+}) {
+  return showExpandableCommunitySheet<void>(
+    context: context,
+    builder: (BuildContext _) => _OutboxQueueInspectorSheet(
+      facade: facade,
+      onChanged: onChanged,
+    ),
+  );
+}
+
+class _OutboxQueueInspectorSheet extends StatefulWidget {
+  const _OutboxQueueInspectorSheet({
+    required this.facade,
+    this.onChanged,
+  });
+
+  final AppRuntimeFacade facade;
+  final VoidCallback? onChanged;
+
+  @override
+  State<_OutboxQueueInspectorSheet> createState() =>
+      _OutboxQueueInspectorSheetState();
+}
+
+class _OutboxQueueInspectorSheetState
+    extends State<_OutboxQueueInspectorSheet> {
+  bool _loading = true;
+  List<OutboxQueueItem> _items = const <OutboxQueueItem>[];
+  String? _statusMessage;
+
+  @override
+  void initState() {
+    super.initState();
+    _load().ignore();
+  }
+
+  Future<void> _load() async {
+    setState(() => _loading = true);
+    try {
+      final OutboxInspectResult res = await widget.facade.inspectOutboxQueue();
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _items = res.items;
+      });
+    } on Object {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _items = const <OutboxQueueItem>[];
+      });
+    }
+  }
+
+  Future<void> _clearItem(String outboxId) async {
+    final SimpleActionResult res = await widget.facade.clearOutboxItem(outboxId);
+    if (!mounted) return;
+    if (res.success) {
+      widget.onChanged?.call();
+      await _load();
+    } else {
+      setState(() {
+        _statusMessage = friendlyWalletErrorMessage(
+          resolveAppLanguage(context),
+          res.errorCode,
+        );
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final AppLanguage lang = resolveAppLanguage(context);
+    return _ExpandableSettingsSheetFrame(
+      sheetKey: const Key('outbox_queue_inspector_sheet'),
+      closeButtonKey: const Key('outbox_queue_inspector_close_btn'),
+      icon: StiftIconId.refresh,
+      title: AppStrings.t(lang, 'outbox_queue_title'),
+      subtitle: 'Pending relay publishes (zero message content shown)',
+      initialExtent: 0.68,
+      children: <Widget>[
+        if (_statusMessage != null) ...<Widget>[
+          Container(
+            margin: const EdgeInsets.only(bottom: 10),
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: KijijiTokens.statusDangerTint,
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Text(
+              _statusMessage!,
+              style: const TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w700,
+                color: KijijiTokens.statusDanger,
+              ),
+            ),
+          ),
+        ],
+        if (_loading)
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 28),
+            child: Center(
+              child: CircularProgressIndicator(
+                strokeWidth: 2.2,
+                color: KijijiTokens.surfaceEspresso,
+              ),
+            ),
+          )
+        else if (_items.isEmpty)
+          BorderlessCard(
+            key: const Key('outbox_queue_empty_card'),
+            child: Row(
+              children: <Widget>[
+                const KijijiStiftIcon(
+                  StiftIconId.verified,
+                  size: 18,
+                  color: KijijiTokens.statusPositiveInk,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    AppStrings.t(lang, 'outbox_queue_empty'),
+                    style: const TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w700,
+                      color: KijijiTokens.inkPrimary,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          )
+        else
+          ..._items.map((OutboxQueueItem item) {
+            final bool isPublic =
+                item.scope.toLowerCase().contains('public') ||
+                    item.scope.toLowerCase().contains('international');
+            final String scopeLabel = isPublic
+                ? AppStrings.t(lang, 'outbox_public_label')
+                : AppStrings.t(lang, 'outbox_local_label');
+            return Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: BorderlessCard(
+                key: Key('outbox_inspector_item_${item.outboxId}'),
+                padding: const EdgeInsets.all(12),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: <Widget>[
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          Text(
+                            '$scopeLabel · kind:${item.kind} · ${item.attempts}x',
+                            style: const TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w800,
+                              color: KijijiTokens.inkPrimary,
+                              fontFeatures: KijijiTokens.tabularFigures,
+                            ),
+                          ),
+                          if (item.relayHost.isNotEmpty) ...<Widget>[
+                            const SizedBox(height: 2),
+                            Directionality(
+                              textDirection: TextDirection.ltr,
+                              child: Text(
+                                item.relayHost,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 11.5,
+                                  fontFamily: 'monospace',
+                                  color: KijijiTokens.inkSecondary,
+                                ),
+                              ),
+                            ),
+                          ],
+                          if (item.lastErrorCode != null &&
+                              item.lastErrorCode!.trim().isNotEmpty) ...<Widget>[
+                            const SizedBox(height: 3),
+                            Text(
+                              friendlyWalletErrorMessage(
+                                lang,
+                                item.lastErrorCode,
+                              ),
+                              style: const TextStyle(
+                                fontSize: 11.5,
+                                color: KijijiTokens.statusCaution,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    TextButton(
+                      key: Key('outbox_inspector_clear_${item.outboxId}'),
+                      style: TextButton.styleFrom(
+                        minimumSize: const Size(44, 44),
+                        foregroundColor: KijijiTokens.statusDanger,
+                      ),
+                      onPressed: () => _clearItem(item.outboxId).ignore(),
+                      child: Text(AppStrings.t(lang, 'outbox_clear_item')),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          }),
+      ],
+    );
+  }
+}
 
 // =============================================================================
 // Shared Expandable Samsung-Style Settings Sheet Frame
@@ -749,6 +1119,7 @@ Future<void> showSettingsPrivacySafetySheet({
   required bool isWebSurface,
   CommunitySummaryModel? activeCommunity,
   VoidCallback? onStateChanged,
+  VoidCallback? onOpenBackupQuiz,
   VoidCallback? onLockAppRequested,
   VoidCallback? onLockAndWipeWebSession,
   VoidCallback? onCommunityLeft,
@@ -762,6 +1133,7 @@ Future<void> showSettingsPrivacySafetySheet({
       isWebSurface: isWebSurface,
       activeCommunity: activeCommunity,
       onStateChanged: onStateChanged,
+      onOpenBackupQuiz: onOpenBackupQuiz,
       onLockAppRequested: onLockAppRequested,
       onLockAndWipeWebSession: onLockAndWipeWebSession,
       onCommunityLeft: onCommunityLeft,
@@ -778,6 +1150,7 @@ class SettingsPrivacySafetySheet extends StatefulWidget {
     required this.isWebSurface,
     this.activeCommunity,
     this.onStateChanged,
+    this.onOpenBackupQuiz,
     this.onLockAppRequested,
     this.onLockAndWipeWebSession,
     this.onCommunityLeft,
@@ -789,6 +1162,7 @@ class SettingsPrivacySafetySheet extends StatefulWidget {
   final bool isWebSurface;
   final CommunitySummaryModel? activeCommunity;
   final VoidCallback? onStateChanged;
+  final VoidCallback? onOpenBackupQuiz;
   final VoidCallback? onLockAppRequested;
   final VoidCallback? onLockAndWipeWebSession;
   final VoidCallback? onCommunityLeft;
@@ -1082,9 +1456,10 @@ class _SettingsPrivacySafetySheetState
     final SimpleActionResult res = widget.facade.leaveActiveCommunity();
     if (!res.success) {
       setState(() {
-        _statusMessage = res.errorCode != null
-            ? '${res.message} (${res.errorCode})'
-            : res.message;
+        _statusMessage = friendlyWalletErrorMessage(
+          resolveAppLanguage(context),
+          res.errorCode,
+        );
         _statusIsError = true;
       });
       return;
@@ -1103,9 +1478,10 @@ class _SettingsPrivacySafetySheetState
     if (!mounted || res == null) return;
     if (!res.success) {
       setState(() {
-        _statusMessage = res.errorCode != null
-            ? '${res.message} (${res.errorCode})'
-            : res.message;
+        _statusMessage = friendlyWalletErrorMessage(
+          resolveAppLanguage(context),
+          res.errorCode,
+        );
         _statusIsError = true;
       });
       return;
@@ -1142,6 +1518,77 @@ class _SettingsPrivacySafetySheetState
       subtitle: 'Muted users, International media, PIN & Danger Zone',
       initialExtent: 0.86,
       children: <Widget>[
+        // Compact Verified Sovereign Backup Card inside Privacy & Safety (`P1-6`)
+        if (widget.snapshot.isWalletUnlocked &&
+            widget.onOpenBackupQuiz != null) ...<Widget>[
+          BorderlessCard(
+            key: const Key('settings_sovereign_backup_card'),
+            color: KijijiTokens.statusPositiveTint,
+            padding: const EdgeInsets.all(12),
+            child: Row(
+              children: <Widget>[
+                const KijijiStiftIcon(
+                  StiftIconId.verified,
+                  size: 20,
+                  color: KijijiTokens.statusPositiveInk,
+                ),
+                const SizedBox(width: 10),
+                const Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text(
+                        'Sovereign Backup Verified',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w800,
+                          color: KijijiTokens.statusPositiveInk,
+                        ),
+                      ),
+                      SizedBox(height: 2),
+                      Text(
+                        'Self-custody active · Recovery card ready.',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          color: KijijiTokens.inkSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                OutlinedButton(
+                  key: const Key('open_backup_quiz_btn'),
+                  onPressed: () {
+                    Navigator.of(context).pop();
+                    widget.onOpenBackupQuiz!();
+                  },
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(44, 44),
+                    backgroundColor: KijijiTokens.surfaceCardWhite,
+                    side: BorderSide.none,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 8,
+                    ),
+                  ),
+                  child: const Text(
+                    'Recovery Card',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+        ],
         if (_statusMessage != null) ...<Widget>[
           Container(
             key: const Key('settings_privacy_status_banner'),
@@ -1734,6 +2181,8 @@ Future<void> showSettingsAppAboutSheet({
   required AppLanguage language,
   required ValueChanged<AppLanguage> onSelectLanguage,
   required bool isWebSurface,
+  bool showDockLabels = true,
+  ValueChanged<bool>? onToggleDockLabels,
 }) {
   return showExpandableCommunitySheet<void>(
     context: context,
@@ -1742,6 +2191,8 @@ Future<void> showSettingsAppAboutSheet({
       initialLanguage: language,
       onSelectLanguage: onSelectLanguage,
       isWebSurface: isWebSurface,
+      initialShowDockLabels: showDockLabels,
+      onToggleDockLabels: onToggleDockLabels,
     ),
   );
 }
@@ -1753,12 +2204,16 @@ class SettingsAppAboutSheet extends StatefulWidget {
     required this.initialLanguage,
     required this.onSelectLanguage,
     required this.isWebSurface,
+    this.initialShowDockLabels = true,
+    this.onToggleDockLabels,
   });
 
   final AppRuntimeFacade facade;
   final AppLanguage initialLanguage;
   final ValueChanged<AppLanguage> onSelectLanguage;
   final bool isWebSurface;
+  final bool initialShowDockLabels;
+  final ValueChanged<bool>? onToggleDockLabels;
 
   @override
   State<SettingsAppAboutSheet> createState() => _SettingsAppAboutSheetState();
@@ -1767,6 +2222,7 @@ class SettingsAppAboutSheet extends StatefulWidget {
 class _SettingsAppAboutSheetState extends State<SettingsAppAboutSheet> {
   static const String _kAppVersion = '0.5.0-beta';
   late AppLanguage _language = widget.initialLanguage;
+  late bool _showDockLabels = widget.initialShowDockLabels;
   String? _diagnosticsStatus;
   bool _diagnosticsIsError = false;
 
@@ -1778,9 +2234,10 @@ class _SettingsAppAboutSheetState extends State<SettingsAppAboutSheet> {
     );
     if (!res.success || res.diagnosticsText.trim().isEmpty) {
       setState(() {
-        _diagnosticsStatus = res.errorCode != null
-            ? 'Could not build diagnostics (${res.errorCode}).'
-            : 'Could not build diagnostics.';
+        _diagnosticsStatus = friendlyWalletErrorMessage(
+          _language,
+          res.errorCode,
+        );
         _diagnosticsIsError = true;
       });
       return;
@@ -1863,6 +2320,34 @@ class _SettingsAppAboutSheetState extends State<SettingsAppAboutSheet> {
           ),
         ),
         const SizedBox(height: 12),
+        if (widget.onToggleDockLabels != null) ...<Widget>[
+          BorderlessCard(
+            padding: const EdgeInsets.symmetric(vertical: 2),
+            child: SwitchListTile(
+              key: const Key('toggle_dock_labels'),
+              title: Text(
+                AppStrings.t(_language, 'show_dock_labels'),
+                style: const TextStyle(
+                  fontWeight: FontWeight.w700,
+                  color: KijijiTokens.inkPrimary,
+                ),
+              ),
+              subtitle: const Text(
+                'Display tab titles beneath the 7 dock icons',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: KijijiTokens.inkSecondary,
+                ),
+              ),
+              value: _showDockLabels,
+              onChanged: (bool next) {
+                setState(() => _showDockLabels = next);
+                widget.onToggleDockLabels!(next);
+              },
+            ),
+          ),
+          const SizedBox(height: 12),
+        ],
         BorderlessCard(
           key: const Key('settings_about_version_card'),
           child: Column(
@@ -1873,7 +2358,7 @@ class _SettingsAppAboutSheetState extends State<SettingsAppAboutSheet> {
                   KijijiStiftIcon(
                     StiftIconId.kijijiK,
                     size: 20,
-                    color: KijijiTokens.accentBitcoin,
+                    color: KijijiTokens.accentBitcoinInk,
                   ),
                   SizedBox(width: 8),
                   Expanded(
@@ -2099,6 +2584,7 @@ class _ChangeSpendPinDialogState extends State<_ChangeSpendPinDialog> {
               ),
               const SizedBox(height: 10),
             ],
+            _settingsFieldLabel('Current PIN'),
             TextField(
               key: const Key('settings_change_pin_current_input'),
               controller: _currentPinCtrl,
@@ -2107,7 +2593,7 @@ class _ChangeSpendPinDialogState extends State<_ChangeSpendPinDialog> {
               enableSuggestions: false,
               keyboardType: TextInputType.number,
               decoration: InputDecoration(
-                labelText: 'Current PIN',
+                hintText: 'Enter current PIN',
                 isDense: true,
                 filled: true,
                 fillColor: KijijiTokens.surfacePaper,
@@ -2117,7 +2603,8 @@ class _ChangeSpendPinDialogState extends State<_ChangeSpendPinDialog> {
                 ),
               ),
             ),
-            const SizedBox(height: 8),
+            const SizedBox(height: 10),
+            _settingsFieldLabel('New PIN (4–12 digits)'),
             TextField(
               key: const Key('settings_change_pin_new_input'),
               controller: _newPinCtrl,
@@ -2126,7 +2613,7 @@ class _ChangeSpendPinDialogState extends State<_ChangeSpendPinDialog> {
               enableSuggestions: false,
               keyboardType: TextInputType.number,
               decoration: InputDecoration(
-                labelText: 'New PIN (4–12 digits)',
+                hintText: '4–12 digits',
                 isDense: true,
                 filled: true,
                 fillColor: KijijiTokens.surfacePaper,
@@ -2136,7 +2623,8 @@ class _ChangeSpendPinDialogState extends State<_ChangeSpendPinDialog> {
                 ),
               ),
             ),
-            const SizedBox(height: 8),
+            const SizedBox(height: 10),
+            _settingsFieldLabel('Confirm New PIN'),
             TextField(
               key: const Key('settings_change_pin_confirm_input'),
               controller: _confirmPinCtrl,
@@ -2145,7 +2633,7 @@ class _ChangeSpendPinDialogState extends State<_ChangeSpendPinDialog> {
               enableSuggestions: false,
               keyboardType: TextInputType.number,
               decoration: InputDecoration(
-                labelText: 'Confirm New PIN',
+                hintText: 'Re-enter new PIN',
                 isDense: true,
                 filled: true,
                 fillColor: KijijiTokens.surfacePaper,
@@ -2266,9 +2754,10 @@ class _ResetDeviceDialogState extends State<_ResetDeviceDialog> {
       return;
     }
     setState(() {
-      _errorText = res.errorCode != null
-          ? '${res.message} (${res.errorCode})'
-          : res.message;
+      _errorText = friendlyWalletErrorMessage(
+        resolveAppLanguage(context),
+        res.errorCode,
+      );
     });
   }
 
@@ -2337,6 +2826,7 @@ class _ResetDeviceDialogState extends State<_ResetDeviceDialog> {
               }),
             ),
             const SizedBox(height: 6),
+            _settingsFieldLabel('Type RESET to confirm'),
             TextField(
               key: const Key('settings_reset_phrase_input'),
               controller: _phraseCtrl,
@@ -2344,7 +2834,6 @@ class _ResetDeviceDialogState extends State<_ResetDeviceDialog> {
               enableSuggestions: false,
               onChanged: (_) => setState(() => _errorText = null),
               decoration: InputDecoration(
-                labelText: 'Type RESET to confirm',
                 hintText: 'RESET',
                 isDense: true,
                 filled: true,
@@ -2356,7 +2845,8 @@ class _ResetDeviceDialogState extends State<_ResetDeviceDialog> {
               ),
             ),
             if (_requiresSpendPin) ...<Widget>[
-              const SizedBox(height: 8),
+              const SizedBox(height: 10),
+              _settingsFieldLabel('Spend PIN (4–12 digits)'),
               TextField(
                 key: const Key('reset_device_spend_pin_input'),
                 controller: _spendPinCtrl,
@@ -2369,7 +2859,6 @@ class _ResetDeviceDialogState extends State<_ResetDeviceDialog> {
                   if (canConfirm) _confirm();
                 },
                 decoration: InputDecoration(
-                  labelText: 'Spend PIN (4–12 digits)',
                   hintText: 'Enter your Spend PIN',
                   isDense: true,
                   filled: true,
@@ -2574,8 +3063,10 @@ class _AdvancedWalletSettingsCardState
     final String enteredPin = _shopPinController.text.trim();
     if (enteredPin.isEmpty) {
       setState(() {
-        _statusMessage =
-            'Enter your Shop Spend PIN to update your shop\'s Lightning Address. (PIN_LOCKED_COOLDOWN)';
+        _statusMessage = friendlyWalletErrorMessage(
+          resolveAppLanguage(context),
+          'PIN_LOCKED_COOLDOWN',
+        );
         _statusTraceId = 'settings-shop-pin-required';
         _statusIsError = true;
       });
@@ -2585,9 +3076,10 @@ class _AdvancedWalletSettingsCardState
         widget.facade.unlockShopSpendPin(enteredPin);
     if (!pinRes.success) {
       setState(() {
-        _statusMessage = pinRes.errorCode != null
-            ? '${pinRes.message} (${pinRes.errorCode})'
-            : pinRes.message;
+        _statusMessage = friendlyWalletErrorMessage(
+          resolveAppLanguage(context),
+          pinRes.errorCode,
+        );
         _statusTraceId = pinRes.traceId ?? 'settings-shop-pin-failed';
         _statusIsError = true;
       });
@@ -2598,10 +3090,13 @@ class _AdvancedWalletSettingsCardState
 
   void _saveExternalAddress() {
     try {
+      final AppLanguage lang = resolveAppLanguage(context);
       if (widget.isWebSurface) {
         setState(() {
-          _statusMessage =
-              'Lightning Address changes require your phone app where your wallet keys are stored. (KEYSTORE_UNAVAILABLE)';
+          _statusMessage = friendlyWalletErrorMessage(
+            lang,
+            'KEYSTORE_UNAVAILABLE',
+          );
           _statusTraceId = 'web-external-ln-blocked';
           _statusIsError = true;
         });
@@ -2622,9 +3117,7 @@ class _AdvancedWalletSettingsCardState
           _statusTraceId = null;
           _statusIsError = false;
         } else {
-          _statusMessage = res.errorCode != null
-              ? '${res.message} (${res.errorCode})'
-              : res.message;
+          _statusMessage = friendlyWalletErrorMessage(lang, res.errorCode);
           _statusTraceId = res.traceId ?? 'external-ln-error';
           _statusIsError = true;
         }
@@ -2639,10 +3132,13 @@ class _AdvancedWalletSettingsCardState
 
   void _switchBackToAppWallet() {
     try {
+      final AppLanguage lang = resolveAppLanguage(context);
       if (widget.isWebSurface) {
         setState(() {
-          _statusMessage =
-              'Lightning Address changes require your phone app where your wallet keys are stored. (KEYSTORE_UNAVAILABLE)';
+          _statusMessage = friendlyWalletErrorMessage(
+            lang,
+            'KEYSTORE_UNAVAILABLE',
+          );
           _statusTraceId = 'web-external-ln-blocked';
           _statusIsError = true;
         });
@@ -2662,9 +3158,7 @@ class _AdvancedWalletSettingsCardState
           _statusTraceId = null;
           _statusIsError = false;
         } else {
-          _statusMessage = res.errorCode != null
-              ? '${res.message} (${res.errorCode})'
-              : res.message;
+          _statusMessage = friendlyWalletErrorMessage(lang, res.errorCode);
           _statusTraceId = res.traceId ?? 'external-ln-reset-error';
           _statusIsError = true;
         }
@@ -2680,8 +3174,10 @@ class _AdvancedWalletSettingsCardState
   void _onExternalSwitchChanged(bool nextValue) {
     if (widget.isWebSurface) {
       setState(() {
-        _statusMessage =
-            'Lightning Address changes require your phone app where your wallet keys are stored. (KEYSTORE_UNAVAILABLE)';
+        _statusMessage = friendlyWalletErrorMessage(
+          resolveAppLanguage(context),
+          'KEYSTORE_UNAVAILABLE',
+        );
         _statusTraceId = 'web-external-ln-blocked';
         _statusIsError = true;
       });
@@ -2958,6 +3454,7 @@ class _AdvancedWalletSettingsCardState
                       ),
                     ),
                     const SizedBox(height: 10),
+                    _settingsFieldLabel('Shop Spend PIN (required)'),
                     TextField(
                       key: const Key('settings_external_ln_shop_pin_input'),
                       controller: _shopPinController,
@@ -2967,7 +3464,6 @@ class _AdvancedWalletSettingsCardState
                       enableSuggestions: false,
                       keyboardType: TextInputType.number,
                       decoration: InputDecoration(
-                        labelText: 'Shop Spend PIN (required)',
                         hintText: 'Enter owner PIN',
                         isDense: true,
                         filled: true,
@@ -2981,6 +3477,7 @@ class _AdvancedWalletSettingsCardState
                   ],
                   if (_externalSwitchOn || isCurrentlyExternal) ...<Widget>[
                     const SizedBox(height: 10),
+                    _settingsFieldLabel('External Lightning Address'),
                     Directionality(
                       textDirection: TextDirection.ltr,
                       child: TextField(
@@ -2991,7 +3488,6 @@ class _AdvancedWalletSettingsCardState
                         enableSuggestions: false,
                         keyboardType: TextInputType.emailAddress,
                         decoration: InputDecoration(
-                          labelText: 'External Lightning Address',
                           hintText: 'you@yourwallet.com',
                           isDense: true,
                           filled: true,
@@ -3238,7 +3734,6 @@ class _WalletPreferencesCardState extends State<_WalletPreferencesCard> {
   static const List<int> _quickZapPresets = <int>[21, 50, 100, 500];
 
   late final TextEditingController _customZapController;
-  late bool _expanded = widget.initiallyExpanded;
   String? _statusMessage;
   bool _statusIsError = false;
 
@@ -3299,248 +3794,184 @@ class _WalletPreferencesCardState extends State<_WalletPreferencesCard> {
     final bool showPinNote =
         currentZap > quickZapPinlessCapSats ||
         (typedZap != null && typedZap > quickZapPinlessCapSats);
-    final String summaryCcy = (currentOverride == null || currentOverride.isEmpty)
-        ? widget.activeCommunityCurrency
-        : (currentOverride == 'SATS_ONLY' ? 'Sats only' : currentOverride);
+    final String normalizedActiveCcy =
+        widget.activeCommunityCurrency.trim().toUpperCase();
+    final bool defaultSelected = currentOverride == null ||
+        currentOverride.isEmpty ||
+        currentOverride.trim().toUpperCase() == normalizedActiveCcy;
 
+    // Flat, directly-visible Wallet Preferences card (`P1-6`: zero redundant nested accordion
+    // inside the Wallet drawer, zero duplicate active currency chip).
     return BorderlessCard(
       key: const Key('settings_wallet_preferences_card'),
-      padding: EdgeInsets.zero,
+      padding: const EdgeInsets.all(16),
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          InkWell(
-            key: const Key('settings_wallet_preferences_toggle'),
-            onTap: () => setState(() => _expanded = !_expanded),
-            borderRadius: BorderRadius.circular(KijijiTokens.cardRadius),
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(minHeight: 52),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 12,
-                ),
-                child: Row(
-                  children: <Widget>[
-                    const CircleAvatar(
-                      radius: 18,
-                      backgroundColor: KijijiTokens.surfacePaper,
-                      child: KijijiStiftIcon(
-                        StiftIconId.wallet,
-                        size: 18,
-                        color: KijijiTokens.surfaceEspresso,
-                      ),
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: <Widget>[
-                          const Text(
-                            'Wallet Preferences',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 13.5,
-                              fontWeight: FontWeight.w800,
-                              color: KijijiTokens.inkPrimary,
-                            ),
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            '$summaryCcy · Quick-Zap $currentZap sats',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              fontSize: 12,
-                              color: KijijiTokens.inkSecondary,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                    KijijiStiftIcon(
-                      _expanded
-                          ? StiftIconId.chevronUp
-                          : StiftIconId.chevronDown,
-                      color: KijijiTokens.inkMuted,
-                    ),
-                  ],
-                ),
-              ),
+          const Text(
+            'Fiat Currency',
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w800,
+              color: KijijiTokens.inkPrimary,
             ),
           ),
-          if (_expanded) ...<Widget>[
-            const Divider(height: 1, indent: 16, endIndent: 16),
-            Padding(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+          const SizedBox(height: 8),
+          Wrap(
+            key: const Key('settings_fiat_currency_selector'),
+            spacing: 6,
+            runSpacing: 6,
+            children: <Widget>[
+              ChoiceChip(
+                key: const Key('settings_fiat_chip_default'),
+                label: Text('Default (${widget.activeCommunityCurrency})'),
+                selected: defaultSelected,
+                selectedColor: KijijiTokens.surfaceSunGold,
+                backgroundColor: KijijiTokens.surfacePaper,
+                side: BorderSide.none,
+                onSelected: (_) => _selectCurrency(null),
+              ),
+              ...allowedFiatPreferences
+                  .where(
+                    (String code) =>
+                        code.trim().toUpperCase() != normalizedActiveCcy,
+                  )
+                  .map((String code) {
+                final bool isSatsOnly = code == 'SATS_ONLY';
+                final bool selected =
+                    currentOverride?.trim().toUpperCase() == code;
+                return ChoiceChip(
+                  key: Key('settings_fiat_chip_$code'),
+                  label: Text(isSatsOnly ? 'Sats only' : code),
+                  selected: selected,
+                  selectedColor: KijijiTokens.surfaceSunGold,
+                  backgroundColor: KijijiTokens.surfacePaper,
+                  side: BorderSide.none,
+                  onSelected: (_) => _selectCurrency(code),
+                );
+              }),
+            ],
+          ),
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 14),
+            child: Divider(height: 1),
+          ),
+          const Text(
+            'Quick-Zap Default (sats)',
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w800,
+              color: KijijiTokens.inkPrimary,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            key: const Key('settings_quick_zap_selector'),
+            spacing: 6,
+            runSpacing: 6,
+            children: _quickZapPresets.map((int preset) {
+              return ChoiceChip(
+                key: Key('settings_quick_zap_chip_$preset'),
+                label: Text('$preset sats'),
+                selected: currentZap == preset,
+                selectedColor: KijijiTokens.surfaceSunGold,
+                backgroundColor: KijijiTokens.surfacePaper,
+                side: BorderSide.none,
+                onSelected: (_) => _applyQuickZap(preset),
+              );
+            }).toList(),
+          ),
+          const SizedBox(height: 10),
+          _settingsFieldLabel('Custom (1–5,000 sats)'),
+          Row(
+            children: <Widget>[
+              Expanded(
+                child: TextField(
+                  key: const Key('settings_quick_zap_custom_input'),
+                  controller: _customZapController,
+                  keyboardType: TextInputType.number,
+                  onChanged: (_) => setState(() {}),
+                  decoration: InputDecoration(
+                    hintText: '1–5,000 sats',
+                    isDense: true,
+                    filled: true,
+                    fillColor: KijijiTokens.surfacePaper,
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      borderSide: BorderSide.none,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              FilledButton(
+                key: const Key('settings_quick_zap_save_btn'),
+                onPressed: () {
+                  final int? parsed =
+                      int.tryParse(_customZapController.text.trim());
+                  if (parsed == null) {
+                    setState(() {
+                      _statusMessage =
+                          'Enter a whole number between 1 and 5,000 sats.';
+                      _statusIsError = true;
+                    });
+                    return;
+                  }
+                  _applyQuickZap(parsed);
+                },
+                style: FilledButton.styleFrom(
+                  minimumSize: const Size(64, 44),
+                  padding: const EdgeInsets.symmetric(horizontal: 14),
+                ),
+                child: const Text('Save'),
+              ),
+            ],
+          ),
+          if (showPinNote) ...<Widget>[
+            const SizedBox(height: 8),
+            Container(
+              key: const Key('settings_quick_zap_pin_note'),
+              padding: const EdgeInsets.symmetric(
+                horizontal: 10,
+                vertical: 7,
+              ),
+              decoration: BoxDecoration(
+                color: KijijiTokens.statusCautionTint,
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: const Row(
                 children: <Widget>[
-                  const Text(
-                    'Fiat Currency',
-                    style: TextStyle(
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w800,
-                      color: KijijiTokens.inkPrimary,
-                    ),
+                  KijijiStiftIcon(
+                    StiftIconId.padlock,
+                    size: 14,
+                    color: KijijiTokens.statusCaution,
                   ),
-                  const SizedBox(height: 8),
-                  Wrap(
-                    key: const Key('settings_fiat_currency_selector'),
-                    spacing: 6,
-                    runSpacing: 6,
-                    children: <Widget>[
-                      ChoiceChip(
-                        key: const Key('settings_fiat_chip_default'),
-                        label: Text('Default (${widget.activeCommunityCurrency})'),
-                        selected:
-                            currentOverride == null || currentOverride.isEmpty,
-                        selectedColor: KijijiTokens.surfaceSunGold,
-                        backgroundColor: KijijiTokens.surfacePaper,
-                        side: BorderSide.none,
-                        onSelected: (_) => _selectCurrency(null),
-                      ),
-                      ...allowedFiatPreferences.map((String code) {
-                        final bool isSatsOnly = code == 'SATS_ONLY';
-                        final bool selected =
-                            currentOverride?.toUpperCase() == code;
-                        return ChoiceChip(
-                          key: Key('settings_fiat_chip_$code'),
-                          label: Text(isSatsOnly ? 'Sats only' : code),
-                          selected: selected,
-                          selectedColor: KijijiTokens.surfaceSunGold,
-                          backgroundColor: KijijiTokens.surfacePaper,
-                          side: BorderSide.none,
-                          onSelected: (_) => _selectCurrency(code),
-                        );
-                      }),
-                    ],
-                  ),
-                  const Padding(
-                    padding: EdgeInsets.symmetric(vertical: 14),
-                    child: Divider(height: 1),
-                  ),
-                  const Text(
-                    'Quick-Zap Default (sats)',
-                    style: TextStyle(
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w800,
-                      color: KijijiTokens.inkPrimary,
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  Wrap(
-                    key: const Key('settings_quick_zap_selector'),
-                    spacing: 6,
-                    runSpacing: 6,
-                    children: _quickZapPresets.map((int preset) {
-                      return ChoiceChip(
-                        key: Key('settings_quick_zap_chip_$preset'),
-                        label: Text('$preset sats'),
-                        selected: currentZap == preset,
-                        selectedColor: KijijiTokens.surfaceSunGold,
-                        backgroundColor: KijijiTokens.surfacePaper,
-                        side: BorderSide.none,
-                        onSelected: (_) => _applyQuickZap(preset),
-                      );
-                    }).toList(),
-                  ),
-                  const SizedBox(height: 10),
-                  Row(
-                    children: <Widget>[
-                      Expanded(
-                        child: TextField(
-                          key: const Key('settings_quick_zap_custom_input'),
-                          controller: _customZapController,
-                          keyboardType: TextInputType.number,
-                          onChanged: (_) => setState(() {}),
-                          decoration: InputDecoration(
-                            labelText: 'Custom (1–5,000 sats)',
-                            isDense: true,
-                            filled: true,
-                            fillColor: KijijiTokens.surfacePaper,
-                            border: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(12),
-                              borderSide: BorderSide.none,
-                            ),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      FilledButton(
-                        key: const Key('settings_quick_zap_save_btn'),
-                        onPressed: () {
-                          final int? parsed =
-                              int.tryParse(_customZapController.text.trim());
-                          if (parsed == null) {
-                            setState(() {
-                              _statusMessage =
-                                  'Enter a whole number between 1 and 5,000 sats.';
-                              _statusIsError = true;
-                            });
-                            return;
-                          }
-                          _applyQuickZap(parsed);
-                        },
-                        style: FilledButton.styleFrom(
-                          minimumSize: const Size(64, 44),
-                          padding: const EdgeInsets.symmetric(horizontal: 14),
-                        ),
-                        child: const Text('Save'),
-                      ),
-                    ],
-                  ),
-                  if (showPinNote) ...<Widget>[
-                    const SizedBox(height: 8),
-                    Container(
-                      key: const Key('settings_quick_zap_pin_note'),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 7,
-                      ),
-                      decoration: BoxDecoration(
-                        color: KijijiTokens.statusCautionTint,
-                        borderRadius: BorderRadius.circular(10),
-                      ),
-                      child: const Row(
-                        children: <Widget>[
-                          KijijiStiftIcon(
-                            StiftIconId.padlock,
-                            size: 14,
-                            color: KijijiTokens.statusCaution,
-                          ),
-                          SizedBox(width: 6),
-                          Expanded(
-                            child: Text(
-                              'Amounts above 1,000 sats require Spend PIN.',
-                              style: TextStyle(
-                                fontSize: 11.5,
-                                fontWeight: FontWeight.w700,
-                                color: KijijiTokens.statusCaution,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                  if (_statusMessage != null) ...<Widget>[
-                    const SizedBox(height: 8),
-                    Text(
-                      _statusMessage!,
-                      key: const Key('settings_wallet_prefs_status'),
+                  SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      'Amounts above 1,000 sats require Spend PIN.',
                       style: TextStyle(
-                        fontSize: 12,
+                        fontSize: 11.5,
                         fontWeight: FontWeight.w700,
-                        color: _statusIsError
-                            ? KijijiTokens.statusDanger
-                            : KijijiTokens.statusPositiveInk,
+                        color: KijijiTokens.statusCaution,
                       ),
                     ),
-                  ],
+                  ),
                 ],
+              ),
+            ),
+          ],
+          if (_statusMessage != null) ...<Widget>[
+            const SizedBox(height: 8),
+            Text(
+              _statusMessage!,
+              key: const Key('settings_wallet_prefs_status'),
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w700,
+                color: _statusIsError
+                    ? KijijiTokens.statusDanger
+                    : KijijiTokens.statusPositiveInk,
               ),
             ),
           ],
@@ -3852,9 +4283,10 @@ class _PublicBlossomServerDialogState
       return;
     }
     setState(() {
-      _errorText = res.errorCode != null
-          ? '${res.message} (${res.errorCode})'
-          : res.message;
+      _errorText = friendlyWalletErrorMessage(
+        resolveAppLanguage(context),
+        res.errorCode,
+      );
     });
   }
 
@@ -4170,6 +4602,9 @@ class _SparkApiKeyOverrideDialogState
                 ),
               )
             else ...<Widget>[
+              _settingsFieldLabel(
+                AppStrings.t(lang, 'spark_api_key_input_label'),
+              ),
               Directionality(
                 textDirection: TextDirection.ltr,
                 child: TextField(
@@ -4181,7 +4616,7 @@ class _SparkApiKeyOverrideDialogState
                   textInputAction: TextInputAction.done,
                   onSubmitted: (_) => _saveKey(),
                   decoration: InputDecoration(
-                    labelText: AppStrings.t(lang, 'spark_api_key_input_label'),
+                    hintText: 'Paste key…',
                     isDense: true,
                     filled: true,
                     fillColor: KijijiTokens.surfacePaper,

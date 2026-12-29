@@ -2628,6 +2628,7 @@ abstract class AppRuntimeFacade {
     int? autoLockSeconds,
     String? languageCode,
     bool? showDockLabels,
+    List<String>? readNotificationIds,
   });
   SimpleActionResult changeSpendPin({
     required String currentPin,
@@ -10328,14 +10329,26 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
   @override
   void markNotificationRead(String notificationId) {
     final String clean = notificationId.trim();
-    if (clean.isNotEmpty) {
-      _readNotificationIds.add(clean);
-    }
+    if (clean.isEmpty) return;
+    _readNotificationIds.add(clean);
+    final List<String> merged =
+        SettingsPreferencesModel.normalizeReadNotificationIds(
+      <String>[
+        ..._settingsPreferences.readNotificationIds,
+        clean,
+      ],
+    );
+    _settingsPreferences =
+        _settingsPreferences.copyWith(readNotificationIds: merged);
   }
 
   @override
-  bool isNotificationRead(String notificationId) =>
-      _readNotificationIds.contains(notificationId.trim());
+  bool isNotificationRead(String notificationId) {
+    final String clean = notificationId.trim();
+    if (clean.isEmpty) return false;
+    return _readNotificationIds.contains(clean) ||
+        _settingsPreferences.readNotificationIds.contains(clean);
+  }
 
   @override
   bool isSuppressedSeededNotification(String notificationId) =>
@@ -13549,6 +13562,7 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
     int? autoLockSeconds,
     String? languageCode,
     bool? showDockLabels,
+    List<String>? readNotificationIds,
   }) {
     final int? validatedAutoLock = (autoLockSeconds == 60 ||
             autoLockSeconds == 300 ||
@@ -13569,6 +13583,7 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
       autoLockSeconds: validatedAutoLock,
       languageCode: languageCode,
       showDockLabels: showDockLabels,
+      readNotificationIds: readNotificationIds,
     );
     return _settingsPreferences;
   }

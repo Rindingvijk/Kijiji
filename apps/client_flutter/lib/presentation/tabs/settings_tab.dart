@@ -117,143 +117,113 @@ class SettingsTabBody extends StatelessWidget {
       physics: const AlwaysScrollableScrollPhysics(),
       padding: const EdgeInsetsDirectional.fromSTEB(16, 10, 16, 124),
       children: <Widget>[
-        // Compact Sovereign Backup Kit Card (kept lean so toggle_dock_labels stays visible at 320x640!)
-        BorderlessCard(
-          key: const Key('settings_sovereign_backup_card'),
-          color: unlocked
-              ? KijijiTokens.statusPositiveTint
-              : KijijiTokens.surfaceSunGold,
-          padding: const EdgeInsets.all(10),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              Row(
-                children: <Widget>[
-                  Image.asset(
-                    'assets/stickers/sovereign_key_door.png',
-                    width: 40,
-                    height: 40,
-                    fit: BoxFit.contain,
-                    semanticLabel: 'Wallet Backup Kit',
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: <Widget>[
-                        Text(
-                          unlocked
-                              ? 'Sovereign Backup Verified'
-                              : 'Sovereign Backup Kit',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 14,
-                            fontWeight: FontWeight.w800,
-                            color: unlocked
-                                ? KijijiTokens.statusPositiveInk
-                                : KijijiTokens.inkPrimary,
-                          ),
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          unlocked
-                              ? 'Self-custody active · Recovery card ready.'
-                              : 'Verify your 12 recovery words to unlock your Bitcoin wallet.',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            fontSize: 11.5,
-                            color: KijijiTokens.inkSecondary,
-                          ),
-                        ),
-                      ],
+        // Prominent Sovereign Backup Kit Card on root Settings strictly while wallet is still locked/unbacked (`P1-6`).
+        // Once verified, the compact backup card lives cleanly inside Privacy & Safety.
+        if (!unlocked) ...<Widget>[
+          BorderlessCard(
+            key: const Key('settings_sovereign_backup_card'),
+            color: KijijiTokens.surfaceSunGold,
+            padding: const EdgeInsets.all(10),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Row(
+                  children: <Widget>[
+                    Image.asset(
+                      'assets/stickers/sovereign_key_door.png',
+                      width: 40,
+                      height: 40,
+                      fit: BoxFit.contain,
+                      semanticLabel: 'Wallet Backup Kit',
                     ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 6),
-              Row(
-                children: <Widget>[
-                  Expanded(
-                    child: FilledButton(
-                      key: const Key('open_backup_quiz_btn'),
-                      onPressed: onOpenBackupQuiz,
-                      style: FilledButton.styleFrom(
-                        minimumSize: const Size(44, 44),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 8,
-                        ),
-                      ),
-                      child: Text(
-                        unlocked ? 'Backup & Recovery Card' : '3-Word Quiz',
-                        maxLines: 1,
-                        softWrap: false,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w800,
-                        ),
-                      ),
-                    ),
-                  ),
-                  if (!unlocked && showDemoUnlock) ...<Widget>[
-                    const SizedBox(width: 8),
-                    OutlinedButton(
-                      key: const Key('settings_complete_backup_btn'),
-                      onPressed: onCompleteBackupUnlock,
-                      style: OutlinedButton.styleFrom(
-                        minimumSize: const Size(44, 44),
-                        backgroundColor: KijijiTokens.surfaceCardWhite,
-                        side: BorderSide.none,
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 8,
-                        ),
-                      ),
-                      child: const Text(
-                        'Unlock',
-                        maxLines: 1,
-                        softWrap: false,
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w800,
-                        ),
+                    const SizedBox(width: 10),
+                    const Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          Text(
+                            'Sovereign Backup Kit',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w800,
+                              color: KijijiTokens.inkPrimary,
+                            ),
+                          ),
+                          SizedBox(height: 2),
+                          Text(
+                            'Verify your 12 recovery words to unlock your Bitcoin wallet.',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: KijijiTokens.inkSecondary,
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                   ],
-                ],
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 8),
-
-        // Quick Dock Label Preference (guaranteed visible above the fold at 320x640!)
-        BorderlessCard(
-          padding: const EdgeInsets.symmetric(vertical: 2),
-          child: SwitchListTile(
-            key: const Key('toggle_dock_labels'),
-            title: Text(
-              AppStrings.t(language, 'show_dock_labels'),
-              style: const TextStyle(
-                fontWeight: FontWeight.w700,
-                color: KijijiTokens.inkPrimary,
-              ),
+                ),
+                const SizedBox(height: 6),
+                Row(
+                  children: <Widget>[
+                    Expanded(
+                      child: FilledButton(
+                        key: const Key('open_backup_quiz_btn'),
+                        onPressed: onOpenBackupQuiz,
+                        style: FilledButton.styleFrom(
+                          minimumSize: const Size(44, 44),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 8,
+                          ),
+                        ),
+                        child: const Text(
+                          '3-Word Quiz',
+                          maxLines: 1,
+                          softWrap: false,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                      ),
+                    ),
+                    if (showDemoUnlock) ...<Widget>[
+                      const SizedBox(width: 8),
+                      OutlinedButton(
+                        key: const Key('settings_complete_backup_btn'),
+                        onPressed: onCompleteBackupUnlock,
+                        style: OutlinedButton.styleFrom(
+                          minimumSize: const Size(44, 44),
+                          backgroundColor: KijijiTokens.surfaceCardWhite,
+                          side: BorderSide.none,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 8,
+                          ),
+                        ),
+                        child: const Text(
+                          'Unlock',
+                          maxLines: 1,
+                          softWrap: false,
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ],
             ),
-            subtitle: const Text(
-              'Display tab titles beneath the 7 dock icons',
-              style: TextStyle(
-                fontSize: 12,
-                color: KijijiTokens.inkSecondary,
-              ),
-            ),
-            value: showDockLabels,
-            onChanged: onToggleDockLabels,
           ),
-        ),
-        const SizedBox(height: 12),
+          const SizedBox(height: 12),
+        ],
 
         // Group 1: Identity, Community & Shop
         BorderlessCard(
@@ -356,6 +326,7 @@ class SettingsTabBody extends StatelessWidget {
                     isWebSurface: isWebSurface,
                     activeCommunity: activeCommunity,
                     onStateChanged: onStateChanged,
+                    onOpenBackupQuiz: onOpenBackupQuiz,
                     onLockAppRequested: onLockAppRequested,
                     onLockAndWipeWebSession: onLockAndWipeWebSession,
                     onCommunityLeft: onCommunityLeft,
@@ -375,6 +346,8 @@ class SettingsTabBody extends StatelessWidget {
                     language: language,
                     onSelectLanguage: onSelectLanguage,
                     isWebSurface: isWebSurface,
+                    showDockLabels: showDockLabels,
+                    onToggleDockLabels: onToggleDockLabels,
                   ),
                 ),
               ],
@@ -389,7 +362,7 @@ class SettingsTabBody extends StatelessWidget {
             children: <Widget>[
               const KijijiStiftIcon(
                 StiftIconId.locationOff,
-                color: KijijiTokens.accentBitcoin,
+                color: KijijiTokens.accentBitcoinInk,
               ),
               const SizedBox(width: 12),
               Expanded(

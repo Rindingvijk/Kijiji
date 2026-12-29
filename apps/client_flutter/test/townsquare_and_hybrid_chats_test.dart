@@ -256,14 +256,25 @@ void main() {
         find.byKey(const Key('compose_event_title_input')),
         'Sunday Harvest Meetup',
       );
+      await tester.ensureVisible(
+        find.byKey(const Key('compose_event_location_input')),
+      );
       await tester.enterText(
         find.byKey(const Key('compose_event_location_input')),
         '-1.2921, 36.8219',
+      );
+      await tester.ensureVisible(
+        find.byKey(const Key('compose_post_content_input')),
       );
       await tester.enterText(
         find.byKey(const Key('compose_post_content_input')),
         'Bring baskets!',
       );
+      await tester.drag(
+        find.byKey(const Key('townsquare_compose_sheet')),
+        const Offset(0, -320),
+      );
+      await tester.pumpAndSettle();
       await tester.ensureVisible(find.byKey(const Key('compose_publish_btn')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('compose_publish_btn')));

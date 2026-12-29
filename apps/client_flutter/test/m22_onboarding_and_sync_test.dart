@@ -566,13 +566,18 @@ void main() {
       expect(find.byKey(const Key('kijiji_sync_status_pill')), findsOneWidget);
       expect(find.text('Offline · 2'), findsOneWidget);
 
-      // Tap compact pill -> retries syncActiveCommunity & opens Communities & Relays;
-      // when back on Home online with 0 queued, pill disappears completely (ZERO 'Online' badge!)
+      // Tap compact pill when pendingOutboxCount > 0 -> retries syncActiveCommunity & opens Outbox Queue Inspector (`P1-7`);
+      // when closed after sync succeeds with 0 queued, pill disappears completely (ZERO 'Online' badge!)
       await tester.tap(find.byKey(const Key('kijiji_sync_status_pill')));
       await tester.pumpAndSettle();
       expect(facade.syncCallCount, equals(1));
-      expect(find.byKey(const Key('community_relays_page')), findsOneWidget);
-      await tester.tap(find.byKey(const Key('communities_sheet_close_btn')));
+      expect(
+        find.byKey(const Key('outbox_queue_inspector_sheet')),
+        findsOneWidget,
+      );
+      await tester.tap(
+        find.byKey(const Key('outbox_queue_inspector_close_btn')),
+      );
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('kijiji_sync_status_pill')), findsNothing);
       expect(find.text('Online'), findsNothing);
@@ -668,12 +673,10 @@ void main() {
       _assertNoBannedJargonOrPilotStrings(tester, 'Locked Session Screen');
       _assertTouchTargetAtLeast48(tester, const Key('kijiji_unlock_submit_btn'));
 
-      // Wrong Spend PIN fails closed, keeps screen locked, and drains the rejected handle!
-      await _scrollAndEnterText(
-        tester,
-        const Key('kijiji_unlock_pin_input'),
-        '999999',
-      );
+      // Wrong Spend PIN via inline 0–9 numpad (`design #2`: input is readOnly) fails closed & drains rejected handle!
+      for (final int d in const <int>[9, 9, 9, 9, 9, 9]) {
+        await _scrollAndTap(tester, Key('pin_numpad_key_$d'));
+      }
       await _scrollAndTap(tester, const Key('kijiji_unlock_submit_btn'));
 
       expect(
@@ -687,12 +690,10 @@ void main() {
       expect(reopenedSessions.length, equals(1));
       expect(reopenedSessions.first.disposedAndDrained, isTrue);
 
-      // Valid Spend PIN re-bootstraps, unlocks, and restores SovereignCommunityApp!
-      await _scrollAndEnterText(
-        tester,
-        const Key('kijiji_unlock_pin_input'),
-        '246810',
-      );
+      // Valid Spend PIN via inline 0–9 numpad re-bootstraps, unlocks, and restores SovereignCommunityApp!
+      for (final int d in const <int>[2, 4, 6, 8, 1, 0]) {
+        await _scrollAndTap(tester, Key('pin_numpad_key_$d'));
+      }
       await _scrollAndTap(tester, const Key('kijiji_unlock_submit_btn'));
 
       expect(reopenedSessions.length, equals(2));

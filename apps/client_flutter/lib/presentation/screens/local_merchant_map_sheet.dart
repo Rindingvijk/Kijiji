@@ -60,7 +60,7 @@ Future<void> showLocalMerchantMapSheet({
 }) {
   return showExpandableCommunitySheet<void>(
     context: context,
-    enableDrag: false,
+    enableDrag: true,
     builder: (BuildContext sheetContext) {
       return LocalMerchantMapSheet(
         communityShortName: communityShortName,
@@ -750,6 +750,11 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
             child: GestureDetector(
               behavior: HitTestBehavior.opaque,
               onTap: _toggleFullScreen,
+              onVerticalDragEnd: (DragEndDetails details) {
+                if ((details.primaryVelocity ?? 0) > 350) {
+                  Navigator.of(context).maybePop();
+                }
+              },
               child: Padding(
                 padding: const EdgeInsets.only(top: 10, bottom: 6),
                 child: Center(
@@ -832,7 +837,7 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
                       const KijijiStiftIcon(
                         StiftIconId.location,
                         size: 13,
-                        color: KijijiTokens.accentBitcoin,
+                        color: KijijiTokens.accentBitcoinInk,
                       ),
                       const SizedBox(width: 4),
                       Text(
@@ -1473,18 +1478,21 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
                             ),
                             boxShadow: KijijiTokens.cardShadow,
                           ),
-                          child: const Row(
+                          child: Row(
                             children: <Widget>[
-                              KijijiStiftIcon(
+                              const KijijiStiftIcon(
                                 StiftIconId.location,
                                 size: 16,
-                                color: KijijiTokens.accentBitcoin,
+                                color: KijijiTokens.accentBitcoinInk,
                               ),
-                              SizedBox(width: 9),
+                              const SizedBox(width: 9),
                               Expanded(
                                 child: Text(
-                                  'No Bitcoin shops mapped yet · Sync OpenStreetMap in Admin Dashboard or verify local shops',
-                                  style: TextStyle(
+                                  (widget.facade?.isActiveMemberSteward ??
+                                          false)
+                                      ? 'No Bitcoin shops mapped yet · Sync OpenStreetMap in Admin Dashboard or verify local shops'
+                                      : 'No Bitcoin shops mapped in this area yet.',
+                                  style: const TextStyle(
                                     fontSize: 12,
                                     fontWeight: FontWeight.w700,
                                     height: 1.3,
@@ -1579,7 +1587,7 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
                                     color: active
                                         ? KijijiTokens.surfaceSunGold
                                         : (pin.verifiedByCommunity
-                                            ? KijijiTokens.accentBitcoin
+                                            ? KijijiTokens.accentBitcoinInk
                                             : KijijiTokens.inkMuted),
                                   ),
                                   const SizedBox(width: 5),
@@ -1939,7 +1947,7 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
                     ),
                     const SizedBox(height: 5),
                     Text(
-                      pin.specialty,
+                      formatCategoryLabel(pin.specialty),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
@@ -2047,23 +2055,29 @@ class _LocalMerchantMapSheetState extends State<LocalMerchantMapSheet> {
               ],
             ),
           ] else if (isExternal || !pin.verifiedByCommunity) ...<Widget>[
-            const SizedBox(height: 10),
-            Container(
-              key: const Key('map_regional_unverified_notice'),
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-              decoration: BoxDecoration(
-                color: KijijiTokens.surfaceEditorialTint,
-                borderRadius: BorderRadius.circular(12),
-              ),
-              child: const Text(
-                'Listed on OpenStreetMap · No Kijiji account yet.',
-                style: TextStyle(
-                  fontSize: 11.5,
-                  fontWeight: FontWeight.w600,
-                  color: KijijiTokens.inkSecondary,
+            // Deduplicated OSM disclaimer (`P2`): external OSM pins already display
+            // the single `'OpenStreetMap · No Kijiji account'` pill above; only show
+            // the secondary unverified notice for non-OSM regional shops.
+            if (!isExternal) ...<Widget>[
+              const SizedBox(height: 10),
+              Container(
+                key: const Key('map_regional_unverified_notice'),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                decoration: BoxDecoration(
+                  color: KijijiTokens.surfaceEditorialTint,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: const Text(
+                  'Regional shop · Not yet verified by this community.',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                    color: KijijiTokens.inkSecondary,
+                  ),
                 ),
               ),
-            ),
+            ],
             if (_canClaimExternalOsmShop) ...<Widget>[
               const SizedBox(height: 8),
               OutlinedButton.icon(

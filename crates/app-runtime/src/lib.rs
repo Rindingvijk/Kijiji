@@ -973,6 +973,8 @@ pub enum RuntimeCommand {
         #[serde(default)]
         image_refs: Vec<String>,
         #[serde(default)]
+        clear_images: bool,
+        #[serde(default)]
         tags: Vec<String>,
         #[serde(default)]
         stock_mode: Option<MarketStockMode>,
@@ -1266,6 +1268,8 @@ pub enum RuntimeCommand {
         language_code: Option<String>,
         #[serde(default)]
         show_dock_labels: Option<bool>,
+        #[serde(default)]
+        read_notification_ids: Option<Vec<String>>,
     },
     ChangeSpendPin {
         current_pin: RedactedPin,
@@ -1721,6 +1725,7 @@ impl fmt::Debug for RuntimeCommand {
             Self::PublishMarketListing {
                 slot,
                 price_sats,
+                clear_images,
                 stock_mode,
                 fulfillment_mode,
                 payment_preference,
@@ -1738,6 +1743,7 @@ impl fmt::Debug for RuntimeCommand {
                 .field("discount_label", &"<REDACTED_LISTING_FIELD>")
                 .field("image_ref", &"<REDACTED_LISTING_FIELD>")
                 .field("image_refs", &"<REDACTED_LISTING_FIELD>")
+                .field("clear_images", clear_images)
                 .field("tags", &"<REDACTED_LISTING_FIELD>")
                 .field("stock_mode", stock_mode)
                 .field("fulfillment_mode", fulfillment_mode)
@@ -8815,6 +8821,7 @@ impl AppRuntime {
                 mut discount_label,
                 mut image_ref,
                 mut image_refs,
+                clear_images,
                 mut tags,
                 stock_mode,
                 fulfillment_mode,
@@ -8833,6 +8840,7 @@ impl AppRuntime {
                     discount_label.as_deref(),
                     image_ref.as_deref(),
                     &image_refs,
+                    clear_images,
                     &tags,
                     stock_mode,
                     fulfillment_mode,
@@ -9310,6 +9318,7 @@ impl AppRuntime {
                 auto_lock_seconds,
                 language_code,
                 show_dock_labels,
+                read_notification_ids,
             } => self.update_settings_preferences_inner(
                 UpdateSettingsPreferencesParams {
                     notifications_enabled,
@@ -9325,6 +9334,7 @@ impl AppRuntime {
                     auto_lock_seconds,
                     language_code,
                     show_dock_labels,
+                    read_notification_ids,
                 },
                 trace_id,
             ),
@@ -10326,6 +10336,7 @@ impl AppRuntime {
         discount_label: Option<&str>,
         image_ref: Option<&str>,
         image_refs: &[String],
+        clear_images: bool,
         tags: &[String],
         stock_mode: Option<MarketStockMode>,
         fulfillment_mode: Option<MarketFulfillmentMode>,
@@ -10400,9 +10411,13 @@ impl AppRuntime {
             && image_ref.map(str::trim).unwrap_or("").is_empty();
         let (effective_image_ref, effective_image_refs) =
             if caller_omitted_images {
-                match existing_owned.as_ref() {
-                    Some(prev) => (prev.image_ref.clone(), prev.image_refs.clone()),
-                    None => (None, Vec::new()),
+                if clear_images {
+                    (None, Vec::new())
+                } else {
+                    match existing_owned.as_ref() {
+                        Some(prev) => (prev.image_ref.clone(), prev.image_refs.clone()),
+                        None => (None, Vec::new()),
+                    }
                 }
             } else {
                 (image_ref.map(ToString::to_string), image_refs.to_vec())
@@ -24584,6 +24599,7 @@ mod tests {
                     discount_label: None,
                     image_ref: None,
                     image_refs: vec![],
+                    clear_images: false,
                     tags: vec!["solar".to_string()],
                     stock_mode: None,
                     fulfillment_mode: None,
@@ -24748,6 +24764,7 @@ mod tests {
                     discount_label: None,
                     image_ref: None,
                     image_refs: vec![],
+                    clear_images: false,
                     tags: vec![],
                     stock_mode: None,
                     fulfillment_mode: None,
@@ -24780,6 +24797,7 @@ mod tests {
                 discount_label: None,
                 image_ref: None,
                 image_refs: vec![],
+                clear_images: false,
                 tags: vec!["bicycle".to_string()],
                 stock_mode: None,
                 fulfillment_mode: None,
@@ -25029,6 +25047,7 @@ mod tests {
                 discount_label: None,
                 image_ref: None,
                 image_refs: vec![],
+                clear_images: false,
                 tags: vec!["solar".to_string()],
                 stock_mode: None,
                 fulfillment_mode: None,
@@ -25057,6 +25076,7 @@ mod tests {
                 discount_label: None,
                 image_ref: None,
                 image_refs: vec![],
+                clear_images: false,
                 tags: vec![],
                 stock_mode: None,
                 fulfillment_mode: None,
@@ -38598,5 +38618,103 @@ mod tests {
                 .unwrap_or(0),
             0
         );
+    }
+
+    #[test]
+    fn cr_sjw2_b1_publish_market_listing_clear_images_preserves_by_default_and_clears_explicitly() {
+        let now = 1_767_050_000i64;
+        let clock = Arc::new(VirtualClock::new(now));
+        let rng = Arc::new(SeededDeterministicRng::new(9819));
+        let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+            .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+        let _own_pk = rt
+            .provision_native_account(rng.as_ref(), "123456", "t-sjw2-prov")
+            .unwrap();
+        seed_test_community(&rt);
+
+        let photo1 = format!("blossom://{}", "1".repeat(64));
+        let photo2 = format!("blossom://{}", "2".repeat(64));
+
+        // 1. Publish initial listing with 2 photos
+        let created: MarketListingDto = match rt.execute_command(
+            serde_json::from_value(serde_json::json!({
+                "command": "publish_market_listing",
+                "listing_id": "lst_clear_photos",
+                "slot": "personal",
+                "title": "Woven Basket",
+                "description": "Hand-woven sisal basket",
+                "price_sats": 5_000,
+                "price_amount_str": "5000",
+                "currency": "SAT",
+                "category": "Goods",
+                "image_refs": [photo1, photo2],
+            }))
+            .unwrap(),
+            "t-sjw2-create",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected Ok PublishMarketListing, got {other:?}"),
+        };
+        assert_eq!(created.image_refs, vec![photo1.clone(), photo2.clone()]);
+        assert_eq!(created.image_ref.as_deref(), Some(photo1.as_str()));
+
+        // 2. Edit with omitted `clear_images` (defaults to `false`) & omitted images -> C2 preserves existing photos!
+        clock.advance_seconds(10);
+        let preserved: MarketListingDto = match rt.execute_command(
+            serde_json::from_value(serde_json::json!({
+                "command": "publish_market_listing",
+                "listing_id": "lst_clear_photos",
+                "slot": "personal",
+                "title": "Woven Basket (Price Drop)",
+                "description": "Hand-woven sisal basket — reduced price",
+                "price_sats": 4_200,
+                "price_amount_str": "4200",
+                "currency": "SAT",
+                "category": "Goods",
+            }))
+            .unwrap(),
+            "t-sjw2-preserve",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected Ok edit preserving photos, got {other:?}"),
+        };
+        assert_eq!(preserved.image_refs, vec![photo1.clone(), photo2.clone()]);
+        assert_eq!(preserved.image_ref.as_deref(), Some(photo1.as_str()));
+        assert_eq!(preserved.price_sats, 4_200);
+
+        // 3. Edit with `clear_images: true` & empty images -> clears `image_refs` to `[]` & `image_ref` to `None`!
+        clock.advance_seconds(10);
+        let cleared: MarketListingDto = match rt.execute_command(
+            serde_json::from_value(serde_json::json!({
+                "command": "publish_market_listing",
+                "listing_id": "lst_clear_photos",
+                "slot": "personal",
+                "title": "Woven Basket (No Photos)",
+                "description": "Removed photos cleanly",
+                "price_sats": 4_200,
+                "price_amount_str": "4200",
+                "currency": "SAT",
+                "category": "Goods",
+                "image_refs": [],
+                "clear_images": true,
+            }))
+            .unwrap(),
+            "t-sjw2-clear",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected Ok edit clearing photos, got {other:?}"),
+        };
+        assert!(cleared.image_refs.is_empty());
+        assert!(cleared.image_ref.is_none());
+
+        // 4. Subsequent query reflects cleared photos persistently!
+        let queried: Vec<MarketListingDto> = rt.query_market_listings();
+        let found = queried
+            .iter()
+            .find(|l| l.listing_id == "lst_clear_photos")
+            .expect("listing must exist in query_market_listings");
+        assert!(found.image_refs.is_empty());
+        assert!(found.image_ref.is_none());
+        assert_eq!(found.title, "Woven Basket (No Photos)");
     }
 }

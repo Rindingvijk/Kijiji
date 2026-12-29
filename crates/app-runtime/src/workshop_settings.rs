@@ -58,6 +58,10 @@ const MAX_MARKET_SCHEDULE_CHARS: usize = 500;
 const MAX_STEWARDS_IN_INFO: usize = 24;
 const MAX_ADMIN_QR_INPUT_BYTES: usize = 512;
 const ADMIN_QR_DEFAULT_TTL_SECS: i64 = 90;
+/// Maximum persisted read notification IDs retained in encrypted `settings_prefs_v1` (`P1-8`).
+pub(crate) const MAX_READ_NOTIFICATION_IDS: usize = 256;
+/// Maximum length of a single read notification ID (`1..=128` printable ASCII `0x21..=0x7E`, `P1-8`).
+const MAX_READ_NOTIFICATION_ID_LEN: usize = 128;
 const AI_HELPER_DISCLAIMER: &str =
     "Plain-text community helper · Zero wallet, key, or DM access.";
 
@@ -400,6 +404,8 @@ pub struct SettingsPreferencesDto {
     pub language_code: String,
     #[serde(default = "default_show_dock_labels")]
     pub show_dock_labels: bool,
+    #[serde(default)]
+    pub read_notification_ids: Vec<String>,
 }
 
 const fn default_true() -> bool {
@@ -417,6 +423,45 @@ const fn default_show_dock_labels() -> bool {
 #[must_use]
 fn is_allowed_language_code(code: &str) -> bool {
     matches!(code, "en" | "fr" | "sw" | "ur")
+}
+
+/// Validates a single read notification ID (`P1-8`):
+/// `1..=128` bytes, strictly printable non-whitespace ASCII `0x21..=0x7E` (excluding control, BiDi,
+/// whitespace, and non-ASCII), with zero HTML/script metacharacters (`<`, `>`, `"`, `'`, `` ` ``).
+#[must_use]
+fn is_valid_read_notification_id(raw: &str) -> bool {
+    let len = raw.len();
+    if len == 0 || len > MAX_READ_NOTIFICATION_ID_LEN {
+        return false;
+    }
+    if !raw.bytes().all(|b| {
+        (0x21..=0x7E).contains(&b)
+            && !matches!(b, b'<' | b'>' | b'"' | b'\'' | b'`')
+    }) {
+        return false;
+    }
+    reject_raw_html_or_script(raw, "sanitize").is_ok()
+}
+
+/// Sanitizes and deduplicates read notification IDs keeping the newest `<= 256` valid entries
+/// (FIFO eviction of oldest IDs while preserving oldest-to-newest chronological order, `P1-8`).
+pub(crate) fn sanitize_read_notification_ids(raw_ids: Vec<String>) -> Vec<String> {
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut newest_first: Vec<String> =
+        Vec::with_capacity(raw_ids.len().min(MAX_READ_NOTIFICATION_IDS));
+    for id in raw_ids.into_iter().rev() {
+        if !is_valid_read_notification_id(&id) {
+            continue;
+        }
+        if seen.insert(id.clone()) {
+            newest_first.push(id);
+            if newest_first.len() >= MAX_READ_NOTIFICATION_IDS {
+                break;
+            }
+        }
+    }
+    newest_first.reverse();
+    newest_first
 }
 
 const fn default_quiet_start_hour() -> u8 {
@@ -447,6 +492,7 @@ impl Default for SettingsPreferencesDto {
             auto_lock_seconds: SPEND_PIN_AUTOLOCK_SECONDS,
             language_code: default_language_code(),
             show_dock_labels: default_show_dock_labels(),
+            read_notification_ids: Vec::new(),
         }
     }
 }
@@ -467,6 +513,7 @@ pub(crate) struct UpdateSettingsPreferencesParams {
     pub auto_lock_seconds: Option<u64>,
     pub language_code: Option<String>,
     pub show_dock_labels: Option<bool>,
+    pub read_notification_ids: Option<Vec<String>>,
 }
 
 // =========================================================================
@@ -753,6 +800,9 @@ impl AppRuntime {
                 .settings_prefs
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for id in &mut prefs.read_notification_ids {
+                id.zeroize();
+            }
             *prefs = SettingsPreferencesDto::default();
         }
         self.security
@@ -800,6 +850,8 @@ impl AppRuntime {
         } else {
             persisted.language_code = default_language_code();
         }
+        persisted.read_notification_ids =
+            sanitize_read_notification_ids(persisted.read_notification_ids);
         let auto_lock = persisted.auto_lock_seconds;
         {
             let mut guard = self.settings_prefs.lock().map_err(|_| {
@@ -2957,6 +3009,9 @@ impl AppRuntime {
             }
             if let Some(v) = params.show_dock_labels {
                 prefs.show_dock_labels = v;
+            }
+            if let Some(raw_ids) = params.read_notification_ids {
+                prefs.read_notification_ids = sanitize_read_notification_ids(raw_ids);
             }
             prefs.clone()
         };
@@ -7039,5 +7094,165 @@ mod tests {
         ));
         assert_eq!(steward_del["status"], "completed");
         assert_eq!(steward_del["kind"], 5);
+    }
+
+    #[test]
+    fn sprint_j_p1_8_persisted_read_notification_ids_fifo_sanitize_restart_lock_and_reset_wipe() {
+        let clock = Arc::new(VirtualClock::new(1_767_000_000));
+        let rng = Arc::new(SeededDeterministicRng::new(9808));
+        let root_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("target")
+            .join("pca-test-sandboxes")
+            .join(format!("sprint-j-p1-8-notif-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root_dir);
+        std::fs::create_dir_all(&root_dir).unwrap();
+        let db_path = root_dir.join("kijiji.db");
+        let msk_hex = "c".repeat(64);
+
+        let setup_rt = || {
+            let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+                .with_network_transport(Arc::new(crate::network::DisabledLiveNetworkTransport));
+            assert!(matches!(
+                rt.execute_command(
+                    RuntimeCommand::ConfigureNativeStorage {
+                        storage_root_dir: root_dir.to_string_lossy().to_string(),
+                        db_path: db_path.to_string_lossy().to_string(),
+                        master_storage_key_hex: RedactedMskHex::from(msk_hex.as_str()),
+                    },
+                    "t-p18-cfg",
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            rt
+        };
+
+        // 1. Provision account, verify initial read_notification_ids is empty
+        {
+            let rt = setup_rt();
+            let _pk = rt
+                .provision_native_account(rng.as_ref(), "123456", "t-p18-prov")
+                .unwrap();
+
+            let initial = expect_ok_json(dispatch_json(
+                &rt,
+                serde_json::json!({ "command": "load_settings_preferences" }),
+            ));
+            assert_eq!(initial["read_notification_ids"], serde_json::json!([]));
+
+            // 2. Supply >256 IDs mixed with duplicates + invalid IDs (empty, >128, whitespace, control, BiDi, HTML, JS, non-ASCII)
+            let mut raw_ids: Vec<String> = Vec::new();
+            raw_ids.push("notif:000".to_string()); // will appear again later -> dedup keeps newest position
+            for i in 0..270usize {
+                raw_ids.push(format!("notif:{i:03}"));
+            }
+            raw_ids.push(String::new()); // empty -> filtered
+            raw_ids.push("a".repeat(129)); // > 128 -> filtered
+            raw_ids.push("has space".to_string()); // whitespace -> filtered
+            raw_ids.push("has\nnewline".to_string()); // control -> filtered
+            raw_ids.push("bidi\u{202E}id".to_string()); // BiDi -> filtered
+            raw_ids.push("<script>alert(1)</script>".to_string()); // HTML -> filtered
+            raw_ids.push("javascript:alert(1)".to_string()); // script scheme -> filtered
+            raw_ids.push("onerror=evil".to_string()); // HTML event handler -> filtered
+            raw_ids.push("non_ascii_é".to_string()); // non-ASCII -> filtered
+            raw_ids.push("notif:000".to_string()); // duplicate of oldest -> kept at newest tail!
+            raw_ids.push("tx:abcdef0123456789".to_string()); // valid newest entry
+
+            let updated = expect_ok_json(dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "update_settings_preferences",
+                    "read_notification_ids": raw_ids,
+                }),
+            ));
+            let stored: Vec<&str> = updated["read_notification_ids"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            assert_eq!(stored.len(), MAX_READ_NOTIFICATION_IDS);
+            // Oldest kept after FIFO eviction of 271 unique valid IDs -> 256 newest:
+            // notif:016 .. notif:269 (254 items), notif:000, tx:abcdef0123456789
+            assert_eq!(stored[0], "notif:016");
+            assert_eq!(stored[253], "notif:269");
+            assert_eq!(stored[254], "notif:000");
+            assert_eq!(stored[255], "tx:abcdef0123456789");
+            assert!(!stored.contains(&"notif:015"));
+
+            // 3. Updating another preference with `read_notification_ids` omitted (`None`) preserves existing list!
+            let partial = expect_ok_json(dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "update_settings_preferences",
+                    "notify_market": false,
+                }),
+            ));
+            assert_eq!(partial["notify_market"], false);
+            assert_eq!(partial["read_notification_ids"], updated["read_notification_ids"]);
+
+            // 4. LockAndWipeSession clears volatile RAM while preserving encrypted SQLite on disk!
+            assert!(matches!(
+                rt.execute_command(RuntimeCommand::LockAndWipeSession, "t-p18-lock"),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            let after_lock = expect_ok_json(dispatch_json(
+                &rt,
+                serde_json::json!({ "command": "load_settings_preferences" }),
+            ));
+            assert_eq!(after_lock["read_notification_ids"], serde_json::json!([]));
+
+            rt.wal_checkpoint_full_if_configured("t-p18-ckpt").unwrap();
+        }
+
+        // 5. Cold restart / reopen hydrates all 256 persisted read_notification_ids from encrypted SQLite!
+        {
+            let rt2 = setup_rt();
+            let hydrated = expect_ok_json(dispatch_json(
+                &rt2,
+                serde_json::json!({ "command": "load_settings_preferences" }),
+            ));
+            let hydrated_ids: Vec<&str> = hydrated["read_notification_ids"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            assert_eq!(hydrated_ids.len(), MAX_READ_NOTIFICATION_IDS);
+            assert_eq!(hydrated_ids[0], "notif:016");
+            assert_eq!(hydrated_ids[254], "notif:000");
+            assert_eq!(hydrated_ids[255], "tx:abcdef0123456789");
+
+            // 6. ResetDeviceToOnboarding wipes read_notification_ids from BOTH RAM and encrypted disk!
+            let _reset = expect_ok_json(dispatch_json(
+                &rt2,
+                serde_json::json!({
+                    "command": "reset_device_to_onboarding",
+                    "confirm_backup_acknowledged": true,
+                    "confirm_wipe_phrase": "RESET",
+                    "spend_pin": "123456",
+                }),
+            ));
+            let after_reset = expect_ok_json(dispatch_json(
+                &rt2,
+                serde_json::json!({ "command": "load_settings_preferences" }),
+            ));
+            assert_eq!(after_reset["read_notification_ids"], serde_json::json!([]));
+        }
+
+        // 7. Re-opening after ResetDeviceToOnboarding confirms disk persistence is cleanly wiped!
+        {
+            let rt3 = setup_rt();
+            let after_reopen = expect_ok_json(dispatch_json(
+                &rt3,
+                serde_json::json!({ "command": "load_settings_preferences" }),
+            ));
+            assert_eq!(after_reopen["read_notification_ids"], serde_json::json!([]));
+        }
+
+        let _ = std::fs::remove_dir_all(&root_dir);
     }
 }

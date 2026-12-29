@@ -1440,6 +1440,138 @@ class AppStrings {
       AppLanguage.sw: 'Historia ya kiwango cha Bitcoin mwaka 1',
       AppLanguage.ur: '1 سال کی بٹ کوائن شرح تاریخ',
     },
+    'my_kijiji_id_title': <AppLanguage, String>{
+      AppLanguage.en: 'My Kijiji ID',
+      AppLanguage.fr: 'Mon identifiant Kijiji',
+      AppLanguage.sw: 'Kitambulisho Changu cha Kijiji',
+      AppLanguage.ur: 'میری کیجیجی آئی ڈی',
+    },
+    'my_kijiji_id_subtitle': <AppLanguage, String>{
+      AppLanguage.en: 'Share this public ID so neighbors can find or message you.',
+      AppLanguage.fr: 'Partagez cet identifiant public pour que vos voisins vous trouvent.',
+      AppLanguage.sw: 'Shiriki kitambulisho hiki ili majirani wakupate au kukutumia ujumbe.',
+      AppLanguage.ur: 'یہ عوامی آئی ڈی شیئر کریں تاکہ پڑوسی آپ کو تلاش کر سکیں یا پیغام بھیج سکیں۔',
+    },
+    'copy_id_btn': <AppLanguage, String>{
+      AppLanguage.en: 'Copy ID',
+      AppLanguage.fr: 'Copier l’ID',
+      AppLanguage.sw: 'Nakili Kitambulisho',
+      AppLanguage.ur: 'آئی ڈی کاپی کریں',
+    },
+    'id_copied_toast': <AppLanguage, String>{
+      AppLanguage.en: 'Kijiji ID copied',
+      AppLanguage.fr: 'Identifiant Kijiji copié',
+      AppLanguage.sw: 'Kitambulisho cha Kijiji kimenakiliwa',
+      AppLanguage.ur: 'کیجیجی آئی ڈی کاپی ہو گئی',
+    },
+    'outbox_queue_empty': <AppLanguage, String>{
+      AppLanguage.en: 'All messages and posts are synced.',
+      AppLanguage.fr: 'Tous les messages et publications sont synchronisés.',
+      AppLanguage.sw: 'Ujumbe na machapisho yote yamesawazishwa.',
+      AppLanguage.ur: 'تمام پیغامات اور پوسٹس سنک ہو چکی ہیں۔',
+    },
+    'outbox_local_label': <AppLanguage, String>{
+      AppLanguage.en: 'Community',
+      AppLanguage.fr: 'Communauté',
+      AppLanguage.sw: 'Jumuiya',
+      AppLanguage.ur: 'کمیونٹی',
+    },
+    'outbox_public_label': <AppLanguage, String>{
+      AppLanguage.en: 'Public',
+      AppLanguage.fr: 'Public',
+      AppLanguage.sw: 'Umma',
+      AppLanguage.ur: 'عوامی',
+    },
+    'payment_address_section': <AppLanguage, String>{
+      AppLanguage.en: 'Payment Address',
+      AppLanguage.fr: 'Adresse de paiement',
+      AppLanguage.sw: 'Anwani ya Malipo',
+      AppLanguage.ur: 'ادائیگی کا پتہ',
+    },
+    'confidential_reports_title': <AppLanguage, String>{
+      AppLanguage.en: 'Confidential Reports',
+      AppLanguage.fr: 'Signalements confidentiels',
+      AppLanguage.sw: 'Ripoti za Siri',
+      AppLanguage.ur: 'خفیہ رپورٹس',
+    },
+    'confidential_reports_subtitle': <AppLanguage, String>{
+      AppLanguage.en: 'Review private member safety reports',
+      AppLanguage.fr: 'Examiner les signalements privés des membres',
+      AppLanguage.sw: 'Kagua ripoti za faragha za usalama za wanachama',
+      AppLanguage.ur: 'اراکین کی نجی حفاظتی رپورٹس کا جائزہ لیں',
+    },
+    'offline_lesson_badge': <AppLanguage, String>{
+      AppLanguage.en: 'OFFLINE LESSON',
+      AppLanguage.fr: 'LEÇON HORS LIGNE',
+      AppLanguage.sw: 'SOMO LA NJE YA MTANDAO',
+      AppLanguage.ur: 'آف لائن سبق',
+    },
+    'quiz_locked_passed': <AppLanguage, String>{
+      AppLanguage.en: 'Quiz passed · Answers locked',
+      AppLanguage.fr: 'Quiz réussi · Réponses verrouillées',
+      AppLanguage.sw: 'Jaribio limefaulu · Majibu yamefungwa',
+      AppLanguage.ur: 'کوئز پاس · جوابات لاک ہیں',
+    },
+    'tourist_mode_banner': <AppLanguage, String>{
+      AppLanguage.en: 'Visiting as a guest (Tourist). You can browse, attend open classes, and message verified merchants or stewards.',
+      AppLanguage.fr: 'Visite en tant qu’invité (Touriste). Vous pouvez parcourir, suivre les cours ouverts et contacter les commerçants ou responsables vérifiés.',
+      AppLanguage.sw: 'Unatembelea kama mgeni (Mtalii). Unaweza kuvinjari, kusoma masomo ya wazi, na kuwasiliana na wafanyabiashara au wasimamizi waliothibitishwa.',
+      AppLanguage.ur: 'آپ مہمان (سیاح) کے طور پر وزٹ کر رہے ہیں۔ آپ براؤز کر سکتے ہیں، کھلے اسباق دیکھ سکتے ہیں اور تصدیق شدہ تاجروں یا منتظمین کو پیغام بھیج سکتے ہیں۔',
+    },
+    'switch_community_title': <AppLanguage, String>{
+      AppLanguage.en: 'Switch Community',
+      AppLanguage.fr: 'Changer de communauté',
+      AppLanguage.sw: 'Badilisha Jumuiya',
+      AppLanguage.ur: 'کمیونٹی تبدیل کریں',
+    },
+    'report_reply': <AppLanguage, String>{
+      AppLanguage.en: 'Report reply',
+      AppLanguage.fr: 'Signaler la réponse',
+      AppLanguage.sw: 'Ripoti jibu',
+      AppLanguage.ur: 'جواب رپورٹ کریں',
+    },
+    'mute_author': <AppLanguage, String>{
+      AppLanguage.en: 'Mute author',
+      AppLanguage.fr: 'Masquer l’auteur',
+      AppLanguage.sw: 'Nyamazisha mwandishi',
+      AppLanguage.ur: 'مصنف کو میوٹ کریں',
+    },
+    'pick_event_date': <AppLanguage, String>{
+      AppLanguage.en: 'Pick Date',
+      AppLanguage.fr: 'Choisir la date',
+      AppLanguage.sw: 'Chagua Tarehe',
+      AppLanguage.ur: 'تاریخ منتخب کریں',
+    },
+    'pick_event_time': <AppLanguage, String>{
+      AppLanguage.en: 'Pick Time',
+      AppLanguage.fr: 'Choisir l’heure',
+      AppLanguage.sw: 'Chagua Saa',
+      AppLanguage.ur: 'وقت منتخب کریں',
+    },
+    'custom_discount_label': <AppLanguage, String>{
+      AppLanguage.en: 'Custom Discount % (1–99)',
+      AppLanguage.fr: 'Remise personnalisée % (1–99)',
+      AppLanguage.sw: 'Punguzo Maalum % (1–99)',
+      AppLanguage.ur: 'حسب ضرورت ڈسکاؤنٹ % (1–99)',
+    },
+    'err_settings_action_failed': <AppLanguage, String>{
+      AppLanguage.en: 'Could not complete this setting update. Please check your input and try again.',
+      AppLanguage.fr: 'Impossible de terminer cette mise à jour. Vérifiez votre saisie et réessayez.',
+      AppLanguage.sw: 'Imeshindwa kukamilisha mabadiliko haya. Kagua ulichoandika kisha ujaribu tena.',
+      AppLanguage.ur: 'یہ سیٹنگ اپ ڈیٹ مکمل نہیں ہو سکی۔ براہ کرم اپنا اندراج چیک کر کے دوبارہ کوشش کریں۔',
+    },
+    'err_blossom_url_invalid': <AppLanguage, String>{
+      AppLanguage.en: 'Enter a valid public HTTPS media server address.',
+      AppLanguage.fr: 'Saisissez une adresse publique HTTPS valide pour le serveur média.',
+      AppLanguage.sw: 'Weka anwani sahihi ya umma ya HTTPS ya seva ya midia.',
+      AppLanguage.ur: 'ایک درست عوامی HTTPS میڈیا سرور پتہ درج کریں۔',
+    },
+    'err_reset_confirmation_invalid': <AppLanguage, String>{
+      AppLanguage.en: 'Confirm backup acknowledgment, type RESET, and enter your Spend PIN.',
+      AppLanguage.fr: 'Confirmez la sauvegarde, saisissez RESET et entrez votre code PIN.',
+      AppLanguage.sw: 'Thibitisha nakala rudufu, andika RESET, kisha weka PIN yako ya matumizi.',
+      AppLanguage.ur: 'بیک اپ کی تصدیق کریں، RESET ٹائپ کریں، اور اپنا اسپینڈ پن درج کریں۔',
+    },
   };
 
   /// All registered localization keys.
@@ -1564,6 +1696,13 @@ String friendlyWalletErrorMessage(
       return AppStrings.t(lang, 'qr_key_wrong_mode');
     case 'BIOMETRIC_INVALIDATED':
       return AppStrings.t(lang, 'biometric_invalidated_banner');
+    case 'MEDIA_URL_BLOCKED':
+    case 'PUBLIC_BLOSSOM_URL_INVALID':
+    case 'BLOSSOM_URL_BLOCKED':
+      return AppStrings.t(lang, 'err_blossom_url_invalid');
+    case 'RESET_CONFIRMATION_REQUIRED':
+    case 'INVALID_RESET_PHRASE':
+      return AppStrings.t(lang, 'err_reset_confirmation_invalid');
     default:
       // Fail-closed: NEVER echo raw `res.message`, internal details, or `WALLET_*` codes.
       assert(fallback == null || fallback.isNotEmpty || fallback.isEmpty);

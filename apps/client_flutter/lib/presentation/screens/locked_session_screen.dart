@@ -334,8 +334,10 @@ class _KijijiLockedSessionScreenState extends State<KijijiLockedSessionScreen> {
                               child: TextField(
                                 key: const Key('kijiji_unlock_pin_input'),
                                 controller: _pinController,
+                                readOnly: true,
+                                showCursor: false,
                                 obscureText: true,
-                                keyboardType: TextInputType.number,
+                                keyboardType: TextInputType.none,
                                 autocorrect: false,
                                 enableSuggestions: false,
                                 maxLength: 12,
@@ -343,7 +345,6 @@ class _KijijiLockedSessionScreenState extends State<KijijiLockedSessionScreen> {
                                 onSubmitted: (_) => _submitUnlock().ignore(),
                                 decoration: InputDecoration(
                                   counterText: '',
-                                  labelText: 'Spend PIN',
                                   hintText: AppStrings.t(lang, 'pin_numpad_hint'),
                                   filled: true,
                                   fillColor: KijijiTokens.surfaceEditorialTint,
@@ -512,7 +513,7 @@ class _KijijiLockedSessionScreenState extends State<KijijiLockedSessionScreen> {
                                   borderRadius: BorderRadius.circular(999),
                                 ),
                               ),
-                              onPressed: _unlocking
+                              onPressed: (_unlocking || pinLen < 4)
                                   ? null
                                   : () => _submitUnlock().ignore(),
                               child: Text(

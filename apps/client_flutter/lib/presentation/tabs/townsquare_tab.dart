@@ -2267,12 +2267,15 @@ class TownsquareTabBody extends StatelessWidget {
                   key: Key('report_post_${post.id}'),
                   onTap: () => onReportPost!(post),
                   borderRadius: BorderRadius.circular(999),
-                  child: const Padding(
-                    padding: EdgeInsets.all(6),
-                    child: KijijiStiftIcon(
-                      StiftIconId.flag,
-                      size: 18,
-                      color: KijijiTokens.inkMuted,
+                  child: const SizedBox(
+                    width: 44,
+                    height: 44,
+                    child: Center(
+                      child: KijijiStiftIcon(
+                        StiftIconId.flag,
+                        size: 18,
+                        color: KijijiTokens.inkMuted,
+                      ),
                     ),
                   ),
                 ),
@@ -2280,14 +2283,19 @@ class TownsquareTabBody extends StatelessWidget {
                 key: Key('bookmark_post_${post.id}'),
                 onTap: () => onToggleSave(post.id),
                 borderRadius: BorderRadius.circular(999),
-                child: Padding(
-                  padding: const EdgeInsets.all(6),
-                  child: KijijiStiftIcon(
-                    isSaved ? StiftIconId.bookmarkCheck : StiftIconId.bookmark,
-                    size: 19,
-                    color: isSaved
-                        ? KijijiTokens.accentBitcoin
-                        : KijijiTokens.inkSecondary,
+                child: SizedBox(
+                  width: 44,
+                  height: 44,
+                  child: Center(
+                    child: KijijiStiftIcon(
+                      isSaved
+                          ? StiftIconId.bookmarkCheck
+                          : StiftIconId.bookmark,
+                      size: 19,
+                      color: isSaved
+                          ? KijijiTokens.accentBitcoinInk
+                          : KijijiTokens.inkSecondary,
+                    ),
                   ),
                 ),
               ),

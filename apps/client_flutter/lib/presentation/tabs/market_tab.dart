@@ -175,7 +175,7 @@ class _MarketTabBodyState extends State<MarketTabBody> {
       if (reservedLower.contains(cat.toLowerCase())) continue;
       final String base = marketCategoryKeySuffix(cat);
       final String suffix = usedSuffixes.add(base) ? base : '${base}_$i';
-      chips.add((id: cat, label: cat, keySuffix: suffix));
+      chips.add((id: cat, label: formatCategoryLabel(cat), keySuffix: suffix));
     }
     return chips;
   }
@@ -701,7 +701,7 @@ class _MarketTabBodyState extends State<MarketTabBody> {
     const Widget photoPlaceholder = KijijiStiftIcon(
       StiftIconId.marketStall,
       size: 30,
-      color: KijijiTokens.accentBitcoin,
+      color: KijijiTokens.accentBitcoinInk,
     );
 
     Widget photoWidget = photoPlaceholder;
@@ -997,7 +997,7 @@ class _MarketTabBodyState extends State<MarketTabBody> {
           borderRadius: BorderRadius.circular(KijijiTokens.cardRadius),
           onTap: canOpenProfile
               ? () => widget.onOpenProfile!(m.merchantPubkey!)
-              : null,
+              : (isExternalOsm ? () => _openMapSheet(context, m) : null),
           child: Padding(
             padding: const EdgeInsetsDirectional.fromSTEB(14, 14, 10, 14),
             child: Row(
@@ -1148,7 +1148,7 @@ class _MarketTabBodyState extends State<MarketTabBody> {
                       ),
                       const SizedBox(height: 4),
                       Text(
-                        m.specialty,
+                        formatCategoryLabel(m.specialty),
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
@@ -1269,7 +1269,7 @@ class _MarketTabBodyState extends State<MarketTabBody> {
                     child: const KijijiStiftIcon(
                       StiftIconId.location,
                       size: 18,
-                      color: KijijiTokens.accentBitcoin,
+                      color: KijijiTokens.accentBitcoinInk,
                     ),
                   ),
                 ),
@@ -1293,7 +1293,7 @@ class _MarketTabBodyState extends State<MarketTabBody> {
         border: verified
             ? null
             : Border.all(
-                color: KijijiTokens.accentBitcoin,
+                color: KijijiTokens.accentBitcoinInk,
                 width: 1,
               ),
         borderRadius: BorderRadius.circular(999),
@@ -1306,7 +1306,7 @@ class _MarketTabBodyState extends State<MarketTabBody> {
             size: 12,
             color: verified
                 ? KijijiTokens.inkPrimary
-                : KijijiTokens.accentBitcoin,
+                : KijijiTokens.accentBitcoinInk,
           ),
           const SizedBox(width: 4),
           Flexible(

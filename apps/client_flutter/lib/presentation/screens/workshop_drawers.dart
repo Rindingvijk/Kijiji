@@ -1662,3 +1662,165 @@ class _WorkshopAdminInviteCodeSheetState
     );
   }
 }
+
+/// Steward-only (`Owner | BoardAdmin | Moderator`) Confidential Reports drawer (`P1-8`).
+///
+/// Acquires `FLAG_SECURE` while open and lists encrypted NIP-59 safety reports
+/// without leaking reporter PII or raw internal codes.
+Future<void> showWorkshopConfidentialReportsSheet({
+  required BuildContext context,
+  required AppRuntimeFacade facade,
+  ScreenSecurityController? screenSecurity,
+}) {
+  final ScreenSecurityController? resolvedSec =
+      screenSecurity ?? ScreenSecurityScope.readOf(context);
+  return showRoundedCommunitySheet<void>(
+    context: context,
+    builder: (BuildContext _) => WorkshopConfidentialReportsSheet(
+      facade: facade,
+      screenSecurity: resolvedSec,
+    ),
+  );
+}
+
+class WorkshopConfidentialReportsSheet extends StatefulWidget {
+  const WorkshopConfidentialReportsSheet({
+    super.key,
+    required this.facade,
+    this.screenSecurity,
+  });
+
+  final AppRuntimeFacade facade;
+  final ScreenSecurityController? screenSecurity;
+
+  @override
+  State<WorkshopConfidentialReportsSheet> createState() =>
+      _WorkshopConfidentialReportsSheetState();
+}
+
+class _WorkshopConfidentialReportsSheetState
+    extends State<WorkshopConfidentialReportsSheet> {
+  ScreenSecurityController? _security;
+
+  @override
+  void initState() {
+    super.initState();
+    _security = widget.screenSecurity ?? ScreenSecurityController.shared;
+    _security!.acquireSensitiveLock().ignore();
+  }
+
+  @override
+  void dispose() {
+    _security?.releaseSensitiveLock().ignore();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final AppLanguage lang = resolveAppLanguage(context);
+    final bool isSteward = widget.facade.isActiveMemberSteward;
+    final List<ConfidentialReportSummary> reports = isSteward
+        ? widget.facade.loadReceivedConfidentialReports()
+        : const <ConfidentialReportSummary>[];
+
+    return RoundedSheetFrame(
+      key: const Key('workshop_confidential_reports_sheet'),
+      leading: Container(
+        width: 38,
+        height: 38,
+        decoration: BoxDecoration(
+          color: KijijiTokens.statusCautionTint,
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: const KijijiStiftIcon(
+          StiftIconId.shieldAlert,
+          size: 20,
+          color: KijijiTokens.statusCaution,
+        ),
+      ),
+      title: AppStrings.t(lang, 'confidential_reports_title'),
+      subtitle: AppStrings.t(lang, 'confidential_reports_subtitle'),
+      closeButtonKey: const Key('workshop_confidential_reports_close_btn'),
+      child: !isSteward
+          ? Container(
+              key: const Key('workshop_confidential_reports_denied'),
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: KijijiTokens.statusDangerTint,
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: const Text(
+                'Only community stewards can review confidential reports.',
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w700,
+                  color: KijijiTokens.statusDanger,
+                ),
+              ),
+            )
+          : reports.isEmpty
+              ? const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 16),
+                  child: Text(
+                    'No confidential reports waiting for review.',
+                    key: Key('workshop_confidential_reports_empty'),
+                    style: TextStyle(
+                      fontSize: 13,
+                      color: KijijiTokens.inkSecondary,
+                    ),
+                  ),
+                )
+              : Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: reports.map((ConfidentialReportSummary report) {
+                    return Container(
+                      key: Key('workshop_report_card_${report.reportId}'),
+                      margin: const EdgeInsets.only(bottom: 10),
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: KijijiTokens.surfacePaper,
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          Row(
+                            children: <Widget>[
+                              const KijijiStiftIcon(
+                                StiftIconId.shieldAlert,
+                                size: 15,
+                                color: KijijiTokens.statusCaution,
+                              ),
+                              const SizedBox(width: 6),
+                              Expanded(
+                                child: Text(
+                                  formatCategoryLabel(report.category),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 13.5,
+                                    fontWeight: FontWeight.w800,
+                                    color: KijijiTokens.inkPrimary,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            'Target: ${report.targetRef}',
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 12,
+                              color: KijijiTokens.inkSecondary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  }).toList(growable: false),
+                ),
+    );
+  }
+}

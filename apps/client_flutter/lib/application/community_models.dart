@@ -4397,6 +4397,53 @@ class LocalAiHelperResult {
   final String? traceId;
 }
 
+/// Formats raw snake_case / kebab-case OSM or shop categories into clean
+/// human-readable title-case labels (`P1-1`: e.g. `printing_and_design` ->
+/// `Printing & Design`, `coffee_shop` -> `Coffee Shop`, `hospital` -> `Hospital`).
+String formatCategoryLabel(String raw) {
+  final String trimmed = raw.trim();
+  if (trimmed.isEmpty) return '';
+  const Set<String> preserveAcronyms = <String>{
+    'ATM',
+    'BTC',
+    'POS',
+    'DIY',
+    'ICT',
+    'IT',
+    'TV',
+    'EV',
+    'DJ',
+  };
+  final bool hasUnderscoreOrKebab =
+      trimmed.contains('_') || trimmed.contains('-');
+  final bool isAllLower = trimmed == trimmed.toLowerCase();
+  if (!hasUnderscoreOrKebab && !isAllLower) {
+    return trimmed;
+  }
+  final List<String> parts = trimmed
+      .replaceAll('_', ' ')
+      .replaceAll('-', ' ')
+      .split(RegExp(r'\s+'))
+      .where((String p) => p.isNotEmpty)
+      .toList(growable: false);
+  if (parts.isEmpty) return '';
+  final List<String> formatted = <String>[];
+  for (int i = 0; i < parts.length; i++) {
+    final String lower = parts[i].toLowerCase();
+    final String upper = parts[i].toUpperCase();
+    if (lower == 'and' && i > 0 && i < parts.length - 1) {
+      formatted.add('&');
+    } else if (preserveAcronyms.contains(upper)) {
+      formatted.add(upper);
+    } else if (lower.length == 1) {
+      formatted.add(upper);
+    } else {
+      formatted.add('${lower[0].toUpperCase()}${lower.substring(1)}');
+    }
+  }
+  return formatted.join(' ');
+}
+
 /// Encrypted local notification & auto-lock preferences (`ADR-0006` §11.2, `settings_prefs_v1`).
 class SettingsPreferencesModel {
   const SettingsPreferencesModel({
@@ -4413,9 +4460,11 @@ class SettingsPreferencesModel {
     this.autoLockSeconds = 300,
     this.languageCode = 'en',
     this.showDockLabels = false,
+    this.readNotificationIds = const <String>[],
   });
 
   static const SettingsPreferencesModel defaults = SettingsPreferencesModel();
+  static const int maxReadNotificationIds = 256;
 
   static const Set<String> supportedLanguageCodes = <String>{
     'en',
@@ -4429,10 +4478,33 @@ class SettingsPreferencesModel {
     return supportedLanguageCodes.contains(code) ? code : 'en';
   }
 
+  /// Normalizes persisted read notification IDs (`P1-8`): iterates newest-to-oldest
+  /// matching Rust `sanitize_read_notification_ids`, deduplicating to keep the newest
+  /// occurrence, bounded to non-empty strings `<= 128` chars and FIFO-capped at `256`
+  /// entries in chronological oldest-to-newest order.
+  static List<String> normalizeReadNotificationIds(Iterable<Object?>? raw) {
+    if (raw == null) return const <String>[];
+    final List<Object?> items = raw.toList(growable: false);
+    final List<String> newestFirst = <String>[];
+    final Set<String> seen = <String>{};
+    for (int i = items.length - 1; i >= 0; i--) {
+      final String id = (items[i] ?? '').toString().trim();
+      if (id.isEmpty || id.length > 128 || !seen.add(id)) {
+        continue;
+      }
+      newestFirst.add(id);
+      if (newestFirst.length >= maxReadNotificationIds) {
+        break;
+      }
+    }
+    return List<String>.unmodifiable(newestFirst.reversed);
+  }
+
   factory SettingsPreferencesModel.fromJson(Map<String, dynamic> json) {
     final int rawStart = (json['quiet_start_hour'] as num?)?.toInt() ?? 22;
     final int rawEnd = (json['quiet_end_hour'] as num?)?.toInt() ?? 7;
     final int rawAutoLock = (json['auto_lock_seconds'] as num?)?.toInt() ?? 300;
+    final Object? rawReadIds = json['read_notification_ids'];
     return SettingsPreferencesModel(
       notificationsEnabled: (json['notifications_enabled'] as bool?) ?? true,
       notifyChats: (json['notify_chats'] as bool?) ?? true,
@@ -4450,6 +4522,9 @@ class SettingsPreferencesModel {
               : 300,
       languageCode: normalizeLanguageCode(json['language_code']),
       showDockLabels: (json['show_dock_labels'] as bool?) ?? false,
+      readNotificationIds: rawReadIds is List<dynamic>
+          ? normalizeReadNotificationIds(rawReadIds)
+          : const <String>[],
     );
   }
 
@@ -4466,6 +4541,7 @@ class SettingsPreferencesModel {
   final int autoLockSeconds;
   final String languageCode;
   final bool showDockLabels;
+  final List<String> readNotificationIds;
 
   SettingsPreferencesModel copyWith({
     bool? notificationsEnabled,
@@ -4481,6 +4557,7 @@ class SettingsPreferencesModel {
     int? autoLockSeconds,
     String? languageCode,
     bool? showDockLabels,
+    List<String>? readNotificationIds,
   }) {
     return SettingsPreferencesModel(
       notificationsEnabled: notificationsEnabled ?? this.notificationsEnabled,
@@ -4499,6 +4576,9 @@ class SettingsPreferencesModel {
           ? normalizeLanguageCode(languageCode)
           : this.languageCode,
       showDockLabels: showDockLabels ?? this.showDockLabels,
+      readNotificationIds: readNotificationIds != null
+          ? normalizeReadNotificationIds(readNotificationIds)
+          : this.readNotificationIds,
     );
   }
 }

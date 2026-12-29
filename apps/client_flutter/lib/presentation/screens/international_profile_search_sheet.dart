@@ -306,7 +306,7 @@ class _InternationalProfileSearchSheetState
                     child: _loading
                         ? const Center(
                             child: CircularProgressIndicator(
-                              color: KijijiTokens.accentBitcoin,
+                              color: KijijiTokens.accentBitcoinInk,
                             ),
                           )
                         : _results.isEmpty

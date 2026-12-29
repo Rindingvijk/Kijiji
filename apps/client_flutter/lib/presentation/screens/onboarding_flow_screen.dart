@@ -1007,22 +1007,23 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
               ),
               child: ColoredBox(
                 color: KijijiTokens.surfacePaper,
-                child: AnimatedSwitcher(
-                  duration: disableAnimations
-                      ? Duration.zero
-                      : const Duration(milliseconds: 180),
-                  child: SingleChildScrollView(
-                    key: ValueKey<int>(_step),
-                    physics: const AlwaysScrollableScrollPhysics(),
-                    keyboardDismissBehavior:
-                        ScrollViewKeyboardDismissBehavior.onDrag,
-                    padding: EdgeInsets.fromLTRB(
-                      20,
-                      20,
-                      20,
-                      effectiveBottomSafeInset(context) + 32,
+                child: Padding(
+                  key: const Key('onboarding_bottom_safe_inset'),
+                  padding: EdgeInsets.only(
+                    bottom: effectiveBottomSafeInset(context) + 16,
+                  ),
+                  child: AnimatedSwitcher(
+                    duration: disableAnimations
+                        ? Duration.zero
+                        : const Duration(milliseconds: 180),
+                    child: SingleChildScrollView(
+                      key: ValueKey<int>(_step),
+                      physics: const AlwaysScrollableScrollPhysics(),
+                      keyboardDismissBehavior:
+                          ScrollViewKeyboardDismissBehavior.onDrag,
+                      padding: const EdgeInsets.fromLTRB(20, 20, 20, 24),
+                      child: stepBody,
                     ),
-                    child: stepBody,
                   ),
                 ),
               ),
@@ -2402,7 +2403,7 @@ class _WelcomeFeatureRow extends StatelessWidget {
     return Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
-        KijijiStiftIcon(icon, size: 20, color: KijijiTokens.accentBitcoin),
+        KijijiStiftIcon(icon, size: 20, color: KijijiTokens.accentBitcoinInk),
         const SizedBox(width: 10),
         Expanded(
           child: Text(

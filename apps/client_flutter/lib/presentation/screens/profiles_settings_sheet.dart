@@ -302,9 +302,8 @@ class _EditProfilePageState extends State<EditProfilePage> {
           _statusTraceId = null;
           _statusIsError = false;
         } else {
-          _statusMessage = res.errorCode != null
-              ? '${res.message} (${res.errorCode})'
-              : res.message;
+          _statusMessage =
+              _friendlyProfileWalletError(res.errorCode, res.message);
           _statusTraceId = res.traceId ?? 'profile-img-error';
           _statusIsError = true;
         }
@@ -324,7 +323,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
       if (!mounted) return;
       setState(() {
         _isUploadingPhoto = false;
-        _statusMessage = '${err.message} (${err.errorCode})';
+        _statusMessage = err.message;
         _statusTraceId = 'img-guard-${err.errorCode.toLowerCase()}';
         _statusIsError = true;
       });
@@ -332,7 +331,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
       if (!mounted) return;
       setState(() {
         _isUploadingPhoto = false;
-        _statusMessage = '${err.message} (IMAGE_FORMAT_UNSUPPORTED)';
+        _statusMessage = err.message;
         _statusTraceId = 'img-guard-format';
         _statusIsError = true;
       });
@@ -377,9 +376,8 @@ class _EditProfilePageState extends State<EditProfilePage> {
         _statusTraceId = null;
         _statusIsError = false;
       } else {
-        _statusMessage = res.errorCode != null
-            ? '${res.message} (${res.errorCode})'
-            : res.message;
+        _statusMessage =
+            _friendlyProfileWalletError(res.errorCode, res.message);
         _statusTraceId = res.traceId;
         _statusIsError = true;
       }
@@ -400,9 +398,8 @@ class _EditProfilePageState extends State<EditProfilePage> {
         _statusTraceId = null;
         _statusIsError = false;
       } else {
-        _statusMessage = res.errorCode != null
-            ? '${res.message} (${res.errorCode})'
-            : res.message;
+        _statusMessage =
+            _friendlyProfileWalletError(res.errorCode, res.message);
         _statusTraceId = res.traceId;
         _statusIsError = true;
       }
@@ -438,9 +435,8 @@ class _EditProfilePageState extends State<EditProfilePage> {
           _statusTraceId = null;
           _statusIsError = false;
         } else {
-          _statusMessage = res.errorCode != null
-              ? '${res.message} (${res.errorCode})'
-              : res.message;
+          _statusMessage =
+              _friendlyProfileWalletError(res.errorCode, res.message);
           _statusTraceId = res.traceId;
           _statusIsError = true;
         }
@@ -460,6 +456,8 @@ class _EditProfilePageState extends State<EditProfilePage> {
   }
 
   void _saveProfile() {
+    final String typedHandle = _handleController.text.trim();
+    final String priorHandle = (_activeProfile.handle ?? '').trim();
     final ProfileOperationResult res = widget.facade.updateOwnProfile(
       isShop: _isShop,
       displayName: _nameController.text,
@@ -469,17 +467,48 @@ class _EditProfilePageState extends State<EditProfilePage> {
       clearPicture: false,
       clearBanner: false,
     );
+    ProfileOperationResult? handleRes;
+    if (res.success &&
+        !_isShop &&
+        typedHandle.isNotEmpty &&
+        typedHandle.toLowerCase() != priorHandle.toLowerCase()) {
+      handleRes = widget.facade.reserveLightningHandle(
+        isShop: false,
+        handle: typedHandle,
+      );
+    }
+    final AppLanguage lang = resolveAppLanguage(context);
     setState(() {
       if (res.success) {
         _loadCurrentSlot();
-        _statusMessage =
-            _isShop ? 'Shop profile saved.' : 'Personal profile saved.';
-        _statusTraceId = null;
-        _statusIsError = false;
+        if (handleRes != null && !handleRes.success) {
+          // Preserve typed handle cleanly (`P1-3`) so the user never loses text.
+          _handleController.text = typedHandle;
+          _statusMessage = friendlyWalletErrorMessage(
+            lang,
+            handleRes.errorCode,
+            handleRes.message,
+          );
+          _statusTraceId = handleRes.traceId;
+          _statusIsError = true;
+        } else {
+          if (_isShop &&
+              typedHandle.isNotEmpty &&
+              typedHandle.toLowerCase() != priorHandle.toLowerCase()) {
+            // Preserve unsubmitted Shop handle cleanly (Shop claim requires Shop PIN).
+            _handleController.text = typedHandle;
+          }
+          _statusMessage =
+              _isShop ? 'Shop profile saved.' : 'Personal profile saved.';
+          _statusTraceId = null;
+          _statusIsError = false;
+        }
       } else {
-        _statusMessage = res.errorCode != null
-            ? '${res.message} (${res.errorCode})'
-            : res.message;
+        _statusMessage = friendlyWalletErrorMessage(
+          lang,
+          res.errorCode,
+          res.message,
+        );
         _statusTraceId = res.traceId;
         _statusIsError = true;
       }
@@ -503,10 +532,13 @@ class _EditProfilePageState extends State<EditProfilePage> {
     _shopPinFocus.unfocus();
     _syncShopPinSensitiveLock();
     if (!pinRes.success) {
+      final AppLanguage lang = resolveAppLanguage(context);
       setState(() {
-        _statusMessage = pinRes.errorCode != null
-            ? '${pinRes.message} (${pinRes.errorCode})'
-            : pinRes.message;
+        _statusMessage = friendlyWalletErrorMessage(
+          lang,
+          pinRes.errorCode,
+          pinRes.message,
+        );
         _statusTraceId = pinRes.traceId;
         _statusIsError = true;
       });
@@ -546,9 +578,8 @@ class _EditProfilePageState extends State<EditProfilePage> {
         _statusTraceId = null;
         _statusIsError = false;
       } else {
-        _statusMessage = res.errorCode != null
-            ? '${res.message} (${res.errorCode})'
-            : res.message;
+        _statusMessage =
+            _friendlyProfileWalletError(res.errorCode, res.message);
         _statusTraceId = res.traceId;
         _statusIsError = true;
       }
@@ -871,33 +902,12 @@ class _EditProfilePageState extends State<EditProfilePage> {
                       ),
                     ),
                   ),
-                  const SizedBox(width: 8),
-                  FilledButton(
-                    key: const Key('edit_profile_appbar_save_btn'),
-                    onPressed: _saveProfile,
-                    style: FilledButton.styleFrom(
-                      backgroundColor: KijijiTokens.accentBitcoin,
-                      foregroundColor: KijijiTokens.surfaceEspresso,
-                      minimumSize: const Size(64, 38),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 16,
-                        vertical: 8,
-                      ),
-                    ),
-                    child: const Text(
-                      'Save',
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w800,
-                      ),
-                    ),
-                  ),
                 ],
               ),
             ),
           ),
 
-          // Rounded 28px Warm Paper Body Sheet
+          // Rounded 28px Warm Paper Body Sheet (`P1-2` Android 15 3-button nav bar clearance)
           Expanded(
             child: ClipRRect(
               borderRadius: const BorderRadius.vertical(
@@ -905,18 +915,18 @@ class _EditProfilePageState extends State<EditProfilePage> {
               ),
               child: ColoredBox(
                 color: KijijiTokens.surfacePaper,
-                child: SingleChildScrollView(
-                  key: const Key('profiles_settings_sheet'),
-                  physics: const AlwaysScrollableScrollPhysics(),
-                  keyboardDismissBehavior:
-                      ScrollViewKeyboardDismissBehavior.onDrag,
-                  padding: EdgeInsets.fromLTRB(
-                    16,
-                    16,
-                    16,
-                    effectiveBottomSafeInset(context) + 40,
+                child: Padding(
+                  key: const Key('edit_profile_bottom_safe_inset'),
+                  padding: EdgeInsets.only(
+                    bottom: effectiveBottomSafeInset(context) + 16,
                   ),
-                  child: Column(
+                  child: SingleChildScrollView(
+                    key: const Key('profiles_settings_sheet'),
+                    physics: const AlwaysScrollableScrollPhysics(),
+                    keyboardDismissBehavior:
+                        ScrollViewKeyboardDismissBehavior.onDrag,
+                    padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
+                    child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: <Widget>[
                       // Personal vs Sun-Gold Shop Segmented Switcher
@@ -1109,6 +1119,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
               ),
             ),
           ),
+        ),
         ],
       ),
       ),
@@ -1356,31 +1367,21 @@ class _EditProfilePageState extends State<EditProfilePage> {
               ],
             ),
           ],
-          const SizedBox(height: 10),
-          // Calm Privacy Caption
-          const Row(
-            key: Key('profile_exif_badge'),
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              KijijiStiftIcon(
-                StiftIconId.shield,
-                size: 15,
-                color: KijijiTokens.statusPositive,
-              ),
-              SizedBox(width: 6),
-              Expanded(
-                child: Text(
-                  'Private by default — photo location metadata is automatically removed.',
-                  style: TextStyle(
-                    fontSize: 12,
-                    height: 1.35,
-                    color: KijijiTokens.inkSecondary,
-                  ),
-                ),
-              ),
-            ],
-          ),
         ],
+      ),
+    );
+  }
+
+  Widget _fieldLabel(String text) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 6),
+      child: Text(
+        text,
+        style: const TextStyle(
+          fontSize: 12,
+          fontWeight: FontWeight.w700,
+          color: KijijiTokens.inkSecondary,
+        ),
       ),
     );
   }
@@ -1400,16 +1401,18 @@ class _EditProfilePageState extends State<EditProfilePage> {
             ),
           ),
           const SizedBox(height: 14),
+          _fieldLabel(_isShop ? 'Shop Name' : 'Display Name'),
           TextField(
             key: const Key('profile_display_name_input'),
             controller: _nameController,
             focusNode: _nameFocus,
             scrollPadding: _keyboardSafeScrollPadding,
             decoration: _softInputDecoration(
-              label: _isShop ? 'Shop Name' : 'Display Name',
+              hint: _isShop ? 'e.g. Mama Grace Produce' : 'Your name',
             ),
           ),
           const SizedBox(height: 14),
+          _fieldLabel('Bio'),
           TextField(
             key: const Key('profile_about_input'),
             controller: _aboutController,
@@ -1418,25 +1421,25 @@ class _EditProfilePageState extends State<EditProfilePage> {
             maxLines: 4,
             scrollPadding: _keyboardSafeScrollPadding,
             decoration: _softInputDecoration(
-              label: 'Bio',
               hint: _isShop
                   ? 'What do you sell and when is your stall open?'
                   : 'Tell neighbors a little about yourself…',
             ),
           ),
           const SizedBox(height: 14),
+          _fieldLabel('Neighborhood'),
           TextField(
             key: const Key('profile_neighborhood_input'),
             controller: _neighborhoodController,
             focusNode: _neighborhoodFocus,
             scrollPadding: _keyboardSafeScrollPadding,
             decoration: _softInputDecoration(
-              label: 'Neighborhood',
               hint: 'e.g. Main Market Square — never GPS',
               helper: 'General area or stall name only.',
             ),
           ),
           const SizedBox(height: 14),
+          _fieldLabel('Website (optional)'),
           TextField(
             key: const Key('profile_website_input'),
             controller: _websiteController,
@@ -1446,7 +1449,6 @@ class _EditProfilePageState extends State<EditProfilePage> {
             keyboardType: TextInputType.url,
             scrollPadding: _keyboardSafeScrollPadding,
             decoration: _softInputDecoration(
-              label: 'Website (optional)',
               hint: 'https://…',
             ),
           ),
@@ -1492,7 +1494,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
                   ? null
                   : () => _refreshFromPublicNostr().ignore(),
               style: OutlinedButton.styleFrom(
-                minimumSize: const Size(44, 42),
+                minimumSize: const Size(44, 44),
                 padding: const EdgeInsets.symmetric(
                   horizontal: 14,
                   vertical: 8,
@@ -1504,7 +1506,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
                       height: 15,
                       child: CircularProgressIndicator(
                         strokeWidth: 2,
-                        color: KijijiTokens.accentBitcoin,
+                        color: KijijiTokens.accentBitcoinInk,
                       ),
                     )
                   : const KijijiStiftIcon(StiftIconId.refresh, size: 16),
@@ -1572,18 +1574,18 @@ class _EditProfilePageState extends State<EditProfilePage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          const Row(
+          Row(
             children: <Widget>[
-              KijijiStiftIcon(
+              const KijijiStiftIcon(
                 StiftIconId.bolt,
                 size: 18,
                 color: KijijiTokens.accentBitcoinInk,
               ),
-              SizedBox(width: 6),
+              const SizedBox(width: 6),
               Expanded(
                 child: Text(
-                  'Lightning Address',
-                  style: TextStyle(
+                  AppStrings.t(lang, 'payment_address_section'),
+                  style: const TextStyle(
                     fontSize: 15,
                     fontWeight: FontWeight.w800,
                     color: KijijiTokens.inkPrimary,
@@ -1595,8 +1597,8 @@ class _EditProfilePageState extends State<EditProfilePage> {
           const SizedBox(height: 4),
           Text(
             isExternalAddress
-                ? 'Your external Lightning Address is active. Zaps and payments sent here arrive in your external wallet.'
-                : 'Linked directly to your Bitcoin wallet in this app. Friends and customers can send you Bitcoin or zap your posts using this address.',
+                ? 'Payments and zaps go directly to this external wallet address.'
+                : 'Linked directly to your Bitcoin wallet in this app so neighbors can pay or zap you.',
             style: const TextStyle(
               fontSize: 12.5,
               height: 1.35,
@@ -1659,44 +1661,45 @@ class _EditProfilePageState extends State<EditProfilePage> {
           ),
           const SizedBox(height: 8),
 
-          // Status & Demo Domain Chips
+          // Consolidated single status & rail chips (ZERO 4x duplicate External Address badges, `P1-3`)
           Wrap(
             spacing: 8,
             runSpacing: 6,
             children: <Widget>[
-              Container(
-                key: const Key('profile_lud16_status_badge'),
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                decoration: BoxDecoration(
-                  color: statusMeta.bg,
-                  borderRadius: BorderRadius.circular(999),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    KijijiStiftIcon(
-                      statusMeta.icon,
-                      size: 14,
-                      color: statusMeta.fg,
-                    ),
-                    const SizedBox(width: 5),
-                    Flexible(
-                      child: Text(
-                        statusMeta.label,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w800,
-                          color: statusMeta.fg,
+              if (!isExternalAddress)
+                Container(
+                  key: const Key('profile_lud16_status_badge'),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                  decoration: BoxDecoration(
+                    color: statusMeta.bg,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      KijijiStiftIcon(
+                        statusMeta.icon,
+                        size: 14,
+                        color: statusMeta.fg,
+                      ),
+                      const SizedBox(width: 5),
+                      Flexible(
+                        child: Text(
+                          statusMeta.label,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w800,
+                            color: statusMeta.fg,
+                          ),
                         ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
-              ),
-              if (railLabel != null)
+              if (!isExternalAddress && railLabel != null)
                 Container(
                   key: const Key('profile_lud16_rail_badge'),
                   padding:
@@ -1827,18 +1830,12 @@ class _EditProfilePageState extends State<EditProfilePage> {
           ],
           const SizedBox(height: 12),
 
-          // Simple Username Claim Row (clearly optional when External Address is active)
-          if (isExternalAddress) ...<Widget>[
-            const Text(
-              'Optional: you can also claim an app wallet address anytime.',
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-                color: KijijiTokens.inkSecondary,
-              ),
-            ),
-            const SizedBox(height: 6),
-          ],
+          // Simple Username Claim Row (`P1-4` fixed 12px label above input)
+          _fieldLabel(
+            isExternalAddress
+                ? 'Optional Kijiji wallet handle (@$platformDomain)'
+                : 'Choose your handle (@$platformDomain)',
+          ),
           Row(
             children: <Widget>[
               Expanded(
@@ -1852,9 +1849,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
                     enableSuggestions: false,
                     scrollPadding: _keyboardSafeScrollPadding,
                     decoration: _softInputDecoration(
-                      label: isExternalAddress
-                          ? 'Optional app address'
-                          : 'Choose your name',
+                      hint: 'yourname',
                       suffixText: '@$platformDomain',
                     ),
                   ),
@@ -2077,7 +2072,7 @@ class _EditProfilePageState extends State<EditProfilePage> {
   }
 
   InputDecoration _softInputDecoration({
-    required String label,
+    String? label,
     String? hint,
     String? helper,
     String? suffixText,

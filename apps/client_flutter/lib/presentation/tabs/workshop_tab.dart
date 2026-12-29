@@ -86,12 +86,16 @@ class WorkshopTabBody extends StatelessWidget {
     required this.onOpenTool,
     this.canIssueAdminRemoteInvites = false,
     this.onOpenAdminInvite,
+    this.canReviewConfidentialReports = false,
+    this.onOpenConfidentialReports,
   });
 
   final WorkshopSnapshot snapshot;
   final ValueChanged<WorkshopToolItem> onOpenTool;
   final bool canIssueAdminRemoteInvites;
   final VoidCallback? onOpenAdminInvite;
+  final bool canReviewConfidentialReports;
+  final VoidCallback? onOpenConfidentialReports;
 
   @override
   Widget build(BuildContext context) {
@@ -99,7 +103,9 @@ class WorkshopTabBody extends StatelessWidget {
       ...snapshot.tools,
       if (canIssueAdminRemoteInvites &&
           onOpenAdminInvite != null &&
-          !snapshot.tools.any((WorkshopToolItem t) => t.id == 'builtin_admin_remote_invite'))
+          !snapshot.tools.any(
+            (WorkshopToolItem t) => t.id == 'builtin_admin_remote_invite',
+          ))
         const WorkshopToolItem(
           id: 'builtin_admin_remote_invite',
           title: 'Generate Admin Invite Code',
@@ -107,6 +113,20 @@ class WorkshopTabBody extends StatelessWidget {
           iconId: 'shield',
           kind: WorkshopToolKind.builtinDrawer,
           drawerType: 'admin_remote_invite',
+          allowedRoles: <String>['owner', 'board_admin', 'moderator'],
+        ),
+      if (canReviewConfidentialReports &&
+          onOpenConfidentialReports != null &&
+          !snapshot.tools.any(
+            (WorkshopToolItem t) => t.id == 'builtin_confidential_reports',
+          ))
+        const WorkshopToolItem(
+          id: 'builtin_confidential_reports',
+          title: 'Confidential Reports',
+          subtitle: 'Review private member safety reports',
+          iconId: 'shield',
+          kind: WorkshopToolKind.builtinDrawer,
+          drawerType: 'confidential_reports',
           allowedRoles: <String>['owner', 'board_admin', 'moderator'],
         ),
     ];
@@ -153,6 +173,11 @@ class WorkshopTabBody extends StatelessWidget {
                 if (tool.drawerType == 'admin_remote_invite' &&
                     onOpenAdminInvite != null) {
                   onOpenAdminInvite!();
+                  return;
+                }
+                if (tool.drawerType == 'confidential_reports' &&
+                    onOpenConfidentialReports != null) {
+                  onOpenConfidentialReports!();
                   return;
                 }
                 onOpenTool(tool);

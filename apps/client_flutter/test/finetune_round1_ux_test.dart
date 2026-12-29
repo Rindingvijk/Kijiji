@@ -543,7 +543,11 @@ void main() {
     await tester.tap(find.byKey(const Key('shop_mgmt_close_btn')));
     await tester.pumpAndSettle();
 
-    await tester.drag(find.byType(ListView).first, const Offset(0, 320));
+    // Verified backup card lives inside Privacy & Safety (`P1-6`)
+    await tester.ensureVisible(
+      find.byKey(const Key('settings_privacy_safety_tile')),
+    );
+    await tester.tap(find.byKey(const Key('settings_privacy_safety_tile')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('open_backup_quiz_btn')));
     await tester.pumpAndSettle();
@@ -921,14 +925,21 @@ void main() {
       );
     }
 
-    // 2. Settings: toggle_dock_labels visible above the fold WITHOUT scrolling!
+    // 2. Settings -> App & About: toggle_dock_labels works with 0 overflow at 320x640 (`P1-6`)
+    await tester.drag(find.byType(ListView).first, const Offset(0, -320));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('settings_app_about_tile')));
+    await tester.pumpAndSettle();
     final Finder toggleFinder = find.byKey(const Key('toggle_dock_labels'));
+    await tester.ensureVisible(toggleFinder);
     expect(toggleFinder, findsOneWidget);
-    final Rect toggleRect = tester.getRect(toggleFinder);
-    expect(toggleRect.bottom, lessThan(580.0));
     await tester.tap(toggleFinder);
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
+    await tester.tap(find.byKey(const Key('settings_app_about_close_btn')));
+    await tester.pumpAndSettle();
+    await tester.drag(find.byType(ListView).first, const Offset(0, 320));
+    await tester.pumpAndSettle();
 
     // 3. EditProfilePage at 320x640
     await tester.ensureVisible(find.byKey(const Key('settings_profiles_tile')));

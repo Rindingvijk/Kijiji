@@ -123,7 +123,7 @@ class ClassroomTabBody extends StatelessWidget {
           sliver: SliverGrid(
             key: const Key('classroom_courses_grid'),
             gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-              crossAxisCount: 2,
+              crossAxisCount: courses.length == 1 ? 1 : 2,
               mainAxisSpacing: 12,
               crossAxisSpacing: 12,
               mainAxisExtent: cardExtent,

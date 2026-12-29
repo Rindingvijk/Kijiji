@@ -769,7 +769,7 @@ void main() {
       await tester.tap(find.byKey(const Key('dock_tab_settings')));
       await tester.pumpAndSettle();
       await _scrollAndTap(tester, const Key('settings_profiles_tile'));
-      await _scrollAndTap(tester, const Key('edit_profile_appbar_save_btn'));
+      await _scrollAndTap(tester, const Key('profile_save_btn'));
       expect(facade.syncCallCount, equals(5));
       expect(tester.takeException(), isNull);
     });

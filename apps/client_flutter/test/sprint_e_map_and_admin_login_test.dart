@@ -96,10 +96,9 @@ void main() {
         expect(find.byKey(const Key('map_state_empty')), findsNothing);
         expect(find.byKey(const Key('map_selected_merchant_card')), findsNothing);
         expect(find.byKey(const Key('map_empty_overlay_pill')), findsOneWidget);
+        // P2: Non-admin sees calm member-facing empty map message (admin dashboard copy hidden for non-admins!)
         expect(
-          find.text(
-            'No Bitcoin shops mapped yet · Sync OpenStreetMap in Admin Dashboard or verify local shops',
-          ),
+          find.text('No Bitcoin shops mapped in this area yet.'),
           findsOneWidget,
         );
 
@@ -249,7 +248,11 @@ void main() {
         expect(find.byKey(const Key('map_selected_onchain_pill')), findsOneWidget);
         expect(find.byKey(const Key('map_selected_opening_hours')), findsOneWidget);
         expect(find.text('Mo-Su 06:00-21:00'), findsOneWidget);
-        expect(find.byKey(const Key('map_regional_unverified_notice')), findsOneWidget);
+        // P2: Deduplicated OSM disclaimer (single badge pill, no redundant second notice!)
+        expect(
+          find.byKey(const Key('map_regional_unverified_notice')),
+          findsNothing,
+        );
 
         // Strictly zero Kijiji profile / DM / Pay buttons on external OSM pins
         expect(find.byKey(const Key('map_selected_view_shop_btn')), findsNothing);
@@ -323,10 +326,19 @@ void main() {
         expect(find.byKey(const Key('market_merchant_pin_osm_ruiru_1')), findsOneWidget);
         expect(find.byKey(const Key('market_merchant_pay_osm_ruiru_1')), findsNothing);
 
-        // Tapping the external OSM card itself MUST NOT open a Nostr public profile
+        // P1-1: Tapping the external OSM card opens the live map focused on that shop (NEVER a Nostr public profile!)
         await tester.tap(find.byKey(const Key('market_merchant_card_osm_ruiru_1')));
         await tester.pumpAndSettle();
         expect(find.byKey(const Key('public_profile_sheet')), findsNothing);
+        expect(find.byKey(const Key('market_local_map_sheet')), findsOneWidget);
+        expect(
+          tester
+              .widget<Text>(find.byKey(const Key('map_selected_merchant_name')))
+              .data,
+          equals('Ruiru Bitcoin Roastery'),
+        );
+        await tester.tap(find.byKey(const Key('market_local_map_close_btn')));
+        await tester.pumpAndSettle();
 
         // Tapping the external OSM card's Map Pin opens the live map focused on that shop!
         await tester.tap(find.byKey(const Key('market_merchant_pin_osm_ruiru_1')));

@@ -1117,10 +1117,11 @@ void main() {
         expect(security.activeSensitiveLocks, equals(2));
         expect(transport.calls.last, isTrue);
 
-        await tester.enterText(
-          find.byKey(const Key('amount_sheet_spend_pin_input')),
-          '123456',
-        );
+        // Enter Spend PIN via inline 0–9 numpad (`design #2`: input is readOnly to suppress OS keyboard)
+        for (final int d in const <int>[1, 2, 3, 4, 5, 6]) {
+          await tester.tap(find.byKey(Key('pin_numpad_key_$d')));
+        }
+        await tester.pump();
         await tester.tap(
           find.byKey(const Key('amount_sheet_spend_pin_submit_btn')),
         );
@@ -1377,9 +1378,14 @@ void main() {
 
         await tester.drag(
           find.byType(Scrollable).last,
-          const Offset(0, 260),
+          const Offset(0, 420),
         );
         await tester.pumpAndSettle();
+        await tester.scrollUntilVisible(
+          find.byKey(const Key('settings_advanced_wallet_toggle')),
+          -160,
+          scrollable: find.byType(Scrollable).last,
+        );
         await tester.ensureVisible(
           find.byKey(const Key('settings_advanced_wallet_toggle')),
         );

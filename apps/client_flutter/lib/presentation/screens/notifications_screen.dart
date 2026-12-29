@@ -149,7 +149,7 @@ class NotificationsScreen extends StatelessWidget {
                               width: 7,
                               height: 7,
                               decoration: const BoxDecoration(
-                                color: KijijiTokens.accentBitcoin,
+                                color: KijijiTokens.accentBitcoinInk,
                                 shape: BoxShape.circle,
                               ),
                             ),

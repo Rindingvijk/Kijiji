@@ -360,7 +360,15 @@ void main() {
     await tester.tap(find.byKey(const Key('settings_complete_backup_btn')));
     await tester.pumpAndSettle();
     expect(lockedMember.walletBackupState, WalletBackupState.active);
+    // P1-6: Once verified, compact backup card moves inside Settings -> Privacy & Safety
+    await tester.ensureVisible(
+      find.byKey(const Key('settings_privacy_safety_tile')),
+    );
+    await tester.tap(find.byKey(const Key('settings_privacy_safety_tile')));
+    await tester.pumpAndSettle();
     expect(find.text('Sovereign Backup Verified'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('settings_privacy_safety_close_btn')));
+    await tester.pumpAndSettle();
 
     // 3. Return to Wallet: lock banner gone; universal BitcoinAmountSheet Receive & Send update balance
     await tester.tap(find.byKey(const Key('dock_tab_wallet')));

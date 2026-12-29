@@ -31,7 +31,8 @@ void main() {
     expect(find.byKey(const Key('edit_profile_page')), findsOneWidget);
     expect(find.byKey(const Key('profiles_settings_sheet')), findsOneWidget);
     expect(find.byKey(const Key('profile_header_personal')), findsOneWidget);
-    expect(find.byKey(const Key('profile_exif_badge')), findsOneWidget);
+    // P1-3: EXIF metadata slop caption removed while stripping remains silently active in Rust
+    expect(find.byKey(const Key('profile_exif_badge')), findsNothing);
     await tester.ensureVisible(find.byKey(const Key('profile_domain_label')));
     expect(find.text('Demo domain'), findsOneWidget);
 
@@ -155,7 +156,9 @@ void main() {
       find.byKey(const Key('settings_external_ln_error_trace_id')),
       findsOneWidget,
     );
-    expect(find.textContaining('WALLET_BACKUP_REQUIRED'), findsOneWidget);
+    // Wave 2: friendlyWalletErrorMessage replaces raw WALLET_BACKUP_REQUIRED code with calm user copy
+    expect(find.textContaining('WALLET_BACKUP_REQUIRED'), findsNothing);
+    expect(find.textContaining('recovery'), findsOneWidget);
     await tester.tap(find.byKey(const Key('settings_wallet_close_btn')));
     await tester.pumpAndSettle();
 
@@ -596,16 +599,23 @@ void main() {
     await tester.pumpWidget(SovereignCommunityApp(facade: facade));
     await tester.pumpAndSettle();
 
-    // 1. Settings: Key('toggle_dock_labels') MUST be visible & hittable WITHOUT scrolling at 320x640!
+    // 1. Settings -> App & About: Key('toggle_dock_labels') renders cleanly at 320x640 (`P1-6`)
     await tester.tap(find.byKey(const Key('dock_tab_settings')));
     await tester.pumpAndSettle();
+    await tester.drag(find.byType(ListView).first, const Offset(0, -320));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('settings_app_about_tile')));
+    await tester.pumpAndSettle();
     final Finder toggleFinder = find.byKey(const Key('toggle_dock_labels'));
+    await tester.ensureVisible(toggleFinder);
     expect(toggleFinder, findsOneWidget);
-    final Rect toggleRect = tester.getRect(toggleFinder);
-    expect(toggleRect.bottom, lessThan(640.0));
     await tester.tap(toggleFinder);
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
+    await tester.tap(find.byKey(const Key('settings_app_about_close_btn')));
+    await tester.pumpAndSettle();
+    await tester.drag(find.byType(ListView).first, const Offset(0, 320));
+    await tester.pumpAndSettle();
 
     // 2. ProfilesSettingsSheet at 320x640
     await tester.ensureVisible(find.byKey(const Key('settings_profiles_tile')));

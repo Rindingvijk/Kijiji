@@ -42,6 +42,8 @@ Future<void> showPublicProfileSheet({
   ValueChanged<UserProfileModel>? onPayProfile,
   required ValueChanged<UserProfileModel> onReportProfile,
   required VoidCallback onFollowChanged,
+  ValueChanged<TownsquarePostItem>? onOpenPost,
+  ValueChanged<MarketProductItem>? onOpenListing,
   TownsquareScope scope = TownsquareScope.community,
   String zapScope = 'LOCAL_COMMUNITY',
   String? zapOriginScope,
@@ -57,6 +59,8 @@ Future<void> showPublicProfileSheet({
         onPayProfile: onPayProfile,
         onReportProfile: onReportProfile,
         onFollowChanged: onFollowChanged,
+        onOpenPost: onOpenPost,
+        onOpenListing: onOpenListing,
         scope: scope,
         zapScope: zapScope,
         zapOriginScope: zapOriginScope,
@@ -75,6 +79,8 @@ class PublicProfileSheet extends StatefulWidget {
     this.onPayProfile,
     required this.onReportProfile,
     required this.onFollowChanged,
+    this.onOpenPost,
+    this.onOpenListing,
     this.scope = TownsquareScope.community,
     this.zapScope = 'LOCAL_COMMUNITY',
     this.zapOriginScope,
@@ -87,6 +93,8 @@ class PublicProfileSheet extends StatefulWidget {
   final ValueChanged<UserProfileModel>? onPayProfile;
   final ValueChanged<UserProfileModel> onReportProfile;
   final VoidCallback onFollowChanged;
+  final ValueChanged<TownsquarePostItem>? onOpenPost;
+  final ValueChanged<MarketProductItem>? onOpenListing;
   final TownsquareScope scope;
   final String zapScope;
   final String? zapOriginScope;
@@ -392,7 +400,10 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
   ) {
     switch (action) {
       case _ProfileOverflowAction.copyProfileId:
-        Clipboard.setData(ClipboardData(text: profile.pubkey)).ignore();
+        final String canonicalNpub =
+            ExternalMediaLinkSanitizer.encodeHex64ToNip19Npub(profile.pubkey) ??
+                profile.pubkey;
+        Clipboard.setData(ClipboardData(text: canonicalNpub)).ignore();
         final ScaffoldMessengerState? messenger =
             ScaffoldMessenger.maybeOf(context);
         if (messenger != null) {
@@ -1883,7 +1894,7 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
                             const KijijiStiftIcon(
                               StiftIconId.bolt,
                               size: 13,
-                              color: KijijiTokens.accentBitcoin,
+                              color: KijijiTokens.accentBitcoinInk,
                             ),
                             const SizedBox(width: 3),
                             Flexible(
@@ -2222,66 +2233,79 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
     }
     return Column(
       children: posts.map((TownsquarePostItem post) {
-        return Container(
-          width: double.infinity,
-          margin: const EdgeInsets.only(bottom: 8),
-          padding: const EdgeInsets.all(12),
-          decoration: BoxDecoration(
+        return Padding(
+          padding: const EdgeInsets.only(bottom: 8),
+          child: Material(
             color: KijijiTokens.surfaceEditorialTint,
             borderRadius: BorderRadius.circular(16),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              Text(
-                post.isInternational
-                    ? ExternalMediaLinkSanitizer.formatReadablePostBody(
-                        post.body,
-                      )
-                    : post.body,
-                style: const TextStyle(
-                  fontSize: 12.5,
-                  height: 1.4,
-                  color: KijijiTokens.inkPrimary,
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              key: Key('public_profile_post_${post.id}'),
+              onTap: widget.onOpenPost == null
+                  ? null
+                  : () {
+                      final NavigatorState nav = Navigator.of(context);
+                      if (nav.canPop()) nav.pop();
+                      widget.onOpenPost!(post);
+                    },
+              child: Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(
+                      post.isInternational
+                          ? ExternalMediaLinkSanitizer.formatReadablePostBody(
+                              post.body,
+                            )
+                          : post.body,
+                      style: const TextStyle(
+                        fontSize: 12.5,
+                        height: 1.4,
+                        color: KijijiTokens.inkPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: <Widget>[
+                        Text(
+                          post.timestampLabel,
+                          style: const TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                            color: KijijiTokens.inkMuted,
+                          ),
+                        ),
+                        const ExcludeSemantics(
+                          child: Text(
+                            '·',
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w700,
+                              color: KijijiTokens.inkMuted,
+                            ),
+                          ),
+                        ),
+                        Directionality(
+                          textDirection: TextDirection.ltr,
+                          child: Text(
+                            '${formatGroupedInt(post.zapsSats)} sats zapped',
+                            style: const TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w700,
+                              color: KijijiTokens.inkMuted,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
                 ),
               ),
-              const SizedBox(height: 6),
-              Wrap(
-                spacing: 4,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                children: <Widget>[
-                  Text(
-                    post.timestampLabel,
-                    style: const TextStyle(
-                      fontSize: 11,
-                      fontWeight: FontWeight.w700,
-                      color: KijijiTokens.inkMuted,
-                    ),
-                  ),
-                  const ExcludeSemantics(
-                    child: Text(
-                      '·',
-                      style: TextStyle(
-                        fontSize: 11,
-                        fontWeight: FontWeight.w700,
-                        color: KijijiTokens.inkMuted,
-                      ),
-                    ),
-                  ),
-                  Directionality(
-                    textDirection: TextDirection.ltr,
-                    child: Text(
-                      '${formatGroupedInt(post.zapsSats)} sats zapped',
-                      style: const TextStyle(
-                        fontSize: 11,
-                        fontWeight: FontWeight.w700,
-                        color: KijijiTokens.inkMuted,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ],
+            ),
           ),
         );
       }).toList(),
@@ -2304,79 +2328,110 @@ class _PublicProfileSheetState extends State<PublicProfileSheet> {
         ),
       );
     }
+    final HomeSnapshot snapshot = widget.facade.loadHomeSnapshot();
+    final bool showFiat = !snapshot.fiatDisplaySuppressedByUser &&
+        snapshot.rateFreshness != RateFreshnessBand.suppressedSatsOnly24h &&
+        snapshot.satsPerFiatMajorX100 > 0;
     return Column(
       children: listings.map((MarketProductItem item) {
-        return Container(
-          width: double.infinity,
-          margin: const EdgeInsets.only(bottom: 8),
-          padding: const EdgeInsets.all(12),
-          decoration: BoxDecoration(
+        final int? fiatMajor =
+            showFiat ? snapshot.fiatMajorForSats(item.priceSats) : null;
+        final String? fiatLabel = fiatMajor != null
+            ? '${formatGroupedInt(fiatMajor)} ${snapshot.fiatCurrency}'
+            : null;
+        final String categoryClean =
+            item.category != null && item.category!.trim().isNotEmpty
+                ? formatCategoryLabel(item.category!)
+                : '';
+        final String priceLine = <String>[
+          if (fiatLabel != null && fiatLabel.isNotEmpty) fiatLabel,
+          '${formatGroupedInt(item.priceSats)} sats',
+          if (categoryClean.isNotEmpty) categoryClean,
+        ].join(' · ');
+        return Padding(
+          padding: const EdgeInsets.only(bottom: 8),
+          child: Material(
             color: KijijiTokens.surfaceEditorialTint,
             borderRadius: BorderRadius.circular(16),
-          ),
-          child: Row(
-            children: <Widget>[
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              key: Key('public_profile_listing_${item.id}'),
+              onTap: widget.onOpenListing == null
+                  ? null
+                  : () {
+                      final NavigatorState nav = Navigator.of(context);
+                      if (nav.canPop()) nav.pop();
+                      widget.onOpenListing!(item);
+                    },
+              child: Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(12),
+                child: Row(
                   children: <Widget>[
-                    Text(
-                      item.name,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w800,
-                        color: KijijiTokens.inkPrimary,
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          Text(
+                            item.name,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w800,
+                              color: KijijiTokens.inkPrimary,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Directionality(
+                            textDirection: TextDirection.ltr,
+                            child: Text(
+                              priceLine,
+                              key: Key('public_profile_listing_price_${item.id}'),
+                              style: const TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                                color: KijijiTokens.inkSecondary,
+                                fontFeatures: KijijiTokens.tabularFigures,
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
                     ),
-                    const SizedBox(height: 2),
-                    Directionality(
-                      textDirection: TextDirection.ltr,
-                      child: Text(
-                        item.category != null && item.category!.isNotEmpty
-                            ? '${formatGroupedInt(item.priceSats)} sats · ${item.category}'
-                            : '${formatGroupedInt(item.priceSats)} sats',
-                        style: const TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w700,
-                          color: KijijiTokens.inkSecondary,
+                    if (item.discountTag != null) ...<Widget>[
+                      const SizedBox(width: 8),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 4,
+                        ),
+                        decoration: BoxDecoration(
+                          color: item.isVerifiedMerchantDiscount
+                              ? KijijiTokens.surfaceSunGold
+                              : KijijiTokens.surfacePaper,
+                          border: item.isVerifiedMerchantDiscount
+                              ? null
+                              : Border.all(
+                                  color: KijijiTokens.accentBitcoinInk,
+                                  width: 1,
+                                ),
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: Text(
+                          item.discountTag!,
+                          style: const TextStyle(
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w800,
+                            color: KijijiTokens.inkPrimary,
+                          ),
                         ),
                       ),
-                    ),
+                    ],
                   ],
                 ),
               ),
-              if (item.discountTag != null) ...<Widget>[
-                const SizedBox(width: 8),
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 4,
-                  ),
-                  decoration: BoxDecoration(
-                    color: item.isVerifiedMerchantDiscount
-                        ? KijijiTokens.surfaceSunGold
-                        : KijijiTokens.surfacePaper,
-                    border: item.isVerifiedMerchantDiscount
-                        ? null
-                        : Border.all(
-                            color: KijijiTokens.accentBitcoin,
-                            width: 1,
-                          ),
-                    borderRadius: BorderRadius.circular(999),
-                  ),
-                  child: Text(
-                    item.discountTag!,
-                    style: const TextStyle(
-                      fontSize: 10.5,
-                      fontWeight: FontWeight.w800,
-                      color: KijijiTokens.inkPrimary,
-                    ),
-                  ),
-                ),
-              ],
-            ],
+            ),
           ),
         );
       }).toList(),

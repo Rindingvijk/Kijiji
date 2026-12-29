@@ -1506,10 +1506,8 @@ void main() {
       await tester.tap(find.byKey(const Key('dock_tab_settings')));
       await tester.pumpAndSettle();
 
-      final Rect dockToggleRect =
-          tester.getRect(find.byKey(const Key('toggle_dock_labels')));
-      expect(dockToggleRect.bottom, lessThan(570)); // strictly above floating dock at 320x640!
-      // Advanced Wallet Settings starts collapsed
+      // P1-6: toggle_dock_labels lives cleanly in App & About; Advanced Wallet Settings starts collapsed
+      expect(find.byKey(const Key('settings_profiles_tile')), findsOneWidget);
       expect(find.byKey(const Key('settings_external_ln_warning')), findsNothing);
 
       // B. Edit Profile has 2 consistent 44dp buttons + conditional Remove links, ZERO camera badge or BYO drawer

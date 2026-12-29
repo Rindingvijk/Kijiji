@@ -5179,5 +5179,159 @@ void main() {
         }
       },
     );
+
+    test(
+      'Sprint J Wave 2 (`QA-W2-01` & `CR-SJW2-B1`): live cdylib persisted read_notification_ids cold-restart/lock/reset + Market Edit clear_images',
+      () async {
+        final String sandbox = _allocateM21TestSandboxDir('sprint_j_w2_parity');
+        final String dbPath = '$sandbox${Platform.pathSeparator}vault.db';
+
+        // Session 1: provision, persist readNotificationIds, publish listing with photo,
+        // edit listing with retainedImageRefs: const [] (`clear_images: true`).
+        final RustFfiRuntimeFacade rt1 = RustFfiRuntimeFacade.openVirtualForTest(
+          initialUnix: 1700000000,
+        );
+        late final String createdListingId;
+        try {
+          expect(
+            rt1
+                .configureNativeStorage(
+                  storageRootDir: sandbox,
+                  dbPath: dbPath,
+                  masterStorageKeyBytes: _deterministicTestMsk(xorMask: 0x6D),
+                )
+                .success,
+            isTrue,
+          );
+          expect(rt1.provisionNativeAccount('246810')['status'], equals('ok'));
+
+          // (a) markNotificationRead -> persisted via updateSettingsPreferences(readNotificationIds: ...)
+          rt1.markNotificationRead('notif_w2_alpha');
+          final SettingsPreferencesModel updatedPrefs =
+              rt1.updateSettingsPreferences(
+            readNotificationIds: const <String>[
+              'notif_w2_alpha',
+              'notif_w2_beta',
+              'notif_w2_alpha',
+            ],
+          );
+          expect(
+            updatedPrefs.readNotificationIds,
+            equals(const <String>['notif_w2_beta', 'notif_w2_alpha']),
+          );
+          expect(rt1.isNotificationRead('notif_w2_alpha'), isTrue);
+          expect(rt1.isNotificationRead('notif_w2_beta'), isTrue);
+
+          // (b) CR-SJW2-B1: Publish listing with photo -> Edit with retainedImageRefs: const [] clears photos!
+          final Uint8List validPng = Uint8List.fromList(<int>[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89,
+            0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54,
+            0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01,
+            0x0D, 0x0A, 0x2D, 0xB4,
+            0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+          ]);
+          final MarketListingPublishResult created = rt1.publishMarketListing(
+            title: 'Mango Basket',
+            description: 'Fresh harvest.',
+            priceSats: 2500,
+            priceAmountStr: '250',
+            currency: 'KES',
+            category: 'Fresh Produce',
+            photoBytes: validPng,
+          );
+          expect(created.success, isTrue, reason: created.message);
+          expect(created.listing, isNotNull);
+          expect(created.listing!.effectiveImageRefs, hasLength(1));
+          createdListingId = created.listing!.listingId!;
+
+          final MarketListingPublishResult editedClear =
+              rt1.publishMarketListing(
+            listingId: createdListingId,
+            title: 'Mango Basket',
+            description: 'Fresh harvest (photo removed).',
+            priceSats: 2500,
+            priceAmountStr: '250',
+            currency: 'KES',
+            category: 'Fresh Produce',
+            retainedImageRefs: const <String>[],
+          );
+          expect(editedClear.success, isTrue, reason: editedClear.message);
+          expect(editedClear.listing, isNotNull);
+          expect(editedClear.listing!.effectiveImageRefs, isEmpty);
+          final MarketProductItem reloadedAfterClear = rt1
+              .loadMarketListings()
+              .firstWhere((MarketProductItem p) => p.listingId == createdListingId);
+          expect(reloadedAfterClear.effectiveImageRefs, isEmpty);
+        } finally {
+          await rt1.disposeAndDrain();
+        }
+
+        // Session 2: cold restart on same encrypted SQLite sandbox -> persisted readNotificationIds survive!
+        final RustFfiRuntimeFacade rt2 = RustFfiRuntimeFacade.openVirtualForTest(
+          initialUnix: 1700000120,
+        );
+        try {
+          expect(
+            rt2
+                .configureNativeStorage(
+                  storageRootDir: sandbox,
+                  dbPath: dbPath,
+                  masterStorageKeyBytes: _deterministicTestMsk(xorMask: 0x6D),
+                )
+                .success,
+            isTrue,
+          );
+          final SettingsPreferencesModel coldPrefs =
+              rt2.loadSettingsPreferences();
+          expect(
+            coldPrefs.readNotificationIds,
+            equals(const <String>['notif_w2_beta', 'notif_w2_alpha']),
+          );
+          expect(rt2.isNotificationRead('notif_w2_alpha'), isTrue);
+          expect(rt2.isNotificationRead('notif_w2_beta'), isTrue);
+
+          // lockAndWipeWebSession() clears volatile Dart RAM caches
+          rt2.lockAndWipeWebSession();
+          expect(rt2.isNotificationRead('notif_w2_alpha'), isFalse);
+          expect(rt2.isNotificationRead('notif_w2_beta'), isFalse);
+        } finally {
+          await rt2.disposeAndDrain();
+        }
+
+        // Session 3: resetDeviceToOnboarding() wipes persisted readNotificationIds on disk
+        final RustFfiRuntimeFacade rt3 = RustFfiRuntimeFacade.openVirtualForTest(
+          initialUnix: 1700000240,
+        );
+        try {
+          expect(
+            rt3
+                .configureNativeStorage(
+                  storageRootDir: sandbox,
+                  dbPath: dbPath,
+                  masterStorageKeyBytes: _deterministicTestMsk(xorMask: 0x6D),
+                )
+                .success,
+            isTrue,
+          );
+          expect(
+            rt3.loadSettingsPreferences().readNotificationIds,
+            equals(const <String>['notif_w2_beta', 'notif_w2_alpha']),
+          );
+          final SimpleActionResult resetRes = rt3.resetDeviceToOnboarding(
+            confirmBackupAcknowledged: true,
+            confirmWipePhrase: 'RESET',
+            spendPin: '246810',
+          );
+          expect(resetRes.success, isTrue, reason: resetRes.message);
+          expect(rt3.isNotificationRead('notif_w2_alpha'), isFalse);
+          expect(rt3.loadSettingsPreferences().readNotificationIds, isEmpty);
+        } finally {
+          await rt3.disposeAndDrain();
+        }
+      },
+    );
   });
 }

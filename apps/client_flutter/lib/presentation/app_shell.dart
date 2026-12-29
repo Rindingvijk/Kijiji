@@ -39,6 +39,7 @@ import 'screens/private_dms_sheet.dart';
 import 'screens/profiles_settings_sheet.dart';
 import 'screens/public_profile_sheet.dart';
 import 'screens/report_content_sheet.dart';
+import 'screens/settings_sheets.dart';
 import 'screens/sovereign_backup_sheet.dart';
 import 'screens/townsquare_thread_sheet.dart';
 import 'screens/wallet_contacts_sheet.dart';
@@ -98,6 +99,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
   String _marketQuery = '';
   bool _hideBalance = false;
   bool _showDockLabels = false;
+  bool _userToggledDockLabels = false;
+  bool _effectiveShowDockLabels = false;
   WalletOperationResult? _lastWalletOperation;
   SyncStatusDto? _syncStatus;
   bool _isSyncing = false;
@@ -801,7 +804,11 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
   }
 
   void _persistDockLabels(bool value) {
-    setState(() => _showDockLabels = value);
+    setState(() {
+      _userToggledDockLabels = true;
+      _showDockLabels = value;
+      _effectiveShowDockLabels = value;
+    });
     try {
       widget.facade.updateSettingsPreferences(showDockLabels: value);
     } on Object {
@@ -1084,9 +1091,15 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
                         !widget.facade.touristCanPostGeneral) ||
                     _townsquareScope == TownsquareScope.international);
         final bool showFab = widget.initialViewState == ViewState.normal &&
-            (_activeTab == AppTab.market ||
+            ((_activeTab == AppTab.market &&
+                    _marketSection == MarketSection.products) ||
                 (_activeTab == AppTab.townsquare &&
                     !hideTownsquareFabForTourist));
+        // P1-6: Default showDockLabels to true when screen width >= 360dp unless user toggled it off.
+        final bool effectiveShowDockLabels = _userToggledDockLabels
+            ? _showDockLabels
+            : (_showDockLabels || constraints.maxWidth >= 360.0);
+        _effectiveShowDockLabels = effectiveShowDockLabels;
 
         final bool isShopWalletHeader = _activeTab == AppTab.wallet &&
             snapshot.hasShopVault &&
@@ -1156,7 +1169,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
             : FloatingCappuccinoDock(
                 activeTab: _activeTab,
                 language: _language,
-                showLabels: _showDockLabels,
+                showLabels: effectiveShowDockLabels,
                 onSelectTab: _selectTab,
               );
 
@@ -1206,7 +1219,16 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
                         : null,
                     onTapSyncStatus: () {
                       _handleSyncRefresh().ignore();
-                      _openCommunitiesRelaysSheet(context);
+                      if (effectiveSync != null &&
+                          effectiveSync.pendingOutboxCount > 0) {
+                        showOutboxQueueInspectorSheet(
+                          context: context,
+                          facade: widget.facade,
+                          onChanged: () => _loadInitialSyncStatus().ignore(),
+                        ).ignore();
+                      } else {
+                        _openCommunitiesRelaysSheet(context);
+                      }
                     },
                     onNotificationsPressed: () =>
                         _openNotificationsScreen(context, snapshot),
@@ -1366,6 +1388,22 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
           _townsquareFilter = TownsquareFilter.events;
         });
         _syncSensitiveTabSecurityLock();
+        final String? eventPostId = item.postId?.trim();
+        if (eventPostId != null && eventPostId.isNotEmpty) {
+          for (final TownsquarePostItem post
+              in widget.facade.loadTownsquareFeed(
+            scope: TownsquareScope.community,
+          )) {
+            if (post.id == eventPostId) {
+              _openTownsquareThreadSheet(
+                context,
+                widget.facade.loadHomeSnapshot(),
+                post,
+              );
+              break;
+            }
+          }
+        }
       case AppNotificationKind.merchantClaim:
         _resetTownsquareHeader(animate: false);
         setState(() {
@@ -1398,6 +1436,12 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
         _selectTab(AppTab.wallet);
       case AppNotificationKind.moderationReport:
         _selectTab(AppTab.workshop);
+        if (widget.facade.isActiveMemberSteward) {
+          showWorkshopConfidentialReportsSheet(
+            context: context,
+            facade: widget.facade,
+          ).ignore();
+        }
     }
   }
 
@@ -1420,7 +1464,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
       case AppTab.wallet:
         return _buildWalletHeaderContent(context, snapshot);
       case AppTab.settings:
-        return _buildSettingsHeaderContent(snapshot);
+        return _buildSettingsHeaderContent(context, snapshot);
     }
   }
 
@@ -2818,7 +2862,10 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
     return '${parts.first[0]}${parts[1][0]}'.toUpperCase();
   }
 
-  Widget _buildSettingsHeaderContent(HomeSnapshot snapshot) {
+  Widget _buildSettingsHeaderContent(
+    BuildContext context,
+    HomeSnapshot snapshot,
+  ) {
     final UserProfileModel ownPersonal =
         widget.facade.loadOwnProfile(isShop: false);
     final String displayName = ownPersonal.displayName.trim().isNotEmpty
@@ -2889,7 +2936,11 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
         Expanded(
           child: InkWell(
             key: const Key('settings_header_profile_tap'),
-            onTap: () => _openProfilesSettingsSheet(context),
+            onTap: () => showMyKijijiIdDialog(
+              context: context,
+              facade: widget.facade,
+              language: _language,
+            ).ignore(),
             borderRadius: BorderRadius.circular(10),
             child: Padding(
               padding: const EdgeInsets.symmetric(vertical: 4),
@@ -3456,6 +3507,11 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
             context: context,
             facade: widget.facade,
           ).ignore(),
+          canReviewConfidentialReports: widget.facade.isActiveMemberSteward,
+          onOpenConfidentialReports: () => showWorkshopConfidentialReportsSheet(
+            context: context,
+            facade: widget.facade,
+          ).ignore(),
           onOpenTool: (WorkshopToolItem tool) =>
               _openWorkshopTool(context, tool, workshopSnapshot),
         );
@@ -3526,7 +3582,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
       case AppTab.settings:
         return SettingsTabBody(
           snapshot: snapshot,
-          showDockLabels: _showDockLabels,
+          showDockLabels: _effectiveShowDockLabels,
           showDemoUnlock: widget.facade.supportsDemoBackupUnlock,
           language: _language,
           facade: widget.facade,
@@ -4087,6 +4143,20 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
           context,
           targetRef: profile.pubkey,
           targetLabel: 'Profile · ${profile.displayName}',
+        );
+      },
+      onOpenPost: (TownsquarePostItem post) {
+        _openTownsquareThreadSheet(
+          context,
+          widget.facade.loadHomeSnapshot(),
+          post,
+        );
+      },
+      onOpenListing: (MarketProductItem listing) {
+        _openMarketProductDetailSheet(
+          context,
+          listing,
+          widget.facade.loadHomeSnapshot(),
         );
       },
       onFollowChanged: () {
@@ -4919,6 +4989,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
     showMarketAddProductSheet(
       context: context,
       snapshot: snapshot,
+      facade: widget.facade,
       initialListing: initialListing,
       textPolishService: widget.textPolishService,
       onPublishListing: ({

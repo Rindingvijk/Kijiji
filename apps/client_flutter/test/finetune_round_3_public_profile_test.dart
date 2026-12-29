@@ -418,7 +418,16 @@ void main() {
       );
       await tester.tap(find.byKey(const Key('public_profile_copy_npub_btn')));
       await tester.pumpAndSettle();
-      expect(copiedClipboard.last, equals(FakeAppRuntimeFacade.aminaPubkey));
+      // P1-5: Copy Profile ID copies canonical BIP-173 npub1…, NEVER raw 64-hex!
+      expect(
+        copiedClipboard.last,
+        equals(
+          ExternalMediaLinkSanitizer.encodeHex64ToNip19Npub(
+            FakeAppRuntimeFacade.aminaPubkey,
+          ),
+        ),
+      );
+      expect(copiedClipboard.last, startsWith('npub1'));
       expect(
         find.byKey(const Key('public_profile_copied_snackbar')),
         findsOneWidget,

@@ -1095,7 +1095,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                         child: KijijiStiftIcon(
                           StiftIconId.bolt,
                           size: 20,
-                          color: KijijiTokens.accentBitcoin,
+                          color: KijijiTokens.accentBitcoinInk,
                         ),
                       ),
                     ),
@@ -1171,7 +1171,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
       child: KijijiStiftIcon(
         StiftIconId.marketStall,
         size: 20,
-        color: KijijiTokens.accentBitcoin,
+        color: KijijiTokens.accentBitcoinInk,
       ),
     );
     Widget thumb = fallbackThumb;

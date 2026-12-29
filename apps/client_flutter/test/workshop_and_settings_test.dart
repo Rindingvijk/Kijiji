@@ -336,17 +336,8 @@ void main() {
         await tester.tap(find.byKey(const Key('dock_tab_settings')));
         await tester.pumpAndSettle();
 
-        // Both Backup Card & toggle_dock_labels MUST stay visible above the fold at 320x640 without scrolling!
-        final Rect backupRect = tester.getRect(
-          find.byKey(const Key('settings_sovereign_backup_card')),
-        );
-        final Rect dockToggleRect = tester.getRect(
-          find.byKey(const Key('toggle_dock_labels')),
-        );
-        expect(backupRect.top, greaterThanOrEqualTo(0));
-        expect(dockToggleRect.bottom, lessThanOrEqualTo(640));
-
-        // Verify all 7 Samsung-style section rows exist cleanly
+        // P1-6: Verified backup card lives inside Privacy & Safety and toggle_dock_labels inside App & About;
+        // verify all 7 Samsung-style section rows render cleanly with zero overflow at 320x640!
         const List<String> sectionKeys = <String>[
           'settings_profiles_tile',
           'settings_communities_relays_tile',
@@ -364,6 +355,25 @@ void main() {
           );
           expect(find.byKey(Key(keyName)), findsOneWidget);
         }
+        // Verify compact verified Backup card in Privacy & Safety and toggle_dock_labels in App & About
+        await tester.tap(find.byKey(const Key('settings_privacy_safety_tile')));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const Key('settings_sovereign_backup_card')),
+          findsOneWidget,
+        );
+        await tester.tap(
+          find.byKey(const Key('settings_privacy_safety_close_btn')),
+        );
+        await tester.pumpAndSettle();
+        await tester.ensureVisible(
+          find.byKey(const Key('settings_app_about_tile')),
+        );
+        await tester.tap(find.byKey(const Key('settings_app_about_tile')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('toggle_dock_labels')), findsOneWidget);
+        await tester.tap(find.byKey(const Key('settings_app_about_close_btn')));
+        await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
       },
     );
@@ -500,7 +510,14 @@ void main() {
         expect(facade.loadMutedPubkeys(), isEmpty);
 
         // 2. Auto-Lock chips update preference cleanly
-        await tester.drag(find.byType(Scrollable).last, const Offset(0, -420));
+        await tester.scrollUntilVisible(
+          find.byKey(const Key('settings_autolock_900')),
+          180,
+          scrollable: find.byType(Scrollable).last,
+        );
+        await tester.ensureVisible(
+          find.byKey(const Key('settings_autolock_900')),
+        );
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const Key('settings_autolock_900')));
         await tester.pumpAndSettle();
@@ -758,6 +775,10 @@ void main() {
           180,
           scrollable: find.byType(Scrollable).last,
         );
+        await tester.ensureVisible(
+          find.byKey(const Key('settings_copy_diagnostics_btn')),
+        );
+        await tester.pumpAndSettle();
         await tester.tap(find.byKey(const Key('settings_copy_diagnostics_btn')));
         await tester.pumpAndSettle();
         expect(
@@ -827,7 +848,14 @@ void main() {
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const Key('settings_privacy_safety_tile')));
         await tester.pumpAndSettle();
-        await tester.drag(find.byType(Scrollable).last, const Offset(0, -480));
+        await tester.scrollUntilVisible(
+          find.byKey(const Key('settings_change_pin_btn')),
+          180,
+          scrollable: find.byType(Scrollable).last,
+        );
+        await tester.ensureVisible(
+          find.byKey(const Key('settings_change_pin_btn')),
+        );
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const Key('settings_change_pin_btn')));
         await tester.pumpAndSettle();

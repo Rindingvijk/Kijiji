@@ -16,11 +16,13 @@ import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
+import '../../l10n/app_strings.dart';
 import '../theme.dart';
 import '../widgets/blossom_image.dart';
 import '../widgets/photo_lightbox.dart';
 import '../widgets/rounded_sheet.dart';
 import '../widgets/stift_icon.dart';
+import 'report_content_sheet.dart';
 
 Future<void> showTownsquareThreadSheet({
   required BuildContext context,
@@ -773,7 +775,9 @@ class _TownsquareThreadSheetState extends State<TownsquareThreadSheet> {
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: <Widget>[
                               Text(
-                                '${ext.mediaTypeLabel} · Preview paused for privacy',
+                                ext.kind == ExternalUrlKind.image
+                                    ? '${ext.mediaTypeLabel} · Preview paused for privacy'
+                                    : ext.mediaTypeLabel,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: const TextStyle(
@@ -1022,7 +1026,7 @@ class _TownsquareThreadSheetState extends State<TownsquareThreadSheet> {
                                     const KijijiStiftIcon(
                                       StiftIconId.bolt,
                                       size: 16,
-                                      color: KijijiTokens.accentBitcoin,
+                                      color: KijijiTokens.accentBitcoinInk,
                                     ),
                                     const SizedBox(width: 4),
                                     Text(
@@ -1118,6 +1122,23 @@ class _TownsquareThreadSheetState extends State<TownsquareThreadSheet> {
                           reply.body,
                         )
                       : reply.body;
+                  final String ownPersonalPk = widget.facade
+                      .loadOwnProfile(isShop: false)
+                      .pubkey
+                      .trim()
+                      .toLowerCase();
+                  final String ownShopPk = widget.facade
+                      .loadOwnProfile(isShop: true)
+                      .pubkey
+                      .trim()
+                      .toLowerCase();
+                  final String replyPk =
+                      reply.authorPubkey.trim().toLowerCase();
+                  final bool isOwnReply = replyPk.isNotEmpty &&
+                      (replyPk == ownPersonalPk || replyPk == ownShopPk);
+                  final bool canOpenReplyAuthor =
+                      replyPk.isNotEmpty && widget.onOpenProfile != null;
+                  final AppLanguage lang = resolveAppLanguage(context);
                   return Padding(
                     padding: const EdgeInsets.only(bottom: 10),
                     child: Container(
@@ -1130,46 +1151,59 @@ class _TownsquareThreadSheetState extends State<TownsquareThreadSheet> {
                       child: Row(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: <Widget>[
-                          CircleAvatar(
-                            radius: 15,
-                            backgroundColor: KijijiTokens.surfaceCardWhite,
-                            child: resolvedReplyPictureUrl != null
-                                ? ClipOval(
-                                    child: KijijiBlossomImage(
-                                      key: Key(
-                                        'thread_reply_author_avatar_${reply.id}',
-                                      ),
-                                      facade: widget.facade,
-                                      imageUrl: resolvedReplyPictureUrl,
-                                      isInternational: post.isInternational,
-                                      showInternationalImages: showIntlImages,
-                                      privateCommunityHosts: blockedHosts,
-                                      allowedBlossomOriginUrl:
-                                          _allowedBlossomOrigin,
-                                      allowPublicHttps: allowPublicReplyAvatar,
-                                      width: 30,
-                                      height: 30,
-                                      fit: BoxFit.cover,
-                                      fallbackBuilder: (_) => Center(
-                                        child: Text(
-                                          reply.authorInitials,
-                                          style: const TextStyle(
-                                            fontSize: 10.5,
-                                            fontWeight: FontWeight.w800,
-                                            color: KijijiTokens.inkPrimary,
+                          InkWell(
+                            key: Key('thread_reply_avatar_tap_${reply.id}'),
+                            borderRadius: BorderRadius.circular(999),
+                            onTap: canOpenReplyAuthor
+                                ? () {
+                                    final NavigatorState nav =
+                                        Navigator.of(context);
+                                    if (nav.canPop()) nav.pop();
+                                    widget.onOpenProfile!(reply.authorPubkey);
+                                  }
+                                : null,
+                            child: CircleAvatar(
+                              radius: 15,
+                              backgroundColor: KijijiTokens.surfaceCardWhite,
+                              child: resolvedReplyPictureUrl != null
+                                  ? ClipOval(
+                                      child: KijijiBlossomImage(
+                                        key: Key(
+                                          'thread_reply_author_avatar_${reply.id}',
+                                        ),
+                                        facade: widget.facade,
+                                        imageUrl: resolvedReplyPictureUrl,
+                                        isInternational: post.isInternational,
+                                        showInternationalImages: showIntlImages,
+                                        privateCommunityHosts: blockedHosts,
+                                        allowedBlossomOriginUrl:
+                                            _allowedBlossomOrigin,
+                                        allowPublicHttps:
+                                            allowPublicReplyAvatar,
+                                        width: 30,
+                                        height: 30,
+                                        fit: BoxFit.cover,
+                                        fallbackBuilder: (_) => Center(
+                                          child: Text(
+                                            reply.authorInitials,
+                                            style: const TextStyle(
+                                              fontSize: 10.5,
+                                              fontWeight: FontWeight.w800,
+                                              color: KijijiTokens.inkPrimary,
+                                            ),
                                           ),
                                         ),
                                       ),
+                                    )
+                                  : Text(
+                                      reply.authorInitials,
+                                      style: const TextStyle(
+                                        fontSize: 10.5,
+                                        fontWeight: FontWeight.w800,
+                                        color: KijijiTokens.inkPrimary,
+                                      ),
                                     ),
-                                  )
-                                : Text(
-                                    reply.authorInitials,
-                                    style: const TextStyle(
-                                      fontSize: 10.5,
-                                      fontWeight: FontWeight.w800,
-                                      color: KijijiTokens.inkPrimary,
-                                    ),
-                                  ),
+                            ),
                           ),
                           const SizedBox(width: 10),
                           Expanded(
@@ -1179,14 +1213,35 @@ class _TownsquareThreadSheetState extends State<TownsquareThreadSheet> {
                                 Row(
                                   children: <Widget>[
                                     Expanded(
-                                      child: Text(
-                                        reply.authorName,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(
-                                          fontSize: 13,
-                                          fontWeight: FontWeight.w800,
-                                          color: KijijiTokens.inkPrimary,
+                                      child: InkWell(
+                                        key: Key(
+                                          'thread_reply_author_${reply.id}',
+                                        ),
+                                        borderRadius: BorderRadius.circular(6),
+                                        onTap: canOpenReplyAuthor
+                                            ? () {
+                                                final NavigatorState nav =
+                                                    Navigator.of(context);
+                                                if (nav.canPop()) nav.pop();
+                                                widget.onOpenProfile!(
+                                                  reply.authorPubkey,
+                                                );
+                                              }
+                                            : null,
+                                        child: Padding(
+                                          padding: const EdgeInsets.symmetric(
+                                            vertical: 2,
+                                          ),
+                                          child: Text(
+                                            reply.authorName,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: const TextStyle(
+                                              fontSize: 13,
+                                              fontWeight: FontWeight.w800,
+                                              color: KijijiTokens.inkPrimary,
+                                            ),
+                                          ),
                                         ),
                                       ),
                                     ),
@@ -1198,6 +1253,70 @@ class _TownsquareThreadSheetState extends State<TownsquareThreadSheet> {
                                         color: KijijiTokens.inkMuted,
                                       ),
                                     ),
+                                    if (!isOwnReply && replyPk.isNotEmpty)
+                                      SizedBox(
+                                        width: 44,
+                                        height: 44,
+                                        child: PopupMenuButton<String>(
+                                          key: Key(
+                                            'thread_reply_menu_${reply.id}',
+                                          ),
+                                          padding: EdgeInsets.zero,
+                                          tooltip: 'Reply options',
+                                          icon: const KijijiStiftIcon(
+                                            StiftIconId.more,
+                                            size: 18,
+                                            color: KijijiTokens.inkSecondary,
+                                          ),
+                                          onSelected: (String action) {
+                                            if (action == 'report') {
+                                              showReportContentSheet(
+                                                context: context,
+                                                facade: widget.facade,
+                                                targetRef: reply.id,
+                                                targetLabel:
+                                                    'Reply · ${reply.authorName}',
+                                              ).ignore();
+                                            } else if (action == 'mute') {
+                                              widget.facade.toggleMutePubkey(
+                                                pubkey: reply.authorPubkey,
+                                                muted: true,
+                                              );
+                                              if (mounted) setState(() {});
+                                              widget.onStateChanged();
+                                            }
+                                          },
+                                          itemBuilder:
+                                              (BuildContext _) =>
+                                                  <PopupMenuEntry<String>>[
+                                            if (!post.isInternational)
+                                              PopupMenuItem<String>(
+                                                key: Key(
+                                                  'thread_reply_report_${reply.id}',
+                                                ),
+                                                value: 'report',
+                                                child: Text(
+                                                  AppStrings.t(
+                                                    lang,
+                                                    'report_reply',
+                                                  ),
+                                                ),
+                                              ),
+                                            PopupMenuItem<String>(
+                                              key: Key(
+                                                'thread_reply_mute_${reply.id}',
+                                              ),
+                                              value: 'mute',
+                                              child: Text(
+                                                AppStrings.t(
+                                                  lang,
+                                                  'mute_author',
+                                                ),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
                                   ],
                                 ),
                                 const SizedBox(height: 4),

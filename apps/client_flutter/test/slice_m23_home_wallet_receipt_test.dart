@@ -474,11 +474,12 @@ void main() {
       expect(find.byKey(const Key('amount_sheet_spend_pin_card')), findsOneWidget);
       expect(find.text('Enter Shop Spend PIN'), findsOneWidget);
 
-      // Unlock Shop Spend PIN -> debits shopBalanceSats ONLY, personal balance untouched!
-      await tester.enterText(
-        find.byKey(const Key('amount_sheet_spend_pin_input')),
-        '654321',
-      );
+      // Unlock Shop Spend PIN via inline 0–9 numpad (`design #2`: input is readOnly) -> debits shopBalanceSats ONLY!
+      for (final int d in const <int>[6, 5, 4, 3, 2, 1]) {
+        await tester.ensureVisible(find.byKey(Key('pin_numpad_key_$d')));
+        await tester.tap(find.byKey(Key('pin_numpad_key_$d')));
+      }
+      await tester.pump();
       await tester.ensureVisible(
         find.byKey(const Key('amount_sheet_spend_pin_submit_btn')),
       );

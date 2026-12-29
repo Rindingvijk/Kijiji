@@ -431,7 +431,10 @@ void main() {
               .data,
           equals('amina@primal.net'),
         );
-        expect(find.text('External Address'), findsOneWidget);
+        expect(
+          find.byKey(const Key('profile_external_address_active_indicator')),
+          findsOneWidget,
+        );
         expect(
           find.byKey(const Key('profile_external_address_active_notice')),
           findsOneWidget,

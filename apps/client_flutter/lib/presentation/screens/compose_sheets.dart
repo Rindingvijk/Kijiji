@@ -10,9 +10,25 @@ import 'dart:typed_data';
 import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
+import '../../l10n/app_strings.dart';
 import '../theme.dart';
+import '../widgets/blossom_image.dart';
 import '../widgets/rounded_sheet.dart';
 import '../widgets/stift_icon.dart';
+
+Widget _composeFieldLabel(String text) {
+  return Padding(
+    padding: const EdgeInsets.only(bottom: 6),
+    child: Text(
+      text,
+      style: const TextStyle(
+        fontSize: 12,
+        fontWeight: FontWeight.w700,
+        color: KijijiTokens.inkSecondary,
+      ),
+    ),
+  );
+}
 
 typedef TownsquareRichPublishCallback = FutureOr<TownsquarePublishResult>
     Function({
@@ -131,6 +147,8 @@ class _TownsquareComposeSheetState extends State<TownsquareComposeSheet> {
   final TextEditingController _contentController = TextEditingController();
   final TextEditingController _eventTitleController = TextEditingController();
   final TextEditingController _eventLocationController = TextEditingController();
+  final TextEditingController _customDiscountController =
+      TextEditingController(text: '15');
 
   TownsquarePostKind _postKind = TownsquarePostKind.note;
   ProfileSlot _authorSlot = ProfileSlot.personal;
@@ -138,6 +156,7 @@ class _TownsquareComposeSheetState extends State<TownsquareComposeSheet> {
   String? _selectedListingId;
   int? _expiryOffsetDays; // null = no expiry, 1 = Today, 3 = 3 days, 7 = 7 days
   int _eventStartOffsetHours = 24;
+  DateTime? _customEventDateTime;
   bool _pinAnnouncement = false;
   final List<Uint8List> _pickedPhotos = <Uint8List>[];
   bool _isPickingPhoto = false;
@@ -172,7 +191,66 @@ class _TownsquareComposeSheetState extends State<TownsquareComposeSheet> {
     _contentController.dispose();
     _eventTitleController.dispose();
     _eventLocationController.dispose();
+    _customDiscountController.dispose();
     super.dispose();
+  }
+
+  DateTime _resolveSelectedEventDateTime() {
+    if (_customEventDateTime != null) {
+      return _customEventDateTime!;
+    }
+    final DateTime baseNow = DateTime.fromMillisecondsSinceEpoch(
+      widget.nowUnix * 1000,
+    );
+    if (_eventStartOffsetHours == 24) {
+      // Exact "Tomorrow 10:00" local calendar date instead of naive now + 24h (`P1-8`).
+      final DateTime nextDay = baseNow.add(const Duration(days: 1));
+      return DateTime(nextDay.year, nextDay.month, nextDay.day, 10, 0);
+    }
+    return baseNow.add(Duration(hours: _eventStartOffsetHours));
+  }
+
+  Future<void> _pickEventDate(BuildContext context) async {
+    final DateTime baseNow = DateTime.fromMillisecondsSinceEpoch(
+      widget.nowUnix * 1000,
+    );
+    final DateTime current = _resolveSelectedEventDateTime();
+    final DateTime firstDate =
+        DateTime(baseNow.year, baseNow.month, baseNow.day);
+    final DateTime? picked = await showDatePicker(
+      context: context,
+      initialDate: current.isBefore(firstDate) ? firstDate : current,
+      firstDate: firstDate,
+      lastDate: firstDate.add(const Duration(days: 365)),
+    );
+    if (picked == null || !mounted) return;
+    setState(() {
+      _customEventDateTime = DateTime(
+        picked.year,
+        picked.month,
+        picked.day,
+        current.hour,
+        current.minute,
+      );
+    });
+  }
+
+  Future<void> _pickEventTime(BuildContext context) async {
+    final DateTime current = _resolveSelectedEventDateTime();
+    final TimeOfDay? picked = await showTimePicker(
+      context: context,
+      initialTime: TimeOfDay(hour: current.hour, minute: current.minute),
+    );
+    if (picked == null || !mounted) return;
+    setState(() {
+      _customEventDateTime = DateTime(
+        current.year,
+        current.month,
+        current.day,
+        picked.hour,
+        picked.minute,
+      );
+    });
   }
 
   Future<void> _pickPhoto() async {
@@ -313,8 +391,9 @@ class _TownsquareComposeSheetState extends State<TownsquareComposeSheet> {
     final int? discountExpiresAtUnix = (isDiscount && _expiryOffsetDays != null)
         ? widget.nowUnix + (_expiryOffsetDays! * 86400)
         : null;
-    final int? eventStartUnix =
-        isEvent ? widget.nowUnix + (_eventStartOffsetHours * 3600) : null;
+    final int? eventStartUnix = isEvent
+        ? (_resolveSelectedEventDateTime().millisecondsSinceEpoch ~/ 1000)
+        : null;
 
     List<String>? verifiedImageRefs;
     if (_isInternational &&
@@ -886,12 +965,12 @@ class _TownsquareComposeSheetState extends State<TownsquareComposeSheet> {
                     ],
                   ),
                   const SizedBox(height: 8),
+                  _composeFieldLabel('Event Title'),
                   TextField(
                     key: const Key('compose_event_title_input'),
                     controller: _eventTitleController,
                     maxLength: 80,
                     decoration: InputDecoration(
-                      labelText: 'Event Title',
                       hintText: 'e.g. Saturday Produce Market',
                       filled: true,
                       fillColor: KijijiTokens.surfaceCardWhite,
@@ -915,23 +994,100 @@ class _TownsquareComposeSheetState extends State<TownsquareComposeSheet> {
                         key: Key('compose_event_time_${preset.hours}h'),
                         label: Text(preset.label),
                         showCheckmark: false,
-                        selected: _eventStartOffsetHours == preset.hours,
+                        selected: _customEventDateTime == null &&
+                            _eventStartOffsetHours == preset.hours,
                         selectedColor: KijijiTokens.accentBitcoin,
                         backgroundColor: KijijiTokens.surfaceCardWhite,
                         side: BorderSide.none,
-                        onSelected: (_) => setState(
-                          () => _eventStartOffsetHours = preset.hours,
-                        ),
+                        onSelected: (_) => setState(() {
+                          _customEventDateTime = null;
+                          _eventStartOffsetHours = preset.hours;
+                        }),
                       );
                     }).toList(),
                   ),
                   const SizedBox(height: 8),
+                  Builder(
+                    builder: (BuildContext pickerCtx) {
+                      final AppLanguage lang = resolveAppLanguage(pickerCtx);
+                      final DateTime dt = _resolveSelectedEventDateTime();
+                      final String dateStr =
+                          '${dt.year.toString().padLeft(4, '0')}-${dt.month.toString().padLeft(2, '0')}-${dt.day.toString().padLeft(2, '0')}';
+                      final String timeStr =
+                          '${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}';
+                      return Wrap(
+                        spacing: 8,
+                        runSpacing: 6,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: <Widget>[
+                          OutlinedButton.icon(
+                            key: const Key('compose_event_pick_date_btn'),
+                            style: OutlinedButton.styleFrom(
+                              minimumSize: const Size(44, 44),
+                              backgroundColor: KijijiTokens.surfaceCardWhite,
+                              side: BorderSide.none,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 8,
+                              ),
+                            ),
+                            onPressed: () => _pickEventDate(pickerCtx),
+                            icon: const KijijiStiftIcon(
+                              StiftIconId.calendar,
+                              size: 16,
+                            ),
+                            label: Text(
+                              _customEventDateTime != null
+                                  ? dateStr
+                                  : AppStrings.t(lang, 'pick_event_date'),
+                            ),
+                          ),
+                          OutlinedButton.icon(
+                            key: const Key('compose_event_pick_time_btn'),
+                            style: OutlinedButton.styleFrom(
+                              minimumSize: const Size(44, 44),
+                              backgroundColor: KijijiTokens.surfaceCardWhite,
+                              side: BorderSide.none,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 8,
+                              ),
+                            ),
+                            onPressed: () => _pickEventTime(pickerCtx),
+                            icon: const KijijiStiftIcon(
+                              StiftIconId.clock,
+                              size: 16,
+                            ),
+                            label: Text(
+                              _customEventDateTime != null
+                                  ? timeStr
+                                  : AppStrings.t(lang, 'pick_event_time'),
+                            ),
+                          ),
+                          Directionality(
+                            textDirection: TextDirection.ltr,
+                            child: Text(
+                              '$dateStr · $timeStr',
+                              key: const Key('compose_event_selected_datetime'),
+                              style: const TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w700,
+                                color: KijijiTokens.inkSecondary,
+                                fontFeatures: KijijiTokens.tabularFigures,
+                              ),
+                            ),
+                          ),
+                        ],
+                      );
+                    },
+                  ),
+                  const SizedBox(height: 8),
+                  _composeFieldLabel('Neighborhood / Meeting Place'),
                   TextField(
                     key: const Key('compose_event_location_input'),
                     controller: _eventLocationController,
                     maxLength: 64,
                     decoration: InputDecoration(
-                      labelText: 'Neighborhood / Meeting Place',
                       hintText: 'e.g. Town Square · Community Center',
                       helperText:
                           'Coarse neighborhood only — exact GPS coordinates and map links are blocked.',
@@ -1010,10 +1166,49 @@ class _TownsquareComposeSheetState extends State<TownsquareComposeSheet> {
                         selectedColor: KijijiTokens.accentBitcoin,
                         backgroundColor: KijijiTokens.surfaceCardWhite,
                         side: BorderSide.none,
-                        onSelected: (_) =>
-                            setState(() => _discountPercent = pct),
+                        onSelected: (_) => setState(() {
+                          _discountPercent = pct;
+                          _customDiscountController.text = '$pct';
+                        }),
                       );
                     }).toList(),
+                  ),
+                  const SizedBox(height: 8),
+                  _composeFieldLabel(
+                    AppStrings.t(
+                      resolveAppLanguage(context),
+                      'custom_discount_label',
+                    ),
+                  ),
+                  SizedBox(
+                    width: 148,
+                    child: Directionality(
+                      textDirection: TextDirection.ltr,
+                      child: TextField(
+                        key: const Key('compose_discount_custom_input'),
+                        controller: _customDiscountController,
+                        keyboardType: TextInputType.number,
+                        maxLength: 2,
+                        onChanged: (String raw) {
+                          final int? parsed = int.tryParse(raw.trim());
+                          if (parsed != null && parsed >= 1 && parsed <= 99) {
+                            setState(() => _discountPercent = parsed);
+                          }
+                        },
+                        decoration: InputDecoration(
+                          counterText: '',
+                          hintText: '1–99',
+                          suffixText: '%',
+                          filled: true,
+                          fillColor: KijijiTokens.surfaceCardWhite,
+                          isDense: true,
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(12),
+                            borderSide: BorderSide.none,
+                          ),
+                        ),
+                      ),
+                    ),
                   ),
                   if (widget.marketListings.isNotEmpty) ...<Widget>[
                     const SizedBox(height: 8),
@@ -1223,6 +1418,7 @@ class _TownsquareComposeSheetState extends State<TownsquareComposeSheet> {
 Future<void> showMarketAddProductSheet({
   required BuildContext context,
   required HomeSnapshot snapshot,
+  AppRuntimeFacade? facade,
   MarketProductItem? initialListing,
   TextPolishService textPolishService = TextPolishService.disabled,
   required FutureOr<MarketListingPublishResult> Function({
@@ -1250,6 +1446,7 @@ Future<void> showMarketAddProductSheet({
     builder: (BuildContext sheetContext) {
       return MarketAddProductSheet(
         snapshot: snapshot,
+        facade: facade,
         initialListing: initialListing,
         textPolishService: textPolishService,
         onPublishListing: onPublishListing,
@@ -1262,12 +1459,14 @@ class MarketAddProductSheet extends StatefulWidget {
   const MarketAddProductSheet({
     super.key,
     required this.snapshot,
+    this.facade,
     this.initialListing,
     this.textPolishService = TextPolishService.disabled,
     required this.onPublishListing,
   });
 
   final HomeSnapshot snapshot;
+  final AppRuntimeFacade? facade;
   final MarketProductItem? initialListing;
   final TextPolishService textPolishService;
   final FutureOr<MarketListingPublishResult> Function({
@@ -1376,15 +1575,24 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
       _priceController.text = _isSatsUnit
           ? '${edit.priceSats}'
           : (edit.priceAmountStr ?? '${edit.priceSats}');
-      for (final Uint8List b in edit.effectivePhotoBytesList.take(_kMaxPhotos)) {
-        _pickedPhotos.add(Uint8List.fromList(b));
+      final List<String> existingRefs =
+          edit.effectiveImageRefs.take(_kMaxPhotos).toList(growable: false);
+      if (existingRefs.isNotEmpty) {
+        // CR-SJW2-B1: When canonical imageRefs exist, seed ONLY _retainedImageRefs
+        // so KijijiBlossomImage renders cached bytes without duplicating thumbnails.
+        _retainedImageRefs.addAll(existingRefs);
+      } else {
+        for (final Uint8List b
+            in edit.effectivePhotoBytesList.take(_kMaxPhotos)) {
+          _pickedPhotos.add(Uint8List.fromList(b));
+        }
       }
-      _retainedImageRefs.addAll(edit.effectiveImageRefs.take(_kMaxPhotos));
     } else {
       _selectedCategory = null;
       _authorSlot = ProfileSlot.personal;
       _isSatsUnit = _isSatsOnlyLocked;
-      _priceController.text = _isSatsUnit ? '3500' : '350';
+      // P1-8: Never pre-fill fake price `350` / `3500` — start empty with clear hint.
+      _priceController.text = '';
     }
   }
 
@@ -1525,7 +1733,7 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
   }
 
   Future<void> _pickPhoto() async {
-    if (_isPickingPhoto || _pickedPhotos.length >= _kMaxPhotos) return;
+    if (_isPickingPhoto || _totalPhotoCount >= _kMaxPhotos) return;
     setState(() => _isPickingPhoto = true);
     try {
       final PickedProfileImage? picked = await ProfileImagePicker.pickImage();
@@ -1543,7 +1751,7 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
       final Uint8List ownedCopy = Uint8List.fromList(picked.bytes);
       AppRuntimeFacade.zeroizeByteBuffer(picked.bytes);
       setState(() {
-        if (_pickedPhotos.length < _kMaxPhotos) {
+        if (_totalPhotoCount < _kMaxPhotos) {
           _pickedPhotos.add(ownedCopy);
         } else {
           AppRuntimeFacade.zeroizeByteBuffer(ownedCopy);
@@ -1578,6 +1786,15 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
         setState(() => _isPickingPhoto = false);
       }
     }
+  }
+
+  int get _totalPhotoCount => _retainedImageRefs.length + _pickedPhotos.length;
+
+  void _removeRetainedImageRefAt(int index) {
+    if (index < 0 || index >= _retainedImageRefs.length) return;
+    setState(() {
+      _retainedImageRefs.removeAt(index);
+    });
   }
 
   void _removePhotoAt(int index) {
@@ -1791,9 +2008,11 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
         photoBytesList: _pickedPhotos.isNotEmpty
             ? List<Uint8List>.unmodifiable(_pickedPhotos)
             : null,
-        retainedImageRefs: _retainedImageRefs.isNotEmpty
+        retainedImageRefs: widget.initialListing != null
             ? List<String>.unmodifiable(_retainedImageRefs)
-            : null,
+            : (_retainedImageRefs.isNotEmpty
+                ? List<String>.unmodifiable(_retainedImageRefs)
+                : null),
         tags: tags,
         stockMode: _stockMode,
         fulfillmentMode: _fulfillmentMode,
@@ -1833,7 +2052,7 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
   }
 
   InputDecoration _softInput({
-    required String label,
+    String? label,
     String? hint,
   }) {
     return InputDecoration(
@@ -1997,13 +2216,13 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
             const SizedBox(height: 14),
           ],
 
-          // Up to 4 photos horizontal thumbnail strip + Upload Photo / Remove
+          // Up to 4 photos horizontal thumbnail strip (existing retained Edit photos + new uploads)
           Wrap(
             spacing: 10,
             runSpacing: 8,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: <Widget>[
-              if (_pickedPhotos.isEmpty)
+              if (_pickedPhotos.isEmpty && _retainedImageRefs.isEmpty)
                 Container(
                   key: const Key('market_compose_photo_preview'),
                   width: 72,
@@ -2017,10 +2236,66 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
                   child: const KijijiStiftIcon(
                     StiftIconId.marketStall,
                     size: 26,
-                    color: KijijiTokens.accentBitcoin,
+                    color: KijijiTokens.accentBitcoinInk,
                   ),
                 )
-              else
+              else ...<Widget>[
+                for (int r = 0; r < _retainedImageRefs.length; r++)
+                  Stack(
+                    clipBehavior: Clip.none,
+                    children: <Widget>[
+                      Container(
+                        key: (r == 0 && _pickedPhotos.isEmpty)
+                            ? const Key('market_compose_photo_preview')
+                            : Key('market_compose_existing_photo_$r'),
+                        width: 72,
+                        height: 72,
+                        decoration: BoxDecoration(
+                          color: KijijiTokens.surfaceEditorialTint,
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                        clipBehavior: Clip.antiAlias,
+                        child: KijijiBlossomImage(
+                          facade: widget.facade,
+                          imageUrl: _retainedImageRefs[r],
+                          allowedBlossomOriginUrl:
+                              widget.facade?.activeBlossomOriginUrl,
+                          width: 72,
+                          height: 72,
+                          fit: BoxFit.cover,
+                          fallbackBuilder: (_) => const Center(
+                            child: KijijiStiftIcon(
+                              StiftIconId.image,
+                              size: 22,
+                              color: KijijiTokens.inkSecondary,
+                            ),
+                          ),
+                        ),
+                      ),
+                      Positioned(
+                        top: -6,
+                        right: -6,
+                        child: InkWell(
+                          key: Key('market_remove_existing_photo_btn_$r'),
+                          onTap: () => _removeRetainedImageRefAt(r),
+                          customBorder: const CircleBorder(),
+                          child: Container(
+                            width: 24,
+                            height: 24,
+                            decoration: const BoxDecoration(
+                              color: KijijiTokens.surfaceEspresso,
+                              shape: BoxShape.circle,
+                            ),
+                            child: const KijijiStiftIcon(
+                              StiftIconId.close,
+                              size: 12,
+                              color: Color(0xFFFFFFFF),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
                 for (int i = 0; i < _pickedPhotos.length; i++)
                   Stack(
                     clipBehavior: Clip.none,
@@ -2069,9 +2344,10 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
                         ),
                     ],
                   ),
+              ],
               OutlinedButton.icon(
                 key: const Key('market_upload_photo_btn'),
-                onPressed: _isPickingPhoto || _pickedPhotos.length >= _kMaxPhotos
+                onPressed: _isPickingPhoto || _totalPhotoCount >= _kMaxPhotos
                     ? null
                     : _pickPhoto,
                 style: OutlinedButton.styleFrom(
@@ -2086,9 +2362,9 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
                   size: 17,
                 ),
                 label: Text(
-                  _pickedPhotos.isEmpty
+                  _totalPhotoCount == 0
                       ? 'Upload Photo'
-                      : 'Add Photo (${_pickedPhotos.length}/$_kMaxPhotos)',
+                      : 'Add Photo ($_totalPhotoCount/$_kMaxPhotos)',
                 ),
               ),
               if (_pickedPhotos.isNotEmpty)
@@ -2105,19 +2381,92 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
           ),
           const SizedBox(height: 12),
 
-          // Product Name (required, <= 80 chars)
+          // Product Name (required, <= 80 chars) (`P1-4` fixed 12px label above)
+          _composeFieldLabel('Product Name'),
           TextField(
             key: const Key('market_product_name_input'),
             controller: _nameController,
             maxLength: 80,
             decoration: _softInput(
-              label: 'Product Name',
               hint: 'e.g. Fresh Avocado Crate',
             ),
           ),
           const SizedBox(height: 8),
 
+          // P1-8: Category moved right after Product Name near the top!
+          Row(
+            children: <Widget>[
+              Text(
+                'Category (required)',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w800,
+                  color: _categoryMissing
+                      ? KijijiTokens.statusDanger
+                      : KijijiTokens.inkSecondary,
+                ),
+              ),
+              if (_categoryMissing) ...<Widget>[
+                const SizedBox(width: 6),
+                Container(
+                  key: const Key('market_category_required_indicator'),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 7,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: KijijiTokens.statusDangerTint,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: const Text(
+                    'Required',
+                    style: TextStyle(
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w800,
+                      color: KijijiTokens.statusDanger,
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+          const SizedBox(height: 6),
+          Wrap(
+            key: const Key('market_category_chips'),
+            spacing: 8,
+            runSpacing: 6,
+            children: categoryOptions.map((option) {
+              final bool selected = _selectedCategory == option.label;
+              return ChoiceChip(
+                key: Key('market_cat_${option.keySuffix}'),
+                label: Text(formatCategoryLabel(option.label)),
+                showCheckmark: false,
+                selected: selected,
+                selectedColor: KijijiTokens.surfaceEspresso,
+                labelStyle: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  color: selected
+                      ? const Color(0xFFFFFFFF)
+                      : KijijiTokens.inkPrimary,
+                ),
+                backgroundColor: KijijiTokens.surfacePaper,
+                side: BorderSide.none,
+                onSelected: (_) => setState(() {
+                  _selectedCategory = option.label;
+                  _categoryMissing = false;
+                  if (_error == 'Please select a category for your listing.') {
+                    _error = null;
+                    _errorTraceId = null;
+                  }
+                }),
+              );
+            }).toList(),
+          ),
+          const SizedBox(height: 12),
+
           // Short Description (optional, <= 500 chars + tabular counter)
+          _composeFieldLabel('Short Description'),
           TextField(
             key: const Key('market_product_description_input'),
             controller: _descriptionController,
@@ -2125,7 +2474,6 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
             maxLines: 4,
             maxLength: 500,
             decoration: _softInput(
-              label: 'Short Description',
               hint: 'Size, quality, or pickup details…',
             ),
           ),
@@ -2152,7 +2500,7 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
                   icon: const KijijiStiftIcon(
                     StiftIconId.sparkle,
                     size: 16,
-                    color: KijijiTokens.accentBitcoin,
+                    color: KijijiTokens.accentBitcoinInk,
                   ),
                   label: Text(_isPolishingText ? 'Improving…' : 'Improve text'),
                 ),
@@ -2176,7 +2524,8 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
           ],
           const SizedBox(height: 8),
 
-          // Price in Local Currency KES <-> sats (defaults to KES)
+          // Price in Local Currency KES <-> sats (`P1-4` fixed 12px label above)
+          _composeFieldLabel('Price ($unitLabel)'),
           Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
@@ -2189,8 +2538,7 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
                       : const TextInputType.numberWithOptions(decimal: true),
                   onChanged: (_) => setState(() {}),
                   decoration: _softInput(
-                    label: 'Price ($unitLabel)',
-                    hint: _isSatsUnit ? '3500' : '350',
+                    hint: _isSatsUnit ? 'e.g. 3500' : 'e.g. 350',
                   ),
                 ),
               ),
@@ -2250,7 +2598,7 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
                   KijijiStiftIcon(
                     StiftIconId.info,
                     size: 14,
-                    color: KijijiTokens.accentBitcoin,
+                    color: KijijiTokens.accentBitcoinInk,
                   ),
                   SizedBox(width: 6),
                   Expanded(
@@ -2366,12 +2714,14 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
             }).toList(),
           ),
           const SizedBox(height: 8),
+          _composeFieldLabel(
+            'Pickup Neighborhood (optional · no exact address)',
+          ),
           TextField(
             key: const Key('market_pickup_area_input'),
             controller: _pickupAreaController,
             maxLength: 48,
             decoration: _softInput(
-              label: 'Pickup Neighborhood (optional · no exact address)',
               hint: 'e.g. Market Square, Westlands',
             ),
           ),
@@ -2417,97 +2767,25 @@ class _MarketAddProductSheetState extends State<MarketAddProductSheet> {
           ),
           const SizedBox(height: 12),
 
-          // Mandatory Community Categories (12 defaults or admin-configured community categories)
-          Row(
-            children: <Widget>[
-              Text(
-                'Category (required)',
-                style: TextStyle(
-                  fontSize: 12.5,
-                  fontWeight: FontWeight.w800,
-                  color: _categoryMissing
-                      ? KijijiTokens.statusDanger
-                      : KijijiTokens.inkSecondary,
-                ),
-              ),
-              if (_categoryMissing) ...<Widget>[
-                const SizedBox(width: 6),
-                Container(
-                  key: const Key('market_category_required_indicator'),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 7,
-                    vertical: 2,
-                  ),
-                  decoration: BoxDecoration(
-                    color: KijijiTokens.statusDangerTint,
-                    borderRadius: BorderRadius.circular(999),
-                  ),
-                  child: const Text(
-                    'Required',
-                    style: TextStyle(
-                      fontSize: 10.5,
-                      fontWeight: FontWeight.w800,
-                      color: KijijiTokens.statusDanger,
-                    ),
-                  ),
-                ),
-              ],
-            ],
-          ),
-          const SizedBox(height: 6),
-          Wrap(
-            key: const Key('market_category_chips'),
-            spacing: 8,
-            runSpacing: 6,
-            children: categoryOptions.map((option) {
-              final bool selected = _selectedCategory == option.label;
-              return ChoiceChip(
-                key: Key('market_cat_${option.keySuffix}'),
-                label: Text(option.label),
-                showCheckmark: false,
-                selected: selected,
-                selectedColor: KijijiTokens.surfaceEspresso,
-                labelStyle: TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w700,
-                  color: selected
-                      ? const Color(0xFFFFFFFF)
-                      : KijijiTokens.inkPrimary,
-                ),
-                backgroundColor: KijijiTokens.surfacePaper,
-                side: BorderSide.none,
-                onSelected: (_) => setState(() {
-                  _selectedCategory = option.label;
-                  _categoryMissing = false;
-                  if (_error == 'Please select a category for your listing.') {
-                    _error = null;
-                    _errorTraceId = null;
-                  }
-                }),
-              );
-            }).toList(),
-          ),
-          const SizedBox(height: 10),
-
-          // Search tags (up to 5)
+          // Search tags (up to 5) (`P1-4` fixed 12px labels above)
+          _composeFieldLabel('Search Tags (optional, up to 5)'),
           TextField(
             key: const Key('market_tags_input'),
             controller: _tagsController,
             maxLength: 100,
             decoration: _softInput(
-              label: 'Search Tags (optional, up to 5)',
               hint: 'e.g. #organic, #fresh, #handmade',
             ),
           ),
           const SizedBox(height: 6),
 
           // Optional Free-Text Discount Badge
+          _composeFieldLabel('Discount Badge (optional)'),
           TextField(
             key: const Key('market_product_discount_input'),
             controller: _discountController,
             maxLength: 28,
             decoration: _softInput(
-              label: 'Discount Badge (optional)',
               hint: 'e.g. 10% off, Weekend deal',
             ),
           ),

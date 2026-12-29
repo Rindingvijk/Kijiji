@@ -1577,10 +1577,12 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                 key: const Key('amount_sheet_spend_pin_input'),
                 controller: _spendPinController,
                 focusNode: _spendPinFocus,
+                readOnly: true,
+                showCursor: false,
                 obscureText: true,
                 autocorrect: false,
                 enableSuggestions: false,
-                keyboardType: TextInputType.number,
+                keyboardType: TextInputType.none,
                 textInputAction: TextInputAction.done,
                 maxLength: 12,
                 onChanged: (_) => setState(() {}),
@@ -1725,8 +1727,9 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
               Expanded(
                 child: FilledButton(
                   key: const Key('amount_sheet_spend_pin_submit_btn'),
-                  onPressed:
-                      _isSendingPayment ? null : () => _submitSpendPin().ignore(),
+                  onPressed: (_isSendingPayment || !canConfirmPin)
+                      ? null
+                      : () => _submitSpendPin().ignore(),
                   style: FilledButton.styleFrom(
                     backgroundColor: canConfirmPin
                         ? KijijiTokens.accentBitcoin
@@ -2588,7 +2591,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                         const KijijiStiftIcon(
                           StiftIconId.bolt,
                           size: 32,
-                          color: KijijiTokens.accentBitcoin,
+                          color: KijijiTokens.accentBitcoinInk,
                         ),
                         const SizedBox(height: 8),
                         const Text(
@@ -2642,7 +2645,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                 const KijijiStiftIcon(
                   StiftIconId.bolt,
                   size: 18,
-                  color: KijijiTokens.accentBitcoin,
+                  color: KijijiTokens.accentBitcoinInk,
                 ),
                 const SizedBox(width: 8),
                 Expanded(

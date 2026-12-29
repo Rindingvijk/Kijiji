@@ -440,6 +440,16 @@ void main() {
           find.byKey(const Key('dock_active_medallion_workshop')),
           findsOneWidget,
         );
+        // P1-8: Moderation report notification deep-links directly into Confidential Reports drawer for Stewards!
+        if (find
+            .byKey(const Key('workshop_confidential_reports_sheet'))
+            .evaluate()
+            .isNotEmpty) {
+          await tester.tap(
+            find.byKey(const Key('workshop_confidential_reports_close_btn')),
+          );
+          await tester.pumpAndSettle();
+        }
 
         // Re-open Notifications and tap Event RSVP -> routes to Townsquare Events!
         final AppNotificationItem eventNotif = notifications.firstWhere(
@@ -552,24 +562,25 @@ void main() {
         await tester.pumpWidget(SovereignCommunityApp(facade: facade));
         await tester.pumpAndSettle();
 
-        // Go to Settings and toggle Dock Labels ON
+        // Go to Settings -> App & About (`P1-6`) to toggle Dock Labels & select Urdu (ur)
         await tester.tap(find.byKey(const Key('dock_tab_settings')));
         await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const Key('toggle_dock_labels')));
-        await tester.pumpAndSettle();
-        expect(facade.loadSettingsPreferences().showDockLabels, isTrue);
-
-        // Scroll down past the dock to open App & About sheet and select Urdu (ur)
-        await tester.drag(
-          find.byType(ListView).first,
-          const Offset(0, -380),
+        await tester.ensureVisible(
+          find.byKey(const Key('settings_app_about_tile')),
         );
-        await tester.pumpAndSettle();
         await tester.tap(find.byKey(const Key('settings_app_about_tile')));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const Key('lang_chip_ur')));
         await tester.pumpAndSettle();
         expect(facade.loadSettingsPreferences().languageCode, 'ur');
+        // Toggle Show Dock Labels OFF then ON to verify explicit persistence (`P1-6`)
+        await tester.ensureVisible(find.byKey(const Key('toggle_dock_labels')));
+        await tester.tap(find.byKey(const Key('toggle_dock_labels')));
+        await tester.pumpAndSettle();
+        expect(facade.loadSettingsPreferences().showDockLabels, isFalse);
+        await tester.tap(find.byKey(const Key('toggle_dock_labels')));
+        await tester.pumpAndSettle();
+        expect(facade.loadSettingsPreferences().showDockLabels, isTrue);
 
         // Fully unmount and re-create SovereignCommunityApp with the same facade!
         await tester.pumpWidget(const SizedBox.shrink());
@@ -584,6 +595,11 @@ void main() {
         expect(rootDir.textDirection, TextDirection.rtl);
 
         await tester.tap(find.byKey(const Key('dock_tab_settings')));
+        await tester.pumpAndSettle();
+        await tester.ensureVisible(
+          find.byKey(const Key('settings_app_about_tile')),
+        );
+        await tester.tap(find.byKey(const Key('settings_app_about_tile')));
         await tester.pumpAndSettle();
         final SwitchListTile dockToggle = tester.widget<SwitchListTile>(
           find.byKey(const Key('toggle_dock_labels')),

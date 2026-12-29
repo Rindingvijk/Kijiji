@@ -38,10 +38,17 @@ void main() {
           reason: 'tab $key height >= 48px');
     }
 
-    // Enable Show Dock Labels and verify all 7 tabs keep >= 44x56px hit targets without overflow
+    // Enable Show Dock Labels inside Settings -> App & About (`P1-6`) and verify all 7 tabs keep >= 44x56px hit targets
     await tester.tap(find.byKey(const Key('dock_tab_settings')));
     await tester.pumpAndSettle();
+    await tester.drag(find.byType(ListView).first, const Offset(0, -320));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('settings_app_about_tile')));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.byKey(const Key('toggle_dock_labels')));
     await tester.tap(find.byKey(const Key('toggle_dock_labels')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('settings_app_about_close_btn')));
     await tester.pumpAndSettle();
     for (final String key in allSevenTabs) {
       final Size size = tester.getSize(find.byKey(Key('dock_tab_$key')));

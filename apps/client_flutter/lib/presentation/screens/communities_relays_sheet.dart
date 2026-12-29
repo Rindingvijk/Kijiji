@@ -15,6 +15,7 @@ import 'package:flutter/services.dart' show SystemUiOverlayStyle;
 import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
+import '../../l10n/app_strings.dart';
 import '../theme.dart';
 import '../widgets/empty_state_sticker.dart';
 import '../widgets/rounded_sheet.dart' show effectiveBottomSafeInset;
@@ -539,7 +540,45 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: <Widget>[
-                          // Card 1: My Community (1 Active Community!)
+                          // P2: Calm Tourist role banner whenever visiting as a guest
+                          if (widget.facade.isActiveMemberTourist) ...<Widget>[
+                            BorderlessCard(
+                              key: const Key('communities_tourist_role_banner'),
+                              color: KijijiTokens.statusCautionTint,
+                              padding: const EdgeInsets.all(14),
+                              child: Row(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: <Widget>[
+                                  const Padding(
+                                    padding: EdgeInsets.only(top: 1),
+                                    child: KijijiStiftIcon(
+                                      StiftIconId.compass,
+                                      size: 18,
+                                      color: KijijiTokens.statusCaution,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: Text(
+                                      AppStrings.t(
+                                        resolveAppLanguage(context),
+                                        'tourist_mode_banner',
+                                      ),
+                                      style: const TextStyle(
+                                        fontSize: 12.5,
+                                        height: 1.4,
+                                        fontWeight: FontWeight.w600,
+                                        color: KijijiTokens.inkPrimary,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(height: 12),
+                          ],
+
+                          // Card 1: My Community (1 Active Community + 1-tap switcher when joined > 1!)
                           _buildMyCommunityCard(active),
                           const SizedBox(height: 12),
 
@@ -660,6 +699,87 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                 color: KijijiTokens.inkSecondary,
               ),
             ),
+            Builder(
+              builder: (BuildContext ctx) {
+                final List<CommunitySummaryModel> joinedList = widget.facade
+                    .loadJoinedCommunities()
+                    .where((CommunitySummaryModel c) => c.isJoined)
+                    .toList(growable: false);
+                if (joinedList.length <= 1) {
+                  return const SizedBox.shrink();
+                }
+                final AppLanguage lang = resolveAppLanguage(ctx);
+                return Padding(
+                  padding: const EdgeInsets.only(top: 12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text(
+                        AppStrings.t(lang, 'switch_community_title'),
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w800,
+                          color: KijijiTokens.inkSecondary,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      SingleChildScrollView(
+                        key: const Key('communities_quick_switcher_row'),
+                        scrollDirection: Axis.horizontal,
+                        child: Row(
+                          children: joinedList.map((CommunitySummaryModel c) {
+                            final bool isCurrent = c.id == active.id;
+                            return Padding(
+                              padding: const EdgeInsetsDirectional.only(end: 8),
+                              child: ChoiceChip(
+                                key: Key('quick_switch_community_${c.id}'),
+                                label: Text(c.shortName.isNotEmpty
+                                    ? c.shortName
+                                    : c.name),
+                                materialTapTargetSize:
+                                    MaterialTapTargetSize.padded,
+                                showCheckmark: false,
+                                selected: isCurrent,
+                                selectedColor: KijijiTokens.surfaceEspresso,
+                                backgroundColor: KijijiTokens.surfacePaper,
+                                side: BorderSide.none,
+                                labelStyle: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w800,
+                                  color: isCurrent
+                                      ? const Color(0xFFFFFFFF)
+                                      : KijijiTokens.inkPrimary,
+                                ),
+                                onSelected: isCurrent
+                                    ? null
+                                    : (_) {
+                                        final CommunityOperationResult res =
+                                            widget.facade
+                                                .switchActiveCommunity(c.id);
+                                        if (!mounted) return;
+                                        setState(() {
+                                          _communityBanner = res.success
+                                              ? 'Switched to ${c.name}.'
+                                              : friendlyWalletErrorMessage(
+                                                  lang,
+                                                  res.errorCode,
+                                                );
+                                          _communityIsError = !res.success;
+                                        });
+                                        if (res.success) {
+                                          widget.onCommunityChanged();
+                                        }
+                                      },
+                              ),
+                            );
+                          }).toList(growable: false),
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              },
+            ),
           ] else ...<Widget>[
             const SizedBox(height: 12),
             const Text(
@@ -747,6 +867,15 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
           ],
           const SizedBox(height: 12),
           if (liveMode) ...<Widget>[
+            const Text(
+              'Community Address or Invite Link',
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w700,
+                color: KijijiTokens.inkSecondary,
+              ),
+            ),
+            const SizedBox(height: 6),
             Directionality(
               textDirection: TextDirection.ltr,
               child: TextField(
@@ -757,7 +886,6 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                 keyboardType: TextInputType.url,
                 scrollPadding: _keyboardSafeScrollPadding,
                 decoration: InputDecoration(
-                  labelText: 'Community Address or Invite Link',
                   hintText: 'relay.yourcommunity.org',
                   isDense: true,
                   filled: true,
@@ -770,6 +898,15 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
               ),
             ),
             const SizedBox(height: 10),
+            const Text(
+              'Invite Code',
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w700,
+                color: KijijiTokens.inkSecondary,
+              ),
+            ),
+            const SizedBox(height: 6),
             Directionality(
               textDirection: TextDirection.ltr,
               child: TextField(
@@ -779,7 +916,6 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
                 enableSuggestions: false,
                 scrollPadding: _keyboardSafeScrollPadding,
                 decoration: InputDecoration(
-                  labelText: 'Invite Code',
                   hintText: 'KIJIJI-XXXX-XXXX',
                   isDense: true,
                   filled: true,
@@ -793,6 +929,15 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
             ),
             const SizedBox(height: 10),
           ] else ...<Widget>[
+            const Text(
+              'Invite Code',
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w700,
+                color: KijijiTokens.inkSecondary,
+              ),
+            ),
+            const SizedBox(height: 6),
             TextField(
               key: const Key('community_invite_code_input'),
               controller: _inviteCodeController,
@@ -800,7 +945,6 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
               enableSuggestions: false,
               scrollPadding: _keyboardSafeScrollPadding,
               decoration: InputDecoration(
-                labelText: 'Invite Code',
                 hintText: widget.facade.supportsDemoBackupUnlock
                     ? 'Demo code: KIJIJI-KILIFI-2026'
                     : 'Ask a local member or merchant',
