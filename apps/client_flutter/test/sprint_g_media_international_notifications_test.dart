@@ -123,6 +123,10 @@ void main() {
         expect(find.textContaining('cdn.satellite.earth'), findsOneWidget);
 
         // Open dialog and verify automatic fallbacks are explained clearly.
+        await tester.ensureVisible(
+          find.byKey(const Key('settings_public_blossom_row')),
+        );
+        await tester.pumpAndSettle();
         await tester.tap(find.byKey(const Key('settings_public_blossom_row')));
         await tester.pumpAndSettle();
         expect(

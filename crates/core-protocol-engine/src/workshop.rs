@@ -54,13 +54,23 @@ const FORBIDDEN_AI_URI_SCHEMES: &[&str] = &[
 ];
 
 /// Returns `true` ONLY when `roles` contains at least one established member role
-/// (`Neighbor | ProgramMember | VerifiedMerchant | ShopManager | CashierPos | Educator | Moderator | BoardAdmin | Owner`).
-/// Strictly returns `false` for empty slices, `Tourist`, and `ProbationMember` (`ADR-0006` §11.1 #2).
+/// (`Neighbor | ProgramMember | VerifiedMerchant | Educator | Moderator | BoardAdmin | Owner`).
+/// Strictly returns `false` for empty slices, `Tourist`, `ProbationMember`, `ShopManager`,
+/// and `CashierPos` (`ADR-0006` §19.1 #1, `SEC-SJ-04`).
 #[must_use]
 pub fn can_role_issue_physical_qr(roles: &[CommunityRole]) -> bool {
-    roles
-        .iter()
-        .any(|r| !matches!(r, CommunityRole::Tourist | CommunityRole::ProbationMember))
+    roles.iter().any(|r| {
+        matches!(
+            r,
+            CommunityRole::Neighbor
+                | CommunityRole::ProgramMember
+                | CommunityRole::VerifiedMerchant
+                | CommunityRole::Educator
+                | CommunityRole::Moderator
+                | CommunityRole::BoardAdmin
+                | CommunityRole::Owner
+        )
+    })
 }
 
 /// Fail-closed Workshop tool role visibility check (`ADR-0006` §11.1 #1):
@@ -350,21 +360,23 @@ mod tests {
     }
 
     #[test]
-    fn physical_qr_role_gate_denies_tourist_probation_and_empty() {
+    fn physical_qr_role_gate_denies_tourist_probation_staff_and_empty() {
         assert!(!can_role_issue_physical_qr(&[]));
         assert!(!can_role_issue_physical_qr(&[CommunityRole::Tourist]));
         assert!(!can_role_issue_physical_qr(&[CommunityRole::ProbationMember]));
+        assert!(!can_role_issue_physical_qr(&[CommunityRole::ShopManager]));
+        assert!(!can_role_issue_physical_qr(&[CommunityRole::CashierPos]));
         assert!(!can_role_issue_physical_qr(&[
             CommunityRole::Tourist,
             CommunityRole::ProbationMember,
+            CommunityRole::ShopManager,
+            CommunityRole::CashierPos,
         ]));
 
         for allowed in [
             CommunityRole::Neighbor,
             CommunityRole::ProgramMember,
             CommunityRole::VerifiedMerchant,
-            CommunityRole::ShopManager,
-            CommunityRole::CashierPos,
             CommunityRole::Educator,
             CommunityRole::Moderator,
             CommunityRole::BoardAdmin,

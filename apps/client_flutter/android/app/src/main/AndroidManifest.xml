@@ -1,6 +1,12 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <!-- Strictly INTERNET only: zero GPS/location permissions (ADR-0002 Zero-GPS invariant). -->
+    <!-- Strict positive 3-permission FOSS allowlist (ADR-0002 Sprint J Addendum, SEC-SJ-09, NEG-19):
+         ZERO GPS/location, Bluetooth, storage, contacts, microphone, or install permissions. -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+    <uses-feature
+        android:name="android.hardware.camera"
+        android:required="false" />
 
     <application
         android:label="Kijiji"
@@ -36,7 +42,32 @@
                     android:scheme="kijiji-admin-login"
                     android:host="v1" />
             </intent-filter>
+            <!-- Sprint J Hardened App Deep-Links (ADR-0002 Sprint J Addendum, SEC-SJ-03) -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="nostr+community" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="lightning" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="bitcoin" />
+            </intent-filter>
         </activity>
+        <!-- Pure-FOSS CameraX + ZXing QR Scanner (strictly internal: android:exported="false", SEC-SJ-02) -->
+        <activity
+            android:name=".security.QrScannerActivity"
+            android:exported="false"
+            android:screenOrientation="portrait"
+            android:theme="@android:style/Theme.Black.NoTitleBar" />
         <meta-data
             android:name="flutterEmbedding"
             android:value="2" />

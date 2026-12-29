@@ -50,6 +50,7 @@ import 'theme.dart';
 import 'widgets/blossom_image.dart';
 import 'widgets/empty_state_sticker.dart';
 import 'widgets/master_chrome.dart';
+import 'widgets/payment_received_celebration_overlay.dart';
 import 'widgets/rounded_sheet.dart';
 import 'widgets/stift_icon.dart';
 import 'widgets/tab_views.dart';
@@ -66,6 +67,7 @@ class SovereignCommunityApp extends StatefulWidget {
     this.onResetToOnboarding,
     this.textPolishService = TextPolishService.disabled,
     this.adminLoginDeepLinkBridge,
+    this.appDeepLinkBridge,
   });
 
   final AppRuntimeFacade facade;
@@ -77,6 +79,7 @@ class SovereignCommunityApp extends StatefulWidget {
   final Future<void> Function()? onResetToOnboarding;
   final TextPolishService textPolishService;
   final AdminLoginDeepLinkBridge? adminLoginDeepLinkBridge;
+  final AppDeepLinkBridge? appDeepLinkBridge;
 
   @override
   State<SovereignCommunityApp> createState() => _SovereignCommunityAppState();
@@ -116,17 +119,342 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
   bool _sensitiveTabLockHeld = false;
   ScreenSecurityController? _tabSecurityController;
   StreamSubscription<String>? _adminLoginDeepLinkSub;
+  StreamSubscription<ParsedAppDeepLink>? _appDeepLinkSub;
   bool _adminLoginSheetOpen = false;
+  bool _appDeepLinkDialogOpen = false;
   final Set<String> _zappingPostIds = <String>{};
+  AppUpdateCheckResult? _availableUpdate;
+  bool _updateBannerDismissed = false;
+  final Map<String, TownsquareNoteEngagement> _hydratedEngagement =
+      <String, TownsquareNoteEngagement>{};
+  final Map<String, QuotedNotePreview> _hydratedQuotedNotes =
+      <String, QuotedNotePreview>{};
+  String _lastHydratedFeedSig = '';
+  bool _hydratingEngagement = false;
+  final Set<String> _seenIncomingActivityIds = <String>{};
+  bool _celebrationDialogOpen = false;
 
   AdminLoginDeepLinkBridge get _deepLinkBridge =>
       widget.adminLoginDeepLinkBridge ?? AdminLoginDeepLinkBridge.shared;
+
+  AppDeepLinkBridge get _appDeepLinkBridge =>
+      widget.appDeepLinkBridge ?? AppDeepLinkBridge.shared;
 
   void _attachAdminLoginDeepLinkBridge() {
     _adminLoginDeepLinkSub?.cancel();
     _deepLinkBridge.startListening();
     _adminLoginDeepLinkSub = _deepLinkBridge.uriStream.listen(
       _handleIncomingAdminLoginUri,
+    );
+  }
+
+  void _attachAppDeepLinkBridge() {
+    _appDeepLinkSub?.cancel();
+    _appDeepLinkBridge.updateSessionGuard(
+      isSessionUnlocked: true,
+      isDeviceProvisioned: true,
+    );
+    _appDeepLinkBridge.startListening();
+    _appDeepLinkSub = _appDeepLinkBridge.uriStream.listen(
+      _handleIncomingAppDeepLink,
+    );
+  }
+
+  Future<void> _consumePendingAppDeepLink() async {
+    if (widget.facade.isWebSurface) return;
+    try {
+      final ParsedAppDeepLink? pending =
+          await _appDeepLinkBridge.consumePendingUri(
+        isSessionUnlocked: true,
+        isDeviceProvisioned: true,
+      );
+      if (!mounted || pending == null) return;
+      _handleIncomingAppDeepLink(pending);
+    } on Object {
+      // Fail-closed: never crash shell if native channel is absent.
+    }
+  }
+
+  void _handleIncomingAppDeepLink(ParsedAppDeepLink link) {
+    if (!mounted || _appDeepLinkDialogOpen) return;
+    if (widget.facade.isWebSurface &&
+        widget.facade.webAuthMode == WebAuthMode.unauthenticatedGate) {
+      return;
+    }
+    final BuildContext? navContext =
+        _navigatorKey.currentState?.overlay?.context ??
+            _navigatorKey.currentContext;
+    if (navContext == null || !navContext.mounted) return;
+    if (link.isCommunityInvite) {
+      // SEC-SJ-03: NEVER auto-join a community from an external URI — require explicit confirmation!
+      _appDeepLinkDialogOpen = true;
+      final String hostLabel = (link.relayHost ?? '').trim();
+      showDialog<bool>(
+        context: navContext,
+        builder: (BuildContext dialogContext) => AlertDialog(
+          key: const Key('deeplink_join_confirm_dialog'),
+          backgroundColor: KijijiTokens.surfaceCardWhite,
+          title: Text(AppStrings.t(_language, 'deeplink_confirm_join_title')),
+          content: Text(
+            AppStrings.t(_language, 'deeplink_confirm_join_body')
+                .replaceAll('{host}', hostLabel),
+          ),
+          actions: <Widget>[
+            TextButton(
+              key: const Key('deeplink_join_cancel_btn'),
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: Text(AppStrings.t(_language, 'cancel')),
+            ),
+            FilledButton(
+              key: const Key('deeplink_join_continue_btn'),
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              style: FilledButton.styleFrom(
+                backgroundColor: KijijiTokens.surfaceEspresso,
+                foregroundColor: const Color(0xFFFFFFFF),
+              ),
+              child: Text(AppStrings.t(_language, 'continue_cta')),
+            ),
+          ],
+        ),
+      ).then((bool? confirmed) {
+        _appDeepLinkDialogOpen = false;
+        if (!mounted || confirmed != true) return;
+        final BuildContext? ctx =
+            _navigatorKey.currentState?.overlay?.context ??
+                _navigatorKey.currentContext;
+        if (ctx == null || !ctx.mounted) return;
+        _openCommunitiesRelaysSheet(
+          ctx,
+          initialInviteCode: link.inviteCode,
+          initialRelayUrl: link.canonicalRelayWssUrl,
+        );
+      });
+      return;
+    }
+    if (link.isPayment && (link.paymentTarget ?? '').trim().isNotEmpty) {
+      // SEC-SJ-03: NEVER auto-pay from a deep link — prefill Send sheet for explicit quote & PIN!
+      _openAmountSheet(
+        navContext,
+        snapshot: widget.facade.loadHomeSnapshot(),
+        mode: BitcoinAmountSheetMode.send,
+        recipientTarget: link.paymentTarget!.trim(),
+      );
+    }
+  }
+
+  void _seedIncomingWalletActivityBaseline() {
+    _seenIncomingActivityIds.clear();
+    try {
+      for (final WalletActivityItem item in widget.facade.loadWalletActivities()) {
+        if (item.isIncoming && item.id.trim().isNotEmpty) {
+          _seenIncomingActivityIds.add(item.id);
+        }
+      }
+    } on Object {
+      // Ignore if vault is locked or disposed in a test double.
+    }
+  }
+
+  void _checkAndCelebrateNewIncomingPayments(BuildContext context) {
+    if (!mounted || _celebrationDialogOpen) return;
+    List<WalletActivityItem> activities;
+    try {
+      activities = widget.facade.loadWalletActivities();
+    } on Object {
+      return;
+    }
+    WalletActivityItem? newlyArrived;
+    for (final WalletActivityItem item in activities) {
+      if (!item.isIncoming || item.id.trim().isEmpty) continue;
+      if (!_seenIncomingActivityIds.contains(item.id)) {
+        _seenIncomingActivityIds.add(item.id);
+        if (newlyArrived == null && item.amountSats > 0) {
+          newlyArrived = item;
+        }
+      }
+    }
+    if (newlyArrived == null) return;
+    final BuildContext? navContext =
+        _navigatorKey.currentState?.overlay?.context ??
+            (context.mounted ? context : _navigatorKey.currentContext);
+    if (navContext == null || !navContext.mounted) return;
+    _celebrationDialogOpen = true;
+    showPaymentReceivedCelebration(
+      context: navContext,
+      amountSats: newlyArrived.amountSats,
+      snapshot: widget.facade.loadHomeSnapshot(),
+      senderLabel: newlyArrived.counterparty,
+    ).whenComplete(() {
+      _celebrationDialogOpen = false;
+    });
+  }
+
+  Future<void> _checkForAppUpdateSilently() async {
+    if (!mounted || widget.initialConnectivity == ConnectivityState.offline) {
+      return;
+    }
+    try {
+      final AppUpdateCheckResult res = await widget.facade.checkAppUpdate(
+        currentVersion: '1.0.0',
+        currentBuildNumber: 1,
+      );
+      if (!mounted) return;
+      if (res.success &&
+          res.updateAvailable &&
+          res.preferredDownloadUrl().trim().isNotEmpty) {
+        setState(() {
+          _availableUpdate = res;
+        });
+      }
+    } on Object {
+      // Passive update check fails silently when offline or unavailable.
+    }
+  }
+
+  void _scheduleTownsquareEngagementHydration(
+    List<TownsquarePostItem> feedPosts,
+  ) {
+    if (_hydratingEngagement ||
+        feedPosts.isEmpty ||
+        _townsquareScope == TownsquareScope.dms) {
+      return;
+    }
+    final List<String> eventIds = <String>[];
+    final Set<String> seenEventIds = <String>{};
+    final List<String> quotedIds = <String>[];
+    final Set<String> seenQuotedIds = <String>{};
+    for (final TownsquarePostItem p in feedPosts) {
+      if (eventIds.length >= 40) break;
+      final String id = p.id.trim();
+      if (id.isNotEmpty && seenEventIds.add(id)) {
+        eventIds.add(id);
+      }
+      for (final String q in <String>[
+        ...p.quotedEventIds,
+        ...ExternalMediaLinkSanitizer.extractQuotedEventIds(p.body),
+      ]) {
+        final String norm = q.trim().toLowerCase();
+        if (norm.isNotEmpty &&
+            quotedIds.length < 20 &&
+            seenQuotedIds.add(norm)) {
+          quotedIds.add(norm);
+        }
+      }
+    }
+    if (eventIds.isEmpty && quotedIds.isEmpty) return;
+    final String sig =
+        '${_townsquareScope.name}:${eventIds.join(",")}|${quotedIds.join(",")}';
+    if (sig == _lastHydratedFeedSig) return;
+    _lastHydratedFeedSig = sig;
+    _hydratingEngagement = true;
+    widget.facade
+        .hydrateTownsquareEngagement(
+          scope: _townsquareScope,
+          eventIds: eventIds,
+          quotedEventIds: quotedIds,
+        )
+        .then((TownsquareEngagementHydrationResult res) {
+      if (!mounted) return;
+      _hydratingEngagement = false;
+      if (!res.success) return;
+      bool changed = false;
+      for (final MapEntry<String, TownsquareNoteEngagement> e
+          in res.engagement.entries) {
+        _hydratedEngagement[e.key] = e.value;
+        changed = true;
+      }
+      for (final MapEntry<String, QuotedNotePreview> e
+          in res.quotedNotes.entries) {
+        _hydratedQuotedNotes[e.key.trim().toLowerCase()] = e.value;
+        changed = true;
+      }
+      if (changed) {
+        setState(() {});
+      }
+    }).catchError((Object _) {
+      _hydratingEngagement = false;
+    });
+  }
+
+  Future<void> _handleWalletScanAndPay(
+    BuildContext context,
+    HomeSnapshot snapshot,
+  ) async {
+    // On Web or offline demo facades with no test scanner override installed,
+    // immediately open Send manual fallback (`R-02`) without awaiting an
+    // unavailable Android camera MethodChannel.
+    if (!QrScannerBridge.shared.hasCustomScannerOverride &&
+        (widget.facade.isWebSurface || widget.facade.supportsDemoBackupUnlock)) {
+      _openAmountSheet(
+        context,
+        snapshot: snapshot,
+        mode: BitcoinAmountSheetMode.send,
+        walletSlot: snapshot.activeWalletSlot,
+      );
+      return;
+    }
+
+    final QrScanResult scan =
+        await QrScannerBridge.shared.scanQr(QrScanMode.payment);
+    if (!mounted) return;
+    if (scan.isCancelled) return;
+    final BuildContext? overlayCtx =
+        _navigatorKey.currentState?.overlay?.context;
+    final BuildContext activeCtx = context.mounted
+        ? context
+        : (overlayCtx != null && overlayCtx.mounted
+            ? overlayCtx
+            : context);
+    if (!activeCtx.mounted) return;
+    if (scan.isSuccess && (scan.payload ?? '').trim().isNotEmpty) {
+      _openAmountSheet(
+        activeCtx,
+        snapshot: widget.facade.loadHomeSnapshot(),
+        mode: BitcoinAmountSheetMode.send,
+        walletSlot: snapshot.activeWalletSlot,
+        recipientTarget: scan.payload!.trim(),
+      );
+      return;
+    }
+    if (scan.status == QrScanStatus.cameraUnavailable) {
+      // Seamless 1-tap manual fallback on desktop/web/camera-less devices (`R-02`).
+      _openAmountSheet(
+        activeCtx,
+        snapshot: widget.facade.loadHomeSnapshot(),
+        mode: BitcoinAmountSheetMode.send,
+        walletSlot: snapshot.activeWalletSlot,
+      );
+      return;
+    }
+    final String friendly = friendlyWalletErrorMessage(
+      _language,
+      scan.errorCode,
+      null,
+    );
+    final ScaffoldMessengerState? messenger =
+        ScaffoldMessenger.maybeOf(activeCtx);
+    messenger?.showSnackBar(
+      SnackBar(
+        content: Text(friendly),
+        action: scan.status == QrScanStatus.permissionDenied
+            ? SnackBarAction(
+                label: AppStrings.t(_language, 'manual_fallback_paste'),
+                onPressed: () {
+                  if (!mounted) return;
+                  final BuildContext? ctx =
+                      _navigatorKey.currentState?.overlay?.context ??
+                          (context.mounted ? context : null);
+                  if (ctx == null || !ctx.mounted) return;
+                  _openAmountSheet(
+                    ctx,
+                    snapshot: widget.facade.loadHomeSnapshot(),
+                    mode: BitcoinAmountSheetMode.send,
+                    walletSlot: snapshot.activeWalletSlot,
+                  );
+                },
+              )
+            : null,
+      ),
     );
   }
 
@@ -494,13 +822,17 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
   void initState() {
     super.initState();
     _hydratePreferencesFromFacade(allowInitialLanguageOverride: true);
+    _seedIncomingWalletActivityBaseline();
     _syncSensitiveTabSecurityLock();
     _attachAdminLoginDeepLinkBridge();
+    _attachAppDeepLinkBridge();
     _loadInitialSyncStatus().ignore();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
         _refreshFiatRatesSilently(onlyIfStale: true).ignore();
         _consumePendingAdminLoginDeepLink().ignore();
+        _consumePendingAppDeepLink().ignore();
+        _checkForAppUpdateSilently().ignore();
       }
     });
   }
@@ -514,12 +846,23 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
     )) {
       _attachAdminLoginDeepLinkBridge();
     }
+    if (!identical(
+      oldWidget.appDeepLinkBridge,
+      widget.appDeepLinkBridge,
+    )) {
+      _attachAppDeepLinkBridge();
+    }
     if (!identical(oldWidget.facade, widget.facade)) {
       _hydratePreferencesFromFacade(allowInitialLanguageOverride: true);
+      _seedIncomingWalletActivityBaseline();
+      _lastHydratedFeedSig = '';
+      _hydratedEngagement.clear();
+      _hydratedQuotedNotes.clear();
       _loadInitialSyncStatus().ignore();
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) {
           _refreshFiatRatesSilently(onlyIfStale: true).ignore();
+          _checkForAppUpdateSilently().ignore();
         }
       });
     }
@@ -610,6 +953,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
         _syncStatus = res.status;
         _isSyncing = false;
       });
+      _checkAndCelebrateNewIncomingPayments(context);
       _refreshFiatRatesSilently(
         force: !automatic,
         onlyIfStale: automatic,
@@ -665,6 +1009,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
   Future<void> _handleNativeLockRequested() async {
     final Future<void> Function()? lockCallback = widget.onLockRequested;
     if (lockCallback == null) return;
+    _appDeepLinkBridge.clearPendingUri().ignore();
     _lastWalletOperation = null;
     _marketQuery = '';
     _marketSearchController.clear();
@@ -672,6 +1017,9 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
     _townsquareQuery = '';
     _townsquareSearchController.clear();
     _internationalTrendingPosts = null;
+    _hydratedEngagement.clear();
+    _hydratedQuotedNotes.clear();
+    _lastHydratedFeedSig = '';
     _resetTownsquareHeader(animate: false);
     await lockCallback();
   }
@@ -680,6 +1028,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
   void dispose() {
     _adminLoginDeepLinkSub?.cancel();
     _adminLoginDeepLinkSub = null;
+    _appDeepLinkSub?.cancel();
+    _appDeepLinkSub = null;
     _releaseSensitiveTabSecurityLock();
     _townsquareHeaderController.dispose();
     _townsquareSearchController.dispose();
@@ -914,6 +1264,27 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
           onExploreTownsquare: () => _selectTab(AppTab.townsquare),
           onSelectNotification: (AppNotificationItem item) =>
               _handleNotificationSelected(context, item),
+          onPayNotificationPaymentRequest: (AppNotificationItem item) {
+            final String target = (item.paymentRequestTarget ?? '').trim();
+            if (target.isEmpty) return;
+            widget.facade.markNotificationRead(item.id);
+            showBitcoinAmountSheet(
+              context: context,
+              mode: BitcoinAmountSheetMode.send,
+              facade: widget.facade,
+              snapshot: widget.facade.loadHomeSnapshot(),
+              recipientTarget: target,
+              recipientDisplayName: item.title,
+              initialAmountSats: item.paymentRequestSats,
+              lockAmountToInvoice: item.paymentRequestSats != null,
+              language: _language,
+              onStateChanged: () => setState(() {}),
+              onOpenBackupKit: () => _openSovereignBackupSheet(
+                context,
+                widget.facade.loadHomeSnapshot(),
+              ),
+            ).ignore();
+          },
         ),
       ),
     );
@@ -1513,22 +1884,21 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
                   key: const Key('townsquare_community_filters'),
                   scrollDirection: Axis.horizontal,
                   child: Row(
-                    children: TownsquareFilter.values.map((TownsquareFilter f) {
-                      final bool selected = _townsquareFilter == f;
-                      final String label = switch (f) {
-                        TownsquareFilter.all => 'All',
-                        TownsquareFilter.discounts => 'Discounts',
-                        TownsquareFilter.photos => 'Photos',
-                        TownsquareFilter.events => 'Events',
-                        TownsquareFilter.saved => 'Saved',
-                      };
-                      return _buildTownsquareFilterChip(
-                        key: Key('townsquare_filter_${f.name}'),
-                        label: label,
-                        selected: selected,
-                        onTap: () => setState(() => _townsquareFilter = f),
-                      );
-                    }).toList(),
+                    children: <Widget>[
+                      _buildTownsquareFilterChip(
+                        key: const Key('townsquare_filter_all'),
+                        label: 'All',
+                        selected: _townsquareFilter == TownsquareFilter.all,
+                        onTap: () => setState(
+                          () => _townsquareFilter = TownsquareFilter.all,
+                        ),
+                      ),
+                      _buildTownsquareFilterSheetTrigger(
+                        context,
+                        key: const Key('townsquare_filter_sheet_btn'),
+                        isInternational: false,
+                      ),
+                    ],
                   ),
                 ),
               ),
@@ -1580,26 +1950,10 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
                           _loadInternationalTrending48h().ignore();
                         },
                       ),
-                      _buildTownsquareFilterChip(
-                        key: const Key('townsquare_intl_filter_24h'),
-                        label: '24h',
-                        compact: true,
-                        selected:
-                            _internationalFilter == InternationalFilter.last24h,
-                        onTap: () => setState(
-                          () =>
-                              _internationalFilter = InternationalFilter.last24h,
-                        ),
-                      ),
-                      _buildTownsquareFilterChip(
-                        key: const Key('townsquare_intl_filter_saved'),
-                        label: 'Saved',
-                        compact: true,
-                        selected:
-                            _internationalFilter == InternationalFilter.saved,
-                        onTap: () => setState(
-                          () => _internationalFilter = InternationalFilter.saved,
-                        ),
+                      _buildTownsquareFilterSheetTrigger(
+                        context,
+                        key: const Key('townsquare_intl_filter_sheet_btn'),
+                        isInternational: true,
                       ),
                     ],
                   ),
@@ -1738,6 +2092,291 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
           ),
         ),
       ),
+    );
+  }
+
+  Widget _buildTownsquareFilterSheetTrigger(
+    BuildContext context, {
+    required Key key,
+    required bool isInternational,
+  }) {
+    final bool hasFilterActive = isInternational
+        ? (_internationalFilter == InternationalFilter.last24h ||
+            _internationalFilter == InternationalFilter.saved ||
+            _townsquareQuery.trim().isNotEmpty)
+        : (_townsquareFilter != TownsquareFilter.all ||
+            _townsquareQuery.trim().isNotEmpty);
+    final String activeSuffix = !isInternational
+        ? switch (_townsquareFilter) {
+            TownsquareFilter.all => '',
+            TownsquareFilter.discounts => ' · Discounts',
+            TownsquareFilter.photos => ' · Photos',
+            TownsquareFilter.events => ' · Events',
+            TownsquareFilter.saved => ' · Saved',
+          }
+        : switch (_internationalFilter) {
+            InternationalFilter.last24h => ' · 24h',
+            InternationalFilter.saved => ' · Saved',
+            _ => '',
+          };
+    final String label =
+        '${AppStrings.t(_language, 'filter_button')}$activeSuffix';
+
+    return Padding(
+      padding: const EdgeInsetsDirectional.only(end: 6),
+      child: Material(
+        color: hasFilterActive
+            ? KijijiTokens.accentBitcoin
+            : KijijiTokens.surfaceEspressoElevated,
+        borderRadius: BorderRadius.circular(999),
+        child: InkWell(
+          key: key,
+          onTap: () => _openTownsquareFilterSheet(
+            context,
+            isInternational: isInternational,
+          ),
+          borderRadius: BorderRadius.circular(999),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 44, minWidth: 44),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  KijijiStiftIcon(
+                    StiftIconId.filter,
+                    size: 15,
+                    color: hasFilterActive
+                        ? KijijiTokens.surfaceEspresso
+                        : KijijiTokens.inkOnEspresso,
+                  ),
+                  const SizedBox(width: 5),
+                  Text(
+                    label,
+                    maxLines: 1,
+                    softWrap: false,
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w800,
+                      color: hasFilterActive
+                          ? KijijiTokens.surfaceEspresso
+                          : KijijiTokens.inkOnEspresso,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _openTownsquareFilterSheet(
+    BuildContext context, {
+    required bool isInternational,
+  }) {
+    final double bottomSafe = effectiveBottomSafeInset(context);
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: KijijiTokens.surfaceCardWhite,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(
+          top: Radius.circular(KijijiTokens.sheetTopRadius),
+        ),
+      ),
+      builder: (BuildContext sheetContext) {
+        return StatefulBuilder(
+          builder: (BuildContext ctx, StateSetter setSheetState) {
+            return SafeArea(
+              top: false,
+              bottom: false,
+              child: Padding(
+                key: const Key('townsquare_filter_sheet'),
+                padding: EdgeInsets.fromLTRB(
+                  16,
+                  14,
+                  16,
+                  16 + bottomSafe + MediaQuery.viewInsetsOf(ctx).bottom,
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    Row(
+                      children: <Widget>[
+                        const KijijiStiftIcon(
+                          StiftIconId.filter,
+                          size: 18,
+                          color: KijijiTokens.surfaceEspresso,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            AppStrings.t(_language, 'filter_sheet_title'),
+                            style: const TextStyle(
+                              fontSize: 16,
+                              fontWeight: FontWeight.w800,
+                              color: KijijiTokens.inkPrimary,
+                            ),
+                          ),
+                        ),
+                        TextButton(
+                          key: const Key('townsquare_clear_filters_btn'),
+                          onPressed: () {
+                            _townsquareSearchController.clear();
+                            setState(() {
+                              _townsquareQuery = '';
+                              _townsquareSearchOpen = false;
+                              if (isInternational) {
+                                _internationalFilter = InternationalFilter.all;
+                              } else {
+                                _townsquareFilter = TownsquareFilter.all;
+                              }
+                            });
+                            Navigator.of(sheetContext).pop();
+                          },
+                          style: TextButton.styleFrom(
+                            minimumSize: const Size(44, 44),
+                            foregroundColor: KijijiTokens.accentBitcoinInk,
+                          ),
+                          child: Text(
+                            AppStrings.t(_language, 'clear_filters'),
+                            style: const TextStyle(fontWeight: FontWeight.w800),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    if (!isInternational)
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: <Widget>[
+                          for (final TownsquareFilter f in const <TownsquareFilter>[
+                            TownsquareFilter.all,
+                            TownsquareFilter.discounts,
+                            TownsquareFilter.photos,
+                            TownsquareFilter.events,
+                            TownsquareFilter.saved,
+                          ])
+                            ChoiceChip(
+                              key: f == TownsquareFilter.all
+                                  ? const Key('townsquare_sheet_filter_all')
+                                  : Key('townsquare_filter_${f.name}'),
+                              selected: _townsquareFilter == f,
+                              selectedColor: KijijiTokens.surfaceSunGold,
+                              backgroundColor: KijijiTokens.surfacePaper,
+                              labelStyle: const TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w700,
+                                color: KijijiTokens.surfaceEspresso,
+                              ),
+                              label: Text(
+                                switch (f) {
+                                  TownsquareFilter.all =>
+                                    AppStrings.t(_language, 'filter_all'),
+                                  TownsquareFilter.discounts =>
+                                    AppStrings.t(_language, 'filter_discounts'),
+                                  TownsquareFilter.photos =>
+                                    AppStrings.t(_language, 'filter_photos'),
+                                  TownsquareFilter.events =>
+                                    AppStrings.t(_language, 'filter_events'),
+                                  TownsquareFilter.saved =>
+                                    AppStrings.t(_language, 'filter_saved'),
+                                },
+                              ),
+                              onSelected: (_) {
+                                setState(() => _townsquareFilter = f);
+                                Navigator.of(sheetContext).pop();
+                              },
+                            ),
+                        ],
+                      )
+                    else
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: <Widget>[
+                          ChoiceChip(
+                            key: const Key('townsquare_intl_filter_24h'),
+                            selected: _internationalFilter ==
+                                InternationalFilter.last24h,
+                            selectedColor: KijijiTokens.surfaceSunGold,
+                            backgroundColor: KijijiTokens.surfacePaper,
+                            labelStyle: const TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w700,
+                              color: KijijiTokens.surfaceEspresso,
+                            ),
+                            label: Text(AppStrings.t(_language, 'filter_24h')),
+                            onSelected: (_) {
+                              setState(
+                                () => _internationalFilter =
+                                    InternationalFilter.last24h,
+                              );
+                              Navigator.of(sheetContext).pop();
+                            },
+                          ),
+                          ChoiceChip(
+                            key: const Key('townsquare_intl_filter_saved'),
+                            selected: _internationalFilter ==
+                                InternationalFilter.saved,
+                            selectedColor: KijijiTokens.surfaceSunGold,
+                            backgroundColor: KijijiTokens.surfacePaper,
+                            labelStyle: const TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w700,
+                              color: KijijiTokens.surfaceEspresso,
+                            ),
+                            label: Text(
+                              AppStrings.t(_language, 'filter_saved'),
+                            ),
+                            onSelected: (_) {
+                              setState(
+                                () => _internationalFilter =
+                                    InternationalFilter.saved,
+                              );
+                              Navigator.of(sheetContext).pop();
+                            },
+                          ),
+                        ],
+                      ),
+                    const SizedBox(height: 12),
+                    TextField(
+                      key: const Key('townsquare_sheet_search_input'),
+                      controller: _townsquareSearchController,
+                      onChanged: (String v) {
+                        setState(() => _townsquareQuery = v);
+                        setSheetState(() {});
+                      },
+                      decoration: InputDecoration(
+                        hintText:
+                            AppStrings.t(_language, 'filter_search_hint'),
+                        filled: true,
+                        fillColor: KijijiTokens.surfacePaper,
+                        border: const OutlineInputBorder(
+                          borderRadius: BorderRadius.all(Radius.circular(14)),
+                          borderSide: BorderSide.none,
+                        ),
+                        prefixIcon: const Padding(
+                          padding: EdgeInsets.all(12),
+                          child: KijijiStiftIcon(
+                            StiftIconId.search,
+                            size: 16,
+                            color: KijijiTokens.inkMuted,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        );
+      },
     );
   }
 
@@ -2099,12 +2738,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
                 icon: StiftIconId.qrScan,
                 label: 'Pay / Scan',
                 onSunGold: isShopActive,
-                onPressed: () => _openAmountSheet(
-                  context,
-                  snapshot: snapshot,
-                  mode: BitcoinAmountSheetMode.send,
-                  walletSlot: snapshot.activeWalletSlot,
-                ),
+                onPressed: () =>
+                    _handleWalletScanAndPay(context, snapshot).ignore(),
               ),
             ],
           ),
@@ -2440,6 +3075,19 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
             homeTiles: widget.facade.loadHomeTiles(),
             facade: widget.facade,
             activeBlossomOriginUrl: widget.facade.activeBlossomOriginUrl,
+            availableUpdate: _updateBannerDismissed ? null : _availableUpdate,
+            onDownloadUpdate: () {
+              final String? url = _availableUpdate?.preferredDownloadUrl();
+              if (url == null || url.trim().isEmpty) return;
+              widget.facade
+                  .openExternalHttpsUrl(
+                    url,
+                    blockedHosts: widget.facade.privateCommunityHosts,
+                  )
+                  .ignore();
+            },
+            onDismissUpdate: () =>
+                setState(() => _updateBannerDismissed = true),
             onOpenBackupKit: () => _openSovereignBackupSheet(context, snapshot),
             onRefreshFiatRate: () =>
                 _refreshFiatRatesSilently(force: true).ignore(),
@@ -2621,12 +3269,20 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
             .where((TownsquarePostItem p) => p.isGoing)
             .map((TownsquarePostItem p) => p.id)
             .toSet();
+        if (_townsquareScope != TownsquareScope.dms && feedPosts.isNotEmpty) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) {
+              _scheduleTownsquareEngagementHydration(feedPosts);
+            }
+          });
+        }
         return NotificationListener<ScrollNotification>(
           onNotification: _handleTownsquareScrollNotification,
           child: RefreshIndicator(
             key: const Key('kijiji_pull_to_refresh'),
             color: KijijiTokens.accentBitcoin,
             onRefresh: () async {
+              _lastHydratedFeedSig = '';
               if (_townsquareScope == TownsquareScope.international &&
                   _internationalFilter == InternationalFilter.trending) {
                 await _loadInternationalTrending48h(forceRefresh: true);
@@ -2640,6 +3296,20 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
             language: _language,
             facade: widget.facade,
             posts: feedPosts,
+            hydratedEngagement: _hydratedEngagement,
+            hydratedQuotedNotes: _hydratedQuotedNotes,
+            onOpenQuotedNote: (QuotedNotePreview quote) {
+              if (quote.pubkey.trim().isNotEmpty) {
+                _openPublicProfileSheet(
+                  context,
+                  quote.pubkey.trim(),
+                  scope: _townsquareScope,
+                  zapScope: _townsquareScope == TownsquareScope.international
+                      ? 'PUBLIC_INTERNATIONAL'
+                      : 'LOCAL_COMMUNITY',
+                );
+              }
+            },
             savedPostIds: persistedSaved,
             rsvpEventIds: activeRsvpIds,
             nowUnix: snapshot.nowUnix,
@@ -2781,6 +3451,11 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
             widget.facade.loadWorkshopTools();
         return WorkshopTabBody(
           snapshot: workshopSnapshot,
+          canIssueAdminRemoteInvites: widget.facade.canIssueAdminRemoteInvites,
+          onOpenAdminInvite: () => showWorkshopAdminInviteCodeSheet(
+            context: context,
+            facade: widget.facade,
+          ).ignore(),
           onOpenTool: (WorkshopToolItem tool) =>
               _openWorkshopTool(context, tool, workshopSnapshot),
         );
@@ -2811,6 +3486,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
             );
             if (mounted) {
               setState(() {});
+              _checkAndCelebrateNewIncomingPayments(context);
             }
           },
           onCopyLud16: (_) =>
@@ -3567,7 +4243,10 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
       context: context,
       facade: widget.facade,
       snapshot: snapshot,
-      onStateChanged: () => setState(() {}),
+      onStateChanged: () {
+        setState(() {});
+        _checkAndCelebrateNewIncomingPayments(context);
+      },
       onEditShopProfile: () =>
           _openProfilesSettingsSheet(context, initialShopTab: true),
     ).ignore();

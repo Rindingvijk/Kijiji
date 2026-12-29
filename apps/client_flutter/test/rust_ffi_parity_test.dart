@@ -4984,4 +4984,200 @@ void main() {
       await h2.disposeAndDrain();
     }
   });
+
+  group('QA-SJ-02 — Sprint J Wave 1 Live cdylib FFI Parity (ADR-0006 §19, 0 network)', () {
+    test(
+      'Exercises all 9 Sprint J commands + unlockSpendPinBytes + issuePhysicalQrInviteAsync + executeSendPaymentAsync + sendNip57ZapAsync against live Rust cdylib',
+      () async {
+        final String sandbox = _allocateM21TestSandboxDir('kijiji_sj_parity');
+        final RustFfiRuntimeFacade rt = RustFfiRuntimeFacade.openVirtualForTest(
+          initialUnix: 1700800000,
+          executeNetworkInline: true,
+        );
+        try {
+          expect(
+            rt
+                .configureNativeStorage(
+                  storageRootDir: sandbox,
+                  dbPath: '$sandbox/vault.db',
+                  masterStorageKeyBytes: _deterministicTestMsk(xorMask: 0x5A),
+                )
+                .success,
+            isTrue,
+          );
+
+          // 1. A-P0-4 (`SEC-SJ-05`): RestoreWalletOnlyFromMnemonic via mutable UTF-8 Uint8List
+          const String testMnemonic =
+              'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
+          final Uint8List mnemonicBuf =
+              Uint8List.fromList(utf8.encode(testMnemonic));
+          final Uint8List pinBuf = Uint8List.fromList(utf8.encode('246810'));
+          final WalletOnlyRestoreResult restoreRes =
+              await rt.restoreWalletOnlyFromMnemonic(
+            mnemonicBytes: mnemonicBuf,
+            spendPinBytes: pinBuf,
+          );
+          expect(restoreRes.success, isTrue, reason: restoreRes.message);
+          expect(restoreRes.walletOnlyRestore, isTrue);
+          expect(restoreRes.walletBackupState.toLowerCase(), equals('active'));
+          expect(restoreRes.nostrBackupConfirmed, isFalse);
+          expect(restoreRes.hasPersonalVault, isTrue);
+          // P1-7 / QA-SJ-01: Default newly restored personal profile stays private-first (`false`)!
+          expect(
+            rt.loadOwnProfile(isShop: false).syncProfileToPublicNostr,
+            isFalse,
+          );
+
+          // 2. SEC-SJ-01: unlockSpendPinBytes via mutable UTF-8 Uint8List
+          final Uint8List unlockBuf = Uint8List.fromList(utf8.encode('246810'));
+          final WalletOperationResult unlockRes = rt.unlockSpendPinBytes(
+            unlockBuf,
+            slot: ProfileSlot.personal,
+          );
+          expect(unlockRes.success, isTrue, reason: unlockRes.message);
+
+          // 3. SEC-SJ-05: RevealRecoveryMnemonic NEVER bypasses via active 300s PIN session!
+          final RecoveryMnemonicRevealResult wrongReveal =
+              await rt.revealRecoveryMnemonic(
+            slot: ProfileSlot.personal,
+            spendPinBytes: Uint8List.fromList(utf8.encode('999999')),
+          );
+          expect(wrongReveal.success, isFalse);
+          expect(wrongReveal.words, isEmpty);
+
+          // Advance virtual clock past single-attempt PIN cooldown backoff while still inside 300s unlock window.
+          rt.advanceVirtualClockForTest(35);
+
+          final RecoveryMnemonicRevealResult okReveal =
+              await rt.revealRecoveryMnemonic(
+            slot: ProfileSlot.personal,
+            spendPinBytes: Uint8List.fromList(utf8.encode('246810')),
+          );
+          expect(okReveal.success, isTrue, reason: okReveal.message);
+          expect(okReveal.words.join(' '), equals(testMnemonic));
+          okReveal.wipeWords();
+          expect(okReveal.words, isEmpty);
+
+          // 4. R-03 (`NEG-01`): LoadCommunityMemberDirectory
+          final CommunityMemberDirectoryResult dirRes =
+              await rt.loadCommunityMemberDirectory();
+          expect(dirRes.success, isTrue, reason: dirRes.errorCode);
+          final String ownPk = rt.loadOwnProfile(isShop: false).pubkey;
+          expect(
+            dirRes.members.any((CommunityMemberEntry m) => m.pubkey == ownPk),
+            isFalse,
+          );
+
+          // 5. A-P0-1 & CR-SJ-B2: Non-admin denied IssueAdminRemoteInvite; grantable roles use `educator` (never `tourist`)
+          final AdminRemoteInviteResult deniedAdmin =
+              await rt.issueAdminRemoteInvite(
+            targetRole: 'neighbor',
+            ttlSeconds: 86400,
+          );
+          expect(deniedAdmin.success, isFalse);
+          expect(rt.grantableAdminInviteRoles, isNot(contains('tourist')));
+
+          // 6. CR-SJ-B4: Non-blocking worker-isolated issuePhysicalQrInviteAsync
+          final PhysicalQrInviteResult pqrRes =
+              await rt.issuePhysicalQrInviteAsync();
+          expect(pqrRes.success, isTrue, reason: pqrRes.message);
+          expect(pqrRes.ttlSeconds, equals(90));
+          expect(pqrRes.qrPayload, isNotNull);
+
+          // 7. R-06 (`SEC-SJ-07`): CheckAppUpdate executes cleanly offline
+          final AppUpdateCheckResult updRes = await rt.checkAppUpdate(
+            currentVersion: '1.0.0',
+            currentBuildNumber: 1,
+          );
+          expect(updRes.updateAvailable, isFalse);
+
+          // 8. R-10 & R-14 (`SEC-SJ-06`): HydrateTownsquareEngagement executes cleanly
+          final TownsquareEngagementHydrationResult hydRes =
+              await rt.hydrateTownsquareEngagement(
+            scope: TownsquareScope.community,
+            eventIds: const <String>[],
+            quotedEventIds: const <String>[],
+          );
+          expect(hydRes.success, isTrue);
+
+          // 9. R-11 (`SEC-SJ-08`, `CR-SJ-NB1`): LoadBitcoinRateHistory SATS_ONLY = 0-byte egress + offline fallback
+          expect(rt.configureFiatPreferences('SATS_ONLY').success, isTrue);
+          final BitcoinRateHistoryResult satsOnlyHist =
+              await rt.loadBitcoinRateHistory(
+            currency: 'SATS_ONLY',
+            timeframe: '1w',
+          );
+          expect(satsOnlyHist.success, isTrue);
+          expect(satsOnlyHist.suppressedSatsOnly, isTrue);
+          expect(satsOnlyHist.points, isEmpty);
+
+          expect(rt.configureFiatPreferences('KES').success, isTrue);
+          final BitcoinRateHistoryResult kesHist =
+              await rt.loadBitcoinRateHistory(
+            currency: 'KES',
+            timeframe: '1w',
+          );
+          expect(kesHist.currency, equals('KES'));
+          expect(kesHist.timeframe, equals('1w'));
+
+          // 10. P1-7 (`SEC-SJ-09`): InspectOutboxQueue (0 plaintext) + ClearOutboxItem
+          final TownsquarePublishResult pubNote = rt.publishTownsquarePost(
+            scope: TownsquareScope.community,
+            content: 'SECRET_OUTBOX_CANARY_BODY_999',
+          );
+          expect(pubNote.success, isTrue, reason: pubNote.message);
+          final OutboxInspectResult outboxBefore = await rt.inspectOutboxQueue();
+          expect(outboxBefore.success, isTrue);
+          expect(outboxBefore.items, isNotEmpty);
+          for (final OutboxQueueItem item in outboxBefore.items) {
+            expect(item.outboxId, isNotEmpty);
+            expect(item.outboxId, isNot(contains('SECRET_OUTBOX_CANARY')));
+            expect(item.relayHost, isNot(contains('SECRET_OUTBOX_CANARY')));
+          }
+          final String firstOutboxId = outboxBefore.items.first.outboxId;
+          final SimpleActionResult clearRes =
+              await rt.clearOutboxItem(firstOutboxId);
+          expect(clearRes.success, isTrue, reason: clearRes.message);
+          final OutboxInspectResult outboxAfter = await rt.inspectOutboxQueue();
+          expect(
+            outboxAfter.items
+                .any((OutboxQueueItem it) => it.outboxId == firstOutboxId),
+            isFalse,
+          );
+
+          // 11. R-13 (`SEC-SJ-09`): Non-blocking executeSendPaymentAsync & sendNip57ZapAsync via worker
+          final Map<String, dynamic> fundCredit =
+              rt.creditSettledReceiveForTest(
+            idempotencyKey: 'ffi-sprint-j-fund-1',
+            label: 'Sprint J FFI parity fund',
+            amountSats: 25000,
+          );
+          expect(fundCredit['status'], equals('ok'));
+
+          final WalletOperationResult sendAsyncRes =
+              await rt.executeSendPaymentAsync(
+            'amina@getkijiji.com',
+            1000,
+            memo: 'Async send parity',
+          );
+          expect(sendAsyncRes.success, isTrue, reason: sendAsyncRes.message);
+
+          final WalletOperationResult zapAsyncRes =
+              await rt.sendNip57ZapAsync(
+            recipientPubkey:
+                '1111111111111111111111111111111111111111111111111111111111111111',
+            recipientLud16: 'amina@getkijiji.com',
+            amountSats: 21,
+            scope: 'LOCAL_COMMUNITY',
+          );
+          // Offline DisabledLiveTlsConnector (0 network): passes A2/PIN/SSRF/Dual-Scope
+          // over the async worker and fails closed cleanly with WALLET_SSP_UNREACHABLE.
+          expect(zapAsyncRes.success, isFalse);
+          expect(zapAsyncRes.errorCode, equals('WALLET_SSP_UNREACHABLE'));
+        } finally {
+          await rt.disposeAndDrain();
+        }
+      },
+    );
+  });
 }

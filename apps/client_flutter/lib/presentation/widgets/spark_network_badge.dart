@@ -19,10 +19,12 @@ class SparkNetworkBadge extends StatelessWidget {
     super.key,
     required this.walletBackendMode,
     required this.language,
+    this.compact = false,
   });
 
   final String walletBackendMode;
   final AppLanguage language;
+  final bool compact;
 
   static ({
     StiftIconId icon,
@@ -76,7 +78,10 @@ class SparkNetworkBadge extends StatelessWidget {
       container: true,
       label: semanticLabel,
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+        padding: EdgeInsets.symmetric(
+          horizontal: compact ? 10 : 12,
+          vertical: compact ? 5 : 7,
+        ),
         decoration: BoxDecoration(
           color: spec.background,
           borderRadius: BorderRadius.circular(18),
@@ -87,7 +92,7 @@ class SparkNetworkBadge extends StatelessWidget {
           children: <Widget>[
             KijijiStiftIcon(
               spec.icon,
-              size: 15,
+              size: compact ? 13 : 15,
               color: spec.foreground,
             ),
             const SizedBox(width: 6),
@@ -97,7 +102,7 @@ class SparkNetworkBadge extends StatelessWidget {
                 maxLines: 2,
                 softWrap: true,
                 style: TextStyle(
-                  fontSize: 12,
+                  fontSize: compact ? 11.5 : 12,
                   height: 1.25,
                   fontWeight: FontWeight.w800,
                   color: spec.foreground,

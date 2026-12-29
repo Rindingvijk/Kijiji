@@ -14,14 +14,17 @@
 //!   on `LockAndWipeSession`, community switch, `CLOSED` revocation, and cold start (`SEC-M22-SPEC-03`).
 
 pub use adapter_relay_sync::http_client::{
-    AdminQrApproveWireResponse, AdminQrResolveWireResponse, CompleteAdminSignRequestWireResponse,
+    AdminQrApproveWireResponse, AdminQrResolveWireResponse, AdminRemoteInviteWireResponse,
+    AppUpdateManifestWire, CompleteAdminSignRequestWireResponse,
     CompleteGovernanceSignRequestWireResponse, ExternalAvatarFetchResult, HandlePutWireResponse,
-    MapBoundingBoxWire, MapMerchantPinWire, MapMerchantSourceWire, MapMerchantsWireResponse,
-    MemberSelfProfileWireResult, MerchantClaimMeWireResponse, MerchantClaimSubmitWireOutcome,
-    MerchantClaimWithdrawWireResponse, MerchantVerificationClaimWire, PendingAdminSignRequestWire,
+    HistoricalBtcUsdPoint, MapBoundingBoxWire, MapMerchantPinWire, MapMerchantSourceWire,
+    MapMerchantsWireResponse, MemberSelfProfileWireResult, MerchantClaimMeWireResponse,
+    MerchantClaimSubmitWireOutcome, MerchantClaimWithdrawWireResponse,
+    MerchantVerificationClaimWire, PendingAdminSignRequestWire,
     PendingAdminSignRequestsWireResponse, PendingGovernanceSignRequestWire,
-    PendingGovernanceSignRequestsWireResponse, PlatformNip05DeleteWireResponse,
-    PlatformNip05PutWireResponse, PublicBtcFiatRateQuote, TownsquareReportSignalWireResponse,
+    PendingGovernanceSignRequestsWireResponse, PhysicalQrInviteWireResponse,
+    PlatformNip05DeleteWireResponse, PlatformNip05PutWireResponse, PublicBtcFiatRateQuote,
+    TownsquareReportSignalWireResponse,
 };
 use adapter_relay_sync::http_client::{
     AdmissionRedeemWireResult, BlossomFetchWireResult, BlossomUploadWireResult,
@@ -33,7 +36,7 @@ use adapter_relay_sync::http_client::PinnedRelayHttpsClient;
 use core_protocol_engine::handles_and_profiles::{has_forbidden_control_or_bidi, is_canonical_hex64};
 use core_types::{
     CommunityLnurlMode, CommunityRole, DirectoryCard7Fields, DomainError, ErrorCode, MediaClass,
-    NostrEventEnvelope, MEDIA_IMAGE_MAX_BYTES,
+    NostrEventEnvelope, RelayScope, MEDIA_IMAGE_MAX_BYTES,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -878,9 +881,178 @@ pub struct SyncStatusDto {
     pub active_blossom_url: String,
     pub last_sync_unix: Option<i64>,
     pub pending_outbox_count: u32,
+    #[serde(default)]
+    pub pending_local_outbox_count: u32,
+    #[serde(default)]
+    pub pending_public_outbox_count: u32,
+    #[serde(default)]
+    pub local_outbox_pending_count: u32,
+    #[serde(default)]
+    pub public_outbox_pending_count: u32,
     pub revoked_or_closed: bool,
     pub last_error_code: Option<String>,
     pub is_live_network_enabled: bool,
+}
+
+/// Hard caps for Sprint J batched Townsquare engagement & quoted-note hydration (`SEC-SJ-06`).
+pub const TOWNSQUARE_ENGAGEMENT_MAX_EVENT_IDS: usize = 40;
+pub const TOWNSQUARE_ENGAGEMENT_MAX_QUOTED_IDS: usize = 20;
+pub const TOWNSQUARE_ENGAGEMENT_MAX_RELAYS: usize = 5;
+pub const TOWNSQUARE_ENGAGEMENT_MAX_EVENTS: usize = 1_000;
+pub const TOWNSQUARE_ENGAGEMENT_OVERALL_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Raw wire batch returned by [`LiveNetworkTransport::fetch_townsquare_engagement_batch`] (`SEC-SJ-06`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TownsquareEngagementWireBatch {
+    pub engagement_events: Vec<NostrEventEnvelope>,
+    pub quoted_notes: Vec<NostrEventEnvelope>,
+    pub quoted_author_profiles: Vec<NostrEventEnvelope>,
+}
+
+/// Bounded batched engagement & quoted-note hydration across `<= 5` public relays under ONE
+/// shared `overall_timeout` (`8 s`), enforcing `<= 1_000` global engagement events (`SEC-SJ-06`).
+#[cfg(any(feature = "live-network", test))]
+#[allow(clippy::too_many_arguments)]
+async fn execute_public_engagement_and_quotes_batch<F, Fut>(
+    relay_urls: &[String],
+    event_ids: &[String],
+    quoted_event_ids: &[String],
+    overall_timeout: Duration,
+    trace_id: &str,
+    mut connect_fn: F,
+) -> TownsquareEngagementWireBatch
+where
+    F: FnMut(String, tokio::time::Instant, String) -> Fut,
+    Fut: Future<Output = Result<Box<dyn TrendingRelayPeer>, DomainError>> + Send,
+{
+    let overall_deadline = tokio::time::Instant::now() + overall_timeout;
+    let mut batch = TownsquareEngagementWireBatch::default();
+    let mut open_clients: Vec<Box<dyn TrendingRelayPeer>> = Vec::new();
+    let mut seen_engagement_ids: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut seen_quoted_ids: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+
+    for relay_url in relay_urls.iter().take(TOWNSQUARE_ENGAGEMENT_MAX_RELAYS) {
+        if tokio::time::Instant::now() >= overall_deadline {
+            break;
+        }
+        let Ok(Ok(mut client)) = tokio::time::timeout_at(
+            overall_deadline,
+            connect_fn(relay_url.clone(), overall_deadline, trace_id.to_string()),
+        )
+        .await
+        else {
+            continue;
+        };
+
+        // 1. Batched `#e` REQ for `kinds: [1, 6, 7, 9735]` (capped at `<= 1_000` globally)
+        if !event_ids.is_empty()
+            && batch.engagement_events.len() < TOWNSQUARE_ENGAGEMENT_MAX_EVENTS
+            && tokio::time::Instant::now() < overall_deadline
+        {
+            let filter = serde_json::json!({
+                "kinds": [1, 6, 7, 9735],
+                "#e": event_ids,
+                "limit": adapter_relay_sync::MAX_REQ_LIMIT,
+            });
+            if let Ok(Ok(evs)) = tokio::time::timeout_at(
+                overall_deadline,
+                client.fetch_events_until("sub-eng-e", filter, overall_deadline, trace_id),
+            )
+            .await
+            {
+                for ev in evs {
+                    if matches!(ev.kind, 1 | 6 | 7 | 9735)
+                        && !ev.has_nip70_protected_tag()
+                        && is_canonical_hex64(&ev.id)
+                        && seen_engagement_ids.insert(ev.id.clone())
+                    {
+                        batch.engagement_events.push(ev);
+                        if batch.engagement_events.len() >= TOWNSQUARE_ENGAGEMENT_MAX_EVENTS {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Batched `ids` REQ for missing `kind:1` quoted notes (`<= 20`)
+        let missing_quotes: Vec<&String> = quoted_event_ids
+            .iter()
+            .filter(|id| !seen_quoted_ids.contains(id.as_str()))
+            .collect();
+        if !missing_quotes.is_empty() && tokio::time::Instant::now() < overall_deadline {
+            let filter = serde_json::json!({
+                "kinds": [1],
+                "ids": missing_quotes,
+                "limit": TOWNSQUARE_ENGAGEMENT_MAX_QUOTED_IDS,
+            });
+            if let Ok(Ok(evs)) = tokio::time::timeout_at(
+                overall_deadline,
+                client.fetch_events_until("sub-eng-q", filter, overall_deadline, trace_id),
+            )
+            .await
+            {
+                for ev in evs {
+                    if ev.kind == 1
+                        && !ev.has_nip70_protected_tag()
+                        && is_canonical_hex64(&ev.id)
+                        && is_canonical_hex64(&ev.pubkey)
+                        && seen_quoted_ids.insert(ev.id.clone())
+                    {
+                        batch.quoted_notes.push(ev);
+                    }
+                }
+            }
+        }
+
+        open_clients.push(client);
+    }
+
+    // 3. Best-effort batched `kind:0` hydration for up to `<= 20` unique quoted authors under SAME deadline
+    let mut quoted_authors: Vec<String> = Vec::new();
+    for q in &batch.quoted_notes {
+        if !quoted_authors.contains(&q.pubkey)
+            && quoted_authors.len() < TOWNSQUARE_ENGAGEMENT_MAX_QUOTED_IDS
+        {
+            quoted_authors.push(q.pubkey.clone());
+        }
+    }
+    let mut seen_meta_authors: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    for client in &mut open_clients {
+        if quoted_authors.is_empty() || tokio::time::Instant::now() >= overall_deadline {
+            break;
+        }
+        let filter = serde_json::json!({
+            "kinds": [0],
+            "authors": quoted_authors,
+            "limit": quoted_authors.len(),
+        });
+        if let Ok(Ok(metas)) = tokio::time::timeout_at(
+            overall_deadline,
+            client.fetch_events_until("sub-eng-k0", filter, overall_deadline, trace_id),
+        )
+        .await
+        {
+            for ev in metas {
+                if ev.kind == 0
+                    && !ev.has_nip70_protected_tag()
+                    && is_canonical_hex64(&ev.pubkey)
+                    && seen_meta_authors.insert(ev.pubkey.clone())
+                {
+                    batch.quoted_author_profiles.push(ev);
+                }
+            }
+        }
+    }
+
+    for client in open_clients {
+        client.close_peer().await;
+    }
+
+    batch
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1568,6 +1740,114 @@ pub trait LiveNetworkTransport: Send + Sync {
                     .with_detail("live-network feature not enabled"),
             )
         })
+    }
+
+    /// Issues a server-hardcoded `90 s` single-use physical QR invite via
+    /// `POST https://<relay_host>/api/v1/admission/physical-qr-invite` (`ADR-0006` §19.1 #1, `SEC-SJ-04`).
+    fn issue_physical_qr_invite<'a>(
+        &'a self,
+        relay_wss_url: &'a str,
+        nip98_auth_json: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, PhysicalQrInviteWireResponse> {
+        let _ = (nip98_auth_json, cancel_rx);
+        Box::pin(async move {
+            let _ = adapter_relay_sync::http_client::validate_relay_origin_for_https(
+                relay_wss_url,
+                trace_id,
+            )?;
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-network feature not enabled"),
+            )
+        })
+    }
+
+    /// Issues a Steward remote invite via `POST https://<relay_host>/api/v1/admission/invites`
+    /// (`ADR-0006` §19.1 #2).
+    #[allow(clippy::too_many_arguments)]
+    fn issue_admin_remote_invite<'a>(
+        &'a self,
+        relay_wss_url: &'a str,
+        target_role_db_str: &'a str,
+        ttl_seconds: u64,
+        max_uses: u32,
+        nip98_auth_json: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, AdminRemoteInviteWireResponse> {
+        let _ = (target_role_db_str, ttl_seconds, max_uses, nip98_auth_json, cancel_rx);
+        Box::pin(async move {
+            let _ = adapter_relay_sync::http_client::validate_relay_origin_for_https(
+                relay_wss_url,
+                trace_id,
+            )?;
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-network feature not enabled"),
+            )
+        })
+    }
+
+    /// Fetches privacy-preserving update manifest `GET https://<platform_domain>/download/latest.json`
+    /// (`ADR-0006` §19.2 #1, `SEC-SJ-07`).
+    fn fetch_app_update_manifest<'a>(
+        &'a self,
+        platform_domain: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, AppUpdateManifestWire> {
+        let _ = (platform_domain, cancel_rx);
+        Box::pin(async move {
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-network feature not enabled"),
+            )
+        })
+    }
+
+    /// Fetches on-demand historical BTC/USD rate samples (`1w` | `1m` | `1y`) (`ADR-0006` §19.3 #2, `SEC-SJ-08`).
+    fn fetch_btc_usd_rate_history<'a>(
+        &'a self,
+        timeframe: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, Vec<HistoricalBtcUsdPoint>> {
+        let _ = (timeframe, cancel_rx);
+        Box::pin(async move {
+            Err(
+                DomainError::new(ErrorCode::ExchangeRateUnavailable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-network feature not enabled"),
+            )
+        })
+    }
+
+    /// Batched bounded Townsquare engagement (`kinds: [1, 6, 7, 9735]`) & quoted-note (`kind: 1` + `kind: 0`)
+    /// hydration (`ADR-0006` §19.3 #1, `SEC-SJ-06`).
+    #[allow(clippy::too_many_arguments)]
+    fn fetch_townsquare_engagement_batch<'a>(
+        &'a self,
+        scope: RelayScope,
+        relay_urls: &'a [String],
+        known_private_origins: &'a [String],
+        event_ids: &'a [String],
+        quoted_event_ids: &'a [String],
+        sign_nip42: Option<Nip42SignerFn>,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, TownsquareEngagementWireBatch> {
+        let _ = (
+            scope,
+            relay_urls,
+            known_private_origins,
+            event_ids,
+            quoted_event_ids,
+            sign_nip42,
+            cancel_rx,
+            trace_id,
+        );
+        Box::pin(async move { Ok(TownsquareEngagementWireBatch::default()) })
     }
 }
 
@@ -2711,6 +2991,240 @@ impl LiveNetworkTransport for RustlsLiveNetworkTransport {
             .await
         })
     }
+
+    fn issue_physical_qr_invite<'a>(
+        &'a self,
+        relay_wss_url: &'a str,
+        nip98_auth_json: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, PhysicalQrInviteWireResponse> {
+        Box::pin(async move {
+            race_with_cancel(
+                cancel_rx,
+                trace_id,
+                self.https
+                    .issue_physical_qr_invite(relay_wss_url, nip98_auth_json, trace_id),
+            )
+            .await
+        })
+    }
+
+    fn issue_admin_remote_invite<'a>(
+        &'a self,
+        relay_wss_url: &'a str,
+        target_role_db_str: &'a str,
+        ttl_seconds: u64,
+        max_uses: u32,
+        nip98_auth_json: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, AdminRemoteInviteWireResponse> {
+        Box::pin(async move {
+            race_with_cancel(
+                cancel_rx,
+                trace_id,
+                self.https.issue_admin_remote_invite(
+                    relay_wss_url,
+                    target_role_db_str,
+                    ttl_seconds,
+                    max_uses,
+                    nip98_auth_json,
+                    trace_id,
+                ),
+            )
+            .await
+        })
+    }
+
+    fn fetch_app_update_manifest<'a>(
+        &'a self,
+        platform_domain: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, AppUpdateManifestWire> {
+        Box::pin(async move {
+            race_with_cancel(
+                cancel_rx,
+                trace_id,
+                self.https
+                    .fetch_app_update_manifest(platform_domain, trace_id),
+            )
+            .await
+        })
+    }
+
+    fn fetch_btc_usd_rate_history<'a>(
+        &'a self,
+        timeframe: &'a str,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, Vec<HistoricalBtcUsdPoint>> {
+        Box::pin(async move {
+            race_with_cancel(
+                cancel_rx,
+                trace_id,
+                self.https.fetch_btc_usd_rate_history(timeframe, trace_id),
+            )
+            .await
+        })
+    }
+
+    fn fetch_townsquare_engagement_batch<'a>(
+        &'a self,
+        scope: RelayScope,
+        relay_urls: &'a [String],
+        known_private_origins: &'a [String],
+        event_ids: &'a [String],
+        quoted_event_ids: &'a [String],
+        sign_nip42: Option<Nip42SignerFn>,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        trace_id: &'a str,
+    ) -> TransportFuture<'a, TownsquareEngagementWireBatch> {
+        Box::pin(async move {
+            race_with_cancel(cancel_rx, trace_id, async move {
+                match scope {
+                    RelayScope::PublicInternational => {
+                        let priv_hosts: Vec<String> = known_private_origins
+                            .iter()
+                            .filter_map(|o| {
+                                adapter_relay_sync::extract_canonical_wss_host_port(o, trace_id)
+                                    .ok()
+                                    .map(|(h, _)| h)
+                            })
+                            .collect();
+                        let clean_relays: Vec<String> = relay_urls
+                            .iter()
+                            .filter(|u| {
+                                adapter_relay_sync::validate_public_wss_url(u, trace_id)
+                                    .ok()
+                                    .is_some_and(|_| {
+                                        adapter_relay_sync::extract_canonical_wss_host_port(
+                                            u, trace_id,
+                                        )
+                                        .ok()
+                                        .is_some_and(|(h, _)| !priv_hosts.contains(&h))
+                                    })
+                            })
+                            .take(TOWNSQUARE_ENGAGEMENT_MAX_RELAYS)
+                            .cloned()
+                            .collect();
+                        let batch = execute_public_engagement_and_quotes_batch(
+                            &clean_relays,
+                            event_ids,
+                            quoted_event_ids,
+                            TOWNSQUARE_ENGAGEMENT_OVERALL_TIMEOUT,
+                            trace_id,
+                            |url, deadline, tid| async move {
+                                let rem = deadline
+                                    .saturating_duration_since(tokio::time::Instant::now());
+                                if rem.is_zero() {
+                                    return Err(DomainError::new(
+                                        ErrorCode::RelayUnreachable,
+                                        MODULE_BOUNDARY,
+                                        &tid,
+                                    ));
+                                }
+                                let client =
+                                    PublicInternationalRelayClient::connect(&url, rem, &tid)
+                                        .await?;
+                                Ok(Box::new(client) as Box<dyn TrendingRelayPeer>)
+                            },
+                        )
+                        .await;
+                        Ok(batch)
+                    }
+                    RelayScope::LocalCommunity => {
+                        let Some(relay_url) = relay_urls.first() else {
+                            return Ok(TownsquareEngagementWireBatch::default());
+                        };
+                        let Some(signer) = sign_nip42 else {
+                            return Err(DomainError::new(
+                                ErrorCode::RelayAuthChallengeFailed,
+                                MODULE_BOUNDARY,
+                                trace_id,
+                            ));
+                        };
+                        let overall_deadline =
+                            tokio::time::Instant::now() + TOWNSQUARE_ENGAGEMENT_OVERALL_TIMEOUT;
+                        let mut batch = TownsquareEngagementWireBatch::default();
+                        let mut client = CommunityRelayClient::connect_and_authenticate_with_signer(
+                            relay_url,
+                            signer,
+                            TOWNSQUARE_ENGAGEMENT_OVERALL_TIMEOUT,
+                            trace_id,
+                        )
+                        .await?;
+                        if !event_ids.is_empty()
+                            && tokio::time::Instant::now() < overall_deadline
+                        {
+                            let filter = serde_json::json!({
+                                "kinds": [1, 6, 7, 9735],
+                                "#e": event_ids,
+                                "limit": adapter_relay_sync::MAX_REQ_LIMIT,
+                            });
+                            let rem = overall_deadline
+                                .saturating_duration_since(tokio::time::Instant::now());
+                            if let Ok(evs) = client
+                                .fetch_events_until_eose("sub-loc-eng-e", filter, rem, trace_id)
+                                .await
+                            {
+                                for ev in evs
+                                    .into_iter()
+                                    .take(TOWNSQUARE_ENGAGEMENT_MAX_EVENTS)
+                                {
+                                    batch.engagement_events.push(ev);
+                                }
+                            }
+                        }
+                        if !quoted_event_ids.is_empty()
+                            && tokio::time::Instant::now() < overall_deadline
+                        {
+                            let filter = serde_json::json!({
+                                "kinds": [1],
+                                "ids": quoted_event_ids,
+                                "limit": TOWNSQUARE_ENGAGEMENT_MAX_QUOTED_IDS,
+                            });
+                            let rem = overall_deadline
+                                .saturating_duration_since(tokio::time::Instant::now());
+                            if let Ok(evs) = client
+                                .fetch_events_until_eose("sub-loc-eng-q", filter, rem, trace_id)
+                                .await
+                            {
+                                batch.quoted_notes = evs;
+                            }
+                        }
+                        let mut authors: Vec<String> = Vec::new();
+                        for q in &batch.quoted_notes {
+                            if !authors.contains(&q.pubkey)
+                                && authors.len() < TOWNSQUARE_ENGAGEMENT_MAX_QUOTED_IDS
+                            {
+                                authors.push(q.pubkey.clone());
+                            }
+                        }
+                        if !authors.is_empty() && tokio::time::Instant::now() < overall_deadline {
+                            let filter = serde_json::json!({
+                                "kinds": [0],
+                                "authors": authors,
+                                "limit": authors.len(),
+                            });
+                            let rem = overall_deadline
+                                .saturating_duration_since(tokio::time::Instant::now());
+                            if let Ok(evs) = client
+                                .fetch_events_until_eose("sub-loc-eng-k0", filter, rem, trace_id)
+                                .await
+                            {
+                                batch.quoted_author_profiles = evs;
+                            }
+                        }
+                        client.close().await;
+                        Ok(batch)
+                    }
+                }
+            })
+            .await
+        })
+    }
 }
 
 // =========================================================================
@@ -3524,6 +4038,195 @@ mod network_unit_tests {
                 started.elapsed() < Duration::from_millis(700),
                 "shared overall_deadline MUST bound slow relays cleanly"
             );
+        });
+    }
+
+    #[test]
+    fn sprint_j_sec_sj_06_public_engagement_batch_caps_relays_5_global_1000_and_shared_deadline() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let now_unix = 1_766_966_400i64;
+        let mk_hex = |prefix: u8, n: u32| format!("{prefix:02x}{:062x}", n);
+
+        struct FakeEngPeer {
+            relay_idx: usize,
+            now_unix: i64,
+            delay: Duration,
+        }
+        impl TrendingRelayPeer for FakeEngPeer {
+            fn fetch_events_until<'a>(
+                &'a mut self,
+                sub_id: &'a str,
+                _filter: serde_json::Value,
+                _deadline: tokio::time::Instant,
+                _trace_id: &'a str,
+            ) -> TransportFuture<'a, Vec<NostrEventEnvelope>> {
+                let idx = self.relay_idx;
+                let now = self.now_unix;
+                let delay = self.delay;
+                let sub = sub_id.to_string();
+                Box::pin(async move {
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    if sub == "sub-eng-e" {
+                        let mut evs = Vec::with_capacity(260);
+                        for i in 0..255u32 {
+                            let id = format!("{:02x}{:062x}", (idx + 1) as u8, i + 1);
+                            evs.push(NostrEventEnvelope {
+                                id,
+                                pubkey: format!("{:064x}", i + 10),
+                                created_at: now - 10,
+                                kind: 7,
+                                tags: vec![vec!["e".into(), format!("{:064x}", 1)]],
+                                content: "+".into(),
+                                sig: "0".repeat(128),
+                            });
+                        }
+                        // NIP-70 protected event MUST be dropped on public relays
+                        evs.push(NostrEventEnvelope {
+                            id: format!("ff{:062x}", idx + 1),
+                            pubkey: format!("{:064x}", 99),
+                            created_at: now - 10,
+                            kind: 7,
+                            tags: vec![vec!["-".into()], vec!["e".into(), format!("{:064x}", 1)]],
+                            content: "+".into(),
+                            sig: "0".repeat(128),
+                        });
+                        Ok(evs)
+                    } else if sub == "sub-eng-q" && idx == 0 {
+                        Ok(vec![NostrEventEnvelope {
+                            id: format!("{:064x}", 42),
+                            pubkey: format!("{:064x}", 77),
+                            created_at: now - 20,
+                            kind: 1,
+                            tags: vec![],
+                            content: "Quoted public note".into(),
+                            sig: "0".repeat(128),
+                        }])
+                    } else if sub == "sub-eng-k0" && idx == 0 {
+                        Ok(vec![NostrEventEnvelope {
+                            id: format!("{:064x}", 88),
+                            pubkey: format!("{:064x}", 77),
+                            created_at: now - 30,
+                            kind: 0,
+                            tags: vec![],
+                            content: r#"{"display_name":"Gigi"}"#.into(),
+                            sig: "0".repeat(128),
+                        }])
+                    } else {
+                        Ok(Vec::new())
+                    }
+                })
+            }
+
+            fn close_peer<'a>(self: Box<Self>) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+                Box::pin(async {})
+            }
+        }
+
+        rt.block_on(async move {
+            let relays: Vec<String> = (0..7)
+                .map(|i| format!("wss://relay-{i}.public-test.org"))
+                .collect();
+            let connects = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let cc = std::sync::Arc::clone(&connects);
+            let batch = execute_public_engagement_and_quotes_batch(
+                &relays,
+                &[mk_hex(0, 1)],
+                &[mk_hex(0, 42)],
+                Duration::from_secs(4),
+                "t-sj06-net",
+                move |_url, _dl, _tid| {
+                    let idx = cc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let peer: Box<dyn TrendingRelayPeer> = Box::new(FakeEngPeer {
+                        relay_idx: idx,
+                        now_unix,
+                        delay: Duration::ZERO,
+                    });
+                    async move { Ok(peer) }
+                },
+            )
+            .await;
+
+            assert_eq!(connects.load(std::sync::atomic::Ordering::SeqCst), 5);
+            assert_eq!(batch.engagement_events.len(), TOWNSQUARE_ENGAGEMENT_MAX_EVENTS);
+            assert!(batch
+                .engagement_events
+                .iter()
+                .all(|e| !e.has_nip70_protected_tag()));
+            assert_eq!(batch.quoted_notes.len(), 1);
+            assert_eq!(batch.quoted_author_profiles.len(), 1);
+
+            // QA-SJ-03: Shared deadline (`TOWNSQUARE_ENGAGEMENT_OVERALL_TIMEOUT == 8s`) aborts
+            // stalled `FakeEngPeer.delay > 8s` relays cleanly without dialing remaining relays!
+            assert_eq!(TOWNSQUARE_ENGAGEMENT_OVERALL_TIMEOUT, Duration::from_secs(8));
+            let slow_started = tokio::time::Instant::now();
+            let slow_connects = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let scc = std::sync::Arc::clone(&slow_connects);
+            let slow_batch = execute_public_engagement_and_quotes_batch(
+                &relays[..5],
+                &[mk_hex(0, 1)],
+                &[mk_hex(0, 42)],
+                Duration::from_millis(80),
+                "t-sj06-slow-deadline",
+                move |_url, _dl, _tid| {
+                    let idx = scc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let peer: Box<dyn TrendingRelayPeer> = Box::new(FakeEngPeer {
+                        relay_idx: idx,
+                        now_unix,
+                        delay: Duration::from_secs(10), // strictly > 8s shared deadline
+                    });
+                    async move { Ok(peer) }
+                },
+            )
+            .await;
+            assert!(
+                slow_started.elapsed() < Duration::from_millis(600),
+                "shared overall_deadline MUST abort stalled >8s FakeEngPeer cleanly"
+            );
+            assert_eq!(
+                slow_connects.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "once shared deadline expires on stalled relay 0, relays 1..4 MUST NOT be dialed"
+            );
+            assert!(slow_batch.engagement_events.is_empty());
+            assert!(slow_batch.quoted_notes.is_empty());
+
+            // Mixed fast relay 0 + stalled (>8s) relay 1: preserves fast relay 0 results & aborts relay 1 cleanly!
+            let mixed_started = tokio::time::Instant::now();
+            let mixed_connects = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mcc = std::sync::Arc::clone(&mixed_connects);
+            let mixed_batch = execute_public_engagement_and_quotes_batch(
+                &relays[..5],
+                &[mk_hex(0, 1)],
+                &[mk_hex(0, 42)],
+                Duration::from_millis(80),
+                "t-sj06-mixed-deadline",
+                move |_url, _dl, _tid| {
+                    let idx = mcc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let peer: Box<dyn TrendingRelayPeer> = Box::new(FakeEngPeer {
+                        relay_idx: idx,
+                        now_unix,
+                        delay: if idx == 0 {
+                            Duration::ZERO
+                        } else {
+                            Duration::from_secs(10)
+                        },
+                    });
+                    async move { Ok(peer) }
+                },
+            )
+            .await;
+            assert!(
+                mixed_started.elapsed() < Duration::from_millis(600),
+                "shared overall_deadline MUST bound mixed fast+stalled relays cleanly"
+            );
+            assert_eq!(mixed_connects.load(std::sync::atomic::Ordering::SeqCst), 2);
+            assert_eq!(mixed_batch.engagement_events.len(), 255);
+            assert_eq!(mixed_batch.quoted_notes.len(), 1);
         });
     }
 }

@@ -449,8 +449,6 @@ void main() {
       expect(find.textContaining('Paying from Shop Wallet'), findsOneWidget);
 
       // Enter recipient + amount; CTA stays disabled until shop checkbox is checked
-      await tester.tap(find.byKey(const Key('amount_sheet_recipient_chip')));
-      await tester.pumpAndSettle();
       await tester.enterText(
         find.byKey(const Key('amount_sheet_recipient_input')),
         'amina@rindingvijk.com',

@@ -120,7 +120,7 @@ void main() {
       expect(tabStiftIconFor(AppTab.home), StiftIconId.house);
       expect(tabStiftIconFor(AppTab.market), StiftIconId.marketStall);
       expect(tabStiftIconFor(AppTab.classroom), StiftIconId.graduationCap);
-      expect(tabStiftIconFor(AppTab.townsquare), StiftIconId.megaphone);
+      expect(tabStiftIconFor(AppTab.townsquare), StiftIconId.kijijiK);
       expect(tabStiftIconFor(AppTab.workshop), kWorkshopTabStiftIcon);
       expect(kWorkshopTabStiftIcon, StiftIconId.wrench);
       expect(tabStiftIconFor(AppTab.wallet), StiftIconId.bitcoin);

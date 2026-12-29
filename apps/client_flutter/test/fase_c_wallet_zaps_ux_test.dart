@@ -1610,8 +1610,6 @@ void main() {
             ),
           );
           await tester.pumpAndSettle();
-          await tester.tap(find.byKey(const Key('amount_sheet_recipient_chip')));
-          await tester.pumpAndSettle();
           final Directionality recipientDir = tester.widget<Directionality>(
             find
                 .ancestor(

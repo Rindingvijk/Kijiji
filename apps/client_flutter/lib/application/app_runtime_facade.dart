@@ -21,12 +21,15 @@ import 'pos_display_session_client.dart';
 export '../core/security/security_guards.dart'
     show RateFreshnessBand, WalletBackupState, WebAuthMode;
 export 'admin_login_deeplink_bridge.dart';
+export 'app_deeplink_bridge.dart';
+export 'biometric_auth_bridge.dart';
 export 'community_models.dart';
 export 'dm_payment_request_parser.dart';
 export 'external_link_launcher.dart';
 export 'external_media_link_sanitizer.dart';
 export 'image_picker_service.dart';
 export 'pos_display_session_client.dart';
+export 'qr_scanner_bridge.dart';
 export 'text_polish_service.dart';
 
 /// Payout target classification matching Rust `core_protocol_engine::commerce::PayoutTargetClass` (`SEC-P4S6-SPEC-04`).
@@ -680,6 +683,22 @@ abstract class AppRuntimeFacade {
     return norm.isNotEmpty && authoritativeStewardRoleTags.contains(norm);
   }
 
+  /// Strict merchant-only check (`ADR-0006` §19.2 #2, `R-07`: `Owner != VerifiedMerchant`).
+  ///
+  /// Matches ONLY authoritative merchant/staff flags or roles (`verified_merchant`,
+  /// `merchant_owner`, `merchant_staff`, `shop_manager`, `cashier_pos`) — NEVER
+  /// `owner`, `board_admin`, `moderator`, or `community_steward`.
+  static bool isAuthoritativeMerchantOnlyProfile(UserProfileModel profile) {
+    if (profile.isVerifiedMerchant) {
+      return true;
+    }
+    final String? authRole = profile.authoritativeRole?.trim().toLowerCase();
+    if (authRole != null && authRole.isNotEmpty) {
+      return authoritativeMerchantRoleTags.contains(authRole);
+    }
+    return false;
+  }
+
   /// Returns `true` when [profile] represents an authoritative Verified Merchant / Shop
   /// or Community Steward (`Owner` / `BoardAdmin` / `Moderator`), enforcing the
   /// `Tourist` direct-message recipient allowlist (`ADR-0006` §10.4, `SEC-T4-03`, `MED-05`, `SEC-SB-01`).
@@ -792,6 +811,37 @@ abstract class AppRuntimeFacade {
     bool confirmedDustExitWarning = false,
   });
 
+  /// Non-blocking async send payment (`R-13`, `SEC-SJ-09`): runs through the existing
+  /// `_RustFfiWorkerIsolate` + `_inFlightFfiOps` / `_disposing` UAF barrier on live FFI.
+  Future<WalletOperationResult> executeSendPaymentAsync(
+    String target,
+    int amountSats, {
+    String memo = '',
+    String? merchantPubkey,
+    int? relayPayoutTargetUpdatedAtUnix,
+    String? confirmedTargetSha256,
+    String? idempotencyKey,
+    ProfileSlot slot = ProfileSlot.personal,
+    bool confirmedShopWallet = false,
+    int? maxFeeSats,
+    bool confirmedDustExitWarning = false,
+  }) =>
+      Future<WalletOperationResult>.value(
+        executeSendPayment(
+          target,
+          amountSats,
+          memo: memo,
+          merchantPubkey: merchantPubkey,
+          relayPayoutTargetUpdatedAtUnix: relayPayoutTargetUpdatedAtUnix,
+          confirmedTargetSha256: confirmedTargetSha256,
+          idempotencyKey: idempotencyKey,
+          slot: slot,
+          confirmedShopWallet: confirmedShopWallet,
+          maxFeeSats: maxFeeSats,
+          confirmedDustExitWarning: confirmedDustExitWarning,
+        ),
+      );
+
   /// Signed NIP-57 Zap execution (`SEC-P4S5-CODE-06` (a)(b), `ARCH-P4S6-001` §1.3).
   WalletOperationResult sendNip57Zap({
     required String recipientPubkey,
@@ -809,6 +859,43 @@ abstract class AppRuntimeFacade {
     String? idempotencyKey,
     int? maxFeeSats,
   });
+
+  /// Non-blocking async NIP-57 Zap (`R-13`, `SEC-SJ-09`): runs through the existing
+  /// `_RustFfiWorkerIsolate` + `_inFlightFfiOps` / `_disposing` UAF barrier on live FFI.
+  Future<WalletOperationResult> sendNip57ZapAsync({
+    required String recipientPubkey,
+    required String recipientLud16,
+    required int amountSats,
+    required String scope,
+    String? originScope,
+    String? targetEventId,
+    String? targetAddress,
+    String? channelScope,
+    String comment = '',
+    bool isShopSlot = false,
+    int? relayPayoutTargetUpdatedAtUnix,
+    String? confirmedTargetSha256,
+    String? idempotencyKey,
+    int? maxFeeSats,
+  }) =>
+      Future<WalletOperationResult>.value(
+        sendNip57Zap(
+          recipientPubkey: recipientPubkey,
+          recipientLud16: recipientLud16,
+          amountSats: amountSats,
+          scope: scope,
+          originScope: originScope,
+          targetEventId: targetEventId,
+          targetAddress: targetAddress,
+          channelScope: channelScope,
+          comment: comment,
+          isShopSlot: isShopSlot,
+          relayPayoutTargetUpdatedAtUnix: relayPayoutTargetUpdatedAtUnix,
+          confirmedTargetSha256: confirmedTargetSha256,
+          idempotencyKey: idempotencyKey,
+          maxFeeSats: maxFeeSats,
+        ),
+      );
 
   /// Pre-broadcast Bitcoin-only payment fee quote (`ADR-0006` §18.2 #4, `SEC-FC-06`).
   Future<PaymentQuoteResult> preparePaymentQuote({
@@ -859,6 +946,14 @@ abstract class AppRuntimeFacade {
   WalletOperationResult submitBackupQuiz(List<int> indices, List<String> words);
   WalletOperationResult unlockSpendPin(String pin);
   WalletOperationResult unlockShopSpendPin(String pin);
+
+  /// Unlocks Personal or Shop Spend PIN directly from mutable UTF-8 [pinBytes]
+  /// without allocating an immutable Dart `String` (`SEC-SJ-01`, `BiometricAuthBridge`).
+  /// Unconditionally wipes [pinBytes] in `finally`.
+  WalletOperationResult unlockSpendPinBytes(
+    Uint8List pinBytes, {
+    ProfileSlot slot = ProfileSlot.personal,
+  });
   WalletOperationResult exportNostrBackupCard(String passphrase);
 
   /// Read/write community feed, market, and classroom projections.
@@ -1235,7 +1330,7 @@ abstract class AppRuntimeFacade {
   void clearPosDisplay();
   String rotatePosDisplayToken();
   String buildPosDisplayShareUrl({
-    String baseOrigin = 'https://pay.kijiji.example',
+    String? baseOrigin,
   });
 
   /// Generates a fresh 128-bit lowercase read-only Customer POS Display token
@@ -1251,12 +1346,14 @@ abstract class AppRuntimeFacade {
 
   /// Formats a strictly token-only read-only share URL: `$normalizedOrigin/?pos_display=<token>`.
   ///
-  /// Security invariant (`SEC-P4S6-SPEC-05`): emits ONLY `?pos_display=<token>` with ZERO
-  /// `inv=`, `sats=`, `fiat=`, `currency=`, or `shop=` query parameters!
+  /// Security invariant (`SEC-P4S6-SPEC-05`, `A-P0-5`): emits ONLY `?pos_display=<token>` with
+  /// ZERO `inv=`, `sats=`, `fiat=`, `currency=`, or `shop=` query parameters and ZERO `.example`
+  /// fallback domains (falling back to canonical `https://<fallbackDomain>`).
   static String buildShareUrlForPosDisplay(
     String origin,
-    String token,
-  ) {
+    String token, {
+    String fallbackDomain = 'getkijiji.com',
+  }) {
     final String cleanToken = token.trim();
     if (!isValidPosDisplayToken(cleanToken)) {
       throw ArgumentError.value(
@@ -1265,7 +1362,10 @@ abstract class AppRuntimeFacade {
         'POS display token must match ^pos_[0-9a-f]{32}\$',
       );
     }
-    final Uri fallback = Uri.parse('https://pay.kijiji.example');
+    final String cleanFallbackHost = isValidPublicFqdn(fallbackDomain.trim())
+        ? fallbackDomain.trim().toLowerCase()
+        : 'getkijiji.com';
+    final Uri fallback = Uri.parse('https://$cleanFallbackHost');
     final Uri? candidate = Uri.tryParse(origin.trim());
     final Uri parsed = (candidate != null &&
             candidate.scheme == 'https' &&
@@ -1781,6 +1881,10 @@ abstract class AppRuntimeFacade {
   /// fields rather than fragile free-text substring matching (`MED-05`).
   bool isAuthoritativeMerchantOrSteward(UserProfileModel profile);
 
+  /// Strict merchant-only check (`R-07`: `Owner != VerifiedMerchant`).
+  bool isAuthoritativeMerchantOnly(UserProfileModel profile) =>
+      AppRuntimeFacade.isAuthoritativeMerchantOnlyProfile(profile);
+
   Future<void> disposeAndDrain();
 
   /// Completes native device-reset storage & Keystore MSK wipe (`SEC-SA-02`, `CR-A-01`).
@@ -2040,6 +2144,7 @@ abstract class AppRuntimeFacade {
           <String, PrivateDmMessage>{};
       for (final PrivateDmMessage dm in facade.loadPrivateDms()) {
         if (dm.isOutgoing) continue;
+        if (isClassroomProgressEnvelope(dm.body)) continue;
         final String peerKey = dm.peerPubkey.trim();
         if (peerKey.isEmpty || muted.contains(peerKey.toLowerCase())) continue;
         final PrivateDmMessage? existing = latestDmByPeer[peerKey];
@@ -2058,11 +2163,17 @@ abstract class AppRuntimeFacade {
         final String title = latest.peerName.trim().isNotEmpty
             ? _clampNotificationText(latest.peerName.trim(), 56)
             : 'Neighbor';
-        final String subtitle = unreadCount > 1
-            ? '$unreadCount new encrypted messages'
-            : (unreadCount == 1
-                ? 'New private encrypted message'
-                : 'Recent private encrypted message');
+        final ChatPaymentCardMatch? payCard =
+            scanLinearChatPaymentRequest(latest.body);
+        final String subtitle = payCard != null
+            ? (payCard.verifiedAmountSats != null
+                ? 'Payment request · ${formatGroupedInt(payCard.verifiedAmountSats!)} sats'
+                : 'Payment request')
+            : (unreadCount > 1
+                ? '$unreadCount new encrypted messages'
+                : (unreadCount == 1
+                    ? 'New private encrypted message'
+                    : 'Recent private encrypted message'));
         addIfAllowed(
           AppNotificationItem(
             id: notifId,
@@ -2073,6 +2184,8 @@ abstract class AppRuntimeFacade {
             unread: unreadCount > 0 && !facade.isNotificationRead(notifId),
             targetTab: AppTab.townsquare,
             peerPubkey: peerPubkey,
+            paymentRequestTarget: payCard?.paymentTarget,
+            paymentRequestSats: payCard?.verifiedAmountSats,
           ),
         );
       }
@@ -2415,6 +2528,10 @@ abstract class AppRuntimeFacade {
   /// ADR-0006 §11 — Tab 5 Workshop Toolbox & Tab 6 Samsung-Style Settings.
   WorkshopSnapshot loadWorkshopTools();
   PhysicalQrInviteResult issuePhysicalQrInvite();
+
+  /// Non-blocking worker-isolated wrapper for `issue_physical_qr_invite` (`CR-SJ-B4`).
+  Future<PhysicalQrInviteResult> issuePhysicalQrInviteAsync() async =>
+      issuePhysicalQrInvite();
   LocalAiHelperResult askLocalAiHelper(String prompt);
 
   /// ADR-0006 §12 — Same-Relay Admin Dashboard QR/Code Login.
@@ -2528,6 +2645,102 @@ abstract class AppRuntimeFacade {
     String platform = 'client',
     String? lastTraceId,
   });
+
+  // ---- Sprint J Wave 1 Commands (`ADR-0006` §19 Amendment 12) ----
+
+  /// True strictly for authoritative `Owner | BoardAdmin | Moderator` (`ADR-0006` §19.1 #2).
+  bool get canIssueAdminRemoteInvites {
+    final Set<String> roles = loadActiveMemberRoles()
+        .map((String r) => r.trim().toLowerCase())
+        .where((String r) => r.isNotEmpty)
+        .toSet();
+    return roles.contains('owner') ||
+        roles.contains('board_admin') ||
+        roles.contains('moderator');
+  }
+
+  /// Roles the active admin is permitted to grant via remote invite (`steward_can_issue_role`).
+  List<String> get grantableAdminInviteRoles {
+    final Set<String> roles = loadActiveMemberRoles()
+        .map((String r) => r.trim().toLowerCase())
+        .where((String r) => r.isNotEmpty)
+        .toSet();
+    if (roles.contains('owner') || roles.contains('board_admin')) {
+      return const <String>[
+        'neighbor',
+        'probation_member',
+        'educator',
+        'program_member',
+        'verified_merchant',
+      ];
+    }
+    if (roles.contains('moderator')) {
+      return const <String>[
+        'neighbor',
+        'probation_member',
+      ];
+    }
+    return const <String>[];
+  }
+
+  /// Admin-only remote invite code issuance (`issue_admin_remote_invite`, `ADR-0006` §19.1 #2).
+  Future<AdminRemoteInviteResult> issueAdminRemoteInvite({
+    required String targetRole,
+    required int ttlSeconds,
+    int maxUses = 1,
+  });
+
+  /// Strictly `LocalCommunity`-scoped neighbor directory (`load_community_member_directory`,
+  /// `ADR-0006` §19.1 #3, `R-03`, `A-P0-6`, `NEG-01`).
+  Future<CommunityMemberDirectoryResult> loadCommunityMemberDirectory();
+
+  /// Privacy-preserving passive update check (`check_app_update`, `ADR-0006` §19.2 #1, `R-06`).
+  Future<AppUpdateCheckResult> checkAppUpdate({
+    required String currentVersion,
+    required int currentBuildNumber,
+    bool forceRefresh = false,
+  });
+
+  /// 12-word Bitcoin-wallet-only restore with independent CSPRNG Nostr key (`ADR-0006` §19.2 #3,
+  /// `A-P0-4`, `SEC-SJ-05`). Transports BOTH buffers strictly via `dispatchUtf8Bytes` and wipes
+  /// them unconditionally in `finally`.
+  Future<WalletOnlyRestoreResult> restoreWalletOnlyFromMnemonic({
+    required Uint8List mnemonicBytes,
+    required Uint8List spendPinBytes,
+  });
+
+  /// PIN-gated 12-word recovery mnemonic reveal (`reveal_recovery_mnemonic`, `ADR-0006` §19.2 #3,
+  /// `SEC-SJ-05`). Requires fresh Scrypt Spend PIN verification via `dispatchUtf8Bytes` and wipes
+  /// [spendPinBytes] unconditionally in `finally`.
+  Future<RecoveryMnemonicRevealResult> revealRecoveryMnemonic({
+    ProfileSlot slot = ProfileSlot.personal,
+    required Uint8List spendPinBytes,
+  });
+
+  /// Batched, bounded Townsquare engagement & quoted-note hydration (`hydrate_townsquare_engagement`,
+  /// `ADR-0006` §19.3 #1, `R-10`, `R-14`, `SEC-SJ-06`).
+  Future<TownsquareEngagementHydrationResult> hydrateTownsquareEngagement({
+    required TownsquareScope scope,
+    required List<String> eventIds,
+    List<String> quotedEventIds = const <String>[],
+  });
+
+  /// On-demand historical BTC/Fiat rate series (`load_bitcoin_rate_history`, `ADR-0006` §19.3 #2,
+  /// `R-11`, `SEC-SJ-08`). Returns suppressed empty series with `0` network egress in `SATS_ONLY`.
+  Future<BitcoinRateHistoryResult> loadBitcoinRateHistory({
+    required String currency,
+    required String timeframe,
+    bool forceRefresh = false,
+  });
+
+  /// Provisions an independent Shop Wallet vault with its own Shop Spend PIN (`A-P0-5`).
+  WalletOperationResult provisionShopWallet(String initialShopPin);
+
+  /// Authenticated non-secret outbox queue metadata inspector (`inspect_outbox_queue`, `P1-7`).
+  Future<OutboxInspectResult> inspectOutboxQueue();
+
+  /// Removes & zeroizes one stuck outbox envelope (`clear_outbox_item`, `P1-7`, `SEC-SJ-09`).
+  Future<SimpleActionResult> clearOutboxItem(String outboxId);
 }
 
 /// Volatile RAM-only bounded photo preview cache for `kind: 30402` Market listings (`SEC-FT2-04`).
@@ -6200,6 +6413,28 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
   }
 
   @override
+  WalletOperationResult unlockSpendPinBytes(
+    Uint8List pinBytes, {
+    ProfileSlot slot = ProfileSlot.personal,
+  }) {
+    try {
+      final String decoded = utf8.decode(pinBytes, allowMalformed: false);
+      return slot == ProfileSlot.shop
+          ? unlockShopSpendPin(decoded)
+          : unlockSpendPin(decoded);
+    } on Object {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'PIN_LOCKED_COOLDOWN',
+        message: 'Enter a valid Spend PIN (4 to 12 digits).',
+        traceId: _nextTrace('pin-bytes'),
+      );
+    } finally {
+      AppRuntimeFacade.zeroizeByteBuffer(pinBytes);
+    }
+  }
+
+  @override
   WalletOperationResult unlockShopSpendPin(String pin) {
     final String traceId = _nextTrace('shop-pin');
     if (isWebSurface) {
@@ -7521,9 +7756,8 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
   bool get canPublishMerchantDeals => _activeMemberRoles.any((String r) {
         final String norm = r.trim().toLowerCase();
         return norm == 'verified_merchant' ||
-            norm == 'shop_manager' ||
-            norm == 'owner' ||
-            norm == 'board_admin';
+            norm == 'merchant_owner' ||
+            norm == 'shop_manager';
       });
 
   bool _canAccessOfficialRoleChannel(String? slug) {
@@ -8137,6 +8371,7 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
           (PrivateDmMessage dm) =>
               dm.peerPubkey == clean &&
               !dm.isOutgoing &&
+              !isClassroomProgressEnvelope(dm.body) &&
               !_readChatMessageIds.contains(dm.id),
         )
         .length;
@@ -8147,7 +8382,9 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
     int total = _privateDms
         .where(
           (PrivateDmMessage dm) =>
-              !dm.isOutgoing && !_readChatMessageIds.contains(dm.id),
+              !dm.isOutgoing &&
+              !isClassroomProgressEnvelope(dm.body) &&
+              !_readChatMessageIds.contains(dm.id),
         )
         .length;
     for (final ChatGroupModel grp in loadChatGroups()) {
@@ -9731,12 +9968,22 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
 
   @override
   String buildPosDisplayShareUrl({
-    String baseOrigin = 'https://pay.kijiji.example',
-  }) =>
-      AppRuntimeFacade.buildShareUrlForPosDisplay(
-        baseOrigin,
-        loadPosDisplayState().displayToken,
-      );
+    String? baseOrigin,
+  }) {
+    final CommunitySummaryModel active = loadActiveCommunity();
+    final String fallbackDomain =
+        (active.isJoined &&
+                active.lnurlDomain.trim().isNotEmpty &&
+                AppRuntimeFacade.isValidPublicFqdn(active.lnurlDomain.trim()) &&
+                !AppRuntimeFacade.isPlaceholderRelayUrl(active.lnurlDomain))
+            ? active.lnurlDomain.trim().toLowerCase()
+            : platformLnurlDomain;
+    return AppRuntimeFacade.buildShareUrlForPosDisplay(
+      baseOrigin ?? 'https://$fallbackDomain',
+      loadPosDisplayState().displayToken,
+      fallbackDomain: fallbackDomain,
+    );
+  }
 
   @override
   void pairWebViaNip46({required String encryptionScheme}) =>
@@ -11212,12 +11459,15 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
 
   @override
   List<PrivateDmMessage> loadPrivateDms({String? peerPubkey}) {
+    final Iterable<PrivateDmMessage> visible = _privateDms.where(
+      (PrivateDmMessage m) => !isClassroomProgressEnvelope(m.body),
+    );
     if (peerPubkey == null || peerPubkey.trim().isEmpty) {
-      return List<PrivateDmMessage>.unmodifiable(_privateDms);
+      return List<PrivateDmMessage>.unmodifiable(visible);
     }
     final String clean = peerPubkey.trim();
     return List<PrivateDmMessage>.unmodifiable(
-      _privateDms.where((PrivateDmMessage m) => m.peerPubkey == clean),
+      visible.where((PrivateDmMessage m) => m.peerPubkey == clean),
     );
   }
 
@@ -11438,6 +11688,9 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
     _personalSpendPinUnlocked = false;
     _personalSpendPinUnlockedAtUnix = null;
     walletBackupState = WalletBackupState.lockedUnbacked;
+    _personalProfile = _personalProfile.copyWith(
+      syncProfileToPublicNostr: false,
+    );
     return WalletOperationResult(
       success: true,
       invoiceOrReceipt: defaultPersonalPubkey,
@@ -12017,6 +12270,29 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
       text,
       autoClearSeconds: autoClearSeconds,
     );
+  }
+
+  @override
+  bool isAuthoritativeMerchantOnly(UserProfileModel profile) {
+    if (profile.isVerifiedMerchant) {
+      return true;
+    }
+    final String pkLower = profile.pubkey.trim().toLowerCase();
+    if (pkLower.isNotEmpty) {
+      if (_hasShopVault &&
+          canPublishMerchantDeals &&
+          pkLower == _shopProfile.pubkey.toLowerCase()) {
+        return true;
+      }
+      for (final MarketMerchantItem pin in _liveCommunityMapMerchants) {
+        if (pin.verifiedByCommunity &&
+            pin.merchantPubkey != null &&
+            pin.merchantPubkey!.trim().toLowerCase() == pkLower) {
+          return true;
+        }
+      }
+    }
+    return AppRuntimeFacade.isAuthoritativeMerchantOnlyProfile(profile);
   }
 
   @override
@@ -12970,7 +13246,16 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
 
   bool _canIssuePhysicalQrForActiveRole() {
     final String role = _primaryActiveRoleSlug();
-    return role != 'tourist' && role != 'probation_member';
+    const Set<String> allowed = <String>{
+      'neighbor',
+      'program_member',
+      'verified_merchant',
+      'educator',
+      'moderator',
+      'board_admin',
+      'owner',
+    };
+    return allowed.contains(role);
   }
 
   bool _isAdminDashboardEligibleRole() {
@@ -13144,6 +13429,10 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
   }
 
   @override
+  Future<PhysicalQrInviteResult> issuePhysicalQrInviteAsync() async =>
+      issuePhysicalQrInvite();
+
+  @override
   PhysicalQrInviteResult issuePhysicalQrInvite() {
     final String traceId = _nextTrace('pqr');
     if (isWebSurface) {
@@ -13167,13 +13456,17 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
     final String hex32 = sha256Hex(
       Uint8List.fromList(utf8.encode('pqr:$nowUnix:$seq:${_personalProfile.pubkey}')),
     ).substring(0, 32);
-    final String token = 'pqr_$hex32';
     final String relay = _syncStatus.activeRelayUrl.isNotEmpty
         ? _syncStatus.activeRelayUrl
         : 'wss://relay.kijiji.example';
     final int expiresAtUnix = nowUnix + 90;
-    final String qrPayload =
-        'kijiji://invite?relay=${Uri.encodeComponent(relay)}&token=$token&exp=$expiresAtUnix';
+    final bool isLiveNonPlaceholder = _syncStatus.isLiveNetworkEnabled &&
+        !AppRuntimeFacade.isPlaceholderRelayUrl(relay);
+    final String relayHost = Uri.tryParse(relay)?.host.toLowerCase() ?? '';
+    final String token = isLiveNonPlaceholder ? 'inv_$hex32' : 'pqr_$hex32';
+    final String qrPayload = (isLiveNonPlaceholder && relayHost.isNotEmpty)
+        ? 'nostr+community://$relayHost?invite=$token'
+        : 'kijiji://invite?relay=${Uri.encodeComponent(relay)}&token=$token&exp=$expiresAtUnix';
     return PhysicalQrInviteResult(
       success: true,
       message: 'Face-to-face neighbor invite ready for 90 seconds.',
@@ -13504,6 +13797,10 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
           '<REDACTED_R3_3>',
         )
         .replaceAll(
+          RegExp(r'''nostr\+community://[^\s"'<>]+''', caseSensitive: false),
+          '<REDACTED_R3_3>',
+        )
+        .replaceAll(
           RegExp(r'''kijiji-admin-login://[^\s"'<>]+''', caseSensitive: false),
           '<REDACTED_R3_3>',
         )
@@ -13520,34 +13817,23 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
         )
         .replaceAll(
           RegExp(
-            r'"steward_note"\s*:\s*"(?:[^"\\]|\\.)*"',
+            r'"(steward_note|reporter_dedup_hash|qr_uri|invite_uri|biometric_pin|wallet_mnemonic|recovery_mnemonic)"\s*:\s*"(?:[^"\\]|\\.)*"',
             caseSensitive: false,
           ),
-          '"steward_note":"<REDACTED_R3_3>"',
+          '"<REDACTED_R3_3>":"<REDACTED_R3_3>"',
         )
         .replaceAll(
           RegExp(
-            r'\bsteward_note\s*[:=]\s*[^\r\n,;}]+',
+            r'\b(?:steward_note|reporter_dedup_hash|qr_uri|invite_uri|biometric_pin|wallet_mnemonic|recovery_mnemonic)\s*[:=]\s*[^\r\n,;}]+',
             caseSensitive: false,
           ),
-          'steward_note=<REDACTED_R3_3>',
+          '<REDACTED_R3_3>',
         )
         .replaceAll(
           RegExp(
-            r'"reporter_dedup_hash"\s*:\s*"(?:[^"\\]|\\.)*"',
+            r'\b(?:reporter_dedup_hash|qr_uri|invite_uri|biometric_pin|wallet_mnemonic|recovery_mnemonic)\b',
             caseSensitive: false,
           ),
-          '"reporter_dedup_hash":"<REDACTED_R3_3>"',
-        )
-        .replaceAll(
-          RegExp(
-            r'\breporter_dedup_hash\s*[:=]\s*[^\r\n,;}]+',
-            caseSensitive: false,
-          ),
-          'reporter_dedup_hash=<REDACTED_R3_3>',
-        )
-        .replaceAll(
-          RegExp(r'\breporter_dedup_hash\b', caseSensitive: false),
           '<REDACTED_R3_3>',
         )
         .replaceAll(
@@ -14380,6 +14666,541 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
       success: true,
       diagnosticsText: _scrubDiagnosticsR33(sb.toString().trim()),
       redactionVerified: true,
+      traceId: traceId,
+    );
+  }
+
+  // ---- Sprint J Wave 1 Test-Double Implementations (`ADR-0006` §19) ----
+
+  AppUpdateCheckResult? fakeAppUpdateResultOverride;
+  final List<OutboxQueueItem> _fakeOutboxItems = <OutboxQueueItem>[];
+  final Map<String, QuotedNotePreview> _fakeQuotedNotes =
+      <String, QuotedNotePreview>{};
+  final Map<String, TownsquareNoteEngagement> _fakeEngagementOverrides =
+      <String, TownsquareNoteEngagement>{};
+
+  void seedFakeOutboxItemsForTest(List<OutboxQueueItem> items) {
+    _fakeOutboxItems
+      ..clear()
+      ..addAll(items);
+  }
+
+  void seedFakeQuotedNoteForTest(QuotedNotePreview preview) {
+    _fakeQuotedNotes[preview.eventId.toLowerCase()] = preview;
+  }
+
+  void seedFakeEngagementForTest(
+    String eventId,
+    TownsquareNoteEngagement engagement,
+  ) {
+    _fakeEngagementOverrides[eventId.toLowerCase()] = engagement;
+  }
+
+  @override
+  bool get canIssueAdminRemoteInvites {
+    final Set<String> roles = _activeMemberRoles
+        .map((String r) => r.trim().toLowerCase())
+        .where((String r) => r.isNotEmpty)
+        .toSet();
+    return roles.contains('owner') ||
+        roles.contains('board_admin') ||
+        roles.contains('moderator');
+  }
+
+  @override
+  List<String> get grantableAdminInviteRoles {
+    final Set<String> roles = _activeMemberRoles
+        .map((String r) => r.trim().toLowerCase())
+        .where((String r) => r.isNotEmpty)
+        .toSet();
+    if (roles.contains('owner') || roles.contains('board_admin')) {
+      return const <String>[
+        'neighbor',
+        'probation_member',
+        'educator',
+        'program_member',
+        'verified_merchant',
+      ];
+    }
+    if (roles.contains('moderator')) {
+      return const <String>[
+        'neighbor',
+        'probation_member',
+      ];
+    }
+    return const <String>[];
+  }
+
+  @override
+  Future<AdminRemoteInviteResult> issueAdminRemoteInvite({
+    required String targetRole,
+    required int ttlSeconds,
+    int maxUses = 1,
+  }) async {
+    final String traceId = _nextTrace('admin-inv');
+    final String normRole = targetRole.trim().toLowerCase();
+    if (!canIssueAdminRemoteInvites ||
+        !grantableAdminInviteRoles.contains(normRole)) {
+      return AdminRemoteInviteResult(
+        success: false,
+        errorCode: 'RELAY_CHANNEL_ACL_DENIED',
+        message: 'Only community admins can generate remote invite codes for this role.',
+        traceId: traceId,
+      );
+    }
+    if (ttlSeconds < 300 || ttlSeconds > 604800 || maxUses < 1 || maxUses > 100) {
+      return AdminRemoteInviteResult(
+        success: false,
+        errorCode: 'ADMISSION_INVITE_MALFORMED',
+        message: 'Choose a valid invite duration and use count.',
+        traceId: traceId,
+      );
+    }
+    final int seq = _physicalQrCounter++;
+    final String hex32 = sha256Hex(
+      Uint8List.fromList(utf8.encode('admin-inv:$nowUnix:$seq:$normRole')),
+    ).substring(0, 32);
+    final String code = 'inv_$hex32';
+    final CommunitySummaryModel active = loadActiveCommunity();
+    final String host =
+        (Uri.tryParse(active.relayUrl)?.host.toLowerCase() ?? '').isNotEmpty
+            ? Uri.parse(active.relayUrl).host.toLowerCase()
+            : platformLnurlDomain;
+    return AdminRemoteInviteResult(
+      success: true,
+      inviteCode: code,
+      inviteUri: 'nostr+community://$host?invite=$code',
+      targetRole: normRole,
+      expiresAtUnix: nowUnix + ttlSeconds,
+      maxUses: maxUses,
+      message: 'Admin invite code generated.',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  Future<CommunityMemberDirectoryResult> loadCommunityMemberDirectory() async {
+    final String traceId = _nextTrace('member-dir');
+    final String ownPk = _personalProfile.pubkey.trim().toLowerCase();
+    final Set<String> muted = loadMutedPubkeys()
+        .map((String s) => s.trim().toLowerCase())
+        .toSet();
+    final List<CommunityMemberEntry> entries = <CommunityMemberEntry>[];
+    final Set<String> seen = <String>{};
+    for (final UserProfileModel p in loadKnownProfiles()) {
+      final String pk = p.pubkey.trim().toLowerCase();
+      if (pk.isEmpty ||
+          pk == ownPk ||
+          muted.contains(pk) ||
+          isInternationalProfile(pk) ||
+          !seen.add(pk)) {
+        continue;
+      }
+      final String npub =
+          ExternalMediaLinkSanitizer.encodeHex64ToNip19Npub(pk) ?? p.shortNpub;
+      entries.add(
+        CommunityMemberEntry(
+          pubkey: pk,
+          npub: npub,
+          displayName: p.displayName,
+          handle: p.handle,
+          pictureUrl: p.pictureUrl,
+          lud16: p.lud16,
+          isVerifiedMerchant: isAuthoritativeMerchantOnly(p),
+          isCommunitySteward: p.isCommunitySteward,
+        ),
+      );
+      if (entries.length >= 500) break;
+    }
+    return CommunityMemberDirectoryResult(
+      success: true,
+      communityName: loadActiveCommunity().name,
+      members: List<CommunityMemberEntry>.unmodifiable(entries),
+      traceId: traceId,
+    );
+  }
+
+  @override
+  Future<AppUpdateCheckResult> checkAppUpdate({
+    required String currentVersion,
+    required int currentBuildNumber,
+    bool forceRefresh = false,
+  }) async {
+    if (fakeAppUpdateResultOverride != null) {
+      return fakeAppUpdateResultOverride!;
+    }
+    return AppUpdateCheckResult(
+      success: true,
+      updateAvailable: false,
+      latestVersion: currentVersion,
+      latestBuildNumber: currentBuildNumber,
+      checkedAtUnix: nowUnix,
+      traceId: _nextTrace('update'),
+    );
+  }
+
+  @override
+  Future<WalletOnlyRestoreResult> restoreWalletOnlyFromMnemonic({
+    required Uint8List mnemonicBytes,
+    required Uint8List spendPinBytes,
+  }) async {
+    final String traceId = _nextTrace('wallet-only-restore');
+    try {
+      if (isWebSurface) {
+        return WalletOnlyRestoreResult(
+          success: false,
+          errorCode: 'KEYSTORE_UNAVAILABLE',
+          message: 'Wallet recovery is only supported on the mobile app.',
+          traceId: traceId,
+        );
+      }
+      if (_accountProvisioned) {
+        return WalletOnlyRestoreResult(
+          success: false,
+          errorCode: 'KEYSTORE_UNAVAILABLE',
+          message: 'An account already exists on this device.',
+          traceId: traceId,
+        );
+      }
+      final String pin = utf8.decode(spendPinBytes, allowMalformed: false).trim();
+      if (!isValidSpendPinFormat(pin)) {
+        return WalletOnlyRestoreResult(
+          success: false,
+          errorCode: 'PIN_LOCKED_COOLDOWN',
+          message: 'Choose a Spend PIN between 4 and 12 digits.',
+          traceId: traceId,
+        );
+      }
+      final String phrase =
+          utf8.decode(mnemonicBytes, allowMalformed: false).trim();
+      final List<String> words = phrase
+          .split(RegExp(r'\s+'))
+          .where((String w) => w.isNotEmpty)
+          .toList(growable: false);
+      if (words.length != 12) {
+        return WalletOnlyRestoreResult(
+          success: false,
+          errorCode: 'WALLET_BACKUP_REQUIRED',
+          message: 'Enter all 12 recovery words separated by spaces.',
+          traceId: traceId,
+        );
+      }
+      _configuredSpendPin = pin;
+      _accountProvisioned = true;
+      walletBackupState = WalletBackupState.active;
+      _personalProfile = _personalProfile.copyWith(
+        syncProfileToPublicNostr: false,
+      );
+      final String npub =
+          ExternalMediaLinkSanitizer.encodeHex64ToNip19Npub(
+            _personalProfile.pubkey,
+          ) ??
+          _personalProfile.shortNpub;
+      return WalletOnlyRestoreResult(
+        success: true,
+        message: 'Bitcoin wallet restored with a fresh Kijiji profile.',
+        pubkeyHex: _personalProfile.pubkey,
+        npub: npub,
+        walletBackupState: 'active',
+        nostrBackupConfirmed: false,
+        hasPersonalVault: true,
+        walletOnlyRestore: true,
+        traceId: traceId,
+      );
+    } on Object {
+      return WalletOnlyRestoreResult(
+        success: false,
+        errorCode: 'KEYSTORE_UNAVAILABLE',
+        message: 'Could not restore wallet right now. Please try again.',
+        traceId: traceId,
+      );
+    } finally {
+      AppRuntimeFacade.zeroizeByteBuffer(mnemonicBytes);
+      AppRuntimeFacade.zeroizeByteBuffer(spendPinBytes);
+    }
+  }
+
+  @override
+  Future<RecoveryMnemonicRevealResult> revealRecoveryMnemonic({
+    ProfileSlot slot = ProfileSlot.personal,
+    required Uint8List spendPinBytes,
+  }) async {
+    final String traceId = _nextTrace('reveal-mnemonic');
+    try {
+      if (isWebSurface) {
+        return RecoveryMnemonicRevealResult(
+          success: false,
+          errorCode: 'KEYSTORE_UNAVAILABLE',
+          message: 'Recovery words are stored only on your mobile device.',
+          traceId: traceId,
+        );
+      }
+      final String pin = utf8.decode(spendPinBytes, allowMalformed: false).trim();
+      if (!isValidSpendPinFormat(pin) ||
+          (_configuredSpendPin != null && pin != _configuredSpendPin)) {
+        return RecoveryMnemonicRevealResult(
+          success: false,
+          errorCode: 'PIN_LOCKED_COOLDOWN',
+          message: 'Incorrect Spend PIN. Please try again.',
+          traceId: traceId,
+        );
+      }
+      return RecoveryMnemonicRevealResult(
+        success: true,
+        message: 'Recovery words verified.',
+        words: List<String>.of(_syntheticBackupWords),
+        traceId: traceId,
+      );
+    } on Object {
+      return RecoveryMnemonicRevealResult(
+        success: false,
+        errorCode: 'PIN_LOCKED_COOLDOWN',
+        message: 'Could not verify Spend PIN.',
+        traceId: traceId,
+      );
+    } finally {
+      AppRuntimeFacade.zeroizeByteBuffer(spendPinBytes);
+    }
+  }
+
+  @override
+  Future<TownsquareEngagementHydrationResult> hydrateTownsquareEngagement({
+    required TownsquareScope scope,
+    required List<String> eventIds,
+    List<String> quotedEventIds = const <String>[],
+  }) async {
+    final String traceId = _nextTrace('ts-hydrate');
+    final String scopeWire = scope == TownsquareScope.international
+        ? 'public_international'
+        : 'local_community';
+    final List<TownsquarePostItem> feed = loadTownsquareFeed(scope: scope);
+    final Map<String, TownsquarePostItem> byId = <String, TownsquarePostItem>{
+      for (final TownsquarePostItem p in feed) p.id.toLowerCase(): p,
+    };
+    final Map<String, TownsquareNoteEngagement> engagement =
+        <String, TownsquareNoteEngagement>{};
+    for (final String rawId in eventIds.take(40)) {
+      final String key = rawId.trim().toLowerCase();
+      if (key.isEmpty) continue;
+      final TownsquareNoteEngagement? override = _fakeEngagementOverrides[key];
+      if (override != null) {
+        engagement[key] = override;
+        continue;
+      }
+      final TownsquarePostItem? post = byId[key];
+      if (post != null) {
+        engagement[key] = TownsquareNoteEngagement(
+          replyCount: post.repliesCount,
+          repostCount: post.repostsCount,
+          likeCount: post.likesCount,
+          zapTotalSats: post.zapsSats,
+        );
+      }
+    }
+    final Map<String, QuotedNotePreview> quoted = <String, QuotedNotePreview>{};
+    for (final String rawQ in quotedEventIds.take(20)) {
+      final String key = rawQ.trim().toLowerCase();
+      if (key.isEmpty) continue;
+      final QuotedNotePreview? seeded = _fakeQuotedNotes[key];
+      if (seeded != null) {
+        quoted[key] = seeded;
+        continue;
+      }
+      final TownsquarePostItem? localMatch = byId[key];
+      if (localMatch != null) {
+        quoted[key] = QuotedNotePreview(
+          eventId: localMatch.id,
+          pubkey: localMatch.authorPubkey ?? defaultPersonalPubkey,
+          authorName: localMatch.authorName,
+          authorPictureUrl: localMatch.authorPictureUrl,
+          contentPreview: localMatch.body.length > 280
+              ? '${localMatch.body.substring(0, 279)}…'
+              : localMatch.body,
+          createdAtUnix: localMatch.createdAtUnix,
+        );
+      }
+    }
+    return TownsquareEngagementHydrationResult(
+      success: true,
+      scope: scopeWire,
+      engagement: Map<String, TownsquareNoteEngagement>.unmodifiable(engagement),
+      quotedNotes: Map<String, QuotedNotePreview>.unmodifiable(quoted),
+      traceId: traceId,
+    );
+  }
+
+  @override
+  Future<WalletOperationResult> executeSendPaymentAsync(
+    String target,
+    int amountSats, {
+    String memo = '',
+    String? merchantPubkey,
+    int? relayPayoutTargetUpdatedAtUnix,
+    String? confirmedTargetSha256,
+    String? idempotencyKey,
+    ProfileSlot slot = ProfileSlot.personal,
+    bool confirmedShopWallet = false,
+    int? maxFeeSats,
+    bool confirmedDustExitWarning = false,
+  }) =>
+      Future<WalletOperationResult>.value(
+        executeSendPayment(
+          target,
+          amountSats,
+          memo: memo,
+          merchantPubkey: merchantPubkey,
+          relayPayoutTargetUpdatedAtUnix: relayPayoutTargetUpdatedAtUnix,
+          confirmedTargetSha256: confirmedTargetSha256,
+          idempotencyKey: idempotencyKey,
+          slot: slot,
+          confirmedShopWallet: confirmedShopWallet,
+          maxFeeSats: maxFeeSats,
+          confirmedDustExitWarning: confirmedDustExitWarning,
+        ),
+      );
+
+  @override
+  Future<WalletOperationResult> sendNip57ZapAsync({
+    required String recipientPubkey,
+    required String recipientLud16,
+    required int amountSats,
+    required String scope,
+    String? originScope,
+    String? targetEventId,
+    String? targetAddress,
+    String? channelScope,
+    String comment = '',
+    bool isShopSlot = false,
+    int? relayPayoutTargetUpdatedAtUnix,
+    String? confirmedTargetSha256,
+    String? idempotencyKey,
+    int? maxFeeSats,
+  }) =>
+      Future<WalletOperationResult>.value(
+        sendNip57Zap(
+          recipientPubkey: recipientPubkey,
+          recipientLud16: recipientLud16,
+          amountSats: amountSats,
+          scope: scope,
+          originScope: originScope,
+          targetEventId: targetEventId,
+          targetAddress: targetAddress,
+          channelScope: channelScope,
+          comment: comment,
+          isShopSlot: isShopSlot,
+          relayPayoutTargetUpdatedAtUnix: relayPayoutTargetUpdatedAtUnix,
+          confirmedTargetSha256: confirmedTargetSha256,
+          idempotencyKey: idempotencyKey,
+          maxFeeSats: maxFeeSats,
+        ),
+      );
+
+  @override
+  Future<BitcoinRateHistoryResult> loadBitcoinRateHistory({
+    required String currency,
+    required String timeframe,
+    bool forceRefresh = false,
+  }) async {
+    final String traceId = _nextTrace('rate-hist');
+    final String cleanCur = currency.trim().toUpperCase();
+    final String cleanTf = timeframe.trim().toLowerCase();
+    if (fiatDisplaySuppressedByUser || cleanCur == 'SATS_ONLY') {
+      return BitcoinRateHistoryResult(
+        success: true,
+        currency: 'SATS_ONLY',
+        timeframe: cleanTf,
+        points: const <RateHistoryPoint>[],
+        suppressedSatsOnly: true,
+        traceId: traceId,
+      );
+    }
+    final int stepSeconds = switch (cleanTf) {
+      '1y' => 15 * 86400,
+      '1m' => 2 * 86400,
+      _ => 86400,
+    };
+    final int count = cleanTf == '1y' ? 24 : (cleanTf == '1m' ? 15 : 7);
+    final int base = satsPerFiatMajorX100 > 0 ? satsPerFiatMajorX100 : 880;
+    final List<RateHistoryPoint> points = List<RateHistoryPoint>.generate(
+      count,
+      (int i) {
+        final int offset = count - 1 - i;
+        final int wave = ((i % 3) - 1) * 6;
+        final int trend = (count - 1 - i) * 4;
+        return RateHistoryPoint(
+          timestampUnix: nowUnix - (offset * stepSeconds),
+          satsPerFiatMajorX100: (base + trend + wave).clamp(10, 100000000),
+        );
+      },
+    );
+    final int deltaBps = switch (cleanTf) {
+      '1y' => 1840,
+      '1m' => 420,
+      _ => 185,
+    };
+    return BitcoinRateHistoryResult(
+      success: true,
+      currency: cleanCur.isEmpty ? loadHomeSnapshot().fiatCurrency : cleanCur,
+      timeframe: cleanTf,
+      points: List<RateHistoryPoint>.unmodifiable(points),
+      deltaBps: deltaBps,
+      isOfflineFallback: !isLiveNetworkEnabled,
+      traceId: traceId,
+    );
+  }
+
+  @override
+  WalletOperationResult provisionShopWallet(String initialShopPin) {
+    final String traceId = _nextTrace('shop-prov');
+    if (isWebSurface) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'KEYSTORE_UNAVAILABLE',
+        message: 'Shop wallet setup requires the mobile app.',
+        traceId: traceId,
+      );
+    }
+    if (!isValidSpendPinFormat(initialShopPin)) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'PIN_LOCKED_COOLDOWN',
+        message: 'Choose a Shop Spend PIN between 4 and 12 digits.',
+        traceId: traceId,
+      );
+    }
+    _hasShopVault = true;
+    return WalletOperationResult(
+      success: true,
+      invoiceOrReceipt: activeShopPubkey,
+      message: 'Shop Wallet created cleanly.',
+      traceId: traceId,
+    );
+  }
+
+  @override
+  Future<OutboxInspectResult> inspectOutboxQueue() async {
+    return OutboxInspectResult(
+      success: true,
+      items: List<OutboxQueueItem>.unmodifiable(_fakeOutboxItems),
+      traceId: _nextTrace('outbox-inspect'),
+    );
+  }
+
+  @override
+  Future<SimpleActionResult> clearOutboxItem(String outboxId) async {
+    final String traceId = _nextTrace('outbox-clear');
+    final int before = _fakeOutboxItems.length;
+    _fakeOutboxItems.removeWhere((OutboxQueueItem it) => it.outboxId == outboxId);
+    final bool removed = _fakeOutboxItems.length < before;
+    if (removed && _syncStatus.pendingOutboxCount > 0) {
+      _syncStatus = _syncStatus.copyWith(
+        pendingOutboxCount: _syncStatus.pendingOutboxCount - 1,
+      );
+    }
+    return SimpleActionResult(
+      success: removed,
+      message: removed ? 'Queued item cleared.' : 'Queued item not found.',
+      errorCode: removed ? null : 'SYNC_OUTBOX_NOT_FOUND',
       traceId: traceId,
     );
   }

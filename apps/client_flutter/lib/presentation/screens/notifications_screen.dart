@@ -26,6 +26,7 @@ class NotificationsScreen extends StatelessWidget {
     required this.onExploreTownsquare,
     this.notifications = const <AppNotificationItem>[],
     this.onSelectNotification,
+    this.onPayNotificationPaymentRequest,
     this.nowUnix,
   });
 
@@ -34,6 +35,7 @@ class NotificationsScreen extends StatelessWidget {
   final VoidCallback onExploreTownsquare;
   final List<AppNotificationItem> notifications;
   final ValueChanged<AppNotificationItem>? onSelectNotification;
+  final ValueChanged<AppNotificationItem>? onPayNotificationPaymentRequest;
   final int? nowUnix;
 
   static StiftIconId _iconForKind(AppNotificationKind kind) {
@@ -187,6 +189,52 @@ class NotificationsScreen extends StatelessWidget {
                           color: KijijiTokens.inkSecondary,
                         ),
                       ),
+                      if (item.hasPaymentRequest &&
+                          onPayNotificationPaymentRequest != null) ...<Widget>[
+                        const SizedBox(height: 8),
+                        Align(
+                          alignment: AlignmentDirectional.centerStart,
+                          child: FilledButton.icon(
+                            key: Key('notif_pay_btn_${item.id}'),
+                            onPressed: () {
+                              final NavigatorState nav = Navigator.of(context);
+                              if (nav.canPop()) {
+                                nav.pop();
+                              }
+                              onPayNotificationPaymentRequest!(item);
+                            },
+                            style: FilledButton.styleFrom(
+                              backgroundColor: KijijiTokens.surfaceEspresso,
+                              foregroundColor: const Color(0xFFFFFFFF),
+                              minimumSize: const Size(44, 44),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                                vertical: 8,
+                              ),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                            ),
+                            icon: const KijijiStiftIcon(
+                              StiftIconId.bolt,
+                              size: 15,
+                              color: KijijiTokens.surfaceSunGold,
+                            ),
+                            label: Text(
+                              item.paymentRequestSats != null
+                                  ? '${AppStrings.t(language, 'pay_cta')} · ${formatGroupedInt(item.paymentRequestSats!)} sats'
+                                  : AppStrings.t(language, 'pay_cta'),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w800,
+                                fontFeatures: KijijiTokens.tabularFigures,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
                     ],
                   ),
                 ),

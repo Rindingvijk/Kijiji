@@ -582,6 +582,7 @@ class TownsquarePostItem {
     this.isInternational = false,
     this.createdAtUnix = 0,
     this.channelScope,
+    this.quotedEventIds = const <String>[],
   });
 
   final String id;
@@ -625,6 +626,7 @@ class TownsquarePostItem {
   final bool isInternational;
   final int createdAtUnix;
   final String? channelScope;
+  final List<String> quotedEventIds;
 
   bool get hasAnyPhoto =>
       hasPhoto ||
@@ -669,6 +671,7 @@ class TownsquarePostItem {
     String? eventMeta,
     int? createdAtUnix,
     String? channelScope,
+    List<String>? quotedEventIds,
   }) {
     return TownsquarePostItem(
       id: id,
@@ -713,6 +716,7 @@ class TownsquarePostItem {
       isInternational: isInternational,
       createdAtUnix: createdAtUnix ?? this.createdAtUnix,
       channelScope: channelScope ?? this.channelScope,
+      quotedEventIds: quotedEventIds ?? this.quotedEventIds,
     );
   }
 }
@@ -2027,7 +2031,7 @@ class UserProfileModel {
     this.isFollowing = false,
     bool? syncProfileToPublicNostr,
   }) : syncProfileToPublicNostr =
-            isShopProfile ? false : (syncProfileToPublicNostr ?? true);
+            isShopProfile ? false : (syncProfileToPublicNostr ?? false);
 
   final String pubkey;
   final bool isShopProfile;
@@ -2692,6 +2696,8 @@ class SyncStatusDto {
     required this.activeBlossomUrl,
     this.lastSyncUnix,
     required this.pendingOutboxCount,
+    this.pendingLocalOutboxCount = 0,
+    this.pendingPublicOutboxCount = 0,
     required this.revokedOrClosed,
     this.lastErrorCode,
     required this.isLiveNetworkEnabled,
@@ -2699,12 +2705,17 @@ class SyncStatusDto {
 
   factory SyncStatusDto.fromJson(Map<String, dynamic> json) {
     final String? errCode = (json['last_error_code'] as String?)?.trim();
+    final int total = (json['pending_outbox_count'] as num?)?.toInt() ?? 0;
+    final int? local = (json['pending_local_outbox_count'] as num?)?.toInt();
+    final int? pub = (json['pending_public_outbox_count'] as num?)?.toInt();
     return SyncStatusDto(
       connectivity: parseSyncConnectivityState(json['connectivity']),
       activeRelayUrl: (json['active_relay_url'] ?? '').toString(),
       activeBlossomUrl: (json['active_blossom_url'] ?? '').toString(),
       lastSyncUnix: (json['last_sync_unix'] as num?)?.toInt(),
-      pendingOutboxCount: (json['pending_outbox_count'] as num?)?.toInt() ?? 0,
+      pendingOutboxCount: total,
+      pendingLocalOutboxCount: local ?? total,
+      pendingPublicOutboxCount: pub ?? 0,
       revokedOrClosed: json['revoked_or_closed'] == true,
       lastErrorCode: (errCode != null && errCode.isNotEmpty) ? errCode : null,
       isLiveNetworkEnabled: json['is_live_network_enabled'] == true,
@@ -2716,6 +2727,8 @@ class SyncStatusDto {
   final String activeBlossomUrl;
   final int? lastSyncUnix;
   final int pendingOutboxCount;
+  final int pendingLocalOutboxCount;
+  final int pendingPublicOutboxCount;
   final bool revokedOrClosed;
   final String? lastErrorCode;
   final bool isLiveNetworkEnabled;
@@ -2726,6 +2739,8 @@ class SyncStatusDto {
     String? activeBlossomUrl,
     int? lastSyncUnix,
     int? pendingOutboxCount,
+    int? pendingLocalOutboxCount,
+    int? pendingPublicOutboxCount,
     bool? revokedOrClosed,
     String? lastErrorCode,
     bool clearLastErrorCode = false,
@@ -2737,6 +2752,10 @@ class SyncStatusDto {
       activeBlossomUrl: activeBlossomUrl ?? this.activeBlossomUrl,
       lastSyncUnix: lastSyncUnix ?? this.lastSyncUnix,
       pendingOutboxCount: pendingOutboxCount ?? this.pendingOutboxCount,
+      pendingLocalOutboxCount:
+          pendingLocalOutboxCount ?? this.pendingLocalOutboxCount,
+      pendingPublicOutboxCount:
+          pendingPublicOutboxCount ?? this.pendingPublicOutboxCount,
       revokedOrClosed: revokedOrClosed ?? this.revokedOrClosed,
       lastErrorCode: clearLastErrorCode
           ? null
@@ -4545,6 +4564,8 @@ class AppNotificationItem {
     this.postId,
     this.claimId,
     this.courseId,
+    this.paymentRequestTarget,
+    this.paymentRequestSats,
   });
 
   final String id;
@@ -4560,6 +4581,11 @@ class AppNotificationItem {
   final String? postId;
   final String? claimId;
   final String? courseId;
+  final String? paymentRequestTarget;
+  final int? paymentRequestSats;
+
+  bool get hasPaymentRequest =>
+      paymentRequestTarget != null && paymentRequestTarget!.trim().isNotEmpty;
 }
 
 /// International Nostr profile search match returned by `search_international_profiles` (`ADR-0006` §14.3).
@@ -5013,4 +5039,379 @@ class AdminSignCompleteResult {
   final String? traceId;
 
   String? get targetSlug => dSlug;
+}
+
+// ---- Sprint J Wave 1 DTOs (`ADR-0006` §19 Amendment 12) ----
+
+/// Admin-only remote invite issuance result (`issue_admin_remote_invite`, `ADR-0006` §19.1 #2).
+class AdminRemoteInviteResult {
+  const AdminRemoteInviteResult({
+    required this.success,
+    required this.message,
+    this.inviteCode,
+    this.inviteUri,
+    this.targetRole = 'neighbor',
+    this.expiresAtUnix = 0,
+    this.maxUses = 1,
+    this.errorCode,
+    this.traceId,
+  });
+
+  final bool success;
+  final String message;
+  final String? inviteCode;
+  final String? inviteUri;
+  final String targetRole;
+  final int expiresAtUnix;
+  final int maxUses;
+  final String? errorCode;
+  final String? traceId;
+}
+
+/// Strictly `LocalCommunity`-scoped community member entry (`load_community_member_directory`,
+/// `ADR-0006` §19.1 #3, `R-03`, `A-P0-6`, `NEG-01`).
+class CommunityMemberEntry {
+  const CommunityMemberEntry({
+    required this.pubkey,
+    required this.npub,
+    required this.displayName,
+    this.handle,
+    this.pictureUrl,
+    this.lud16,
+    this.isVerifiedMerchant = false,
+    this.isCommunitySteward = false,
+  });
+
+  static CommunityMemberEntry? fromJson(Object? raw) {
+    if (raw is! Map<Object?, Object?>) return null;
+    final Map<String, dynamic> m = Map<String, dynamic>.from(raw);
+    final String pubkey = (m['pubkey'] ?? '').toString().trim();
+    if (pubkey.isEmpty) return null;
+    final String npub = (m['npub'] ?? '').toString().trim();
+    final String displayName = (m['display_name'] ?? '').toString().trim();
+    final String handle = (m['handle'] ?? '').toString().trim();
+    final String pictureUrl = (m['picture_url'] ?? '').toString().trim();
+    final String lud16 = (m['lud16'] ?? '').toString().trim();
+    return CommunityMemberEntry(
+      pubkey: pubkey,
+      npub: npub,
+      displayName: displayName.isNotEmpty
+          ? displayName
+          : (handle.isNotEmpty ? handle : 'Neighbor'),
+      handle: handle.isNotEmpty ? handle : null,
+      pictureUrl: pictureUrl.isNotEmpty ? pictureUrl : null,
+      lud16: lud16.isNotEmpty ? lud16 : null,
+      isVerifiedMerchant: m['is_verified_merchant'] == true,
+      isCommunitySteward: m['is_community_steward'] == true,
+    );
+  }
+
+  final String pubkey;
+  final String npub;
+  final String displayName;
+  final String? handle;
+  final String? pictureUrl;
+  final String? lud16;
+  final bool isVerifiedMerchant;
+  final bool isCommunitySteward;
+
+  bool get hasPaymentAddress => lud16 != null && lud16!.trim().isNotEmpty;
+}
+
+class CommunityMemberDirectoryResult {
+  const CommunityMemberDirectoryResult({
+    required this.success,
+    required this.communityName,
+    required this.members,
+    this.errorCode,
+    this.traceId,
+  });
+
+  final bool success;
+  final String communityName;
+  final List<CommunityMemberEntry> members;
+  final String? errorCode;
+  final String? traceId;
+}
+
+/// Privacy-preserving passive app update check result (`check_app_update`, `ADR-0006` §19.2 #1, `R-06`).
+class AppUpdateCheckResult {
+  const AppUpdateCheckResult({
+    required this.success,
+    this.updateAvailable = false,
+    this.latestVersion = '',
+    this.latestBuildNumber = 0,
+    this.downloadUrlArm64 = '',
+    this.downloadUrlArmeabi = '',
+    this.sha256Arm64 = '',
+    this.sha256Armeabi = '',
+    this.releaseNotesShort = '',
+    this.checkedAtUnix = 0,
+    this.errorCode,
+    this.traceId,
+  });
+
+  factory AppUpdateCheckResult.fromJson(
+    Map<String, dynamic> json, {
+    String? traceId,
+  }) {
+    return AppUpdateCheckResult(
+      success: true,
+      updateAvailable: json['update_available'] == true,
+      latestVersion: (json['latest_version'] ?? '').toString().trim(),
+      latestBuildNumber: (json['latest_build_number'] as num?)?.toInt() ?? 0,
+      downloadUrlArm64: (json['download_url_arm64'] ?? '').toString().trim(),
+      downloadUrlArmeabi:
+          (json['download_url_armeabi'] ?? '').toString().trim(),
+      sha256Arm64: (json['sha256_arm64'] ?? '').toString().trim(),
+      sha256Armeabi: (json['sha256_armeabi'] ?? '').toString().trim(),
+      releaseNotesShort: (json['release_notes_short'] ?? '').toString().trim(),
+      checkedAtUnix: (json['checked_at_unix'] as num?)?.toInt() ?? 0,
+      traceId: traceId,
+    );
+  }
+
+  final bool success;
+  final bool updateAvailable;
+  final String latestVersion;
+  final int latestBuildNumber;
+  final String downloadUrlArm64;
+  final String downloadUrlArmeabi;
+  final String sha256Arm64;
+  final String sha256Armeabi;
+  final String releaseNotesShort;
+  final int checkedAtUnix;
+  final String? errorCode;
+  final String? traceId;
+
+  String preferredDownloadUrl({bool preferArm64 = true}) {
+    if (preferArm64 && downloadUrlArm64.isNotEmpty) return downloadUrlArm64;
+    if (downloadUrlArmeabi.isNotEmpty) return downloadUrlArmeabi;
+    return downloadUrlArm64;
+  }
+
+  /// Derives the validated download host dynamically without hardcoding domain literals (`INV-M23-06`).
+  String get downloadHost {
+    final Uri? uri = Uri.tryParse(preferredDownloadUrl());
+    return (uri != null && uri.host.isNotEmpty) ? uri.host.toLowerCase() : '';
+  }
+}
+
+/// Typed result for 12-word Bitcoin-wallet-only restore (`restore_wallet_only_from_mnemonic`,
+/// `ADR-0006` §19.2 #3, `A-P0-4`, `SEC-SJ-05`).
+class WalletOnlyRestoreResult {
+  const WalletOnlyRestoreResult({
+    required this.success,
+    required this.message,
+    this.pubkeyHex,
+    this.npub,
+    this.walletBackupState = 'active',
+    this.nostrBackupConfirmed = false,
+    this.hasPersonalVault = false,
+    this.walletOnlyRestore = true,
+    this.errorCode,
+    this.traceId,
+  });
+
+  final bool success;
+  final String message;
+  final String? pubkeyHex;
+  final String? npub;
+  final String walletBackupState;
+  final bool nostrBackupConfirmed;
+  final bool hasPersonalVault;
+  final bool walletOnlyRestore;
+  final String? errorCode;
+  final String? traceId;
+}
+
+/// PIN-gated 12-word recovery reveal result (`reveal_recovery_mnemonic`, `ADR-0006` §19.2 #3, `SEC-SJ-05`).
+///
+/// Callers MUST invoke [wipeWords] on dismiss, lifecycle pause/inactive, or `dispose()`.
+class RecoveryMnemonicRevealResult {
+  RecoveryMnemonicRevealResult({
+    required this.success,
+    required this.message,
+    List<String> words = const <String>[],
+    this.errorCode,
+    this.traceId,
+  }) : _words = List<String>.of(words);
+
+  final bool success;
+  final String message;
+  final List<String> _words;
+  final String? errorCode;
+  final String? traceId;
+
+  List<String> get words => List<String>.unmodifiable(_words);
+
+  void wipeWords() {
+    for (int i = 0; i < _words.length; i++) {
+      _words[i] = '';
+    }
+    _words.clear();
+  }
+
+  @override
+  String toString() =>
+      'RecoveryMnemonicRevealResult(success: $success, wordCount: ${_words.length}, '
+      'errorCode: $errorCode)';
+}
+
+/// Live engagement counters for a Townsquare note (`hydrate_townsquare_engagement`, `R-10`).
+class TownsquareNoteEngagement {
+  const TownsquareNoteEngagement({
+    this.replyCount = 0,
+    this.repostCount = 0,
+    this.likeCount = 0,
+    this.zapTotalSats = 0,
+  });
+
+  factory TownsquareNoteEngagement.fromJson(Map<String, dynamic> json) {
+    return TownsquareNoteEngagement(
+      replyCount: (json['reply_count'] as num?)?.toInt() ?? 0,
+      repostCount: (json['repost_count'] as num?)?.toInt() ?? 0,
+      likeCount: (json['like_count'] as num?)?.toInt() ?? 0,
+      zapTotalSats: (json['zap_total_sats'] as num?)?.toInt() ?? 0,
+    );
+  }
+
+  final int replyCount;
+  final int repostCount;
+  final int likeCount;
+  final int zapTotalSats;
+}
+
+/// Bounded quoted-note preview (`max_quote_depth = 1`, `hydrate_townsquare_engagement`, `R-14`).
+class QuotedNotePreview {
+  const QuotedNotePreview({
+    required this.eventId,
+    required this.pubkey,
+    required this.authorName,
+    this.authorPictureUrl,
+    required this.contentPreview,
+    this.createdAtUnix = 0,
+  });
+
+  static QuotedNotePreview? fromJson(Object? raw) {
+    if (raw is! Map<Object?, Object?>) return null;
+    final Map<String, dynamic> m = Map<String, dynamic>.from(raw);
+    final String eventId = (m['event_id'] ?? '').toString().trim().toLowerCase();
+    final String pubkey = (m['pubkey'] ?? '').toString().trim().toLowerCase();
+    if (eventId.isEmpty || pubkey.isEmpty) return null;
+    final String authorName = (m['author_name'] ?? '').toString().trim();
+    final String pictureUrl = (m['author_picture_url'] ?? '').toString().trim();
+    final String preview = (m['content_preview'] ?? '').toString().trim();
+    return QuotedNotePreview(
+      eventId: eventId,
+      pubkey: pubkey,
+      authorName: authorName.isNotEmpty ? authorName : 'Neighbor',
+      authorPictureUrl: pictureUrl.isNotEmpty ? pictureUrl : null,
+      contentPreview: preview,
+      createdAtUnix: (m['created_at'] as num?)?.toInt() ?? 0,
+    );
+  }
+
+  final String eventId;
+  final String pubkey;
+  final String authorName;
+  final String? authorPictureUrl;
+  final String contentPreview;
+  final int createdAtUnix;
+}
+
+class TownsquareEngagementHydrationResult {
+  const TownsquareEngagementHydrationResult({
+    required this.success,
+    required this.scope,
+    this.engagement = const <String, TownsquareNoteEngagement>{},
+    this.quotedNotes = const <String, QuotedNotePreview>{},
+    this.errorCode,
+    this.traceId,
+  });
+
+  final bool success;
+  final String scope;
+  final Map<String, TownsquareNoteEngagement> engagement;
+  final Map<String, QuotedNotePreview> quotedNotes;
+  final String? errorCode;
+  final String? traceId;
+}
+
+/// Historical BTC/Fiat rate series (`load_bitcoin_rate_history`, `ADR-0006` §19.3 #2, `R-11`).
+class BitcoinRateHistoryResult {
+  const BitcoinRateHistoryResult({
+    required this.success,
+    required this.currency,
+    required this.timeframe,
+    this.points = const <RateHistoryPoint>[],
+    this.deltaBps,
+    this.isOfflineFallback = false,
+    this.suppressedSatsOnly = false,
+    this.errorCode,
+    this.traceId,
+  });
+
+  final bool success;
+  final String currency;
+  final String timeframe;
+  final List<RateHistoryPoint> points;
+  final int? deltaBps;
+  final bool isOfflineFallback;
+  final bool suppressedSatsOnly;
+  final String? errorCode;
+  final String? traceId;
+}
+
+/// Non-secret outbox queue metadata item (`inspect_outbox_queue`, `ADR-0006` §19.3 #5, `P1-7`).
+/// Contains ZERO event content, gift-wrap payloads, or zap memos!
+class OutboxQueueItem {
+  const OutboxQueueItem({
+    required this.outboxId,
+    required this.scope,
+    required this.kind,
+    required this.relayHost,
+    required this.attempts,
+    this.lastErrorCode,
+    required this.createdAtUnix,
+  });
+
+  static OutboxQueueItem? fromJson(Object? raw) {
+    if (raw is! Map<Object?, Object?>) return null;
+    final Map<String, dynamic> m = Map<String, dynamic>.from(raw);
+    final String outboxId = (m['outbox_id'] ?? '').toString().trim();
+    if (outboxId.isEmpty) return null;
+    final String err = (m['last_error_code'] ?? '').toString().trim();
+    return OutboxQueueItem(
+      outboxId: outboxId,
+      scope: (m['scope'] ?? 'local_community').toString().trim(),
+      kind: (m['kind'] as num?)?.toInt() ?? 0,
+      relayHost: (m['relay_host'] ?? '').toString().trim(),
+      attempts: (m['attempts'] as num?)?.toInt() ?? 0,
+      lastErrorCode: err.isNotEmpty ? err : null,
+      createdAtUnix: (m['created_at_unix'] as num?)?.toInt() ?? 0,
+    );
+  }
+
+  final String outboxId;
+  final String scope;
+  final int kind;
+  final String relayHost;
+  final int attempts;
+  final String? lastErrorCode;
+  final int createdAtUnix;
+}
+
+class OutboxInspectResult {
+  const OutboxInspectResult({
+    required this.success,
+    this.items = const <OutboxQueueItem>[],
+    this.errorCode,
+    this.traceId,
+  });
+
+  final bool success;
+  final List<OutboxQueueItem> items;
+  final String? errorCode;
+  final String? traceId;
 }

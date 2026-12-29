@@ -105,6 +105,26 @@ https://{$PCA_PLATFORM_DOMAIN:getkijiji.com} {
 		respond 404
 	}
 
+	# Signed Release Manifest (`/download/latest.json`, ADR-0006 §19.5 / SEC-SJ-07):
+	# Dedicated route so `@download_allowed` never permits arbitrary `.json` files.
+	@download_latest_json {
+		method GET HEAD
+		path /download/latest.json
+	}
+	handle @download_latest_json {
+		header {
+			Content-Type "application/json"
+			Cache-Control "public, max-age=300"
+			Content-Security-Policy "default-src 'none'; sandbox"
+			X-Content-Type-Options "nosniff"
+			Referrer-Policy "no-referrer"
+			Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		}
+		uri strip_prefix /download
+		root * /srv/download
+		file_server
+	}
+
 	@download_allowed {
 		method GET HEAD
 		path_regexp dl ^/download/[A-Za-z0-9][A-Za-z0-9._-]*\.(apk|txt|asc|minisig|sha256)$

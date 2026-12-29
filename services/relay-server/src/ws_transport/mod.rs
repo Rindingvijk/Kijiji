@@ -19,12 +19,13 @@ use crate::{
     },
     admission::{
         append_audit_log_in_tx, hash_validated_invite_code, issue_invite_in_tx,
-        parse_grantable_role_str, redeem_invite_in_tx_for_community, revoke_invite_in_tx,
-        steward_can_issue_role, AdmissionClaimRateLimiter, IssuedInviteOutput, RedeemInviteError,
+        issue_physical_qr_invite_in_tx, parse_grantable_role_str,
+        redeem_invite_in_tx_for_community, revoke_invite_in_tx, steward_can_issue_role,
+        AdmissionClaimRateLimiter, IssuedInviteOutput, PhysicalQrRateLimiter, RedeemInviteError,
         RevokeInviteError, ADMISSION_MAX_BODY_BYTES, DEFAULT_ADMISSION_INVITE_MAX_USES,
         DEFAULT_ADMISSION_INVITE_TTL_SECONDS, MAX_ADMISSION_AUTH_REPLAY_ENTRIES,
         MAX_ADMISSION_INVITE_TTL_SECONDS, MAX_ADMISSION_INVITE_USES,
-        MIN_ADMISSION_INVITE_TTL_SECONDS,
+        MIN_ADMISSION_INVITE_TTL_SECONDS, PHYSICAL_QR_MAX_BODY_BYTES,
     },
     auth_nip98::{verify_nip98_envelope_and_sig, Nip98ReplayCache},
     db::{BindParam, RelayDbPool, RelayRow},
@@ -1117,6 +1118,9 @@ pub struct RelayAppState {
     admission_auth_replay: Mutex<Nip98ReplayCache>,
     /// Dual bounded (`4_096` actors × `4_096` IPs, `5` failures / `900 s`) admission claim rate limiter (`SEC-M22B-SPEC-03`).
     admission_claim_limiter: Mutex<AdmissionClaimRateLimiter>,
+    /// Bounded volatile per-member sliding-window (`5 / 3_600 s`, `<= 4_096` pubkeys) rate limiter
+    /// strictly for `POST /api/v1/admission/physical-qr-invite` (`ADR-0006` §19.1 #1, `SEC-SJ-04`).
+    physical_qr_rate_limiter: Mutex<PhysicalQrRateLimiter>,
     /// Bounded RAM-only IP rate limiter for `/.well-known/nostr.json` & Mode A `/.well-known/lnurlp/{handle}` (`SEC-P4S5-07`).
     public_discovery_ip_limiter: Mutex<PublicIpRateLimiter>,
     /// Bounded RAM-only volatile 2nd-screen POS read-only display session store (`SEC-P4S6-SPEC-05`).
@@ -1335,6 +1339,7 @@ impl RelayAppState {
                 MAX_ADMISSION_AUTH_REPLAY_ENTRIES,
             )),
             admission_claim_limiter: Mutex::new(AdmissionClaimRateLimiter::new()),
+            physical_qr_rate_limiter: Mutex::new(PhysicalQrRateLimiter::new()),
             public_discovery_ip_limiter: Mutex::new(PublicIpRateLimiter::default()),
             pos_display_sessions: Mutex::new(PosDisplaySessionStore::default()),
             pos_display_ip_limiter: Mutex::new(PosDisplayIpRateLimiter::default()),
@@ -4046,6 +4051,8 @@ pub fn build_router(state: Arc<RelayAppState>) -> Router {
         post(admission_redeem_handler).layer(DefaultBodyLimit::max(ADMISSION_MAX_BODY_BYTES));
     let admission_invites_route = post(admission_create_invite_handler)
         .layer(DefaultBodyLimit::max(ADMISSION_MAX_BODY_BYTES));
+    let admission_physical_qr_route = post(admission_physical_qr_invite_handler)
+        .layer(DefaultBodyLimit::max(PHYSICAL_QR_MAX_BODY_BYTES));
     let admission_revoke_route = delete(admission_revoke_invite_handler);
     let storefront_me_route = put(crate::map_merchants::put_my_storefront_handler)
         .delete(crate::map_merchants::delete_my_storefront_handler)
@@ -4078,6 +4085,10 @@ pub fn build_router(state: Arc<RelayAppState>) -> Router {
         )
         .route("/api/v1/admission/redeem", admission_redeem_route)
         .route("/api/v1/admission/invites", admission_invites_route)
+        .route(
+            "/api/v1/admission/physical-qr-invite",
+            admission_physical_qr_route,
+        )
         .route(
             "/api/v1/admission/invites/{code_sha256}",
             admission_revoke_route,
@@ -9931,6 +9942,12 @@ struct AdmissionCreateInviteRequest {
     ttl_seconds: Option<u64>,
 }
 
+/// Strictly empty body contract for `POST /api/v1/admission/physical-qr-invite` (`SEC-SJ-04`):
+/// rejects any client-supplied `ttl_seconds`/`max_uses`/`target_role` override fail-closed.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdmissionPhysicalQrRequest {}
+
 /// Non-member live admission redemption (`POST /api/v1/admission/redeem`, `ARCH-M2S2B-001` §2.2):
 /// - Bounded `4 KiB` body & `4 KiB` pre-parse `X-Nostr-Auth` header (`SEC-M22B-SPEC-04`).
 /// - Dual bounded (`4_096` actors × `4_096` IPs, `5` failures / `900 s`) sliding-window rate limiter.
@@ -10287,6 +10304,179 @@ async fn admission_create_invite_handler(
         "max_uses": issued.max_uses,
         "expires_at_unix": issued.expires_at_unix,
         "invite_uri": issued.invite_uri.as_str(),
+    });
+    drop(issued);
+
+    attach_admission_security_headers((StatusCode::CREATED, Json(payload)).into_response())
+}
+
+/// Member 90-second single-use physical in-person QR invite issuance
+/// (`POST /api/v1/admission/physical-qr-invite`, `ADR-0006` §19.1 #1, `SEC-SJ-04`):
+/// - Member `NIP-98` (`kind:27235` + bounded `120 s` replay cache), body strictly `<= 1 KiB` (empty or `{}`).
+/// - Live DB `!is_banned` + tightened `can_role_issue_physical_qr` (`Neighbor | ProgramMember |
+///   VerifiedMerchant | Educator | Moderator | BoardAdmin | Owner` ONLY).
+/// - Bounded per-member rate limit (`<= 5 / 3_600 s`, `<= 4_096` map cap -> `429 RELAY_RATE_LIMITED`).
+/// - Server-hardcoded `90 s` TTL, `max_uses = 1`, `target_role = "neighbor"`, atomic revocation of prior
+///   active physical QR, partitioned active ceiling `500`, hash-chained `PHYSICAL_QR_INVITE_ISSUED`,
+///   `Zeroizing` `qr_uri`, `Cache-Control: no-store`, `0` raw invite/URI logs.
+async fn admission_physical_qr_invite_handler(
+    State(state): State<Arc<RelayAppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if body.len() > PHYSICAL_QR_MAX_BODY_BYTES {
+        return admission_err_response(
+            &state,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            ErrorCode::AdmissionInviteMalformed,
+        );
+    }
+
+    let body_sha = sha256_hex(&body);
+    let (caller_pk, _cached_roles) = match authenticate_nip98_for_origin_with_payload_code(
+        &headers,
+        &state,
+        &state.relay_https_origin,
+        "POST",
+        "/api/v1/admission/physical-qr-invite",
+        Some(&body_sha),
+        ErrorCode::RelayAuthChallengeFailed,
+    )
+    .await
+    {
+        Ok(ok) => ok,
+        Err(err) => {
+            record_nip98_auth_err(&state, "relay-server::admission", err.0);
+            return attach_admission_security_headers(err.into_response());
+        }
+    };
+
+    // Reject any client-supplied override fields fail-closed (only empty body or `{}` allowed)
+    if !body.is_empty()
+        && !body.iter().all(|b| b.is_ascii_whitespace())
+        && serde_json::from_slice::<AdmissionPhysicalQrRequest>(&body).is_err()
+    {
+        return admission_err_response(
+            &state,
+            StatusCode::BAD_REQUEST,
+            ErrorCode::AdmissionInviteMalformed,
+        );
+    }
+
+    // SEC-SJ-04: Authoritative live DB `!is_banned` & tightened `can_role_issue_physical_qr`
+    let member_row = match state
+        .pool
+        .fetch_optional(
+            "SELECT roles_json, is_banned FROM community_members WHERE pubkey_hex64 = ?1 LIMIT 1",
+            &[BindParam::Text(&caller_pk)],
+        )
+        .await
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            return admission_err_response(
+                &state,
+                StatusCode::FORBIDDEN,
+                ErrorCode::RelayMembershipDenied,
+            );
+        }
+        Err(_) => {
+            return admission_err_response(
+                &state,
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorCode::RelayUnreachable,
+            );
+        }
+    };
+    let is_banned = member_row.try_get_i32("is_banned").unwrap_or(1);
+    if is_banned != 0 {
+        return admission_err_response(
+            &state,
+            StatusCode::FORBIDDEN,
+            ErrorCode::RelayMembershipDenied,
+        );
+    }
+    let db_roles: Vec<CommunityRole> = member_row
+        .try_get_string("roles_json")
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    if !core_protocol_engine::workshop::can_role_issue_physical_qr(&db_roles) {
+        return admission_err_response(
+            &state,
+            StatusCode::FORBIDDEN,
+            ErrorCode::RelayChannelAclDenied,
+        );
+    }
+
+    let now = state.clock.now_unix();
+    let rate_allowed = state
+        .physical_qr_rate_limiter
+        .lock()
+        .is_ok_and(|mut lim| lim.try_consume(&caller_pk, now));
+    if !rate_allowed {
+        return admission_err_response(
+            &state,
+            StatusCode::TOO_MANY_REQUESTS,
+            ErrorCode::RelayRateLimited,
+        );
+    }
+
+    let _write_guard = state.audit_log_write_lock.lock().await;
+    let mut tx = match state.pool.begin_write_tx().await {
+        Ok(tx) => tx,
+        Err(_) => {
+            drop(_write_guard);
+            return admission_err_response(
+                &state,
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorCode::RelayUnreachable,
+            );
+        }
+    };
+
+    let issued = match issue_physical_qr_invite_in_tx(
+        &mut tx,
+        &caller_pk,
+        &state.relay_host,
+        now,
+        state.entropy.as_ref(),
+        "admission-physical-qr",
+    )
+    .await
+    {
+        Ok(out) => out,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            drop(_write_guard);
+            let status = match err.code {
+                ErrorCode::AdmissionInviteMalformed => StatusCode::BAD_REQUEST,
+                ErrorCode::RelayRateLimited => StatusCode::TOO_MANY_REQUESTS,
+                ErrorCode::RelayMembershipDenied | ErrorCode::RelayChannelAclDenied => {
+                    StatusCode::FORBIDDEN
+                }
+                _ => StatusCode::SERVICE_UNAVAILABLE,
+            };
+            return admission_err_response(&state, status, err.code);
+        }
+    };
+
+    if tx.commit().await.is_err() {
+        drop(_write_guard);
+        return admission_err_response(
+            &state,
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::RelayUnreachable,
+        );
+    }
+    drop(_write_guard);
+
+    let payload = serde_json::json!({
+        "qr_uri": issued.qr_uri.as_str(),
+        "token_preview": issued.token_preview.as_str(),
+        "issued_at_unix": issued.issued_at_unix,
+        "expires_at_unix": issued.expires_at_unix,
+        "ttl_seconds": issued.ttl_seconds,
     });
     drop(issued);
 

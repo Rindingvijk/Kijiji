@@ -2069,6 +2069,186 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     );
   }
 
+  /// Computes the exact JSON-escaped UTF-8 byte length for [src] (validating
+  /// strict printable ASCII when [asciiPrintableOnly] is true and forbidding NUL).
+  static int _escapedSecretUtf8Length(
+    Uint8List src, {
+    bool asciiPrintableOnly = false,
+  }) {
+    int total = 0;
+    for (int i = 0; i < src.length; i++) {
+      final int b = src[i];
+      if (b == 0x22 || b == 0x5C) {
+        total += 2;
+      } else if (asciiPrintableOnly) {
+        if (b < 0x20 || b > 0x7E) {
+          throw ArgumentError('PIN bytes must be printable ASCII');
+        }
+        total += 1;
+      } else if (b == 0x0A || b == 0x0D || b == 0x09) {
+        total += 2;
+      } else if (b == 0x00) {
+        throw ArgumentError('Secret buffer contains NUL byte');
+      } else {
+        total += 1;
+      }
+    }
+    return total;
+  }
+
+  /// Writes JSON-escaped bytes of [src] directly into pre-sized [dst] at [offset].
+  static int _writeEscapedSecretBytes(
+    Uint8List dst,
+    int offset,
+    Uint8List src, {
+    bool asciiPrintableOnly = false,
+  }) {
+    int pos = offset;
+    for (int i = 0; i < src.length; i++) {
+      final int b = src[i];
+      if (b == 0x22) {
+        dst[pos++] = 0x5C;
+        dst[pos++] = 0x22;
+      } else if (b == 0x5C) {
+        dst[pos++] = 0x5C;
+        dst[pos++] = 0x5C;
+      } else if (!asciiPrintableOnly && b == 0x0A) {
+        dst[pos++] = 0x5C;
+        dst[pos++] = 0x6E;
+      } else if (!asciiPrintableOnly && b == 0x0D) {
+        dst[pos++] = 0x5C;
+        dst[pos++] = 0x72;
+      } else if (!asciiPrintableOnly && b == 0x09) {
+        dst[pos++] = 0x5C;
+        dst[pos++] = 0x74;
+      } else {
+        dst[pos++] = b;
+      }
+    }
+    return pos;
+  }
+
+  /// Directly encodes `{"command":"<cmd>","pin":"<escaped-pin-bytes>"}` into ONE
+  /// exact pre-sized mutable [Uint8List] without growable [BytesBuilder] chunks or
+  /// immutable Dart `String` PIN copies (`SEC-SJ-01`, `LOW-SJ-W1-03`).
+  static Uint8List _buildSinglePinCommandUtf8Bytes({
+    required String command,
+    required Uint8List pinBytes,
+    String? slotWire,
+  }) {
+    final String prefixStr = slotWire != null
+        ? '{"command":${jsonEncode(command)},"slot":${jsonEncode(slotWire)},"spend_pin":"'
+        : '{"command":${jsonEncode(command)},"pin":"';
+    final Uint8List prefix = Uint8List.fromList(utf8.encode(prefixStr));
+    final int escapedPinLen =
+        _escapedSecretUtf8Length(pinBytes, asciiPrintableOnly: true);
+    final Uint8List out = Uint8List(prefix.length + escapedPinLen + 2);
+    int pos = 0;
+    out.setRange(pos, pos + prefix.length, prefix);
+    pos += prefix.length;
+    pos = _writeEscapedSecretBytes(
+      out,
+      pos,
+      pinBytes,
+      asciiPrintableOnly: true,
+    );
+    out[pos++] = 0x22;
+    out[pos++] = 0x7D;
+    return out;
+  }
+
+  /// Directly encodes `restore_wallet_only_from_mnemonic` into ONE exact pre-sized
+  /// mutable [Uint8List] with zero growable [BytesBuilder] retention or Dart `String`
+  /// secret copies (`SEC-SJ-05`, `LOW-SJ-W1-03`).
+  static Uint8List _buildRestoreWalletOnlyUtf8Bytes({
+    required Uint8List spendPinBytes,
+    required Uint8List mnemonicBytes,
+  }) {
+    final Uint8List prefix = Uint8List.fromList(
+      utf8.encode('{"command":"restore_wallet_only_from_mnemonic","spend_pin":"'),
+    );
+    final Uint8List mid = Uint8List.fromList(
+      utf8.encode('","wallet_mnemonic":"'),
+    );
+    final int escapedPinLen = _escapedSecretUtf8Length(spendPinBytes);
+    final int escapedMnemonicLen = _escapedSecretUtf8Length(mnemonicBytes);
+    final Uint8List out = Uint8List(
+      prefix.length + escapedPinLen + mid.length + escapedMnemonicLen + 2,
+    );
+    int pos = 0;
+    out.setRange(pos, pos + prefix.length, prefix);
+    pos += prefix.length;
+    pos = _writeEscapedSecretBytes(out, pos, spendPinBytes);
+    out.setRange(pos, pos + mid.length, mid);
+    pos += mid.length;
+    pos = _writeEscapedSecretBytes(out, pos, mnemonicBytes);
+    out[pos++] = 0x22;
+    out[pos++] = 0x7D;
+    return out;
+  }
+
+  /// Unlocks Personal or Shop Spend PIN strictly from mutable UTF-8 [pinBytes] via
+  /// `dispatchUtf8Bytes` without ever creating an immutable Dart `String` (`SEC-SJ-01`).
+  @override
+  WalletOperationResult unlockSpendPinBytes(
+    Uint8List pinBytes, {
+    ProfileSlot slot = ProfileSlot.personal,
+  }) {
+    _ensureOpen();
+    final String effectiveTraceId = 'dart-ffi-pin-bytes-${_cmdCounter++}';
+    Uint8List? cmdUtf8;
+    try {
+      cmdUtf8 = _buildSinglePinCommandUtf8Bytes(
+        command: slot == ProfileSlot.shop
+            ? 'unlock_shop_spend_pin'
+            : 'unlock_spend_pin',
+        pinBytes: pinBytes,
+      );
+      final Map<String, dynamic> resp = _lib.dispatchUtf8Bytes(
+        _handle,
+        cmdUtf8,
+        effectiveTraceId,
+      );
+      if (resp['status'] == 'ok') {
+        if (slot == ProfileSlot.personal && !_publicRelaysSyncedToRust) {
+          try {
+            _hydrateOrSeedPublicRelaysFromRust();
+          } on Object {
+            // Non-fatal; sync will retry.
+          }
+        }
+        applyCompileTimeSparkApiKeyIfNeeded(this);
+        return WalletOperationResult(
+          success: true,
+          message: (resp['message'] as String?) ?? 'Spend PIN unlocked.',
+          traceId: effectiveTraceId,
+        );
+      }
+      final ({
+        String code,
+        String message,
+        String? traceId,
+        String? pendingConfirmTargetSha256,
+      }) err = _extractError(resp);
+      return WalletOperationResult(
+        success: false,
+        errorCode: err.code,
+        message: err.message,
+        traceId: err.traceId ?? effectiveTraceId,
+      );
+    } on Object {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'PIN_LOCKED_COOLDOWN',
+        message: 'Enter a valid Spend PIN.',
+        traceId: effectiveTraceId,
+      );
+    } finally {
+      AppRuntimeFacade.zeroizeByteBuffer(pinBytes);
+      AppRuntimeFacade.zeroizeByteBuffer(cmdUtf8);
+    }
+  }
+
   /// Test-harness-only incoming settled sats credit (`test-ffi-harness`).
   @visibleForTesting
   Map<String, dynamic> creditSettledReceiveForTest({
@@ -2656,9 +2836,12 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       'command': 'sync_wallet_balance',
       'slot': slot.wireName,
     };
-    final Map<String, dynamic> resp = isLiveNetworkEnabled
-        ? await _dispatchAsyncJsonCommand(cmd, traceId)
-        : _lib.dispatch(_handle, cmd, traceId);
+    // R-13 (`SEC-SJ-09`): Route wallet balance sync off the UI thread through
+    // the existing `_RustFfiWorkerIsolate` + `_inFlightFfiOps` barrier!
+    final Map<String, dynamic> resp = await _dispatchAsyncJsonCommand(
+      cmd,
+      traceId,
+    );
     if (resp['status'] == 'ok') {
       final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
       if (dto != null) {
@@ -2840,8 +3023,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     );
   }
 
-  @override
-  WalletOperationResult executeSendPayment(
+  ({Map<String, dynamic> cmd, String key, String traceId})
+      _prepareExecuteSendPaymentCmd(
     String target,
     int amountSats, {
     String memo = '',
@@ -2884,11 +3067,15 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       if (maxFeeSats != null) 'max_fee_sats': maxFeeSats,
       if (confirmedDustExitWarning) 'confirmed_dust_exit_warning': true,
     };
-    final Map<String, dynamic> resp = _lib.dispatch(
-      _handle,
-      cmd,
-      traceId,
-    );
+    return (cmd: cmd, key: key, traceId: traceId);
+  }
+
+  WalletOperationResult _parseExecuteSendPaymentResp(
+    Map<String, dynamic> resp, {
+    required String target,
+    required String key,
+    required String traceId,
+  }) {
     if (resp['status'] == 'ok') {
       final String activeCommId = _cachedActiveCommunity?.id ?? 'kijiji-local';
       final CrossCommunitySwitchHint? switchHint =
@@ -2928,7 +3115,89 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   }
 
   @override
-  WalletOperationResult sendNip57Zap({
+  WalletOperationResult executeSendPayment(
+    String target,
+    int amountSats, {
+    String memo = '',
+    String? merchantPubkey,
+    int? relayPayoutTargetUpdatedAtUnix,
+    String? confirmedTargetSha256,
+    String? idempotencyKey,
+    ProfileSlot slot = ProfileSlot.personal,
+    bool confirmedShopWallet = false,
+    int? maxFeeSats,
+    bool confirmedDustExitWarning = false,
+  }) {
+    final ({Map<String, dynamic> cmd, String key, String traceId}) prepared =
+        _prepareExecuteSendPaymentCmd(
+      target,
+      amountSats,
+      memo: memo,
+      merchantPubkey: merchantPubkey,
+      relayPayoutTargetUpdatedAtUnix: relayPayoutTargetUpdatedAtUnix,
+      confirmedTargetSha256: confirmedTargetSha256,
+      idempotencyKey: idempotencyKey,
+      slot: slot,
+      confirmedShopWallet: confirmedShopWallet,
+      maxFeeSats: maxFeeSats,
+      confirmedDustExitWarning: confirmedDustExitWarning,
+    );
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      prepared.cmd,
+      prepared.traceId,
+    );
+    return _parseExecuteSendPaymentResp(
+      resp,
+      target: target,
+      key: prepared.key,
+      traceId: prepared.traceId,
+    );
+  }
+
+  /// Non-blocking payment dispatch (`R-13`, `SEC-SJ-09`): routes strictly through
+  /// `_dispatchAsyncJsonCommand` (existing `_RustFfiWorkerIsolate` + `_inFlightFfiOps` barrier).
+  @override
+  Future<WalletOperationResult> executeSendPaymentAsync(
+    String target,
+    int amountSats, {
+    String memo = '',
+    String? merchantPubkey,
+    int? relayPayoutTargetUpdatedAtUnix,
+    String? confirmedTargetSha256,
+    String? idempotencyKey,
+    ProfileSlot slot = ProfileSlot.personal,
+    bool confirmedShopWallet = false,
+    int? maxFeeSats,
+    bool confirmedDustExitWarning = false,
+  }) async {
+    final ({Map<String, dynamic> cmd, String key, String traceId}) prepared =
+        _prepareExecuteSendPaymentCmd(
+      target,
+      amountSats,
+      memo: memo,
+      merchantPubkey: merchantPubkey,
+      relayPayoutTargetUpdatedAtUnix: relayPayoutTargetUpdatedAtUnix,
+      confirmedTargetSha256: confirmedTargetSha256,
+      idempotencyKey: idempotencyKey,
+      slot: slot,
+      confirmedShopWallet: confirmedShopWallet,
+      maxFeeSats: maxFeeSats,
+      confirmedDustExitWarning: confirmedDustExitWarning,
+    );
+    final Map<String, dynamic> resp = await _dispatchAsyncJsonCommand(
+      prepared.cmd,
+      prepared.traceId,
+    );
+    return _parseExecuteSendPaymentResp(
+      resp,
+      target: target,
+      key: prepared.key,
+      traceId: prepared.traceId,
+    );
+  }
+
+  ({Map<String, dynamic> cmd, String traceId}) _prepareSendNip57ZapCmd({
     required String recipientPubkey,
     required String recipientLud16,
     required int amountSats,
@@ -2996,8 +3265,16 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         'relay_payout_target_updated_at_unix': relayPayoutTargetUpdatedAtUnix,
       if (maxFeeSats != null) 'max_fee_sats': maxFeeSats,
     };
+    return (cmd: cmd, traceId: traceId);
+  }
 
-    final Map<String, dynamic> resp = _lib.dispatch(_handle, cmd, traceId);
+  WalletOperationResult _parseSendNip57ZapResp(
+    Map<String, dynamic> resp, {
+    required String recipientLud16,
+    required int amountSats,
+    required String? targetEventId,
+    required String traceId,
+  }) {
     if (resp['status'] == 'ok') {
       final String? rawPayload = resp['message'] as String?;
       final Map<String, dynamic>? dto = _tryDecodeJsonMap(rawPayload);
@@ -3051,6 +3328,103 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       message: err.message,
       pendingConfirmTargetSha256: err.pendingConfirmTargetSha256,
       traceId: err.traceId ?? traceId,
+    );
+  }
+
+  @override
+  WalletOperationResult sendNip57Zap({
+    required String recipientPubkey,
+    required String recipientLud16,
+    required int amountSats,
+    required String scope,
+    String? originScope,
+    String? targetEventId,
+    String? targetAddress,
+    String? channelScope,
+    String comment = '',
+    bool isShopSlot = false,
+    int? relayPayoutTargetUpdatedAtUnix,
+    String? confirmedTargetSha256,
+    String? idempotencyKey,
+    int? maxFeeSats,
+  }) {
+    final ({Map<String, dynamic> cmd, String traceId}) prepared =
+        _prepareSendNip57ZapCmd(
+      recipientPubkey: recipientPubkey,
+      recipientLud16: recipientLud16,
+      amountSats: amountSats,
+      scope: scope,
+      originScope: originScope,
+      targetEventId: targetEventId,
+      targetAddress: targetAddress,
+      channelScope: channelScope,
+      comment: comment,
+      isShopSlot: isShopSlot,
+      relayPayoutTargetUpdatedAtUnix: relayPayoutTargetUpdatedAtUnix,
+      confirmedTargetSha256: confirmedTargetSha256,
+      idempotencyKey: idempotencyKey,
+      maxFeeSats: maxFeeSats,
+    );
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      prepared.cmd,
+      prepared.traceId,
+    );
+    return _parseSendNip57ZapResp(
+      resp,
+      recipientLud16: recipientLud16,
+      amountSats: amountSats,
+      targetEventId: targetEventId,
+      traceId: prepared.traceId,
+    );
+  }
+
+  /// Non-blocking NIP-57 Zap dispatch (`R-13`, `SEC-SJ-09`): routes strictly through
+  /// `_dispatchAsyncJsonCommand` (existing `_RustFfiWorkerIsolate` + `_inFlightFfiOps` barrier).
+  @override
+  Future<WalletOperationResult> sendNip57ZapAsync({
+    required String recipientPubkey,
+    required String recipientLud16,
+    required int amountSats,
+    required String scope,
+    String? originScope,
+    String? targetEventId,
+    String? targetAddress,
+    String? channelScope,
+    String comment = '',
+    bool isShopSlot = false,
+    int? relayPayoutTargetUpdatedAtUnix,
+    String? confirmedTargetSha256,
+    String? idempotencyKey,
+    int? maxFeeSats,
+  }) async {
+    final ({Map<String, dynamic> cmd, String traceId}) prepared =
+        _prepareSendNip57ZapCmd(
+      recipientPubkey: recipientPubkey,
+      recipientLud16: recipientLud16,
+      amountSats: amountSats,
+      scope: scope,
+      originScope: originScope,
+      targetEventId: targetEventId,
+      targetAddress: targetAddress,
+      channelScope: channelScope,
+      comment: comment,
+      isShopSlot: isShopSlot,
+      relayPayoutTargetUpdatedAtUnix: relayPayoutTargetUpdatedAtUnix,
+      confirmedTargetSha256: confirmedTargetSha256,
+      idempotencyKey: idempotencyKey,
+      maxFeeSats: maxFeeSats,
+    );
+    final Map<String, dynamic> resp = await _dispatchAsyncJsonCommand(
+      prepared.cmd,
+      prepared.traceId,
+    );
+    return _parseSendNip57ZapResp(
+      resp,
+      recipientLud16: recipientLud16,
+      amountSats: amountSats,
+      targetEventId: targetEventId,
+      traceId: prepared.traceId,
     );
   }
 
@@ -5122,9 +5496,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   bool get canPublishMerchantDeals => loadActiveMemberRoles().any((String r) {
         final String norm = r.trim().toLowerCase();
         return norm == 'verified_merchant' ||
-            norm == 'shop_manager' ||
-            norm == 'owner' ||
-            norm == 'board_admin';
+            norm == 'merchant_owner' ||
+            norm == 'shop_manager';
       });
 
   ChatGroupModel _parseChatGroupMap(Map<String, dynamic> m) {
@@ -6495,15 +6868,16 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       );
     }
 
-    // 2. Own Shop profile if created (never emit unprovisioned placeholder shop!).
-    final bool hasOwnCreatedShop = _cachedShopProfile != null &&
+    // 2. Own Shop profile strictly when caller holds an authoritative merchant role
+    // AND has a configured storefront/shop vault (`R-07`: `Owner != VerifiedMerchant`).
+    final bool hasOwnCreatedShop = _hasCachedMerchantOrStaffRole() &&
+        _cachedShopProfile != null &&
         _cachedShopProfile!.pubkey.trim().isNotEmpty &&
         _cachedShopProfile!.pubkey.trim().toLowerCase() !=
             FakeAppRuntimeFacade.defaultShopPubkey &&
         (_cachedHasShopVault ||
             (_provisionedShopPubkey != null &&
-                _provisionedShopPubkey!.trim().isNotEmpty) ||
-            _hasCachedMerchantOrStaffRole());
+                _provisionedShopPubkey!.trim().isNotEmpty));
     if (hasOwnCreatedShop) {
       final UserProfileModel shop = _cachedShopProfile!;
       final String shopPkLower = shop.pubkey.trim().toLowerCase();
@@ -7596,12 +7970,23 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
 
   @override
   String buildPosDisplayShareUrl({
-    String baseOrigin = 'https://pay.kijiji.example',
-  }) =>
-      AppRuntimeFacade.buildShareUrlForPosDisplay(
-        baseOrigin,
-        loadPosDisplayState().displayToken,
-      );
+    String? baseOrigin,
+  }) {
+    final CommunitySummaryModel? active = _cachedActiveCommunity;
+    final String fallbackDomain =
+        (active != null &&
+                active.isJoined &&
+                active.lnurlDomain.trim().isNotEmpty &&
+                AppRuntimeFacade.isValidPublicFqdn(active.lnurlDomain.trim()) &&
+                !AppRuntimeFacade.isPlaceholderRelayUrl(active.lnurlDomain))
+            ? active.lnurlDomain.trim().toLowerCase()
+            : platformLnurlDomain;
+    return AppRuntimeFacade.buildShareUrlForPosDisplay(
+      baseOrigin ?? 'https://$fallbackDomain',
+      loadPosDisplayState().displayToken,
+      fallbackDomain: fallbackDomain,
+    );
+  }
 
   @override
   void pairWebViaNip46({required String encryptionScheme}) {
@@ -7927,8 +8312,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
               ? _localSyncProfileToPublicNostrOverride!
               : ((map['sync_profile_to_public_nostr'] as bool?) ??
                   (isOwnProfile
-                      ? (_cachedPersonalSyncProfileToPublicNostr ?? true)
-                      : true))),
+                      ? (_cachedPersonalSyncProfileToPublicNostr ?? false)
+                      : false))),
     );
   }
 
@@ -10335,7 +10720,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         rawDms
             .map(_tryDecodeJsonMap)
             .whereType<Map<String, dynamic>>()
-            .map(_parseDmMap),
+            .map(_parseDmMap)
+            .where((PrivateDmMessage m) => !isClassroomProgressEnvelope(m.body)),
       );
     if (peerPubkey == null || peerPubkey.trim().isEmpty) {
       return List<PrivateDmMessage>.unmodifiable(_cachedPrivateDms);
@@ -12775,15 +13161,10 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     );
   }
 
-  @override
-  PhysicalQrInviteResult issuePhysicalQrInvite() {
-    _ensureOpen();
-    final String traceId = 'dart-ffi-workshop-pqr-${_cmdCounter++}';
-    final Map<String, dynamic> resp = _lib.dispatch(
-      _handle,
-      const <String, dynamic>{'command': 'issue_physical_qr_invite'},
-      traceId,
-    );
+  PhysicalQrInviteResult _parsePhysicalQrInviteResponse(
+    Map<String, dynamic> resp,
+    String traceId,
+  ) {
     if (resp['status'] == 'ok') {
       final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
       final String? qrPayload = _nonEmptyString(dto?['qr_payload']);
@@ -12814,6 +13195,47 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       message: err.message,
       traceId: err.traceId ?? traceId,
     );
+  }
+
+  @override
+  PhysicalQrInviteResult issuePhysicalQrInvite() {
+    _ensureOpen();
+    final String traceId = 'dart-ffi-workshop-pqr-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      const <String, dynamic>{'command': 'issue_physical_qr_invite'},
+      traceId,
+    );
+    return _parsePhysicalQrInviteResponse(resp, traceId);
+  }
+
+  /// Non-blocking worker-isolated physical QR invite issuance (`CR-SJ-B4`) so
+  /// live relay admission HTTP round-trips NEVER freeze the Flutter UI thread.
+  @override
+  Future<PhysicalQrInviteResult> issuePhysicalQrInviteAsync() async {
+    _ensureOpen();
+    final String traceId = 'dart-ffi-workshop-pqr-async-${_cmdCounter++}';
+    try {
+      final Map<String, dynamic> resp = await _dispatchAsyncJsonCommand(
+        const <String, dynamic>{'command': 'issue_physical_qr_invite'},
+        traceId,
+      );
+      return _parsePhysicalQrInviteResponse(resp, traceId);
+    } on RuntimeCommandException catch (e) {
+      return PhysicalQrInviteResult(
+        success: false,
+        errorCode: e.errorCode,
+        message: e.message,
+        traceId: e.traceId ?? traceId,
+      );
+    } on Object {
+      return PhysicalQrInviteResult(
+        success: false,
+        errorCode: 'RELAY_UNREACHABLE',
+        message: 'Could not reach the community relay to issue an invite QR.',
+        traceId: traceId,
+      );
+    }
   }
 
   @override
@@ -13699,5 +14121,619 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       redactionVerified: false,
       traceId: err.traceId ?? traceId,
     );
+  }
+
+  // ---- Sprint J Wave 1 Commands (`ADR-0006` §19 Amendment 12, `0` New C-ABI Exports) ----
+
+  @override
+  bool isAuthoritativeMerchantOnly(UserProfileModel profile) {
+    if (profile.isVerifiedMerchant) return true;
+    final String pkLower = profile.pubkey.trim().toLowerCase();
+    if (pkLower.isNotEmpty) {
+      if (_cachedHasShopVault &&
+          _hasCachedMerchantOrStaffRole() &&
+          _cachedShopProfile != null &&
+          _cachedShopProfile!.pubkey.trim().toLowerCase() == pkLower) {
+        return true;
+      }
+      if (_isPubkeyCorroboratedVerifiedMerchant(pkLower)) {
+        return true;
+      }
+    }
+    return AppRuntimeFacade.isAuthoritativeMerchantOnlyProfile(profile);
+  }
+
+  @override
+  bool get canIssueAdminRemoteInvites {
+    final Set<String> roles = loadActiveMemberRoles()
+        .map((String r) => r.trim().toLowerCase())
+        .where((String r) => r.isNotEmpty)
+        .toSet();
+    return roles.contains('owner') ||
+        roles.contains('board_admin') ||
+        roles.contains('moderator');
+  }
+
+  @override
+  List<String> get grantableAdminInviteRoles {
+    final Set<String> roles = loadActiveMemberRoles()
+        .map((String r) => r.trim().toLowerCase())
+        .where((String r) => r.isNotEmpty)
+        .toSet();
+    if (roles.contains('owner') || roles.contains('board_admin')) {
+      return const <String>[
+        'neighbor',
+        'probation_member',
+        'educator',
+        'program_member',
+        'verified_merchant',
+      ];
+    }
+    if (roles.contains('moderator')) {
+      return const <String>['neighbor', 'probation_member'];
+    }
+    return const <String>[];
+  }
+
+  @override
+  Future<AdminRemoteInviteResult> issueAdminRemoteInvite({
+    required String targetRole,
+    required int ttlSeconds,
+    int maxUses = 1,
+  }) async {
+    _ensureOpen();
+    _guardNoNul(targetRole, 'targetRole');
+    final String traceId = 'dart-ffi-admin-inv-${_cmdCounter++}';
+    try {
+      final Map<String, dynamic> resp = await _dispatchAsyncJsonCommand(
+        <String, dynamic>{
+          'command': 'issue_admin_remote_invite',
+          'target_role': targetRole.trim().toLowerCase(),
+          'ttl_seconds': ttlSeconds,
+          'max_uses': maxUses,
+        },
+        traceId,
+      );
+      final Map<String, dynamic> dto = _parseOkJsonPayload(resp, traceId);
+      return AdminRemoteInviteResult(
+        success: true,
+        inviteCode: _nonEmptyString(dto['invite_code']),
+        inviteUri: _nonEmptyString(dto['invite_uri']),
+        targetRole: _nonEmptyString(dto['target_role']) ?? targetRole,
+        expiresAtUnix: (dto['expires_at_unix'] as num?)?.toInt() ?? 0,
+        maxUses: (dto['max_uses'] as num?)?.toInt() ?? maxUses,
+        message: 'Admin invite code generated.',
+        traceId: traceId,
+      );
+    } on RuntimeCommandException catch (e) {
+      return AdminRemoteInviteResult(
+        success: false,
+        errorCode: e.errorCode,
+        message: e.message,
+        traceId: e.traceId ?? traceId,
+      );
+    } on Object {
+      return AdminRemoteInviteResult(
+        success: false,
+        errorCode: 'RELAY_UNREACHABLE',
+        message: 'Could not reach your community server to generate an invite code.',
+        traceId: traceId,
+      );
+    }
+  }
+
+  @override
+  Future<CommunityMemberDirectoryResult> loadCommunityMemberDirectory() async {
+    _ensureOpen();
+    final String traceId = 'dart-ffi-member-dir-${_cmdCounter++}';
+    try {
+      final Map<String, dynamic> resp = await _dispatchAsyncJsonCommand(
+        const <String, dynamic>{'command': 'load_community_member_directory'},
+        traceId,
+      );
+      final Map<String, dynamic> dto = _parseOkJsonPayload(resp, traceId);
+      final List<CommunityMemberEntry> members = <CommunityMemberEntry>[];
+      final Object? rawList = dto['members'];
+      if (rawList is List<dynamic>) {
+        for (final dynamic item in rawList) {
+          final CommunityMemberEntry? entry = CommunityMemberEntry.fromJson(item);
+          if (entry != null) members.add(entry);
+        }
+      }
+      return CommunityMemberDirectoryResult(
+        success: true,
+        communityName: _nonEmptyString(dto['community_name']) ??
+            (_cachedActiveCommunity?.name ?? 'Community'),
+        members: List<CommunityMemberEntry>.unmodifiable(members),
+        traceId: traceId,
+      );
+    } on RuntimeCommandException catch (e) {
+      return CommunityMemberDirectoryResult(
+        success: false,
+        communityName: _cachedActiveCommunity?.name ?? 'Community',
+        members: const <CommunityMemberEntry>[],
+        errorCode: e.errorCode,
+        traceId: e.traceId ?? traceId,
+      );
+    } on Object {
+      return CommunityMemberDirectoryResult(
+        success: false,
+        communityName: _cachedActiveCommunity?.name ?? 'Community',
+        members: const <CommunityMemberEntry>[],
+        errorCode: 'RELAY_UNREACHABLE',
+        traceId: traceId,
+      );
+    }
+  }
+
+  @override
+  Future<AppUpdateCheckResult> checkAppUpdate({
+    required String currentVersion,
+    required int currentBuildNumber,
+    bool forceRefresh = false,
+  }) async {
+    _ensureOpen();
+    _guardNoNul(currentVersion, 'currentVersion');
+    final String traceId = 'dart-ffi-update-${_cmdCounter++}';
+    try {
+      final Map<String, dynamic> resp = await _dispatchAsyncJsonCommand(
+        <String, dynamic>{
+          'command': 'check_app_update',
+          'current_version': currentVersion.trim(),
+          'current_build_number': currentBuildNumber,
+          'force_refresh': forceRefresh,
+        },
+        traceId,
+      );
+      final Map<String, dynamic> dto = _parseOkJsonPayload(resp, traceId);
+      return AppUpdateCheckResult.fromJson(dto, traceId: traceId);
+    } on RuntimeCommandException catch (e) {
+      return AppUpdateCheckResult(
+        success: false,
+        errorCode: e.errorCode,
+        traceId: e.traceId ?? traceId,
+      );
+    } on Object {
+      return AppUpdateCheckResult(
+        success: false,
+        errorCode: 'RELAY_UNREACHABLE',
+        traceId: traceId,
+      );
+    }
+  }
+
+  @override
+  Future<WalletOnlyRestoreResult> restoreWalletOnlyFromMnemonic({
+    required Uint8List mnemonicBytes,
+    required Uint8List spendPinBytes,
+  }) async {
+    _ensureOpen();
+    final String traceId = 'dart-ffi-wallet-only-${_cmdCounter++}';
+    if (isWebSurface) {
+      AppRuntimeFacade.zeroizeByteBuffer(mnemonicBytes);
+      AppRuntimeFacade.zeroizeByteBuffer(spendPinBytes);
+      return WalletOnlyRestoreResult(
+        success: false,
+        errorCode: 'KEYSTORE_UNAVAILABLE',
+        message: 'Wallet recovery is only supported on the mobile app.',
+        traceId: traceId,
+      );
+    }
+    Uint8List? cmdUtf8;
+    try {
+      cmdUtf8 = _buildRestoreWalletOnlyUtf8Bytes(
+        spendPinBytes: spendPinBytes,
+        mnemonicBytes: mnemonicBytes,
+      );
+      final Map<String, dynamic> resp = await _dispatchAsyncUtf8Bytes(
+        cmdUtf8,
+        traceId,
+      );
+      final Map<String, dynamic> dto = _parseOkJsonPayload(resp, traceId);
+      final String? pubkeyHex = _nonEmptyString(dto['pubkey_hex']);
+      if (pubkeyHex != null) {
+        _provisionedPubkey = pubkeyHex;
+      }
+      applyCompileTimeSparkApiKeyIfNeeded(this);
+      try {
+        _refreshProfileStateFromRust();
+      } on Object {
+        // Non-fatal; next frame refreshes profile state.
+      }
+      return WalletOnlyRestoreResult(
+        success: true,
+        message: 'Bitcoin wallet restored with a fresh Kijiji profile.',
+        pubkeyHex: pubkeyHex,
+        npub: _nonEmptyString(dto['npub']),
+        walletBackupState:
+            _nonEmptyString(dto['wallet_backup_state']) ?? 'active',
+        nostrBackupConfirmed: dto['nostr_backup_confirmed'] == true,
+        hasPersonalVault: dto['has_personal_vault'] == true,
+        walletOnlyRestore: dto['wallet_only_restore'] != false,
+        traceId: traceId,
+      );
+    } on RuntimeCommandException catch (e) {
+      return WalletOnlyRestoreResult(
+        success: false,
+        errorCode: e.errorCode,
+        message: e.message,
+        traceId: e.traceId ?? traceId,
+      );
+    } on Object {
+      return WalletOnlyRestoreResult(
+        success: false,
+        errorCode: 'KEYSTORE_UNAVAILABLE',
+        message: 'Could not restore wallet right now. Please try again.',
+        traceId: traceId,
+      );
+    } finally {
+      AppRuntimeFacade.zeroizeByteBuffer(mnemonicBytes);
+      AppRuntimeFacade.zeroizeByteBuffer(spendPinBytes);
+      AppRuntimeFacade.zeroizeByteBuffer(cmdUtf8);
+    }
+  }
+
+  @override
+  Future<RecoveryMnemonicRevealResult> revealRecoveryMnemonic({
+    ProfileSlot slot = ProfileSlot.personal,
+    required Uint8List spendPinBytes,
+  }) async {
+    _ensureOpen();
+    final String traceId = 'dart-ffi-reveal-mnemonic-${_cmdCounter++}';
+    if (isWebSurface) {
+      AppRuntimeFacade.zeroizeByteBuffer(spendPinBytes);
+      return RecoveryMnemonicRevealResult(
+        success: false,
+        errorCode: 'KEYSTORE_UNAVAILABLE',
+        message: 'Recovery words are stored only on your mobile device.',
+        traceId: traceId,
+      );
+    }
+    Uint8List? cmdUtf8;
+    try {
+      cmdUtf8 = _buildSinglePinCommandUtf8Bytes(
+        command: 'reveal_recovery_mnemonic',
+        pinBytes: spendPinBytes,
+        slotWire: slot.wireName,
+      );
+      final Map<String, dynamic> resp = await _dispatchAsyncUtf8Bytes(
+        cmdUtf8,
+        traceId,
+      );
+      final Map<String, dynamic> dto = _parseOkJsonPayload(resp, traceId);
+      final List<String> words = (dto['words'] is List<dynamic>)
+          ? (dto['words'] as List<dynamic>)
+              .map((dynamic w) => w.toString().trim())
+              .where((String w) => w.isNotEmpty)
+              .toList(growable: false)
+          : const <String>[];
+      if (words.length != 12) {
+        return RecoveryMnemonicRevealResult(
+          success: false,
+          errorCode: 'KEYSTORE_UNAVAILABLE',
+          message: 'Recovery words could not be loaded.',
+          traceId: traceId,
+        );
+      }
+      return RecoveryMnemonicRevealResult(
+        success: true,
+        message: 'Recovery words loaded.',
+        words: words,
+        traceId: traceId,
+      );
+    } on RuntimeCommandException catch (e) {
+      return RecoveryMnemonicRevealResult(
+        success: false,
+        errorCode: e.errorCode,
+        message: e.message,
+        traceId: e.traceId ?? traceId,
+      );
+    } on Object {
+      return RecoveryMnemonicRevealResult(
+        success: false,
+        errorCode: 'PIN_LOCKED_COOLDOWN',
+        message: 'Could not verify your Spend PIN.',
+        traceId: traceId,
+      );
+    } finally {
+      AppRuntimeFacade.zeroizeByteBuffer(spendPinBytes);
+      AppRuntimeFacade.zeroizeByteBuffer(cmdUtf8);
+    }
+  }
+
+  @override
+  Future<TownsquareEngagementHydrationResult> hydrateTownsquareEngagement({
+    required TownsquareScope scope,
+    required List<String> eventIds,
+    List<String> quotedEventIds = const <String>[],
+  }) async {
+    _ensureOpen();
+    final String traceId = 'dart-ffi-ts-hydrate-${_cmdCounter++}';
+    final String scopeWire = scope == TownsquareScope.international
+        ? 'public_international'
+        : 'local_community';
+    final List<String> cleanIds = eventIds
+        .map((String s) => s.trim().toLowerCase())
+        .where((String s) => RegExp(r'^[0-9a-f]{64}$').hasMatch(s))
+        .take(40)
+        .toList(growable: false);
+    final List<String> cleanQuoted = quotedEventIds
+        .map((String s) => s.trim().toLowerCase())
+        .where((String s) => RegExp(r'^[0-9a-f]{64}$').hasMatch(s))
+        .take(20)
+        .toList(growable: false);
+    if (cleanIds.isEmpty && cleanQuoted.isEmpty) {
+      return TownsquareEngagementHydrationResult(
+        success: true,
+        scope: scopeWire,
+        traceId: traceId,
+      );
+    }
+    try {
+      final Map<String, dynamic> resp = await _dispatchAsyncJsonCommand(
+        <String, dynamic>{
+          'command': 'hydrate_townsquare_engagement',
+          'scope': scopeWire,
+          'event_ids': cleanIds,
+          'quoted_event_ids': cleanQuoted,
+        },
+        traceId,
+      );
+      final Map<String, dynamic> dto = _parseOkJsonPayload(resp, traceId);
+      final Map<String, TownsquareNoteEngagement> engagement =
+          <String, TownsquareNoteEngagement>{};
+      final Object? rawEng = dto['engagement'];
+      if (rawEng is Map<Object?, Object?>) {
+        for (final MapEntry<Object?, Object?> e in rawEng.entries) {
+          final String id = (e.key ?? '').toString().trim().toLowerCase();
+          final Map<String, dynamic>? m = _tryDecodeJsonMap(e.value);
+          if (id.isNotEmpty && m != null) {
+            engagement[id] = TownsquareNoteEngagement.fromJson(m);
+          }
+        }
+      }
+      final Map<String, QuotedNotePreview> quoted =
+          <String, QuotedNotePreview>{};
+      final Object? rawQuoted = dto['quoted_notes'];
+      if (rawQuoted is Map<Object?, Object?>) {
+        for (final MapEntry<Object?, Object?> e in rawQuoted.entries) {
+          final String id = (e.key ?? '').toString().trim().toLowerCase();
+          final QuotedNotePreview? preview = QuotedNotePreview.fromJson(e.value);
+          if (id.isNotEmpty && preview != null) {
+            quoted[id] = preview;
+          }
+        }
+      }
+      return TownsquareEngagementHydrationResult(
+        success: true,
+        scope: _nonEmptyString(dto['scope']) ?? scopeWire,
+        engagement:
+            Map<String, TownsquareNoteEngagement>.unmodifiable(engagement),
+        quotedNotes: Map<String, QuotedNotePreview>.unmodifiable(quoted),
+        traceId: traceId,
+      );
+    } on RuntimeCommandException catch (e) {
+      return TownsquareEngagementHydrationResult(
+        success: false,
+        scope: scopeWire,
+        errorCode: e.errorCode,
+        traceId: e.traceId ?? traceId,
+      );
+    } on Object {
+      return TownsquareEngagementHydrationResult(
+        success: false,
+        scope: scopeWire,
+        errorCode: 'RELAY_UNREACHABLE',
+        traceId: traceId,
+      );
+    }
+  }
+
+  @override
+  Future<BitcoinRateHistoryResult> loadBitcoinRateHistory({
+    required String currency,
+    required String timeframe,
+    bool forceRefresh = false,
+  }) async {
+    _ensureOpen();
+    _guardNoNul(currency, 'currency');
+    _guardNoNul(timeframe, 'timeframe');
+    final String traceId = 'dart-ffi-rate-hist-${_cmdCounter++}';
+    final String cleanCur = currency.trim().toUpperCase();
+    final String cleanTf = timeframe.trim().toLowerCase();
+    if (_cachedFiatDisplaySuppressedByUser || cleanCur == 'SATS_ONLY') {
+      return BitcoinRateHistoryResult(
+        success: true,
+        currency: 'SATS_ONLY',
+        timeframe: cleanTf,
+        suppressedSatsOnly: true,
+        traceId: traceId,
+      );
+    }
+    try {
+      final Map<String, dynamic> resp = await _dispatchAsyncJsonCommand(
+        <String, dynamic>{
+          'command': 'load_bitcoin_rate_history',
+          'currency': cleanCur,
+          'timeframe': cleanTf,
+          'force_refresh': forceRefresh,
+        },
+        traceId,
+      );
+      final Map<String, dynamic> dto = _parseOkJsonPayload(resp, traceId);
+      final List<RateHistoryPoint> points = <RateHistoryPoint>[];
+      final Object? rawPoints = dto['points'] ?? dto['series'] ?? dto['rate_history'];
+      if (rawPoints is List<dynamic>) {
+        for (final dynamic entry in rawPoints) {
+          final Map<String, dynamic>? m = _tryDecodeJsonMap(entry);
+          if (m == null) continue;
+          final int ts = (m['timestamp_unix'] as num?)?.toInt() ?? 0;
+          final int satsX100 =
+              (m['sats_per_fiat_major_x100'] as num?)?.toInt() ?? 0;
+          if (ts > 0 && satsX100 > 0) {
+            points.add(
+              RateHistoryPoint(
+                timestampUnix: ts,
+                satsPerFiatMajorX100: satsX100,
+              ),
+            );
+          }
+        }
+      }
+      final String resolvedCur = _nonEmptyString(dto['currency']) ?? cleanCur;
+      return BitcoinRateHistoryResult(
+        success: true,
+        currency: resolvedCur,
+        timeframe: _nonEmptyString(dto['timeframe']) ?? cleanTf,
+        points: List<RateHistoryPoint>.unmodifiable(points),
+        deltaBps: (dto['delta_bps'] as num?)?.toInt(),
+        isOfflineFallback: dto['is_offline_fallback'] == true,
+        suppressedSatsOnly: dto['suppressed_sats_only'] == true ||
+            resolvedCur.trim().toUpperCase() == 'SATS_ONLY',
+        traceId: traceId,
+      );
+    } on RuntimeCommandException catch (e) {
+      return BitcoinRateHistoryResult(
+        success: false,
+        currency: cleanCur,
+        timeframe: cleanTf,
+        isOfflineFallback: true,
+        errorCode: e.errorCode,
+        traceId: e.traceId ?? traceId,
+      );
+    } on Object {
+      return BitcoinRateHistoryResult(
+        success: false,
+        currency: cleanCur,
+        timeframe: cleanTf,
+        isOfflineFallback: true,
+        errorCode: 'RELAY_UNREACHABLE',
+        traceId: traceId,
+      );
+    }
+  }
+
+  @override
+  WalletOperationResult provisionShopWallet(String initialShopPin) {
+    _ensureOpen();
+    final String traceId = 'dart-ffi-shop-prov-${_cmdCounter++}';
+    if (isWebSurface) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'KEYSTORE_UNAVAILABLE',
+        message: 'Shop wallet setup requires the mobile app.',
+        traceId: traceId,
+      );
+    }
+    if (!isValidSpendPinFormat(initialShopPin)) {
+      return WalletOperationResult(
+        success: false,
+        errorCode: 'PIN_LOCKED_COOLDOWN',
+        message: 'Choose a Shop Spend PIN between 4 and 12 digits.',
+        traceId: traceId,
+      );
+    }
+    final Map<String, dynamic> resp = provisionShopAccount(
+      initialShopPin,
+      traceId: traceId,
+    );
+    if (resp['status'] == 'ok') {
+      try {
+        _refreshProfileStateFromRust();
+      } on Object {
+        // Non-fatal; next frame refreshes profile state.
+      }
+      return WalletOperationResult(
+        success: true,
+        invoiceOrReceipt: resp['message']?.toString(),
+        message: 'Shop Wallet created cleanly.',
+        traceId: traceId,
+      );
+    }
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
+    return WalletOperationResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+      traceId: err.traceId ?? traceId,
+    );
+  }
+
+  @override
+  Future<OutboxInspectResult> inspectOutboxQueue() async {
+    _ensureOpen();
+    final String traceId = 'dart-ffi-outbox-inspect-${_cmdCounter++}';
+    try {
+      final Map<String, dynamic> resp = await _dispatchAsyncJsonCommand(
+        const <String, dynamic>{'command': 'inspect_outbox_queue'},
+        traceId,
+      );
+      final Map<String, dynamic> dto = _parseOkJsonPayload(resp, traceId);
+      final List<OutboxQueueItem> items = <OutboxQueueItem>[];
+      final Object? rawItems = dto['items'] ?? dto['outbox_items'];
+      if (rawItems is List<dynamic>) {
+        for (final dynamic entry in rawItems) {
+          final OutboxQueueItem? parsed = OutboxQueueItem.fromJson(entry);
+          if (parsed != null) items.add(parsed);
+        }
+      }
+      return OutboxInspectResult(
+        success: true,
+        items: List<OutboxQueueItem>.unmodifiable(items),
+        traceId: traceId,
+      );
+    } on RuntimeCommandException catch (e) {
+      return OutboxInspectResult(
+        success: false,
+        errorCode: e.errorCode,
+        traceId: e.traceId ?? traceId,
+      );
+    } on Object {
+      return OutboxInspectResult(
+        success: false,
+        errorCode: 'RELAY_UNREACHABLE',
+        traceId: traceId,
+      );
+    }
+  }
+
+  @override
+  Future<SimpleActionResult> clearOutboxItem(String outboxId) async {
+    _ensureOpen();
+    _guardNoNul(outboxId, 'outboxId');
+    final String traceId = 'dart-ffi-outbox-clear-${_cmdCounter++}';
+    try {
+      await _dispatchAsyncJsonCommand(
+        <String, dynamic>{
+          'command': 'clear_outbox_item',
+          'outbox_id': outboxId.trim(),
+        },
+        traceId,
+      );
+      return SimpleActionResult(
+        success: true,
+        message: 'Queued item cleared.',
+        traceId: traceId,
+      );
+    } on RuntimeCommandException catch (e) {
+      return SimpleActionResult(
+        success: false,
+        errorCode: e.errorCode,
+        message: e.message,
+        traceId: e.traceId ?? traceId,
+      );
+    } on Object {
+      return SimpleActionResult(
+        success: false,
+        errorCode: 'RELAY_UNREACHABLE',
+        message: 'Could not clear queued item right now.',
+        traceId: traceId,
+      );
+    }
   }
 }

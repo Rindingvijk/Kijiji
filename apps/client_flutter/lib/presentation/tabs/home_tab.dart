@@ -21,6 +21,7 @@ import '../../l10n/app_strings.dart';
 import '../theme.dart';
 import '../widgets/blossom_image.dart';
 import '../widgets/empty_state_sticker.dart';
+import '../widgets/spark_network_badge.dart';
 import '../widgets/stift_icon.dart';
 
 class HomeTabBody extends StatefulWidget {
@@ -40,6 +41,9 @@ class HomeTabBody extends StatefulWidget {
     this.onOpenDms,
     this.onOpenClassroomLesson,
     this.onRefreshFiatRate,
+    this.availableUpdate,
+    this.onDownloadUpdate,
+    this.onDismissUpdate,
   });
 
   final HomeSnapshot snapshot;
@@ -56,6 +60,9 @@ class HomeTabBody extends StatefulWidget {
   final VoidCallback? onOpenDms;
   final ValueChanged<String>? onOpenClassroomLesson;
   final VoidCallback? onRefreshFiatRate;
+  final AppUpdateCheckResult? availableUpdate;
+  final VoidCallback? onDownloadUpdate;
+  final VoidCallback? onDismissUpdate;
 
   @override
   State<HomeTabBody> createState() => _HomeTabBodyState();
@@ -63,6 +70,34 @@ class HomeTabBody extends StatefulWidget {
 
 class _HomeTabBodyState extends State<HomeTabBody> {
   int _selectedAgendaDayOffset = 0;
+  String? _selectedRateTimeframe;
+  BitcoinRateHistoryResult? _loadedRateHistory;
+  bool _loadingRateHistory = false;
+
+  Future<void> _selectRateTimeframe(String timeframe, String currency) async {
+    final AppRuntimeFacade? facade = widget.facade;
+    if (facade == null || _loadingRateHistory) return;
+    setState(() {
+      _selectedRateTimeframe = timeframe;
+      _loadingRateHistory = true;
+    });
+    try {
+      final BitcoinRateHistoryResult res = await facade.loadBitcoinRateHistory(
+        currency: currency,
+        timeframe: timeframe,
+      );
+      if (!mounted) return;
+      setState(() {
+        _loadedRateHistory = res;
+        _loadingRateHistory = false;
+      });
+    } on Object {
+      if (!mounted) return;
+      setState(() {
+        _loadingRateHistory = false;
+      });
+    }
+  }
 
   List<HomeTileModel> _resolveTiles() {
     if (widget.homeTiles != null) {
@@ -122,6 +157,28 @@ class _HomeTabBodyState extends State<HomeTabBody> {
         return ListView(
           padding: const EdgeInsetsDirectional.fromSTEB(16, 16, 16, 116),
           children: <Widget>[
+            // A-P0-7: Compact network badge on Home strictly when running on Regtest
+            if (widget.snapshot.walletBackendMode.trim().toLowerCase() ==
+                'live_spark_regtest')
+              Padding(
+                padding: const EdgeInsets.only(bottom: 10),
+                child: Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: SparkNetworkBadge(
+                    key: const Key('home_regtest_network_badge'),
+                    walletBackendMode: widget.snapshot.walletBackendMode,
+                    language: widget.language,
+                    compact: true,
+                  ),
+                ),
+              ),
+            // R-06 (`DC-SJ-06`): Calm passive update banner on `#EEFBF9` with `#0A6E63` ink
+            if (widget.availableUpdate != null &&
+                widget.availableUpdate!.updateAvailable)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 12),
+                child: _buildUpdateBanner(widget.availableUpdate!),
+              ),
             if (widget.connectivity != ConnectivityState.online)
               Padding(
                 padding: const EdgeInsets.only(bottom: 12),
@@ -179,6 +236,118 @@ class _HomeTabBodyState extends State<HomeTabBody> {
       case NextClassroomLessonHomeTile():
         return _buildClassroomGuideCard(tile);
     }
+  }
+
+  Widget _buildUpdateBanner(AppUpdateCheckResult update) {
+    final String title = AppStrings.t(widget.language, 'update_available_title')
+        .replaceAll('{version}', update.latestVersion);
+    final String host = update.downloadHost.isNotEmpty
+        ? update.downloadHost
+        : (widget.facade?.platformLnurlDomain ?? '');
+    return Semantics(
+      liveRegion: true,
+      child: BorderlessCard(
+        key: const Key('home_app_update_banner'),
+        color: KijijiTokens.statusPositiveTint,
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                const Padding(
+                  padding: EdgeInsets.only(top: 1),
+                  child: KijijiStiftIcon(
+                    StiftIconId.download,
+                    size: 20,
+                    color: KijijiTokens.statusPositiveInk,
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text(
+                        title,
+                        style: const TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w800,
+                          color: KijijiTokens.statusPositiveInk,
+                        ),
+                      ),
+                      if (update.releaseNotesShort.isNotEmpty) ...<Widget>[
+                        const SizedBox(height: 3),
+                        Text(
+                          update.releaseNotesShort,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 12.5,
+                            color: KijijiTokens.inkPrimary,
+                            height: 1.35,
+                          ),
+                        ),
+                      ],
+                      if (host.isNotEmpty) ...<Widget>[
+                        const SizedBox(height: 2),
+                        Directionality(
+                          textDirection: TextDirection.ltr,
+                          child: Text(
+                            host,
+                            key: const Key('home_app_update_host'),
+                            style: const TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w700,
+                              color: KijijiTokens.statusPositiveInk,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: <Widget>[
+                FilledButton.icon(
+                  key: const Key('home_update_download_btn'),
+                  style: FilledButton.styleFrom(
+                    minimumSize: const Size(44, 44),
+                    backgroundColor: KijijiTokens.statusPositiveInk,
+                    foregroundColor: Colors.white,
+                  ),
+                  onPressed: widget.onDownloadUpdate,
+                  icon: const KijijiStiftIcon(
+                    StiftIconId.download,
+                    size: 16,
+                    color: Colors.white,
+                  ),
+                  label: Text(AppStrings.t(widget.language, 'update_download')),
+                ),
+                OutlinedButton(
+                  key: const Key('home_update_dismiss_btn'),
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(44, 44),
+                    foregroundColor: KijijiTokens.statusPositiveInk,
+                    side: const BorderSide(
+                      color: KijijiTokens.statusPositiveInk,
+                    ),
+                  ),
+                  onPressed: widget.onDismissUpdate,
+                  child: Text(AppStrings.t(widget.language, 'update_dismiss')),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   Widget _buildBackupRequiredTile(BackupRequiredHomeTile tile) {
@@ -559,10 +728,28 @@ class _HomeTabBodyState extends State<HomeTabBody> {
             tile.satsPerFiatMajorX100 <= 0)
         ? null
         : (1000 * 100) ~/ tile.satsPerFiatMajorX100;
+    final BitcoinRateHistoryResult? activeHist =
+        (!userSatsOnly && !isSuppressed24h && _selectedRateTimeframe != null)
+            ? _loadedRateHistory
+            : null;
+    final List<RateHistoryPoint> displayPoints =
+        (activeHist != null && activeHist.points.length >= 2)
+            ? activeHist.points
+            : tile.rateHistory;
     final bool hasRealSparkline =
-        !userSatsOnly && !isSuppressed24h && tile.rateHistory.length >= 2;
-    final int? deltaBps =
-        hasRealSparkline ? tile.rateDeltaBps : null;
+        !userSatsOnly && !isSuppressed24h && displayPoints.length >= 2;
+    final int? deltaBps = hasRealSparkline
+        ? (activeHist?.deltaBps ?? tile.rateDeltaBps)
+        : null;
+    final bool showCachedNote =
+        activeHist != null && activeHist.isOfflineFallback;
+    final String trendDirectionLabel = deltaBps == null
+        ? 'Rate trend unavailable'
+        : (deltaBps > 0
+            ? 'Up ${_formatDeltaBps(deltaBps)}'
+            : (deltaBps < 0
+                ? 'Down ${_formatDeltaBps(deltaBps)}'
+                : 'Flat 0.0%'));
 
     final Widget rateColumn = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -586,29 +773,50 @@ class _HomeTabBodyState extends State<HomeTabBody> {
               ),
             ),
             if (deltaBps != null)
-              Container(
-                key: const Key('home_rate_delta_pill'),
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 7,
-                  vertical: 3,
-                ),
-                decoration: BoxDecoration(
-                  color: deltaBps >= 0
-                      ? KijijiTokens.statusPositiveTint
-                      : KijijiTokens.statusDangerTint,
-                  borderRadius: BorderRadius.circular(999),
-                ),
-                child: Text(
-                  _formatDeltaBps(deltaBps),
-                  maxLines: 1,
-                  softWrap: false,
-                  style: TextStyle(
-                    fontSize: 10.5,
-                    fontWeight: FontWeight.w800,
+              Semantics(
+                label: 'Bitcoin rate $trendDirectionLabel',
+                child: Container(
+                  key: const Key('home_rate_delta_pill'),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 7,
+                    vertical: 3,
+                  ),
+                  decoration: BoxDecoration(
                     color: deltaBps >= 0
-                        ? KijijiTokens.statusPositiveInk
-                        : KijijiTokens.statusDanger,
-                    fontFeatures: KijijiTokens.tabularFigures,
+                        ? KijijiTokens.statusPositiveTint
+                        : KijijiTokens.statusDangerTint,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Directionality(
+                    textDirection: TextDirection.ltr,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        KijijiStiftIcon(
+                          deltaBps >= 0
+                              ? StiftIconId.trendingUp
+                              : StiftIconId.arrowDown,
+                          size: 11,
+                          color: deltaBps >= 0
+                              ? KijijiTokens.statusPositiveInk
+                              : KijijiTokens.statusDanger,
+                        ),
+                        const SizedBox(width: 3),
+                        Text(
+                          _formatDeltaBps(deltaBps),
+                          maxLines: 1,
+                          softWrap: false,
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w800,
+                            color: deltaBps >= 0
+                                ? KijijiTokens.statusPositiveInk
+                                : KijijiTokens.statusDanger,
+                            fontFeatures: KijijiTokens.tabularFigures,
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ),
@@ -699,12 +907,16 @@ class _HomeTabBodyState extends State<HomeTabBody> {
               ),
             ),
           if (hasRealSparkline)
-            SizedBox(
-              width: double.infinity,
-              height: isStaleAmber ? 28 : (isHalfWidth ? 42 : 36),
-              child: CustomPaint(
-                key: const Key('home_rate_sparkline'),
-                painter: _RateSparklinePainter(points: tile.rateHistory),
+            Semantics(
+              label:
+                  'Bitcoin price chart (${_selectedRateTimeframe?.toUpperCase() ?? '24H'}), $trendDirectionLabel',
+              child: SizedBox(
+                width: double.infinity,
+                height: isStaleAmber ? 28 : (isHalfWidth ? 42 : 36),
+                child: CustomPaint(
+                  key: const Key('home_rate_sparkline'),
+                  painter: _RateSparklinePainter(points: displayPoints),
+                ),
               ),
             )
           else
@@ -716,7 +928,7 @@ class _HomeTabBodyState extends State<HomeTabBody> {
                   KijijiStiftIcon(
                     StiftIconId.bitcoin,
                     size: 16,
-                    color: KijijiTokens.accentBitcoin,
+                    color: KijijiTokens.accentBitcoinInk,
                   ),
                   SizedBox(width: 6),
                   Expanded(
@@ -734,24 +946,196 @@ class _HomeTabBodyState extends State<HomeTabBody> {
                 ],
               ),
             ),
-          SizedBox(height: isHalfWidth ? 8 : 6),
-          Directionality(
-            textDirection: TextDirection.ltr,
-            child: Text(
-              fiatFor1000 != null
-                  ? '1k sats ≈ ${formatGroupedInt(fiatFor1000)} ${tile.fiatCurrency}'
-                  : 'Rate unavailable',
-              key: const Key('price_fiat_ltr'),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: isNarrow && isHalfWidth ? 12 : 13.5,
-                fontWeight: FontWeight.w800,
-                color: KijijiTokens.inkPrimary,
-                fontFeatures: KijijiTokens.tabularFigures,
+          if (showCachedNote)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(
+                AppStrings.t(widget.language, 'cached_rate_note'),
+                key: const Key('home_rate_cached_note'),
+                style: const TextStyle(
+                  fontSize: 10.5,
+                  fontWeight: FontWeight.w700,
+                  color: KijijiTokens.inkSecondary,
+                ),
               ),
             ),
-          ),
+          SizedBox(height: isHalfWidth ? 8 : 4),
+          // R-11 (`DC-SJ-06`, Design Blocker #2): On-demand `1W` / `1M` / `1Y` historical chips
+          // with explicit `Semantics(button: true, selected: ...)` and `>= 44×44dp` touch targets!
+          if (!isHalfWidth && !hasRealSparkline && widget.facade != null)
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: <Widget>[
+                Expanded(
+                  child: Directionality(
+                    textDirection: TextDirection.ltr,
+                    child: Text(
+                      fiatFor1000 != null
+                          ? '1k sats ≈ ${formatGroupedInt(fiatFor1000)} ${tile.fiatCurrency}'
+                          : 'Rate unavailable',
+                      key: const Key('price_fiat_ltr'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w800,
+                        color: KijijiTokens.inkPrimary,
+                        fontFeatures: KijijiTokens.tabularFigures,
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Directionality(
+                  textDirection: TextDirection.ltr,
+                  child: Wrap(
+                    key: const Key('home_rate_timeframe_row'),
+                    spacing: 4,
+                    runSpacing: 4,
+                    children: <String>['1w', '1m', '1y'].map((String tf) {
+                      final bool selected = _selectedRateTimeframe == tf;
+                      return Semantics(
+                        button: true,
+                        selected: selected,
+                        label: AppStrings.t(
+                          widget.language,
+                          'rate_timeframe_$tf',
+                        ),
+                        child: Material(
+                          color: selected
+                              ? KijijiTokens.surfaceEspresso
+                              : KijijiTokens.surfacePaper,
+                          borderRadius: BorderRadius.circular(10),
+                          clipBehavior: Clip.antiAlias,
+                          child: InkWell(
+                            key: Key('home_rate_tf_$tf'),
+                            onTap: _loadingRateHistory
+                                ? null
+                                : () => _selectRateTimeframe(
+                                      tf,
+                                      tile.fiatCurrency,
+                                    ),
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(
+                                minHeight: 44,
+                                minWidth: 44,
+                              ),
+                              child: Center(
+                                widthFactor: 1.0,
+                                heightFactor: 1.0,
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                  ),
+                                  child: Text(
+                                    tf.toUpperCase(),
+                                    maxLines: 1,
+                                    softWrap: false,
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w800,
+                                      fontFeatures: KijijiTokens.tabularFigures,
+                                      color: selected
+                                          ? Colors.white
+                                          : KijijiTokens.inkPrimary,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      );
+                    }).toList(growable: false),
+                  ),
+                ),
+              ],
+            )
+          else ...<Widget>[
+            Directionality(
+              textDirection: TextDirection.ltr,
+              child: Text(
+                fiatFor1000 != null
+                    ? '1k sats ≈ ${formatGroupedInt(fiatFor1000)} ${tile.fiatCurrency}'
+                    : 'Rate unavailable',
+                key: const Key('price_fiat_ltr'),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: isNarrow && isHalfWidth ? 12 : 13.5,
+                  fontWeight: FontWeight.w800,
+                  color: KijijiTokens.inkPrimary,
+                  fontFeatures: KijijiTokens.tabularFigures,
+                ),
+              ),
+            ),
+            if (widget.facade != null) ...<Widget>[
+              const SizedBox(height: 6),
+              Directionality(
+                textDirection: TextDirection.ltr,
+                child: Wrap(
+                  key: const Key('home_rate_timeframe_row'),
+                  spacing: 4,
+                  runSpacing: 4,
+                  children: <String>['1w', '1m', '1y'].map((String tf) {
+                    final bool selected = _selectedRateTimeframe == tf;
+                    return Semantics(
+                      button: true,
+                      selected: selected,
+                      label: AppStrings.t(
+                        widget.language,
+                        'rate_timeframe_$tf',
+                      ),
+                      child: Material(
+                        color: selected
+                            ? KijijiTokens.surfaceEspresso
+                            : KijijiTokens.surfacePaper,
+                        borderRadius: BorderRadius.circular(10),
+                        clipBehavior: Clip.antiAlias,
+                        child: InkWell(
+                          key: Key('home_rate_tf_$tf'),
+                          onTap: _loadingRateHistory
+                              ? null
+                              : () => _selectRateTimeframe(
+                                    tf,
+                                    tile.fiatCurrency,
+                                  ),
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(
+                              minHeight: 44,
+                              minWidth: 44,
+                            ),
+                            child: Center(
+                              widthFactor: 1.0,
+                              heightFactor: 1.0,
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                ),
+                                child: Text(
+                                  tf.toUpperCase(),
+                                  maxLines: 1,
+                                  softWrap: false,
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w800,
+                                    fontFeatures: KijijiTokens.tabularFigures,
+                                    color: selected
+                                        ? Colors.white
+                                        : KijijiTokens.inkPrimary,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    );
+                  }).toList(growable: false),
+                ),
+              ),
+            ],
+          ],
         ],
       ],
     );

@@ -39,9 +39,10 @@ use core_types::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 #[cfg(feature = "live-relay-tls")]
 use std::sync::Arc;
@@ -114,12 +115,29 @@ pub const ADMIN_SIGN_REQUESTS_TIMEOUT: Duration = Duration::from_secs(10);
 pub const TOWNSQUARE_REPORT_SIGNAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Single end-to-end deadline for public BTC fiat exchange rates (`6 s`, `H1`).
 pub const FIAT_RATES_TIMEOUT: Duration = Duration::from_secs(6);
+/// Hard response body cap for `GET https://<platform_domain>/download/latest.json` (`4 KiB`, `SEC-SJ-07`).
+pub const APP_UPDATE_MANIFEST_MAX_BODY_BYTES: usize = 4 * 1024;
+/// Single end-to-end deadline for privacy-preserving app update check (`6 s`, `SEC-SJ-07`).
+pub const APP_UPDATE_TIMEOUT: Duration = Duration::from_secs(6);
+/// Hard response body cap for historical BTC/USD rate charts (`64 KiB`, `SEC-SJ-08`).
+pub const BTC_RATE_HISTORY_MAX_BODY_BYTES: usize = 64 * 1024;
+/// Single end-to-end deadline for historical BTC/USD chart fetch (`6 s`, `SEC-SJ-08`).
+pub const BTC_RATE_HISTORY_TIMEOUT: Duration = Duration::from_secs(6);
+/// Maximum downsampled points returned per historical BTC rate series (`48`, `SEC-SJ-08`).
+pub const BTC_RATE_HISTORY_MAX_POINTS: usize = 48;
+/// Maximum plain-text length of `release_notes_short` in `latest.json` (`280` chars, `SEC-SJ-07`).
+pub const APP_UPDATE_RELEASE_NOTES_MAX_CHARS: usize = 280;
 /// Single end-to-end deadline for Blossom upload/download (`30 s`, `SEC-M22-04`).
 pub const BLOSSOM_TIMEOUT: Duration = Duration::from_secs(30);
 
 const COINBASE_RATES_HOST: &str = "api.coinbase.com";
 #[cfg(feature = "live-relay-tls")]
 const COINBASE_RATES_PATH: &str = "/v2/exchange-rates?currency=BTC";
+const BLOCKCHAIN_INFO_CHARTS_HOST: &str = "api.blockchain.info";
+#[cfg(feature = "live-relay-tls")]
+const COINBASE_EXCHANGE_CANDLES_HOST: &str = "api.exchange.coinbase.com";
+#[cfg(feature = "live-relay-tls")]
+const COINBASE_EXCHANGE_CANDLES_PATH: &str = "/products/BTC-USD/candles?granularity=86400";
 const PUBLIC_FIAT_RATES_ALLOWLIST: &[&str] = &[
     "USD", "EUR", "KES", "TZS", "UGX", "ZAR", "NGN", "GHS", "XOF", "PKR", "GBP", "CAD", "BRL",
     "MXN",
@@ -1975,6 +1993,766 @@ pub fn parse_platform_nip05_delete_http_response(
                 .with_detail("platform NIP-05 DELETE endpoint returned unexpected HTTP status"),
         ),
     }
+}
+
+// =========================================================================
+// Sprint J (`ADR-0006` §19): Physical QR, Admin Invites, App Update & BTC History
+// =========================================================================
+
+/// Validated `POST /api/v1/admission/physical-qr-invite` `201 Created` response (`SEC-SJ-04`).
+/// Zeroizes `qr_uri` on drop and redacts it in `Debug`.
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct PhysicalQrInviteWireResponse {
+    pub qr_uri: String,
+    #[zeroize(skip)]
+    pub token_preview: String,
+    #[zeroize(skip)]
+    pub issued_at_unix: i64,
+    #[zeroize(skip)]
+    pub expires_at_unix: i64,
+    #[zeroize(skip)]
+    pub ttl_seconds: i64,
+}
+
+impl fmt::Debug for PhysicalQrInviteWireResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PhysicalQrInviteWireResponse")
+            .field("qr_uri", &"<REDACTED_QR_URI>")
+            .field("token_preview", &self.token_preview)
+            .field("issued_at_unix", &self.issued_at_unix)
+            .field("expires_at_unix", &self.expires_at_unix)
+            .field("ttl_seconds", &self.ttl_seconds)
+            .finish()
+    }
+}
+
+/// Maps HTTP status & strictly validates `POST /api/v1/admission/physical-qr-invite` response (`SEC-SJ-04`).
+pub fn parse_physical_qr_invite_http_response(
+    status: u16,
+    body: &[u8],
+    expected_relay_host: &str,
+    trace_id: &str,
+) -> Result<PhysicalQrInviteWireResponse, DomainError> {
+    if (300..400).contains(&status) {
+        return Err(DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("HTTP redirects are strictly blocked (max_redirects=0)"));
+    }
+    match status {
+        200 | 201 => {
+            if body.is_empty() || body.len() > 4 * 1024 {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("physical QR invite response empty or exceeded 4 KiB cap"));
+            }
+            let parsed: PhysicalQrInviteWireResponse =
+                serde_json::from_slice(body).map_err(|_| {
+                    DomainError::new(
+                        ErrorCode::RelayFailClosedMisconfigured,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail("physical QR invite response failed strict schema validation")
+                })?;
+            let expected_prefix = format!(
+                "nostr+community://{}?invite=inv_",
+                expected_relay_host.to_ascii_lowercase()
+            );
+            let uri_suffix = parsed.qr_uri.strip_prefix(&expected_prefix);
+            let valid_suffix = uri_suffix.is_some_and(|hex_part| {
+                hex_part.len() == 32
+                    && hex_part
+                        .bytes()
+                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            });
+            if parsed.ttl_seconds != 90
+                || parsed.expires_at_unix.saturating_sub(parsed.issued_at_unix) != 90
+                || !valid_suffix
+                || has_forbidden_control_or_bidi(&parsed.qr_uri, false)
+                || has_forbidden_control_or_bidi(&parsed.token_preview, false)
+            {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("physical QR invite response violated canonical 90s URI/TTL contract"));
+            }
+            Ok(parsed)
+        }
+        400 => Err(DomainError::new(
+            ErrorCode::AdmissionInviteMalformed,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("physical QR invite request rejected as malformed")),
+        401 => Err(DomainError::new(
+            ErrorCode::RelayAuthChallengeFailed,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("physical QR invite NIP-98 authentication failed")),
+        403 => {
+            let code = extract_server_error_code(body).unwrap_or(ErrorCode::RelayChannelAclDenied);
+            Err(DomainError::new(code, MODULE_BOUNDARY, trace_id)
+                .with_detail("physical QR invite forbidden by relay membership or role policy"))
+        }
+        429 => Err(
+            DomainError::new(ErrorCode::RelayRateLimited, MODULE_BOUNDARY, trace_id)
+                .with_detail("physical QR invite rate limit or active ceiling reached"),
+        ),
+        _ => Err(
+            DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                .with_detail("physical QR invite endpoint returned unexpected HTTP status"),
+        ),
+    }
+}
+
+/// Validated `POST /api/v1/admission/invites` `201 Created` response (`ADR-0006` §19.1 #2).
+/// Zeroizes raw `invite_code` and `invite_uri` on drop and redacts them in `Debug`.
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct AdminRemoteInviteWireResponse {
+    pub invite_code: String,
+    #[zeroize(skip)]
+    pub code_sha256: String,
+    #[zeroize(skip)]
+    pub target_role: CommunityRole,
+    #[zeroize(skip)]
+    pub max_uses: u32,
+    #[zeroize(skip)]
+    pub expires_at_unix: i64,
+    pub invite_uri: String,
+}
+
+impl fmt::Debug for AdminRemoteInviteWireResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AdminRemoteInviteWireResponse")
+            .field("invite_code", &"<REDACTED_INVITE_CODE>")
+            .field("code_sha256", &self.code_sha256)
+            .field("target_role", &self.target_role)
+            .field("max_uses", &self.max_uses)
+            .field("expires_at_unix", &self.expires_at_unix)
+            .field("invite_uri", &"<REDACTED_INVITE_URI>")
+            .finish()
+    }
+}
+
+/// Builds canonical JSON body for `POST /api/v1/admission/invites`.
+#[must_use]
+pub fn build_admin_remote_invite_request_body(
+    target_role_db_str: &str,
+    ttl_seconds: u64,
+    max_uses: u32,
+) -> String {
+    serde_json::json!({
+        "target_role": target_role_db_str,
+        "ttl_seconds": ttl_seconds,
+        "max_uses": max_uses,
+    })
+    .to_string()
+}
+
+/// Maps HTTP status & strictly validates `POST /api/v1/admission/invites` response.
+pub fn parse_admin_remote_invite_http_response(
+    status: u16,
+    body: &[u8],
+    expected_relay_host: &str,
+    trace_id: &str,
+) -> Result<AdminRemoteInviteWireResponse, DomainError> {
+    if (300..400).contains(&status) {
+        return Err(DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("HTTP redirects are strictly blocked (max_redirects=0)"));
+    }
+    match status {
+        200 | 201 => {
+            if body.is_empty() || body.len() > JSON_API_MAX_BODY_BYTES {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("admin invite response empty or exceeded 16 KiB cap"));
+            }
+            let parsed: AdminRemoteInviteWireResponse =
+                serde_json::from_slice(body).map_err(|_| {
+                    DomainError::new(
+                        ErrorCode::RelayFailClosedMisconfigured,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail("admin invite response failed strict schema validation")
+                })?;
+            let expected_uri = format!(
+                "nostr+community://{}?invite={}",
+                expected_relay_host.to_ascii_lowercase(),
+                parsed.invite_code
+            );
+            let valid_code = parsed.invite_code.starts_with("inv_")
+                && parsed.invite_code.len() <= 256
+                && parsed
+                    .invite_code
+                    .bytes()
+                    .all(|b| (0x21..=0x7E).contains(&b));
+            if !valid_code
+                || !is_canonical_hex64(&parsed.code_sha256)
+                || parsed.max_uses == 0
+                || parsed.invite_uri != expected_uri
+            {
+                return Err(DomainError::new(
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("admin invite response violated canonical invite code/URI contract"));
+            }
+            Ok(parsed)
+        }
+        400 => Err(DomainError::new(
+            ErrorCode::AdmissionInviteMalformed,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("admin invite parameters rejected as malformed")),
+        401 => Err(DomainError::new(
+            ErrorCode::RelayAuthChallengeFailed,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("admin invite NIP-98 authentication failed")),
+        403 => {
+            let code = extract_server_error_code(body).unwrap_or(ErrorCode::RelayChannelAclDenied);
+            Err(DomainError::new(code, MODULE_BOUNDARY, trace_id)
+                .with_detail("admin invite forbidden by steward role policy"))
+        }
+        429 => Err(
+            DomainError::new(ErrorCode::RelayRateLimited, MODULE_BOUNDARY, trace_id)
+                .with_detail("active admission invite ceiling or rate limit reached"),
+        ),
+        _ => Err(
+            DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                .with_detail("admin invite endpoint returned unexpected HTTP status"),
+        ),
+    }
+}
+
+/// Strictly validated privacy-preserving update manifest from `GET https://<platform_domain>/download/latest.json`
+/// (`ADR-0006` §19.2 #1, `SEC-SJ-07`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppUpdateManifestWire {
+    pub schema_version: u32,
+    pub version: String,
+    pub build_number: u32,
+    pub sha256_arm64: String,
+    pub sha256_armeabi: String,
+    pub download_url_arm64: String,
+    pub download_url_armeabi: String,
+    pub release_notes_short: String,
+}
+
+/// Strict linear-time semver validator matching `^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$` (`SEC-SJ-07`).
+#[must_use]
+pub fn is_valid_strict_semver(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > 32 || !raw.is_ascii() {
+        return false;
+    }
+    let (core, pre_opt) = match raw.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (raw, None),
+    };
+    let mut parts = core.split('.');
+    let (Some(maj), Some(min), Some(pat), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    for seg in [maj, min, pat] {
+        if seg.is_empty() || seg.len() > 6 || !seg.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+    }
+    if let Some(pre) = pre_opt {
+        if pre.is_empty()
+            || pre.starts_with('.')
+            || pre.ends_with('.')
+            || pre.contains("..")
+            || !pre
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Validates a pinned APK download URL matching `^https://<expected_domain>/download/[A-Za-z0-9][A-Za-z0-9._-]*\.apk$`
+/// (`SEC-SJ-07`, rejecting `..`, query, fragment, userinfo, non-443 ports, and off-origin hosts).
+#[must_use]
+pub fn is_valid_pinned_apk_download_url(raw_url: &str, expected_domain: &str) -> bool {
+    let domain_lower = expected_domain.trim().to_ascii_lowercase();
+    if !is_valid_public_fqdn(&domain_lower) {
+        return false;
+    }
+    let prefix = format!("https://{domain_lower}/download/");
+    let Some(filename) = raw_url.strip_prefix(&prefix) else {
+        return false;
+    };
+    if filename.len() < 5
+        || filename.len() > 128
+        || !filename.ends_with(".apk")
+        || filename.contains("..")
+    {
+        return false;
+    }
+    let bytes = filename.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Rejects URI schemes, domain patterns (`foo.com`, `www.*`), raw HTML/script, control/BiDi chars,
+/// and GPS patterns in `release_notes_short` (`<= 280` chars, `SEC-SJ-07`).
+pub fn validate_release_notes_short_plain_text(
+    raw: &str,
+    trace_id: &str,
+) -> Result<String, DomainError> {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() > APP_UPDATE_RELEASE_NOTES_MAX_CHARS
+        || has_forbidden_control_or_bidi(trimmed, false)
+    {
+        return Err(DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("app update release_notes_short failed length or control/BiDi hygiene"));
+    }
+    reject_raw_html_or_script(trimmed, trace_id).map_err(|_| {
+        DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("app update release_notes_short rejected raw HTML or script")
+    })?;
+    validate_event_location_zero_gps(trimmed, trace_id).map_err(|_| {
+        DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("app update release_notes_short rejected GPS pattern")
+    })?;
+
+    let lower = trimmed.to_ascii_lowercase();
+    for forbidden_scheme in [
+        "://",
+        "http:",
+        "https:",
+        "lightning:",
+        "nostr:",
+        "bitcoin:",
+        "mailto:",
+        "javascript:",
+        "data:",
+        "tel:",
+        "www.",
+    ] {
+        if lower.contains(forbidden_scheme) {
+            return Err(DomainError::new(
+                ErrorCode::RelayFailClosedMisconfigured,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("app update release_notes_short forbids URI schemes and links"));
+        }
+    }
+
+    // Reject bare domain-like tokens (e.g. `evil.com`, `getkijiji.com`, `bit.ly`) without false-positives on versions (`1.0.1`)
+    for token in lower.split(|c: char| {
+        c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '"' | '\'')
+    }) {
+        let cleaned = token.trim_matches('.');
+        if cleaned.contains('.') {
+            if let Some((left, right)) = cleaned.rsplit_once('.') {
+                let left_has_alpha = left.bytes().any(|b| b.is_ascii_alphabetic());
+                let left_valid_label = !left.is_empty()
+                    && left
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'));
+                let right_is_tld = (2..=12).contains(&right.len())
+                    && right.bytes().all(|b| b.is_ascii_alphabetic());
+                if left_has_alpha && left_valid_label && right_is_tld {
+                    return Err(DomainError::new(
+                        ErrorCode::RelayFailClosedMisconfigured,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail("app update release_notes_short forbids domain names"));
+                }
+            }
+        }
+    }
+
+    Ok(trimmed.to_string())
+}
+
+/// Validates HTTP response from `GET https://<platform_domain>/download/latest.json` fail-closed (`SEC-SJ-07`).
+pub fn parse_app_update_manifest_http_response(
+    status: u16,
+    content_type: Option<&str>,
+    body: &[u8],
+    expected_domain: &str,
+    trace_id: &str,
+) -> Result<AppUpdateManifestWire, DomainError> {
+    if (300..400).contains(&status) {
+        return Err(DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("app update manifest strictly forbids HTTP redirects (max_redirects=0)"));
+    }
+    if status != 200 {
+        return Err(
+            DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                .with_detail("app update manifest endpoint returned non-200 HTTP status"),
+        );
+    }
+    if let Some(ct) = content_type {
+        let media = ct.split(';').next().unwrap_or("").trim();
+        if !media.eq_ignore_ascii_case("application/json") {
+            return Err(DomainError::new(
+                ErrorCode::RelayFailClosedMisconfigured,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("app update manifest Content-Type must be application/json"));
+        }
+    }
+    if body.is_empty() || body.len() > APP_UPDATE_MANIFEST_MAX_BODY_BYTES {
+        return Err(DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("app update manifest empty or exceeded 4 KiB cap"));
+    }
+    let mut parsed: AppUpdateManifestWire = serde_json::from_slice(body).map_err(|_| {
+        DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("app update manifest failed strict schema validation")
+    })?;
+    if parsed.schema_version != 1
+        || parsed.build_number == 0
+        || !is_valid_strict_semver(&parsed.version)
+        || !is_canonical_hex64(&parsed.sha256_arm64)
+        || !is_canonical_hex64(&parsed.sha256_armeabi)
+        || !is_valid_pinned_apk_download_url(&parsed.download_url_arm64, expected_domain)
+        || !is_valid_pinned_apk_download_url(&parsed.download_url_armeabi, expected_domain)
+    {
+        return Err(DomainError::new(
+            ErrorCode::RelayFailClosedMisconfigured,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("app update manifest failed semver, SHA-256, or pinned APK URL validation"));
+    }
+    parsed.release_notes_short =
+        validate_release_notes_short_plain_text(&parsed.release_notes_short, trace_id)?;
+    Ok(parsed)
+}
+
+/// Deterministic integer fixed-point historical BTC/USD closing sample (`SEC-SJ-08`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoricalBtcUsdPoint {
+    pub timestamp_unix: i64,
+    /// USD cents per 1 BTC (e.g., `$95,000.50` -> `9_500_050`). Always `>= 1`.
+    pub usd_cents_per_btc: u64,
+}
+
+/// Maps Sprint J timeframe key (`"1w" | "1m" | "1y"`) to `(blockchain_timespan, window_secs)`.
+#[must_use]
+pub fn parse_btc_history_timeframe(timeframe: &str) -> Option<(&'static str, i64)> {
+    match timeframe {
+        "1w" => Some(("7days", 7 * 86_400)),
+        "1m" => Some(("30days", 30 * 86_400)),
+        "1y" => Some(("1year", 365 * 86_400)),
+        _ => None,
+    }
+}
+
+/// Deterministically downsamples an ascending series to at most `max_points` (`<= 48`),
+/// always preserving the first and last sample.
+#[must_use]
+pub fn downsample_historical_btc_points(
+    points: Vec<HistoricalBtcUsdPoint>,
+    max_points: usize,
+) -> Vec<HistoricalBtcUsdPoint> {
+    if points.len() <= max_points || max_points < 2 {
+        return points;
+    }
+    let last_idx = points.len() - 1;
+    let denom = max_points - 1;
+    let mut out = Vec::with_capacity(max_points);
+    for i in 0..max_points {
+        let idx = (i * last_idx) / denom;
+        let candidate = points[idx];
+        if out
+            .last()
+            .is_none_or(|prev: &HistoricalBtcUsdPoint| prev.timestamp_unix < candidate.timestamp_unix)
+        {
+            out.push(candidate);
+        }
+    }
+    if out
+        .last()
+        .is_none_or(|prev| prev.timestamp_unix != points[last_idx].timestamp_unix)
+    {
+        if out.len() == max_points {
+            let _ = out.pop();
+        }
+        out.push(points[last_idx]);
+    }
+    out
+}
+
+fn usd_float_to_checked_cents(raw: f64, trace_id: &str) -> Result<u64, DomainError> {
+    if !raw.is_finite() || raw <= 0.0 || raw > 1_000_000_000.0 {
+        return Err(DomainError::new(
+            ErrorCode::ExchangeRateUnavailable,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("historical BTC/USD price was non-finite or out of bounds"));
+    }
+    let scaled = (raw * 100.0).round();
+    if !scaled.is_finite() || scaled < 1.0 || scaled > (u64::MAX as f64) {
+        return Err(DomainError::new(
+            ErrorCode::ExchangeRateUnavailable,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("historical BTC/USD price failed checked fixed-point conversion"));
+    }
+    Ok(scaled as u64)
+}
+
+/// Parses primary `api.blockchain.info/charts/market-price` JSON fail-closed (`SEC-SJ-08`).
+pub fn parse_blockchain_info_market_price_json(
+    body: &[u8],
+    trace_id: &str,
+) -> Result<Vec<HistoricalBtcUsdPoint>, DomainError> {
+    if body.is_empty() || body.len() > BTC_RATE_HISTORY_MAX_BODY_BYTES {
+        return Err(DomainError::new(
+            ErrorCode::ExchangeRateUnavailable,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("blockchain.info market-price body empty or exceeded 64 KiB cap"));
+    }
+    let root: Value = serde_json::from_slice(body).map_err(|_| {
+        DomainError::new(
+            ErrorCode::ExchangeRateUnavailable,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("blockchain.info market-price JSON malformed")
+    })?;
+    let values = root
+        .get("values")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            DomainError::new(
+                ErrorCode::ExchangeRateUnavailable,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("blockchain.info market-price missing values array")
+        })?;
+    if values.len() < 2 || values.len() > 2_048 {
+        return Err(DomainError::new(
+            ErrorCode::ExchangeRateUnavailable,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("blockchain.info market-price series length out of bounds"));
+    }
+    let mut parsed = Vec::with_capacity(values.len());
+    let mut prev_ts: Option<i64> = None;
+    for entry in values {
+        let ts = entry.get("x").and_then(Value::as_i64).ok_or_else(|| {
+            DomainError::new(
+                ErrorCode::ExchangeRateUnavailable,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("blockchain.info sample missing integer timestamp x")
+        })?;
+        let y = entry.get("y").and_then(Value::as_f64).ok_or_else(|| {
+            DomainError::new(
+                ErrorCode::ExchangeRateUnavailable,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("blockchain.info sample missing numeric price y")
+        })?;
+        if ts <= 0 || prev_ts.is_some_and(|p| ts <= p) {
+            return Err(DomainError::new(
+                ErrorCode::ExchangeRateUnavailable,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("blockchain.info timestamps must be strictly positive and monotonic"));
+        }
+        prev_ts = Some(ts);
+        let usd_cents_per_btc = usd_float_to_checked_cents(y, trace_id)?;
+        parsed.push(HistoricalBtcUsdPoint {
+            timestamp_unix: ts,
+            usd_cents_per_btc,
+        });
+    }
+    Ok(downsample_historical_btc_points(
+        parsed,
+        BTC_RATE_HISTORY_MAX_POINTS,
+    ))
+}
+
+/// Parses secondary fallback `api.exchange.coinbase.com/products/BTC-USD/candles?granularity=86400`
+/// JSON fail-closed (`SEC-SJ-08`).
+pub fn parse_coinbase_btc_usd_candles_json(
+    body: &[u8],
+    timeframe: &str,
+    trace_id: &str,
+) -> Result<Vec<HistoricalBtcUsdPoint>, DomainError> {
+    let Some((_, window_secs)) = parse_btc_history_timeframe(timeframe) else {
+        return Err(DomainError::new(
+            ErrorCode::ExchangeRateUnavailable,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("invalid historical BTC rate timeframe"));
+    };
+    if body.is_empty() || body.len() > BTC_RATE_HISTORY_MAX_BODY_BYTES {
+        return Err(DomainError::new(
+            ErrorCode::ExchangeRateUnavailable,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("coinbase candles body empty or exceeded 64 KiB cap"));
+    }
+    let rows: Vec<Value> = serde_json::from_slice(body).map_err(|_| {
+        DomainError::new(
+            ErrorCode::ExchangeRateUnavailable,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("coinbase candles JSON malformed")
+    })?;
+    if rows.len() < 2 || rows.len() > 1_024 {
+        return Err(DomainError::new(
+            ErrorCode::ExchangeRateUnavailable,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("coinbase candles array length out of bounds"));
+    }
+    let mut raw_points = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(arr) = row.as_array() else {
+            return Err(DomainError::new(
+                ErrorCode::ExchangeRateUnavailable,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("coinbase candle row is not an array"));
+        };
+        if arr.len() < 5 {
+            return Err(DomainError::new(
+                ErrorCode::ExchangeRateUnavailable,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("coinbase candle row missing close field"));
+        }
+        let ts = arr[0].as_i64().ok_or_else(|| {
+            DomainError::new(
+                ErrorCode::ExchangeRateUnavailable,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("coinbase candle missing integer timestamp")
+        })?;
+        let close = arr[4].as_f64().ok_or_else(|| {
+            DomainError::new(
+                ErrorCode::ExchangeRateUnavailable,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("coinbase candle missing numeric close")
+        })?;
+        if ts <= 0 {
+            return Err(DomainError::new(
+                ErrorCode::ExchangeRateUnavailable,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("coinbase candle timestamp must be positive"));
+        }
+        let usd_cents_per_btc = usd_float_to_checked_cents(close, trace_id)?;
+        raw_points.push(HistoricalBtcUsdPoint {
+            timestamp_unix: ts,
+            usd_cents_per_btc,
+        });
+    }
+    raw_points.sort_by_key(|p| p.timestamp_unix);
+    for w in raw_points.windows(2) {
+        if w[1].timestamp_unix <= w[0].timestamp_unix {
+            return Err(DomainError::new(
+                ErrorCode::ExchangeRateUnavailable,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("coinbase candles contained duplicate timestamps"));
+        }
+    }
+    let newest_ts = raw_points[raw_points.len() - 1].timestamp_unix;
+    let cutoff = newest_ts.saturating_sub(window_secs);
+    let filtered: Vec<HistoricalBtcUsdPoint> = raw_points
+        .into_iter()
+        .filter(|p| p.timestamp_unix >= cutoff)
+        .collect();
+    if filtered.len() < 2 {
+        return Err(DomainError::new(
+            ErrorCode::ExchangeRateUnavailable,
+            MODULE_BOUNDARY,
+            trace_id,
+        )
+        .with_detail("coinbase candles had fewer than 2 samples in requested timeframe"));
+    }
+    Ok(downsample_historical_btc_points(
+        filtered,
+        BTC_RATE_HISTORY_MAX_POINTS,
+    ))
 }
 
 /// Maps HTTP status & validates `PUT /api/v1/handles/{slot}` response fail-closed:
@@ -4484,6 +5262,394 @@ impl PinnedRelayHttpsClient {
         }
     }
 
+    /// Issues a server-hardcoded `90 s` single-use physical QR invite via
+    /// `POST https://<relay_host>/api/v1/admission/physical-qr-invite` (`ADR-0006` §19.1 #1, `SEC-SJ-04`).
+    pub async fn issue_physical_qr_invite(
+        &self,
+        relay_url: &str,
+        x_nostr_auth_json: &str,
+        trace_id: &str,
+    ) -> Result<PhysicalQrInviteWireResponse, DomainError> {
+        let (_canonical_wss, host) = validate_relay_origin_for_https(relay_url, trace_id)?;
+        validate_http_header_value_strict(
+            x_nostr_auth_json,
+            ErrorCode::RelayAuthChallengeFailed,
+            trace_id,
+        )?;
+        #[cfg(not(feature = "live-relay-tls"))]
+        {
+            let _ = &host;
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-relay-tls feature not enabled"),
+            )
+        }
+        #[cfg(feature = "live-relay-tls")]
+        {
+            let fut = async {
+                let ips = resolve_host_ips(&host, REQUIRED_HTTPS_PORT, trace_id).await?;
+                let pinned_addr = select_pinned_https_dial_addr(
+                    &host,
+                    &ips,
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    trace_id,
+                )?;
+                self.issue_physical_qr_invite_pinned_addr(
+                    pinned_addr,
+                    &host,
+                    x_nostr_auth_json,
+                    trace_id,
+                )
+                .await
+            };
+            tokio::time::timeout(ADMISSION_REDEEM_TIMEOUT, fut)
+                .await
+                .map_err(|_| {
+                    DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                        .with_detail("physical QR invite HTTPS request timed out")
+                })?
+        }
+    }
+
+    /// Injectable post-DNS IP-pinning seam for deterministic SSRF tests on `POST /api/v1/admission/physical-qr-invite`.
+    pub async fn issue_physical_qr_invite_with_resolved_ips(
+        &self,
+        relay_url: &str,
+        resolved_ips: &[IpAddr],
+        x_nostr_auth_json: &str,
+        trace_id: &str,
+    ) -> Result<PhysicalQrInviteWireResponse, DomainError> {
+        let (_canonical_wss, host) = validate_relay_origin_for_https(relay_url, trace_id)?;
+        validate_http_header_value_strict(
+            x_nostr_auth_json,
+            ErrorCode::RelayAuthChallengeFailed,
+            trace_id,
+        )?;
+        let pinned_addr = select_pinned_https_dial_addr(
+            &host,
+            resolved_ips,
+            ErrorCode::WalletLnurlSsrfBlocked,
+            trace_id,
+        )?;
+        #[cfg(not(feature = "live-relay-tls"))]
+        {
+            let _ = pinned_addr;
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-relay-tls feature not enabled"),
+            )
+        }
+        #[cfg(feature = "live-relay-tls")]
+        {
+            tokio::time::timeout(
+                ADMISSION_REDEEM_TIMEOUT,
+                self.issue_physical_qr_invite_pinned_addr(
+                    pinned_addr,
+                    &host,
+                    x_nostr_auth_json,
+                    trace_id,
+                ),
+            )
+            .await
+            .map_err(|_| {
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("physical QR invite HTTPS request timed out")
+            })?
+        }
+    }
+
+    /// Issues an Admin-only remote invite via `POST https://<relay_host>/api/v1/admission/invites`
+    /// (`ADR-0006` §19.1 #2).
+    pub async fn issue_admin_remote_invite(
+        &self,
+        relay_url: &str,
+        target_role_db_str: &str,
+        ttl_seconds: u64,
+        max_uses: u32,
+        x_nostr_auth_json: &str,
+        trace_id: &str,
+    ) -> Result<AdminRemoteInviteWireResponse, DomainError> {
+        let (_canonical_wss, host) = validate_relay_origin_for_https(relay_url, trace_id)?;
+        validate_http_header_value_strict(
+            x_nostr_auth_json,
+            ErrorCode::RelayAuthChallengeFailed,
+            trace_id,
+        )?;
+        let body = build_admin_remote_invite_request_body(target_role_db_str, ttl_seconds, max_uses);
+        #[cfg(not(feature = "live-relay-tls"))]
+        {
+            let _ = (&host, &body);
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-relay-tls feature not enabled"),
+            )
+        }
+        #[cfg(feature = "live-relay-tls")]
+        {
+            let fut = async {
+                let ips = resolve_host_ips(&host, REQUIRED_HTTPS_PORT, trace_id).await?;
+                let pinned_addr = select_pinned_https_dial_addr(
+                    &host,
+                    &ips,
+                    ErrorCode::RelayFailClosedMisconfigured,
+                    trace_id,
+                )?;
+                self.issue_admin_remote_invite_pinned_addr(
+                    pinned_addr,
+                    &host,
+                    body.as_bytes(),
+                    x_nostr_auth_json,
+                    trace_id,
+                )
+                .await
+            };
+            tokio::time::timeout(ADMISSION_REDEEM_TIMEOUT, fut)
+                .await
+                .map_err(|_| {
+                    DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                        .with_detail("admin remote invite HTTPS request timed out")
+                })?
+        }
+    }
+
+    /// Fetches the privacy-preserving update manifest `GET https://<platform_domain>/download/latest.json`
+    /// (`max_redirects = 0`, `<= 4 KiB`, `6 s`, zero auth/cookies/tracking headers — `SEC-SJ-07`).
+    pub async fn fetch_app_update_manifest(
+        &self,
+        platform_domain: &str,
+        trace_id: &str,
+    ) -> Result<AppUpdateManifestWire, DomainError> {
+        let host = platform_domain.trim().to_ascii_lowercase();
+        if !is_valid_public_fqdn(&host) {
+            return Err(DomainError::new(
+                ErrorCode::WalletLnurlSsrfBlocked,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("app update manifest domain failed public FQDN check"));
+        }
+        #[cfg(not(feature = "live-relay-tls"))]
+        {
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-relay-tls feature not enabled"),
+            )
+        }
+        #[cfg(feature = "live-relay-tls")]
+        {
+            let fut = async {
+                let ips = resolve_host_ips(&host, REQUIRED_HTTPS_PORT, trace_id).await?;
+                let pinned_addr = select_pinned_https_dial_addr(
+                    &host,
+                    &ips,
+                    ErrorCode::WalletLnurlSsrfBlocked,
+                    trace_id,
+                )?;
+                self.fetch_app_update_manifest_pinned_addr(pinned_addr, &host, trace_id)
+                    .await
+            };
+            tokio::time::timeout(APP_UPDATE_TIMEOUT, fut)
+                .await
+                .map_err(|_| {
+                    DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                        .with_detail("app update manifest HTTPS fetch exceeded 6s deadline")
+                })?
+        }
+    }
+
+    /// Injectable post-DNS IP-pinning seam for deterministic SSRF tests on `GET /download/latest.json` (`SEC-SJ-07`).
+    pub async fn fetch_app_update_manifest_with_resolved_ips(
+        &self,
+        platform_domain: &str,
+        resolved_ips: &[IpAddr],
+        trace_id: &str,
+    ) -> Result<AppUpdateManifestWire, DomainError> {
+        let host = platform_domain.trim().to_ascii_lowercase();
+        if !is_valid_public_fqdn(&host) {
+            return Err(DomainError::new(
+                ErrorCode::WalletLnurlSsrfBlocked,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("app update manifest domain failed public FQDN check"));
+        }
+        let pinned_addr = select_pinned_https_dial_addr(
+            &host,
+            resolved_ips,
+            ErrorCode::WalletLnurlSsrfBlocked,
+            trace_id,
+        )?;
+        #[cfg(not(feature = "live-relay-tls"))]
+        {
+            let _ = pinned_addr;
+            Err(
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-relay-tls feature not enabled"),
+            )
+        }
+        #[cfg(feature = "live-relay-tls")]
+        {
+            tokio::time::timeout(
+                APP_UPDATE_TIMEOUT,
+                self.fetch_app_update_manifest_pinned_addr(pinned_addr, &host, trace_id),
+            )
+            .await
+            .map_err(|_| {
+                DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("app update manifest HTTPS fetch exceeded 6s deadline")
+            })?
+        }
+    }
+
+    /// Fetches on-demand historical BTC/USD closing points (`1w` | `1m` | `1y`) via pure-Rust SSRF-pinned
+    /// HTTPS (`max_redirects = 0`, `<= 64 KiB`, `6 s` shared deadline, zero auth/cookies — `SEC-SJ-08`):
+    /// Primary `api.blockchain.info/charts/market-price`, secondary fallback `api.exchange.coinbase.com/products/BTC-USD/candles`.
+    pub async fn fetch_btc_usd_rate_history(
+        &self,
+        timeframe: &str,
+        trace_id: &str,
+    ) -> Result<Vec<HistoricalBtcUsdPoint>, DomainError> {
+        let Some((bc_timespan, _)) = parse_btc_history_timeframe(timeframe) else {
+            return Err(DomainError::new(
+                ErrorCode::ExchangeRateUnavailable,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("unsupported historical BTC rate timeframe"));
+        };
+        #[cfg(not(feature = "live-relay-tls"))]
+        {
+            let _ = bc_timespan;
+            Err(
+                DomainError::new(ErrorCode::ExchangeRateUnavailable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-relay-tls feature not enabled"),
+            )
+        }
+        #[cfg(feature = "live-relay-tls")]
+        {
+            let fut = async {
+                let primary_path = format!(
+                    "/charts/market-price?timespan={bc_timespan}&sampled=true&format=json"
+                );
+                if let Ok(ips) =
+                    resolve_host_ips(BLOCKCHAIN_INFO_CHARTS_HOST, REQUIRED_HTTPS_PORT, trace_id)
+                        .await
+                {
+                    if let Ok(pinned) = select_pinned_https_dial_addr(
+                        BLOCKCHAIN_INFO_CHARTS_HOST,
+                        &ips,
+                        ErrorCode::ExchangeRateUnavailable,
+                        trace_id,
+                    ) {
+                        if let Ok(pts) = self
+                            .fetch_blockchain_info_history_pinned_addr(
+                                pinned,
+                                BLOCKCHAIN_INFO_CHARTS_HOST,
+                                &primary_path,
+                                trace_id,
+                            )
+                            .await
+                        {
+                            return Ok(pts);
+                        }
+                    }
+                }
+                let cb_ips = resolve_host_ips(
+                    COINBASE_EXCHANGE_CANDLES_HOST,
+                    REQUIRED_HTTPS_PORT,
+                    trace_id,
+                )
+                .await
+                .map_err(|_| {
+                    DomainError::new(
+                        ErrorCode::ExchangeRateUnavailable,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail("DNS resolution failed for secondary BTC rate history host")
+                })?;
+                let cb_pinned = select_pinned_https_dial_addr(
+                    COINBASE_EXCHANGE_CANDLES_HOST,
+                    &cb_ips,
+                    ErrorCode::ExchangeRateUnavailable,
+                    trace_id,
+                )?;
+                self.fetch_coinbase_candles_history_pinned_addr(
+                    cb_pinned,
+                    COINBASE_EXCHANGE_CANDLES_HOST,
+                    timeframe,
+                    trace_id,
+                )
+                .await
+            };
+            tokio::time::timeout(BTC_RATE_HISTORY_TIMEOUT, fut)
+                .await
+                .map_err(|_| {
+                    DomainError::new(
+                        ErrorCode::ExchangeRateUnavailable,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail("historical BTC/USD rate fetch exceeded 6s shared deadline")
+                })?
+        }
+    }
+
+    /// Injectable post-DNS IP-pinning seam for deterministic SSRF tests on historical BTC rate fetches (`SEC-SJ-08`).
+    pub async fn fetch_btc_usd_rate_history_with_resolved_ips(
+        &self,
+        timeframe: &str,
+        resolved_ips: &[IpAddr],
+        trace_id: &str,
+    ) -> Result<Vec<HistoricalBtcUsdPoint>, DomainError> {
+        let Some((bc_timespan, _)) = parse_btc_history_timeframe(timeframe) else {
+            return Err(DomainError::new(
+                ErrorCode::ExchangeRateUnavailable,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("unsupported historical BTC rate timeframe"));
+        };
+        let pinned_addr = select_pinned_https_dial_addr(
+            BLOCKCHAIN_INFO_CHARTS_HOST,
+            resolved_ips,
+            ErrorCode::WalletLnurlSsrfBlocked,
+            trace_id,
+        )?;
+        #[cfg(not(feature = "live-relay-tls"))]
+        {
+            let _ = (bc_timespan, pinned_addr);
+            Err(
+                DomainError::new(ErrorCode::ExchangeRateUnavailable, MODULE_BOUNDARY, trace_id)
+                    .with_detail("live-relay-tls feature not enabled"),
+            )
+        }
+        #[cfg(feature = "live-relay-tls")]
+        {
+            let primary_path = format!(
+                "/charts/market-price?timespan={bc_timespan}&sampled=true&format=json"
+            );
+            tokio::time::timeout(
+                BTC_RATE_HISTORY_TIMEOUT,
+                self.fetch_blockchain_info_history_pinned_addr(
+                    pinned_addr,
+                    BLOCKCHAIN_INFO_CHARTS_HOST,
+                    &primary_path,
+                    trace_id,
+                ),
+            )
+            .await
+            .map_err(|_| {
+                DomainError::new(
+                    ErrorCode::ExchangeRateUnavailable,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("historical BTC/USD rate fetch exceeded 6s deadline")
+            })?
+        }
+    }
+
     /// Fetches zero-auth privacy-safe BTC fiat exchange rates from
     /// `GET https://api.coinbase.com/v2/exchange-rates?currency=BTC` (`H1`):
     /// SSRF-pinned post-DNS, `max_redirects = 0`, `<= 64 KiB` body, `6 s` deadline,
@@ -6137,6 +7303,210 @@ impl PinnedRelayHttpsClient {
             .with_detail("public BTC fiat rates Content-Type must be application/json"));
         }
         parse_coinbase_btc_rates_json(&resp.body, trace_id)
+    }
+
+    #[cfg(feature = "live-relay-tls")]
+    async fn issue_physical_qr_invite_pinned_addr(
+        &self,
+        pinned_addr: SocketAddr,
+        host: &str,
+        x_nostr_auth_json: &str,
+        trace_id: &str,
+    ) -> Result<PhysicalQrInviteWireResponse, DomainError> {
+        let (auth_header, raw_header_opt) =
+            build_nip98_authorization_headers(x_nostr_auth_json, trace_id)?;
+        let mut headers: Vec<(&str, &str)> = vec![
+            ("Content-Type", "application/json"),
+            ("Accept", "application/json"),
+            ("Authorization", auth_header.as_str()),
+        ];
+        if let Some(raw_h) = raw_header_opt {
+            headers.push(("X-Nostr-Auth", raw_h));
+        }
+        let mut tls = self.connect_tls_pinned(pinned_addr, host, trace_id).await?;
+        let resp = send_http11_request_over_stream(
+            &mut tls,
+            "POST",
+            host,
+            "/api/v1/admission/physical-qr-invite",
+            &headers,
+            b"{}",
+            4 * 1024,
+            ErrorCode::RelayFailClosedMisconfigured,
+            ErrorCode::RelayFailClosedMisconfigured,
+            trace_id,
+        )
+        .await?;
+        parse_physical_qr_invite_http_response(resp.status, &resp.body, host, trace_id)
+    }
+
+    #[cfg(feature = "live-relay-tls")]
+    async fn issue_admin_remote_invite_pinned_addr(
+        &self,
+        pinned_addr: SocketAddr,
+        host: &str,
+        body: &[u8],
+        x_nostr_auth_json: &str,
+        trace_id: &str,
+    ) -> Result<AdminRemoteInviteWireResponse, DomainError> {
+        let (auth_header, raw_header_opt) =
+            build_nip98_authorization_headers(x_nostr_auth_json, trace_id)?;
+        let mut headers: Vec<(&str, &str)> = vec![
+            ("Content-Type", "application/json"),
+            ("Accept", "application/json"),
+            ("Authorization", auth_header.as_str()),
+        ];
+        if let Some(raw_h) = raw_header_opt {
+            headers.push(("X-Nostr-Auth", raw_h));
+        }
+        let mut tls = self.connect_tls_pinned(pinned_addr, host, trace_id).await?;
+        let resp = send_http11_request_over_stream(
+            &mut tls,
+            "POST",
+            host,
+            "/api/v1/admission/invites",
+            &headers,
+            body,
+            JSON_API_MAX_BODY_BYTES,
+            ErrorCode::RelayFailClosedMisconfigured,
+            ErrorCode::RelayFailClosedMisconfigured,
+            trace_id,
+        )
+        .await?;
+        parse_admin_remote_invite_http_response(resp.status, &resp.body, host, trace_id)
+    }
+
+    #[cfg(feature = "live-relay-tls")]
+    async fn fetch_app_update_manifest_pinned_addr(
+        &self,
+        pinned_addr: SocketAddr,
+        host: &str,
+        trace_id: &str,
+    ) -> Result<AppUpdateManifestWire, DomainError> {
+        let mut tls = self.connect_tls_pinned(pinned_addr, host, trace_id).await?;
+        // Privacy-safe zero-auth GET: ONLY Accept + static User-Agent (`SEC-SJ-07`)
+        let resp = send_http11_request_over_stream(
+            &mut tls,
+            "GET",
+            host,
+            "/download/latest.json",
+            &[("Accept", "application/json"), ("User-Agent", "Kijiji/1.0")],
+            &[],
+            APP_UPDATE_MANIFEST_MAX_BODY_BYTES,
+            ErrorCode::RelayFailClosedMisconfigured,
+            ErrorCode::RelayFailClosedMisconfigured,
+            trace_id,
+        )
+        .await?;
+        parse_app_update_manifest_http_response(
+            resp.status,
+            resp.content_type.as_deref(),
+            &resp.body,
+            host,
+            trace_id,
+        )
+    }
+
+    #[cfg(feature = "live-relay-tls")]
+    async fn fetch_blockchain_info_history_pinned_addr(
+        &self,
+        pinned_addr: SocketAddr,
+        host: &str,
+        path: &str,
+        trace_id: &str,
+    ) -> Result<Vec<HistoricalBtcUsdPoint>, DomainError> {
+        let mut tls = self
+            .connect_tls_pinned(pinned_addr, host, trace_id)
+            .await
+            .map_err(|_| {
+                DomainError::new(
+                    ErrorCode::ExchangeRateUnavailable,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("blockchain.info TLS connect failed")
+            })?;
+        let resp = send_http11_request_over_stream(
+            &mut tls,
+            "GET",
+            host,
+            path,
+            &[("Accept", "application/json"), ("User-Agent", "Kijiji/1.0")],
+            &[],
+            BTC_RATE_HISTORY_MAX_BODY_BYTES,
+            ErrorCode::ExchangeRateUnavailable,
+            ErrorCode::ExchangeRateUnavailable,
+            trace_id,
+        )
+        .await
+        .map_err(|_| {
+            DomainError::new(
+                ErrorCode::ExchangeRateUnavailable,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("blockchain.info HTTP request failed")
+        })?;
+        if resp.status != 200 {
+            return Err(DomainError::new(
+                ErrorCode::ExchangeRateUnavailable,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("blockchain.info returned non-200 HTTP status"));
+        }
+        parse_blockchain_info_market_price_json(&resp.body, trace_id)
+    }
+
+    #[cfg(feature = "live-relay-tls")]
+    async fn fetch_coinbase_candles_history_pinned_addr(
+        &self,
+        pinned_addr: SocketAddr,
+        host: &str,
+        timeframe: &str,
+        trace_id: &str,
+    ) -> Result<Vec<HistoricalBtcUsdPoint>, DomainError> {
+        let mut tls = self
+            .connect_tls_pinned(pinned_addr, host, trace_id)
+            .await
+            .map_err(|_| {
+                DomainError::new(
+                    ErrorCode::ExchangeRateUnavailable,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("coinbase exchange candles TLS connect failed")
+            })?;
+        let resp = send_http11_request_over_stream(
+            &mut tls,
+            "GET",
+            host,
+            COINBASE_EXCHANGE_CANDLES_PATH,
+            &[("Accept", "application/json"), ("User-Agent", "Kijiji/1.0")],
+            &[],
+            BTC_RATE_HISTORY_MAX_BODY_BYTES,
+            ErrorCode::ExchangeRateUnavailable,
+            ErrorCode::ExchangeRateUnavailable,
+            trace_id,
+        )
+        .await
+        .map_err(|_| {
+            DomainError::new(
+                ErrorCode::ExchangeRateUnavailable,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("coinbase exchange candles HTTP request failed")
+        })?;
+        if resp.status != 200 {
+            return Err(DomainError::new(
+                ErrorCode::ExchangeRateUnavailable,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("coinbase exchange candles returned non-200 HTTP status"));
+        }
+        parse_coinbase_btc_usd_candles_json(&resp.body, timeframe, trace_id)
     }
 
     #[cfg(feature = "live-relay-tls")]
@@ -11617,6 +12987,212 @@ mod tests {
                     "Nostr dGVzdA==",
                     "t-ssrf-del"
                 )
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::WalletLnurlSsrfBlocked
+        );
+    }
+
+    #[tokio::test]
+    async fn sprint_j_physical_qr_admin_invite_app_update_and_btc_history_http_parsers_and_ssrf() {
+        // 1. Physical QR response parser (`SEC-SJ-04`)
+        let valid_pqr = serde_json::json!({
+            "qr_uri": "nostr+community://relay.kilifi-coop.org?invite=inv_0123456789abcdef0123456789abcdef",
+            "token_preview": "inv_01234567…",
+            "issued_at_unix": 1_766_966_400i64,
+            "expires_at_unix": 1_766_966_490i64,
+            "ttl_seconds": 90i64
+        })
+        .to_string();
+        let pqr = parse_physical_qr_invite_http_response(
+            201,
+            valid_pqr.as_bytes(),
+            "relay.kilifi-coop.org",
+            "t-pqr-ok",
+        )
+        .unwrap();
+        assert_eq!(pqr.ttl_seconds, 90);
+        assert!(!format!("{pqr:?}").contains("0123456789abcdef0123456789abcdef"));
+        // Rejects host mismatch, redirect, and non-90s TTL
+        assert_eq!(
+            parse_physical_qr_invite_http_response(
+                201,
+                valid_pqr.as_bytes(),
+                "other.relay.org",
+                "t-pqr-host"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::RelayFailClosedMisconfigured
+        );
+        assert_eq!(
+            parse_physical_qr_invite_http_response(
+                302,
+                b"",
+                "relay.kilifi-coop.org",
+                "t-pqr-302"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::RelayFailClosedMisconfigured
+        );
+
+        // 2. App Update Manifest strict parser (`SEC-SJ-07`)
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
+        let valid_manifest = serde_json::json!({
+            "schema_version": 1,
+            "version": "1.0.1-rc.1",
+            "build_number": 101,
+            "sha256_arm64": sha_a,
+            "sha256_armeabi": sha_b,
+            "download_url_arm64": "https://getkijiji.com/download/kijiji-foss-1.0.1-arm64-v8a.apk",
+            "download_url_armeabi": "https://getkijiji.com/download/kijiji-foss-1.0.1-armeabi-v7a.apk",
+            "release_notes_short": "Faster offline sync and inline PIN numpad for v1.0.1."
+        })
+        .to_string();
+        let manifest = parse_app_update_manifest_http_response(
+            200,
+            Some("application/json; charset=utf-8"),
+            valid_manifest.as_bytes(),
+            "getkijiji.com",
+            "t-upd-ok",
+        )
+        .unwrap();
+        assert_eq!(manifest.build_number, 101);
+        assert_eq!(manifest.version, "1.0.1-rc.1");
+
+        // Rejects redirects, off-origin APK URL, bad semver, and URI/domain/HTML/GPS in release_notes_short
+        assert_eq!(
+            parse_app_update_manifest_http_response(
+                301,
+                Some("application/json"),
+                b"",
+                "getkijiji.com",
+                "t-upd-301"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::RelayFailClosedMisconfigured
+        );
+        for bad_notes in [
+            "Download from https://evil.org/x.apk",
+            "Pay lightning:lnbc1234567890",
+            "Visit evil.com for details",
+            "<script>alert(1)</script>",
+            "Meet at -1.2921,36.8219",
+            "RTL \u{202E} spoof",
+        ] {
+            let mut v: Value = serde_json::from_str(&valid_manifest).unwrap();
+            v["release_notes_short"] = Value::String(bad_notes.to_string());
+            assert_eq!(
+                parse_app_update_manifest_http_response(
+                    200,
+                    Some("application/json"),
+                    v.to_string().as_bytes(),
+                    "getkijiji.com",
+                    "t-upd-bad-notes"
+                )
+                .unwrap_err()
+                .code,
+                ErrorCode::RelayFailClosedMisconfigured,
+                "must reject malicious release_notes_short={bad_notes:?}"
+            );
+        }
+        {
+            let mut v: Value = serde_json::from_str(&valid_manifest).unwrap();
+            v["download_url_arm64"] =
+                Value::String("https://evil.org/download/kijiji.apk".to_string());
+            assert_eq!(
+                parse_app_update_manifest_http_response(
+                    200,
+                    Some("application/json"),
+                    v.to_string().as_bytes(),
+                    "getkijiji.com",
+                    "t-upd-bad-url"
+                )
+                .unwrap_err()
+                .code,
+                ErrorCode::RelayFailClosedMisconfigured
+            );
+        }
+
+        // 3. Historical BTC/USD primary (blockchain.info) + secondary (coinbase) parsers & downsampler (`SEC-SJ-08`)
+        let bc_values: Vec<Value> = (0..60)
+            .map(|i| {
+                serde_json::json!({
+                    "x": 1_760_000_000i64 + i * 86_400,
+                    "y": 90_000.0 + (i as f64) * 100.25
+                })
+            })
+            .collect();
+        let bc_body = serde_json::json!({ "values": bc_values }).to_string();
+        let bc_pts =
+            parse_blockchain_info_market_price_json(bc_body.as_bytes(), "t-bc-ok").unwrap();
+        assert_eq!(bc_pts.len(), BTC_RATE_HISTORY_MAX_POINTS);
+        assert_eq!(bc_pts[0].timestamp_unix, 1_760_000_000);
+        assert_eq!(bc_pts[0].usd_cents_per_btc, 9_000_000);
+        assert_eq!(
+            bc_pts.last().unwrap().timestamp_unix,
+            1_760_000_000 + 59 * 86_400
+        );
+
+        // Non-monotonic / non-positive blockchain.info rejected fail-closed
+        let bad_bc = serde_json::json!({
+            "values": [
+                {"x": 1_760_086_400, "y": 90_000.0},
+                {"x": 1_760_000_000, "y": 91_000.0}
+            ]
+        })
+        .to_string();
+        assert_eq!(
+            parse_blockchain_info_market_price_json(bad_bc.as_bytes(), "t-bc-mono")
+                .unwrap_err()
+                .code,
+            ErrorCode::ExchangeRateUnavailable
+        );
+
+        // Secondary Coinbase candles sorted ascending and filtered to 7d window
+        let cb_rows = serde_json::json!([
+            [1_760_864_000, 94_000.0, 96_000.0, 94_500.0, 95_500.50, 100.0],
+            [1_760_777_600, 93_000.0, 95_000.0, 93_500.0, 94_000.00, 100.0],
+            [1_750_000_000, 80_000.0, 82_000.0, 80_500.0, 81_000.00, 100.0]
+        ])
+        .to_string();
+        let cb_pts =
+            parse_coinbase_btc_usd_candles_json(cb_rows.as_bytes(), "1w", "t-cb-ok").unwrap();
+        assert_eq!(cb_pts.len(), 2);
+        assert_eq!(cb_pts[0].usd_cents_per_btc, 9_400_000);
+        assert_eq!(cb_pts[1].usd_cents_per_btc, 9_550_050);
+
+        // 4. SSRF DNS-rebind protection on all new Sprint J HTTPS clients
+        let client = PinnedRelayHttpsClient::new().unwrap();
+        let priv_ip: IpAddr = "10.0.0.1".parse().unwrap();
+        assert_eq!(
+            client
+                .issue_physical_qr_invite_with_resolved_ips(
+                    "wss://relay.kilifi-coop.org",
+                    &[priv_ip],
+                    "Nostr dGVzdA==",
+                    "t-ssrf-pqr"
+                )
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::WalletLnurlSsrfBlocked
+        );
+        assert_eq!(
+            client
+                .fetch_app_update_manifest_with_resolved_ips("getkijiji.com", &[priv_ip], "t-ssrf-upd")
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::WalletLnurlSsrfBlocked
+        );
+        assert_eq!(
+            client
+                .fetch_btc_usd_rate_history_with_resolved_ips("1w", &[priv_ip], "t-ssrf-hist")
                 .await
                 .unwrap_err()
                 .code,

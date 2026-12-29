@@ -10,7 +10,9 @@
 ///   zero/overflow amounts; flags free-text/BiDi spoofing via `hasAmountMismatchWarning`; extracts
 ///   optional notes from both `Note: <text>` and `— <text>` without trusting free-text amounts).
 
-import 'community_models.dart';
+import 'dart:convert' show jsonDecode;
+
+import 'app_runtime_facade.dart';
 
 /// Maximum accepted BOLT11 invoice string length (supports real-world route hints).
 const int maxBolt11InvoiceLength = 2048;
@@ -496,5 +498,418 @@ ParsedDmPaymentRequest? parseDmPaymentRequest(String dmBody) {
     verifiedAmountSats: verifiedSats,
     sanitizedNote: note,
     hasAmountMismatchWarning: hasBidi || hasTextAmountMismatch,
+  );
+}
+
+/// Returns `true` when [rawBody] is a structured JSON Classroom progress receipt
+/// (`{"type":"classroom_progress",...}`) that MUST be hidden from DM lists and
+/// Home `UnreadDms` counts (`ADR-0006` §19.3 #4, `A-P0-2`, `SEC-SJ-10`).
+bool isClassroomProgressEnvelope(String rawBody) {
+  final String trimmed = rawBody.trim();
+  if (trimmed.length < 24 || !trimmed.startsWith('{') || !trimmed.endsWith('}')) {
+    return false;
+  }
+  try {
+    final Object? decoded = jsonDecode(trimmed);
+    if (decoded is Map<dynamic, dynamic>) {
+      final Object? typeField = decoded['type'];
+      return typeField is String &&
+          typeField.trim().toLowerCase() == 'classroom_progress';
+    }
+  } on FormatException {
+    return false;
+  }
+  return false;
+}
+
+/// Kind of payment request detected by [scanLinearChatPaymentRequest] (`R-04`, `SEC-SJ-10`).
+enum ChatPaymentRequestKind {
+  bolt11Invoice,
+  sparkAddress,
+  lnurl,
+  lightningAddress,
+}
+
+/// Verified, fail-closed payment card extracted strictly by our linear `O(n)` scanner
+/// (`ADR-0006` §19.2 #5, `R-04`, `SEC-SJ-10`, `DC-SJ-04`).
+class ChatPaymentCardMatch {
+  const ChatPaymentCardMatch({
+    required this.kind,
+    required this.paymentTarget,
+    required this.displayTarget,
+    this.verifiedAmountSats,
+    this.sanitizedNote,
+    this.hasAmountMismatchWarning = false,
+  });
+
+  final ChatPaymentRequestKind kind;
+
+  /// Canonical payment target forwarded to `BitcoinAmountSheet` (never auto-paid!).
+  final String paymentTarget;
+
+  /// Short human-friendly target label for the inline Pay Card.
+  final String displayTarget;
+
+  /// Verified satoshi amount (non-null ONLY when cryptographically encoded in BOLT11 HRP).
+  /// `null` means `"Any amount"` (amountless BOLT11, Spark address, LNURL, or `handle@domain`).
+  final int? verifiedAmountSats;
+
+  final String? sanitizedNote;
+  final bool hasAmountMismatchWarning;
+}
+
+bool _isAsciiWhitespace(int c) =>
+    c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D || c == 0x0B || c == 0x0C;
+
+bool _isBidiOrControlUnsafe(int c) {
+  if (c == 0x00 ||
+      (c > 0x00 && c < 0x09) ||
+      (c >= 0x0E && c <= 0x1F) ||
+      (c >= 0x7F && c <= 0x9F)) {
+    return true;
+  }
+  if ((c >= 0x202A && c <= 0x202E) ||
+      (c >= 0x2066 && c <= 0x2069) ||
+      c == 0x200E ||
+      c == 0x200F ||
+      c == 0x061C) {
+    return true;
+  }
+  return false;
+}
+
+bool _isHtmlDangerousChar(int c) => c == 0x3C || c == 0x3E; // `<`, `>`
+
+bool _isLeadingWrapperChar(int c) =>
+    c == 0x28 || c == 0x5B || c == 0x7B || c == 0x22 || c == 0x27;
+
+bool _isTrailingPunctChar(int c) =>
+    c == 0x2E ||
+    c == 0x2C ||
+    c == 0x3B ||
+    c == 0x21 ||
+    c == 0x3F ||
+    c == 0x29 ||
+    c == 0x5D ||
+    c == 0x7D ||
+    c == 0x22 ||
+    c == 0x27;
+
+/// Linear `O(n)` BIP-173 Bech32 BOLT11 validator supporting mainnet (`lnbc`) AND
+/// Spark Regtest (`lnbcrt`) invoices, returning:
+/// - `(valid: true, sats: <1..100_000_000>)` for amount-bearing invoices
+/// - `(valid: true, sats: null)` for valid amountless invoices (`lnbc1...` / `lnbcrt1...`)
+/// - `(valid: false, sats: null)` on any invalid checksum/case/length/prefix.
+({bool valid, int? sats}) _decodeBolt11Linear(String raw) {
+  if (raw.length < 20 || raw.length > maxBolt11InvoiceLength) {
+    return (valid: false, sats: null);
+  }
+  bool hasLower = false;
+  bool hasUpper = false;
+  for (int i = 0; i < raw.length; i++) {
+    final int c = raw.codeUnitAt(i);
+    if (c < 33 || c > 126) return (valid: false, sats: null);
+    if (c >= 97 && c <= 122) {
+      hasLower = true;
+    } else if (c >= 65 && c <= 90) {
+      hasUpper = true;
+    }
+  }
+  if (hasLower && hasUpper) return (valid: false, sats: null);
+
+  final String lower = raw.toLowerCase();
+  final int prefixLen;
+  if (lower.startsWith('lnbcrt')) {
+    prefixLen = 6;
+  } else if (lower.startsWith('lnbc')) {
+    prefixLen = 4;
+  } else {
+    return (valid: false, sats: null);
+  }
+
+  final int sepIdx = lower.lastIndexOf('1');
+  if (sepIdx < prefixLen || lower.length - sepIdx - 1 < 12) {
+    return (valid: false, sats: null);
+  }
+
+  final String hrp = lower.substring(0, sepIdx);
+  final String dataStr = lower.substring(sepIdx + 1);
+  final List<int> data5Bit = List<int>.filled(dataStr.length, 0);
+  for (int i = 0; i < dataStr.length; i++) {
+    final int idx = _bech32Charset.indexOf(dataStr[i]);
+    if (idx < 0) return (valid: false, sats: null);
+    data5Bit[i] = idx;
+  }
+  if (!verifyBech32Checksum(hrp, data5Bit)) {
+    return (valid: false, sats: null);
+  }
+
+  final String amountPart = hrp.substring(prefixLen);
+  if (amountPart.isEmpty) {
+    // Valid amountless BOLT11 (`lnbc1...` / `lnbcrt1...`)
+    return (valid: true, sats: null);
+  }
+
+  // Parse digits + optional multiplier (`m`, `u`, `n`, `p`) linearly without regex.
+  int endDigits = amountPart.length;
+  String? mult;
+  final int lastCode = amountPart.codeUnitAt(amountPart.length - 1);
+  if (lastCode == 0x6D ||
+      lastCode == 0x75 ||
+      lastCode == 0x6E ||
+      lastCode == 0x70) {
+    mult = amountPart[amountPart.length - 1];
+    endDigits = amountPart.length - 1;
+  }
+  if (endDigits <= 0 || endDigits > 15) return (valid: false, sats: null);
+  if (amountPart.codeUnitAt(0) == 0x30) return (valid: false, sats: null);
+  for (int i = 0; i < endDigits; i++) {
+    final int c = amountPart.codeUnitAt(i);
+    if (c < 0x30 || c > 0x39) return (valid: false, sats: null);
+  }
+  final BigInt? value = BigInt.tryParse(amountPart.substring(0, endDigits));
+  if (value == null || value <= BigInt.zero) return (valid: false, sats: null);
+
+  final BigInt sats;
+  switch (mult) {
+    case null:
+      sats = value * BigInt.from(100000000);
+      break;
+    case 'm':
+      sats = value * BigInt.from(100000);
+      break;
+    case 'u':
+      sats = value * BigInt.from(100);
+      break;
+    case 'n':
+      if (value % BigInt.from(10) != BigInt.zero) {
+        return (valid: false, sats: null);
+      }
+      sats = value ~/ BigInt.from(10);
+      break;
+    case 'p':
+      if (value % BigInt.from(10000) != BigInt.zero) {
+        return (valid: false, sats: null);
+      }
+      sats = value ~/ BigInt.from(10000);
+      break;
+    default:
+      return (valid: false, sats: null);
+  }
+  if (sats <= BigInt.zero || sats > BigInt.from(maxBolt11AmountSats)) {
+    return (valid: false, sats: null);
+  }
+  return (valid: true, sats: sats.toInt());
+}
+
+bool _isValidBech32LikeToken(String lower, String expectedPrefix, int minLen) {
+  if (!lower.startsWith(expectedPrefix) ||
+      lower.length < minLen ||
+      lower.length > maxBolt11InvoiceLength) {
+    return false;
+  }
+  for (int i = expectedPrefix.length; i < lower.length; i++) {
+    if (_bech32Charset.indexOf(lower[i]) < 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+String _shortenPaymentDisplayTarget(String target) {
+  if (target.length <= 28) return target;
+  return '${target.substring(0, 14)}…${target.substring(target.length - 8)}';
+}
+
+/// Strictly linear `O(n)` single-pass scanner for DM & Group Chat inline Payment Cards
+/// (`ADR-0006` §19.2 #5, `R-04`, `SEC-SJ-10`, `DC-SJ-04`).
+///
+/// Zero backtracking regexes — safe against adversarial/ReDoS inputs in `< 5 ms`.
+/// - Recognizes: `lnbc...` / `lnbcrt...` (with optional `lightning:`), `spark1...` /
+///   `sparkrt1...` (with optional `spark:` / `sparkrt:`), `lnurl1...` (with optional
+///   `lightning:`), and canonical `handle@public.fqdn` Lightning addresses.
+/// - Fail-closed rejects: `nsec1`/`ncryptsec1`, `http://`/`https://`, HTML `<`/`>`,
+///   BiDi overrides/isolates, control chars, `> 2048`-char tokens, and `> 1` payment
+///   targets in the same message (anti-confusion / anti-spoofing).
+ChatPaymentCardMatch? scanLinearChatPaymentRequest(String rawBody) {
+  if (rawBody.isEmpty || rawBody.length > maxBolt11InvoiceLength) {
+    return null;
+  }
+  if (isClassroomProgressEnvelope(rawBody)) {
+    return null;
+  }
+
+  // Pass 1: single linear scan validating zero HTML `<`/`>`, zero BiDi/control chars,
+  // and extracting whitespace-delimited tokens in strict O(n) time.
+  bool sawNonWhitespace = false;
+  final List<(int start, int end)> tokenSpans = <(int, int)>[];
+  int tokenStart = -1;
+
+  for (int i = 0; i < rawBody.length; i++) {
+    final int c = rawBody.codeUnitAt(i);
+    if (_isBidiOrControlUnsafe(c) || _isHtmlDangerousChar(c)) {
+      return null;
+    }
+    if (_isAsciiWhitespace(c)) {
+      if (tokenStart >= 0) {
+        tokenSpans.add((tokenStart, i));
+        tokenStart = -1;
+      }
+    } else {
+      sawNonWhitespace = true;
+      if (tokenStart < 0) {
+        tokenStart = i;
+      }
+    }
+  }
+  if (tokenStart >= 0) {
+    tokenSpans.add((tokenStart, rawBody.length));
+  }
+  if (!sawNonWhitespace || tokenSpans.isEmpty) {
+    return null;
+  }
+
+  ChatPaymentCardMatch? found;
+  int foundSpanIndex = -1;
+
+  for (int idx = 0; idx < tokenSpans.length; idx++) {
+    final (int rawStart, int rawEnd) = tokenSpans[idx];
+    int s = rawStart;
+    int e = rawEnd;
+    while (s < e && _isLeadingWrapperChar(rawBody.codeUnitAt(s))) {
+      s++;
+    }
+    while (e > s && _isTrailingPunctChar(rawBody.codeUnitAt(e - 1))) {
+      e--;
+    }
+    if (s >= e) continue;
+
+    final int len = e - s;
+    final String token = rawBody.substring(s, e);
+    final String lower = token.toLowerCase();
+
+    // Fail-closed: NEVER render a Pay Card if private keys appear anywhere in message.
+    if (lower.contains('nsec1') || lower.contains('ncryptsec1')) {
+      return null;
+    }
+
+    if (len > maxBolt11InvoiceLength) {
+      // Oversized candidate token fails closed if it looks like a payment scheme.
+      if (lower.startsWith('lightning:') ||
+          lower.startsWith('lnbc') ||
+          lower.startsWith('spark') ||
+          lower.startsWith('lnurl')) {
+        return null;
+      }
+      continue;
+    }
+
+    // Explicitly reject web URLs (`http://`, `https://`) as payment requests.
+    if (lower.startsWith('http://') || lower.startsWith('https://')) {
+      continue;
+    }
+
+    // Strip optional allowed scheme prefixes (`lightning:`, `spark:`, `sparkrt:`).
+    String stripped = token;
+    String strippedLower = lower;
+    bool hadPaymentScheme = false;
+    if (strippedLower.startsWith('lightning:')) {
+      hadPaymentScheme = true;
+      stripped = token.substring('lightning:'.length);
+      strippedLower = stripped.toLowerCase();
+    } else if (strippedLower.startsWith('sparkrt:')) {
+      hadPaymentScheme = true;
+      stripped = token.substring('sparkrt:'.length);
+      strippedLower = stripped.toLowerCase();
+    } else if (strippedLower.startsWith('spark:')) {
+      hadPaymentScheme = true;
+      stripped = token.substring('spark:'.length);
+      strippedLower = stripped.toLowerCase();
+    }
+
+    ChatPaymentCardMatch? candidate;
+
+    if (strippedLower.startsWith('lnbcrt') || strippedLower.startsWith('lnbc')) {
+      final ({bool valid, int? sats}) decoded = _decodeBolt11Linear(stripped);
+      if (!decoded.valid) {
+        // Malformed or bad-checksum BOLT11 fails closed immediately.
+        return null;
+      }
+      candidate = ChatPaymentCardMatch(
+        kind: ChatPaymentRequestKind.bolt11Invoice,
+        paymentTarget: strippedLower,
+        displayTarget: _shortenPaymentDisplayTarget(strippedLower),
+        verifiedAmountSats: decoded.sats,
+      );
+    } else if (strippedLower.startsWith('lntb') ||
+        strippedLower.startsWith('lntbs')) {
+      // Non-supported testnet/signet invoice fails closed.
+      return null;
+    } else if (strippedLower.startsWith('sparkrt1') ||
+        strippedLower.startsWith('spark1')) {
+      final String prefix =
+          strippedLower.startsWith('sparkrt1') ? 'sparkrt1' : 'spark1';
+      if (!_isValidBech32LikeToken(strippedLower, prefix, prefix.length + 16)) {
+        return null;
+      }
+      candidate = ChatPaymentCardMatch(
+        kind: ChatPaymentRequestKind.sparkAddress,
+        paymentTarget: strippedLower,
+        displayTarget: _shortenPaymentDisplayTarget(strippedLower),
+      );
+    } else if (strippedLower.startsWith('lnurl1')) {
+      if (!_isValidBech32LikeToken(strippedLower, 'lnurl1', 20)) {
+        return null;
+      }
+      candidate = ChatPaymentCardMatch(
+        kind: ChatPaymentRequestKind.lnurl,
+        paymentTarget: strippedLower,
+        displayTarget: _shortenPaymentDisplayTarget(strippedLower),
+      );
+    } else if (stripped.contains('@')) {
+      final String? canonicalLud16 =
+          AppRuntimeFacade.validateLud16FormatStrict(stripped);
+      if (canonicalLud16 != null) {
+        candidate = ChatPaymentCardMatch(
+          kind: ChatPaymentRequestKind.lightningAddress,
+          paymentTarget: canonicalLud16,
+          displayTarget: canonicalLud16,
+        );
+      } else if (hadPaymentScheme) {
+        return null;
+      }
+    } else if (hadPaymentScheme) {
+      // Unknown payload after `lightning:`/`spark:` scheme fails closed.
+      return null;
+    }
+
+    if (candidate != null) {
+      if (found != null) {
+        // Fail-closed: reject > 1 payment target in the same message.
+        return null;
+      }
+      found = candidate;
+      foundSpanIndex = idx;
+    }
+  }
+
+  if (found == null) {
+    return null;
+  }
+
+  final (int ms, int me) = tokenSpans[foundSpanIndex];
+  final String surrounding =
+      '${rawBody.substring(0, ms)} ${rawBody.substring(me)}';
+  final bool mismatch = found.verifiedAmountSats != null &&
+      _hasSpoofedFreeTextAmount(surrounding, found.verifiedAmountSats!);
+  final String? note = _extractOptionalNote(surrounding);
+
+  return ChatPaymentCardMatch(
+    kind: found.kind,
+    paymentTarget: found.paymentTarget,
+    displayTarget: found.displayTarget,
+    verifiedAmountSats: found.verifiedAmountSats,
+    sanitizedNote: note,
+    hasAmountMismatchWarning: mismatch,
   );
 }

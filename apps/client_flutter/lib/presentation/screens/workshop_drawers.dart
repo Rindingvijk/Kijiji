@@ -13,6 +13,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
 import '../../application/screen_security_controller.dart';
+import '../../l10n/app_strings.dart';
 import '../theme.dart';
 import '../widgets/empty_state_sticker.dart' show BorderlessCard;
 import '../widgets/qr_code_view.dart';
@@ -56,6 +57,8 @@ class _WorkshopNeighborInviteSheetState
   static const double _kMaxExtent = 1.0;
 
   PhysicalQrInviteResult? _invite;
+  bool _loadingInvite = false;
+  int _inviteEpoch = 0;
   int _initialTtlSeconds = 90;
   int _secondsRemaining = 0;
   bool _showManualCode = false;
@@ -89,7 +92,7 @@ class _WorkshopNeighborInviteSheetState
   void initState() {
     super.initState();
     _acquireSecurityLock();
-    _generateInvite();
+    _generateInvite().ignore();
   }
 
   @override
@@ -118,12 +121,32 @@ class _WorkshopNeighborInviteSheetState
     super.dispose();
   }
 
-  void _generateInvite() {
+  Future<void> _generateInvite() async {
     _countdownTimer?.cancel();
-    final PhysicalQrInviteResult res = widget.facade.issuePhysicalQrInvite();
+    final int epoch = ++_inviteEpoch;
+    if (mounted) {
+      setState(() {
+        _loadingInvite = true;
+        _showManualCode = false;
+      });
+    } else {
+      _loadingInvite = true;
+    }
+    PhysicalQrInviteResult res;
+    try {
+      res = await widget.facade.issuePhysicalQrInviteAsync();
+    } on Object {
+      res = const PhysicalQrInviteResult(
+        success: false,
+        errorCode: 'RELAY_UNREACHABLE',
+        message: 'Could not reach the community relay to issue an invite QR.',
+      );
+    }
+    if (!mounted || epoch != _inviteEpoch) return;
     final int ttl = res.success ? res.ttlSeconds.clamp(1, 300) : 90;
     setState(() {
       _invite = res;
+      _loadingInvite = false;
       _initialTtlSeconds = ttl;
       _secondsRemaining = res.success ? ttl : 0;
       _showManualCode = false;
@@ -178,9 +201,11 @@ class _WorkshopNeighborInviteSheetState
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
                     Text(
-                      inv.errorCode != null
-                          ? '${inv.message} (${inv.errorCode})'
-                          : inv.message,
+                      friendlyWalletErrorMessage(
+                        resolveAppLanguage(context),
+                        inv.errorCode,
+                        inv.message,
+                      ),
                       style: const TextStyle(
                         fontSize: 13,
                         fontWeight: FontWeight.w700,
@@ -196,9 +221,14 @@ class _WorkshopNeighborInviteSheetState
                 child: Column(
                   children: <Widget>[
                     Builder(
-                      builder: (BuildContext _) {
+                      builder: (BuildContext badgeCtx) {
+                        final AppLanguage lang = resolveAppLanguage(badgeCtx);
                         final bool isUrgent =
                             isActive && _secondsRemaining <= 15;
+                        // DC-SJ-02: Announce `liveRegion` strictly at 30s, 15s, or Expired!
+                        final bool announceLive = !isActive ||
+                            _secondsRemaining == 30 ||
+                            _secondsRemaining == 15;
                         final Color badgeBg = !isActive
                             ? KijijiTokens.statusCautionTint
                             : (isUrgent
@@ -218,37 +248,63 @@ class _WorkshopNeighborInviteSheetState
                             : 0.0;
                         return Column(
                           children: <Widget>[
-                            Container(
-                              key: const Key('workshop_qr_countdown_badge'),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 12,
-                                vertical: 5,
-                              ),
-                              decoration: BoxDecoration(
-                                color: badgeBg,
-                                borderRadius: BorderRadius.circular(999),
-                              ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: <Widget>[
-                                  KijijiStiftIcon(
-                                    StiftIconId.clock,
-                                    size: 14,
-                                    color: badgeFg,
-                                  ),
-                                  const SizedBox(width: 6),
-                                  Text(
-                                    isActive
-                                        ? 'Expires in ${_secondsRemaining}s'
-                                        : 'QR Expired · Tap Generate New QR',
-                                    style: TextStyle(
-                                      fontSize: 12,
-                                      fontWeight: FontWeight.w800,
-                                      fontFeatures: KijijiTokens.tabularFigures,
+                            Semantics(
+                              liveRegion: announceLive,
+                              child: Container(
+                                key: const Key('workshop_qr_countdown_badge'),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 5,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: badgeBg,
+                                  borderRadius: BorderRadius.circular(999),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: <Widget>[
+                                    KijijiStiftIcon(
+                                      StiftIconId.clock,
+                                      size: 14,
                                       color: badgeFg,
                                     ),
-                                  ),
-                                ],
+                                    const SizedBox(width: 6),
+                                    Flexible(
+                                      child: Directionality(
+                                        textDirection: TextDirection.ltr,
+                                        child: Text(
+                                          _loadingInvite
+                                              ? AppStrings.t(
+                                                  lang,
+                                                  'physical_qr_generating',
+                                                )
+                                              : (isActive
+                                                  ? AppStrings.t(
+                                                      lang,
+                                                      'physical_qr_expires_in_s',
+                                                    ).replaceAll(
+                                                      '{s}',
+                                                      '$_secondsRemaining',
+                                                    )
+                                                  : AppStrings.t(
+                                                      lang,
+                                                      'physical_qr_expired',
+                                                    )),
+                                          maxLines: 2,
+                                          softWrap: true,
+                                          textAlign: TextAlign.center,
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.w800,
+                                            fontFeatures:
+                                                KijijiTokens.tabularFigures,
+                                            color: badgeFg,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
                               ),
                             ),
                             const SizedBox(height: 10),
@@ -269,12 +325,57 @@ class _WorkshopNeighborInviteSheetState
                       },
                     ),
                     const SizedBox(height: 16),
-                    if (isActive)
-                      QrCodeView(
-                        key: const Key('workshop_physical_qr_view'),
-                        data: inv.qrPayload!,
-                        size: 196,
-                        semanticLabel: 'In-person neighbor invite QR',
+                    if (_loadingInvite)
+                      Container(
+                        key: const Key('workshop_physical_qr_loading'),
+                        width: 196,
+                        height: 196,
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          color: KijijiTokens.surfacePaper,
+                          borderRadius: BorderRadius.circular(16),
+                        ),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            if (!MediaQuery.disableAnimationsOf(context))
+                              const SizedBox(
+                                width: 24,
+                                height: 24,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2.5,
+                                  color: KijijiTokens.surfaceEspresso,
+                                ),
+                              ),
+                            const SizedBox(height: 10),
+                            Text(
+                              AppStrings.t(
+                                resolveAppLanguage(context),
+                                'physical_qr_generating',
+                              ),
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w700,
+                                color: KijijiTokens.inkSecondary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      )
+                    else if (isActive)
+                      Container(
+                        padding: const EdgeInsets.all(16),
+                        decoration: BoxDecoration(
+                          color: KijijiTokens.qrQuietZoneBackground,
+                          borderRadius: BorderRadius.circular(18),
+                        ),
+                        child: QrCodeView(
+                          key: const Key('workshop_physical_qr_view'),
+                          data: inv.qrPayload!,
+                          size: 196,
+                          semanticLabel: 'In-person neighbor invite QR',
+                        ),
                       )
                     else
                       Container(
@@ -286,18 +387,21 @@ class _WorkshopNeighborInviteSheetState
                           color: KijijiTokens.surfacePaper,
                           borderRadius: BorderRadius.circular(16),
                         ),
-                        child: const Column(
+                        child: Column(
                           mainAxisSize: MainAxisSize.min,
                           children: <Widget>[
-                            KijijiStiftIcon(
+                            const KijijiStiftIcon(
                               StiftIconId.hourglass,
                               size: 32,
                               color: KijijiTokens.inkMuted,
                             ),
-                            SizedBox(height: 8),
+                            const SizedBox(height: 8),
                             Text(
-                              'Invite QR expired',
-                              style: TextStyle(
+                              AppStrings.t(
+                                resolveAppLanguage(context),
+                                'physical_qr_expired',
+                              ),
+                              style: const TextStyle(
                                 fontSize: 13,
                                 fontWeight: FontWeight.w700,
                                 color: KijijiTokens.inkSecondary,
@@ -306,7 +410,7 @@ class _WorkshopNeighborInviteSheetState
                           ],
                         ),
                       ),
-                    if (inv?.tokenPreview != null) ...<Widget>[
+                    if (!_loadingInvite && inv?.tokenPreview != null) ...<Widget>[
                       const SizedBox(height: 10),
                       TextButton(
                         key: const Key('workshop_qr_manual_code_toggle'),
@@ -318,9 +422,12 @@ class _WorkshopNeighborInviteSheetState
                           foregroundColor: KijijiTokens.inkSecondary,
                         ),
                         child: Text(
-                          _showManualCode
-                              ? 'Hide manual code'
-                              : 'Show manual code',
+                          AppStrings.t(
+                            resolveAppLanguage(context),
+                            _showManualCode
+                                ? 'physical_qr_hide_manual'
+                                : 'physical_qr_show_manual',
+                          ),
                           style: const TextStyle(
                             fontSize: 12.5,
                             fontWeight: FontWeight.w700,
@@ -356,13 +463,25 @@ class _WorkshopNeighborInviteSheetState
                       width: double.infinity,
                       child: FilledButton.icon(
                         key: const Key('workshop_qr_refresh_btn'),
-                        onPressed: _generateInvite,
+                        style: FilledButton.styleFrom(
+                          minimumSize: const Size(double.infinity, 48),
+                          backgroundColor: KijijiTokens.surfaceEspresso,
+                          foregroundColor: Colors.white,
+                        ),
+                        onPressed: _loadingInvite
+                            ? null
+                            : () => _generateInvite().ignore(),
                         icon: const KijijiStiftIcon(
                           StiftIconId.refresh,
                           size: 17,
                           color: Color(0xFFFFFFFF),
                         ),
-                        label: const Text('Generate New QR'),
+                        label: Text(
+                          AppStrings.t(
+                            resolveAppLanguage(context),
+                            'physical_qr_generate_fresh',
+                          ),
+                        ),
                       ),
                     ),
                   ],
@@ -375,19 +494,22 @@ class _WorkshopNeighborInviteSheetState
                   color: KijijiTokens.surfaceCardWhite,
                   borderRadius: BorderRadius.circular(18),
                 ),
-                child: const Row(
+                child: Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
-                    KijijiStiftIcon(
+                    const KijijiStiftIcon(
                       StiftIconId.locationOff,
                       size: 18,
                       color: KijijiTokens.accentBitcoin,
                     ),
-                    SizedBox(width: 10),
+                    const SizedBox(width: 10),
                     Expanded(
                       child: Text(
-                        'Show this QR face-to-face to a neighbor standing beside you. No GPS or location is ever collected, and each single-use invite expires automatically after 90 seconds.',
-                        style: TextStyle(
+                        AppStrings.t(
+                          resolveAppLanguage(context),
+                          'physical_qr_face_to_face_note',
+                        ),
+                        style: const TextStyle(
                           fontSize: 12.5,
                           height: 1.4,
                           color: KijijiTokens.inkSecondary,
@@ -1164,4 +1286,379 @@ Future<void> showWorkshopExternalLinkConfirmSheet({
       );
     },
   );
+}
+
+/// Admin-Only Remote Invite Code Sheet (`ADR-0006` §19.1 #2, `A-P0-1`).
+///
+/// Strictly gated to authoritative `Owner | BoardAdmin | Moderator` (`steward_can_issue_role`),
+/// completely separated from regular neighbor in-person 90s QR invites (`WorkshopNeighborInviteSheet`).
+Future<void> showWorkshopAdminInviteCodeSheet({
+  required BuildContext context,
+  required AppRuntimeFacade facade,
+  ScreenSecurityController? screenSecurity,
+}) {
+  final ScreenSecurityController? resolvedSecurity =
+      screenSecurity ?? ScreenSecurityScope.readOf(context);
+  return showRoundedCommunitySheet<void>(
+    context: context,
+    builder: (BuildContext _) => WorkshopAdminInviteCodeSheet(
+      facade: facade,
+      screenSecurity: resolvedSecurity,
+    ),
+  );
+}
+
+class WorkshopAdminInviteCodeSheet extends StatefulWidget {
+  const WorkshopAdminInviteCodeSheet({
+    super.key,
+    required this.facade,
+    this.screenSecurity,
+  });
+
+  final AppRuntimeFacade facade;
+  final ScreenSecurityController? screenSecurity;
+
+  @override
+  State<WorkshopAdminInviteCodeSheet> createState() =>
+      _WorkshopAdminInviteCodeSheetState();
+}
+
+class _WorkshopAdminInviteCodeSheetState
+    extends State<WorkshopAdminInviteCodeSheet> {
+  late String _selectedRole;
+  int _selectedTtlSeconds = 86400; // 24 hours default
+  bool _generating = false;
+  AdminRemoteInviteResult? _result;
+  bool _copiedCode = false;
+  bool _copiedLink = false;
+  ScreenSecurityController? _security;
+
+  @override
+  void initState() {
+    super.initState();
+    final List<String> roles = widget.facade.grantableAdminInviteRoles;
+    _selectedRole = roles.isNotEmpty ? roles.first : 'neighbor';
+    _security = widget.screenSecurity ?? ScreenSecurityController.shared;
+    _security!.acquireSensitiveLock().ignore();
+  }
+
+  @override
+  void dispose() {
+    _security?.releaseSensitiveLock().ignore();
+    super.dispose();
+  }
+
+  static String _roleDisplayLabel(String slug) {
+    switch (slug.trim().toLowerCase()) {
+      case 'educator':
+        return 'Educator';
+      case 'probation_member':
+        return 'Probation Member';
+      case 'program_member':
+        return 'Program Member';
+      case 'verified_merchant':
+        return 'Verified Merchant';
+      case 'neighbor':
+      default:
+        return 'Neighbor';
+    }
+  }
+
+  Future<void> _generateCode() async {
+    if (_generating) return;
+    setState(() {
+      _generating = true;
+      _copiedCode = false;
+      _copiedLink = false;
+    });
+    try {
+      final AdminRemoteInviteResult res =
+          await widget.facade.issueAdminRemoteInvite(
+        targetRole: _selectedRole,
+        ttlSeconds: _selectedTtlSeconds,
+        maxUses: 1,
+      );
+      if (!mounted) return;
+      setState(() {
+        _result = res;
+        _generating = false;
+      });
+    } on Object {
+      if (!mounted) return;
+      setState(() {
+        _result = const AdminRemoteInviteResult(
+          success: false,
+          errorCode: 'RELAY_UNREACHABLE',
+          message: 'Could not generate invite code right now.',
+        );
+        _generating = false;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final AppLanguage lang = resolveAppLanguage(context);
+    final List<String> allowedRoles = widget.facade.grantableAdminInviteRoles;
+    final bool canIssue =
+        widget.facade.canIssueAdminRemoteInvites && allowedRoles.isNotEmpty;
+    final AdminRemoteInviteResult? res = _result;
+
+    return RoundedSheetFrame(
+      key: const Key('workshop_admin_invite_sheet'),
+      closeButtonKey: const Key('workshop_admin_invite_close_btn'),
+      title: AppStrings.t(lang, 'admin_invite_title'),
+      scrollable: false,
+      bodyPadding: EdgeInsets.zero,
+      child: SingleChildScrollView(
+        padding: EdgeInsets.fromLTRB(
+          20,
+          8,
+          20,
+          20 + effectiveBottomSafeInset(context),
+        ),
+        child: !canIssue
+            ? Container(
+                key: const Key('workshop_admin_invite_denied_banner'),
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: KijijiTokens.statusDangerTint,
+                  borderRadius: BorderRadius.circular(16),
+                ),
+                child: Text(
+                  AppStrings.t(lang, 'err_admin_invite_denied'),
+                  style: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w700,
+                    color: KijijiTokens.statusDanger,
+                  ),
+                ),
+              )
+            : Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  Text(
+                    AppStrings.t(lang, 'admin_invite_subtitle'),
+                    style: const TextStyle(
+                      fontSize: 13,
+                      height: 1.4,
+                      color: KijijiTokens.inkSecondary,
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  const Text(
+                    'Role',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w800,
+                      color: KijijiTokens.inkSecondary,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: allowedRoles.map((String role) {
+                      return ChoiceChip(
+                        key: Key('admin_invite_role_$role'),
+                        label: Text(_roleDisplayLabel(role)),
+                        selected: _selectedRole == role,
+                        selectedColor: KijijiTokens.surfaceSunGold,
+                        backgroundColor: KijijiTokens.surfacePaper,
+                        side: BorderSide.none,
+                        onSelected: (_) => setState(() {
+                          _selectedRole = role;
+                          _result = null;
+                        }),
+                      );
+                    }).toList(growable: false),
+                  ),
+                  const SizedBox(height: 14),
+                  const Text(
+                    'Expires in (single-use)',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w800,
+                      color: KijijiTokens.inkSecondary,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Row(
+                    children: <Widget>[
+                      ChoiceChip(
+                        key: const Key('admin_invite_ttl_24h'),
+                        label: const Text('24 hours'),
+                        selected: _selectedTtlSeconds == 86400,
+                        selectedColor: KijijiTokens.surfaceSunGold,
+                        backgroundColor: KijijiTokens.surfacePaper,
+                        side: BorderSide.none,
+                        onSelected: (_) => setState(() {
+                          _selectedTtlSeconds = 86400;
+                          _result = null;
+                        }),
+                      ),
+                      const SizedBox(width: 8),
+                      ChoiceChip(
+                        key: const Key('admin_invite_ttl_7d'),
+                        label: const Text('7 days'),
+                        selected: _selectedTtlSeconds == 604800,
+                        selectedColor: KijijiTokens.surfaceSunGold,
+                        backgroundColor: KijijiTokens.surfacePaper,
+                        side: BorderSide.none,
+                        onSelected: (_) => setState(() {
+                          _selectedTtlSeconds = 604800;
+                          _result = null;
+                        }),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 16),
+                  FilledButton.icon(
+                    key: const Key('admin_invite_generate_btn'),
+                    style: FilledButton.styleFrom(
+                      minimumSize: const Size(double.infinity, 48),
+                      backgroundColor: KijijiTokens.surfaceEspresso,
+                      foregroundColor: Colors.white,
+                    ),
+                    onPressed: _generating ? null : () => _generateCode().ignore(),
+                    icon: const KijijiStiftIcon(
+                      StiftIconId.key,
+                      size: 17,
+                      color: Colors.white,
+                    ),
+                    label: Text(
+                      _generating
+                          ? 'Generating…'
+                          : AppStrings.t(lang, 'admin_invite_title'),
+                    ),
+                  ),
+                  if (res != null && !res.success) ...<Widget>[
+                    const SizedBox(height: 12),
+                    Container(
+                      key: const Key('admin_invite_error_banner'),
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: KijijiTokens.statusDangerTint,
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      child: Text(
+                        friendlyWalletErrorMessage(
+                          lang,
+                          res.errorCode,
+                          res.message,
+                        ),
+                        style: const TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w700,
+                          color: KijijiTokens.statusDanger,
+                        ),
+                      ),
+                    ),
+                  ],
+                  if (res != null &&
+                      res.success &&
+                      res.inviteCode != null) ...<Widget>[
+                    const SizedBox(height: 16),
+                    BorderlessCard(
+                      key: const Key('admin_invite_result_card'),
+                      color: KijijiTokens.surfacePaper,
+                      padding: const EdgeInsets.all(14),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: <Widget>[
+                          Directionality(
+                            textDirection: TextDirection.ltr,
+                            child: Text(
+                              res.inviteCode!,
+                              key: const Key('admin_invite_code_text'),
+                              style: const TextStyle(
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w800,
+                                fontFamily: 'monospace',
+                                color: KijijiTokens.inkPrimary,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 12),
+                          Row(
+                            children: <Widget>[
+                              Expanded(
+                                child: FilledButton.icon(
+                                  key: const Key('admin_invite_copy_code_btn'),
+                                  style: FilledButton.styleFrom(
+                                    minimumSize: const Size(44, 44),
+                                    backgroundColor: KijijiTokens.accentBitcoin,
+                                    foregroundColor:
+                                        KijijiTokens.surfaceEspresso,
+                                  ),
+                                  onPressed: () {
+                                    widget.facade
+                                        .copySensitiveToClipboard(
+                                          res.inviteCode!,
+                                        )
+                                        .ignore();
+                                    setState(() => _copiedCode = true);
+                                  },
+                                  icon: KijijiStiftIcon(
+                                    _copiedCode
+                                        ? StiftIconId.check
+                                        : StiftIconId.copy,
+                                    size: 15,
+                                    color: KijijiTokens.surfaceEspresso,
+                                  ),
+                                  label: Text(
+                                    _copiedCode
+                                        ? 'Copied'
+                                        : AppStrings.t(
+                                            lang,
+                                            'admin_invite_copy_code',
+                                          ),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                              ),
+                              if (res.inviteUri != null &&
+                                  res.inviteUri!.isNotEmpty) ...<Widget>[
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: OutlinedButton.icon(
+                                    key:
+                                        const Key('admin_invite_copy_link_btn'),
+                                    style: OutlinedButton.styleFrom(
+                                      minimumSize: const Size(44, 44),
+                                    ),
+                                    onPressed: () {
+                                      widget.facade
+                                          .copySensitiveToClipboard(
+                                            res.inviteUri!,
+                                          )
+                                          .ignore();
+                                      setState(() => _copiedLink = true);
+                                    },
+                                    icon: KijijiStiftIcon(
+                                      _copiedLink
+                                          ? StiftIconId.check
+                                          : StiftIconId.link,
+                                      size: 15,
+                                    ),
+                                    label: Text(
+                                      _copiedLink ? 'Copied' : 'Copy Link',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+      ),
+    );
+  }
 }

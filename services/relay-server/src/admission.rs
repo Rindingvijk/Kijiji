@@ -21,6 +21,7 @@ use core_protocol_engine::{
     handles_and_profiles::is_canonical_hex64,
     moderation_and_blossom::{sha256_hex, AuditLogEntry},
     nip42::canonicalize_wss_relay_url,
+    workshop::{can_role_issue_physical_qr, PHYSICAL_QR_TTL_SECONDS as ENGINE_PHYSICAL_QR_TTL_SECONDS},
 };
 use core_types::{
     CommunityRole, DomainError, ErrorCode, ADMISSION_CLAIM_RATE_LIMIT_MAX,
@@ -43,8 +44,20 @@ pub const MAX_ADMISSION_INVITE_TTL_SECONDS: u64 = 604_800;
 pub const DEFAULT_ADMISSION_INVITE_TTL_SECONDS: u64 = INVITE_QR_TTL_SECONDS;
 /// Default invite `max_uses` (`1`).
 pub const DEFAULT_ADMISSION_INVITE_MAX_USES: u32 = INVITE_QR_MAX_USES_DEFAULT;
-/// Hard ceiling on concurrently active (unrevoked & unexpired) invites (`SEC-M22B-SPEC-04`).
+/// Hard ceiling on concurrently active (unrevoked & unexpired) Steward invites (`SEC-M22B-SPEC-04`, `SEC-SJ-04`).
 pub const MAX_ACTIVE_ADMISSION_INVITES: i64 = 1_000;
+/// Server-hardcoded physical in-person QR invite lifetime (`90 s`, `ADR-0006` §19.1 #1, `SEC-SJ-04`).
+pub const PHYSICAL_QR_TTL_SECONDS: i64 = ENGINE_PHYSICAL_QR_TTL_SECONDS;
+/// Partitioned active ceiling strictly for `90 s` physical QR invites (`SEC-SJ-04`), isolated from Steward `1_000`.
+pub const MAX_ACTIVE_PHYSICAL_QR_INVITES: i64 = 500;
+/// Sliding-window per-member issuance cap for physical QR invites (`5` per `3_600 s`, `SEC-SJ-04`).
+pub const PHYSICAL_QR_RATE_LIMIT_MAX: usize = 5;
+/// Sliding-window duration for physical QR invite issuance (`3_600 s` = 1 hour).
+pub const PHYSICAL_QR_RATE_WINDOW_SECONDS: i64 = 3_600;
+/// Bounded volatile map cap for per-member physical QR rate limiter (`4_096` pubkeys, fail-closed on saturation).
+pub const MAX_PHYSICAL_QR_RATE_ENTRIES: usize = 4_096;
+/// Hard request body byte cap for `POST /api/v1/admission/physical-qr-invite` (`1 KiB`, `SEC-SJ-04`).
+pub const PHYSICAL_QR_MAX_BODY_BYTES: usize = 1024;
 /// Hard key ceiling per map (`by_actor` & `by_ip`) inside `AdmissionClaimRateLimiter`.
 pub const MAX_ADMISSION_CLAIM_RATE_ENTRIES: usize = 4_096;
 /// Hard entry ceiling on the isolated non-member `admission_auth_replay` cache.
@@ -327,6 +340,88 @@ impl AdmissionClaimRateLimiter {
     }
 }
 
+/// Bounded volatile per-member sliding-window (`5 / 3_600 s`, `<= 4_096` tracked pubkeys)
+/// rate limiter strictly for `POST /api/v1/admission/physical-qr-invite` (`ADR-0006` §19.1 #1, `SEC-SJ-04`).
+/// Backward-clock-drift safe and fail-closed on saturation (`429 RELAY_RATE_LIMITED`).
+#[derive(Default)]
+pub struct PhysicalQrRateLimiter {
+    by_member: HashMap<String, Vec<i64>>,
+}
+
+impl PhysicalQrRateLimiter {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn prune_expired(&mut self, now_unix: i64) {
+        let cutoff = now_unix.saturating_sub(PHYSICAL_QR_RATE_WINDOW_SECONDS);
+        self.by_member.retain(|_, window| {
+            window.retain(|&ts| ts >= cutoff);
+            !window.is_empty()
+        });
+    }
+
+    /// Attempts to consume one physical QR issuance slot for `member_pubkey` at `now_unix`.
+    /// Returns `false` (fail-closed) when `>= 5` issuances occurred in the trailing `3_600 s`
+    /// OR when the bounded `4_096`-entry map is saturated after pruning expired windows.
+    pub fn try_consume(&mut self, member_pubkey: &str, now_unix: i64) -> bool {
+        let cutoff = now_unix.saturating_sub(PHYSICAL_QR_RATE_WINDOW_SECONDS);
+        if let Some(window) = self.by_member.get_mut(member_pubkey) {
+            window.retain(|&ts| ts >= cutoff);
+            if window.len() >= PHYSICAL_QR_RATE_LIMIT_MAX {
+                return false;
+            }
+            window.push(now_unix);
+            return true;
+        }
+        if self.by_member.len() >= MAX_PHYSICAL_QR_RATE_ENTRIES {
+            self.prune_expired(now_unix);
+            if self.by_member.len() >= MAX_PHYSICAL_QR_RATE_ENTRIES {
+                return false;
+            }
+        }
+        self.by_member
+            .insert(member_pubkey.to_string(), vec![now_unix]);
+        true
+    }
+
+    #[must_use]
+    pub fn tracked_member_count(&self) -> usize {
+        self.by_member.len()
+    }
+}
+
+/// Issued 90-second single-use physical QR invite payload (`ADR-0006` §19.1 #1, `SEC-SJ-04`).
+/// Zeroizes `qr_uri` on drop and redacts it unconditionally in `Debug`.
+#[derive(Clone, PartialEq, Eq, Serialize, Zeroize, ZeroizeOnDrop)]
+pub struct IssuedPhysicalQrInviteOutput {
+    pub qr_uri: String,
+    #[zeroize(skip)]
+    pub token_preview: String,
+    #[zeroize(skip)]
+    pub code_sha256: String,
+    #[zeroize(skip)]
+    pub issued_at_unix: i64,
+    #[zeroize(skip)]
+    pub expires_at_unix: i64,
+    #[zeroize(skip)]
+    pub ttl_seconds: i64,
+}
+
+impl fmt::Debug for IssuedPhysicalQrInviteOutput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IssuedPhysicalQrInviteOutput")
+            .field("qr_uri", &"<REDACTED_QR_URI>")
+            .field("token_preview", &self.token_preview)
+            .field("code_sha256", &self.code_sha256)
+            .field("issued_at_unix", &self.issued_at_unix)
+            .field("expires_at_unix", &self.expires_at_unix)
+            .field("ttl_seconds", &self.ttl_seconds)
+            .finish()
+    }
+}
+
 /// Issued invite payload returned to the steward/operator (zeroizes raw `invite_code` & `invite_uri` on drop!).
 #[derive(Clone, PartialEq, Eq, Serialize, Zeroize, ZeroizeOnDrop)]
 pub struct IssuedInviteOutput {
@@ -543,11 +638,14 @@ pub async fn issue_invite_in_tx(
         DomainError::new(ErrorCode::AdmissionInviteMalformed, MODULE_BOUNDARY, trace_id)
     })?;
 
-    // SEC-M22B-SPEC-04: Enforce bounded active (unrevoked, unexpired) invite cap = 1_000!
+    // SEC-M22B-SPEC-04 & SEC-SJ-04: Enforce partitioned Steward active invite cap = 1_000
+    // excluding 90s physical QR invites (`(expires_at_unix - issued_at_unix) != 90`) so
+    // physical QR churn can NEVER starve Steward invites!
     let active_count = tx
         .fetch_scalar_i64(
-            "SELECT COUNT(*) FROM admission_invites WHERE revoked = 0 AND expires_at_unix > ?1",
-            &[BindParam::I64(now_unix)],
+            "SELECT COUNT(*) FROM admission_invites \
+             WHERE revoked = 0 AND expires_at_unix > ?1 AND (expires_at_unix - issued_at_unix) != ?2",
+            &[BindParam::I64(now_unix), BindParam::I64(PHYSICAL_QR_TTL_SECONDS)],
         )
         .await
         .map_err(|_| {
@@ -666,11 +764,12 @@ pub async fn issue_shop_linked_invite_in_tx(
             .with_detail("expires_at_unix timestamp overflow")
     })?;
 
-    // SEC-M22B-SPEC-04: Enforce bounded active (unrevoked, unexpired) invite cap = 1_000
+    // SEC-M22B-SPEC-04 & SEC-SJ-04: Partitioned Steward active invite cap = 1_000
     let active_count = tx
         .fetch_scalar_i64(
-            "SELECT COUNT(*) FROM admission_invites WHERE revoked = 0 AND expires_at_unix > ?1",
-            &[BindParam::I64(now_unix)],
+            "SELECT COUNT(*) FROM admission_invites \
+             WHERE revoked = 0 AND expires_at_unix > ?1 AND (expires_at_unix - issued_at_unix) != ?2",
+            &[BindParam::I64(now_unix), BindParam::I64(PHYSICAL_QR_TTL_SECONDS)],
         )
         .await
         .map_err(|_| {
@@ -746,6 +845,120 @@ pub async fn issue_shop_linked_invite_in_tx(
         max_uses: 1,
         expires_at_unix,
         invite_uri,
+    })
+}
+
+/// Issues a server-hardcoded `90 s`, single-use (`max_uses = 1`), `target_role = 'neighbor'`
+/// physical in-person QR invite inside an active write tx (`ADR-0006` §19.1 #1, `SEC-SJ-04`, `0` migrations):
+/// 1. Atomically revokes any prior unexpired, unrevoked physical QR invite from `issuer_pubkey`.
+/// 2. Enforces partitioned `MAX_ACTIVE_PHYSICAL_QR_INVITES = 500` (`(expires_at_unix - issued_at_unix) = 90`).
+/// 3. Inserts ONLY lowercase 64-hex `SHA-256(code)` into `admission_invites`.
+/// 4. Appends `PHYSICAL_QR_INVITE_ISSUED` to hash-chained `moderation_audit_log` (`NEG-12`).
+pub async fn issue_physical_qr_invite_in_tx(
+    tx: &mut RelayDbTx<'_>,
+    issuer_pubkey: &str,
+    relay_host: &str,
+    now_unix: i64,
+    entropy: &dyn EntropyPort,
+    trace_id: &str,
+) -> Result<IssuedPhysicalQrInviteOutput, DomainError> {
+    if !is_canonical_hex64(issuer_pubkey) {
+        return Err(
+            DomainError::new(ErrorCode::RelayMembershipDenied, MODULE_BOUNDARY, trace_id)
+                .with_detail("issuer_pubkey must be canonical 64-char lowercase hex"),
+        );
+    }
+
+    let expires_at_unix = now_unix.checked_add(PHYSICAL_QR_TTL_SECONDS).ok_or_else(|| {
+        DomainError::new(ErrorCode::AdmissionInviteMalformed, MODULE_BOUNDARY, trace_id)
+            .with_detail("expires_at_unix timestamp overflow")
+    })?;
+
+    // 1. Atomically revoke any prior active 90s physical QR issued by the same member (`0` migrations)
+    tx.execute(
+        "UPDATE admission_invites \
+         SET revoked = 1 \
+         WHERE issued_by_pubkey = ?1 \
+           AND revoked = 0 \
+           AND expires_at_unix > ?2 \
+           AND (expires_at_unix - issued_at_unix) = 90 \
+           AND max_uses = 1 \
+           AND target_role = 'neighbor'",
+        &[BindParam::Text(issuer_pubkey), BindParam::I64(now_unix)],
+    )
+    .await
+    .map_err(|_| {
+        DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+            .with_detail("failed revoking prior physical QR invite")
+    })?;
+
+    // 2. Enforce partitioned active physical QR ceiling (`500`, isolated from Steward `1_000`)
+    let active_physical_count = tx
+        .fetch_scalar_i64(
+            "SELECT COUNT(*) FROM admission_invites \
+             WHERE revoked = 0 AND expires_at_unix > ?1 AND (expires_at_unix - issued_at_unix) = 90",
+            &[BindParam::I64(now_unix)],
+        )
+        .await
+        .map_err(|_| {
+            DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+                .with_detail("failed counting active physical QR invites")
+        })?;
+    if active_physical_count >= MAX_ACTIVE_PHYSICAL_QR_INVITES {
+        return Err(
+            DomainError::new(ErrorCode::RelayRateLimited, MODULE_BOUNDARY, trace_id)
+                .with_detail("active physical QR invite ceiling (500) reached"),
+        );
+    }
+
+    // 3. Mint fresh 128-bit `inv_<32-hex>` code (`Zeroizing`), persist ONLY lowercase SHA-256
+    let raw_code = mint_invite_code(entropy);
+    let code_sha256 = sha256_hex(raw_code.as_bytes());
+    let token_preview = format!("{}…", &raw_code.as_str()[..12.min(raw_code.len())]);
+
+    tx.execute(
+        "INSERT INTO admission_invites \
+         (code_sha256, target_role, issued_by_pubkey, issued_at_unix, expires_at_unix, max_uses, uses, revoked) \
+         VALUES (?1, 'neighbor', ?2, ?3, ?4, 1, 0, 0)",
+        &[
+            BindParam::Text(&code_sha256),
+            BindParam::Text(issuer_pubkey),
+            BindParam::I64(now_unix),
+            BindParam::I64(expires_at_unix),
+        ],
+    )
+    .await
+    .map_err(|_| {
+        DomainError::new(ErrorCode::RelayUnreachable, MODULE_BOUNDARY, trace_id)
+            .with_detail("failed inserting hashed physical QR invite")
+    })?;
+
+    // 4. Hash-chained `moderation_audit_log` entry (`NEG-12`) — ZERO raw invite code or URI!
+    let target_ref = format!("invite:{}", &code_sha256[..12]);
+    append_audit_log_in_tx(
+        tx,
+        issuer_pubkey,
+        "PHYSICAL_QR_INVITE_ISSUED",
+        &target_ref,
+        "PHYSICAL_QR_INVITE_ISSUED",
+        now_unix,
+        trace_id,
+    )
+    .await?;
+
+    let qr_uri = Zeroizing::new(format!(
+        "nostr+community://{relay_host}?invite={}",
+        raw_code.as_str()
+    ));
+    drop(raw_code);
+
+    Ok(IssuedPhysicalQrInviteOutput {
+        qr_uri: qr_uri.as_str().to_string(),
+        token_preview,
+        code_sha256,
+        issued_at_unix: now_unix,
+        expires_at_unix,
+        ttl_seconds: PHYSICAL_QR_TTL_SECONDS,
     })
 }
 
@@ -842,11 +1055,11 @@ pub async fn redeem_invite_in_tx_for_community(
         return Err(RedeemInviteError::Invalid);
     }
 
-    // 4. Load invite & re-verify live issuer authority (`SEC-M22B-SPEC-02`)
+    // 4. Load invite & re-verify live issuer authority (`SEC-M22B-SPEC-02`, `SEC-SJ-04`)
     let invite_row = tx
         .fetch_optional(
-            "SELECT target_role, issued_by_pubkey, max_uses FROM admission_invites \
-             WHERE code_sha256 = ?1 LIMIT 1",
+            "SELECT target_role, issued_by_pubkey, issued_at_unix, expires_at_unix, max_uses \
+             FROM admission_invites WHERE code_sha256 = ?1 LIMIT 1",
             &[BindParam::Text(code_sha256)],
         )
         .await
@@ -860,6 +1073,12 @@ pub async fn redeem_invite_in_tx_for_community(
         parse_grantable_role_str(&target_role_str).ok_or(RedeemInviteError::Invalid)?;
     let issued_by_pubkey = invite_row
         .try_get_string("issued_by_pubkey")
+        .map_err(|_| RedeemInviteError::DbUnavailable)?;
+    let issued_at_unix = invite_row
+        .try_get_i64("issued_at_unix")
+        .map_err(|_| RedeemInviteError::DbUnavailable)?;
+    let expires_at_unix = invite_row
+        .try_get_i64("expires_at_unix")
         .map_err(|_| RedeemInviteError::DbUnavailable)?;
     let max_uses = invite_row
         .try_get_i32("max_uses")
@@ -886,7 +1105,15 @@ pub async fn redeem_invite_in_tx_for_community(
         .map_err(|_| RedeemInviteError::DbUnavailable)?;
     let issuer_roles: Vec<CommunityRole> =
         serde_json::from_str(&issuer_roles_json).map_err(|_| RedeemInviteError::Invalid)?;
-    if !steward_can_issue_role(&issuer_roles, target_role) {
+    let is_physical_qr_invite = target_role == CommunityRole::Neighbor
+        && max_uses == 1
+        && expires_at_unix.saturating_sub(issued_at_unix) == PHYSICAL_QR_TTL_SECONDS;
+    let issuer_authorized = if is_physical_qr_invite {
+        can_role_issue_physical_qr(&issuer_roles)
+    } else {
+        steward_can_issue_role(&issuer_roles, target_role)
+    };
+    if !issuer_authorized {
         return Err(RedeemInviteError::Invalid);
     }
 

@@ -247,7 +247,7 @@ void main() {
 
   group('Sprint D3 A1/A2 — Dual-Scope Public Nostr Sync, Hydration, Public Blossom & External lud16 UX', () {
     test(
-      'UserProfileModel.syncProfileToPublicNostr defaults true for Personal, always false for Shop, and Public Blossom routes per Decision A2',
+      'UserProfileModel.syncProfileToPublicNostr defaults false (P1-7 private-first) for Personal & Shop, and Public Blossom routes per Decision A2 when explicitly opted in',
       () async {
         final FakeAppRuntimeFacade liveFacade = FakeAppRuntimeFacade(
           walletBackupState: WalletBackupState.active,
@@ -263,10 +263,10 @@ void main() {
         );
         addTearDown(liveFacade.dispose);
 
-        // A1 defaults: Personal ON, Shop OFF
+        // P1-7 / QA-SJ-01 defaults: BOTH Personal and Shop default private-first (OFF)
         expect(
           liveFacade.loadOwnProfile(isShop: false).syncProfileToPublicNostr,
-          isTrue,
+          isFalse,
         );
         expect(
           liveFacade.loadOwnProfile(isShop: true).syncProfileToPublicNostr,
@@ -280,8 +280,12 @@ void main() {
           isFalse,
         );
 
-        // A2 + CR-SD-B01 Option 1 Dual-Upload: Personal with syncProfileToPublicNostr == true
-        // uploads to BOTH Public Blossom AND Community B-1 Blossom when joined to a community!
+        // Opt IN to global Nostr -> Dual-Upload BOTH Public Blossom & Community B-1 Blossom!
+        expect(liveFacade.setSyncProfileToPublicNostr(true).success, isTrue);
+        expect(
+          liveFacade.loadOwnProfile(isShop: false).syncProfileToPublicNostr,
+          isTrue,
+        );
         final PickedProfileImage png = sanitizePickedImageBytes(_kValid1x1Png);
         final ProfileOperationResult pubUpload =
             await liveFacade.uploadAndSaveOwnProfilePhoto(
@@ -365,7 +369,7 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // 1. Personal tab shows switch defaulting ON + exact A1 subtitle
+        // 1. Personal tab shows switch defaulting OFF (`P1-7` private-first) + exact A1 subtitle
         final Finder syncSwitch = find.byKey(
           const Key('profile_public_sync_switch'),
         );
@@ -377,7 +381,7 @@ void main() {
         expect(syncSwitch, findsOneWidget);
         expect(
           tester.widget<SwitchListTile>(syncSwitch).value,
-          isTrue,
+          isFalse,
         );
         expect(
           find.text(
@@ -386,7 +390,14 @@ void main() {
           findsOneWidget,
         );
 
-        // 2. Toggle switch OFF -> persists false on facade
+        // 2. Toggle switch ON -> persists true, then OFF -> persists false on facade
+        await tester.tap(syncSwitch);
+        await tester.pumpAndSettle();
+        expect(
+          facade.loadOwnProfile(isShop: false).syncProfileToPublicNostr,
+          isTrue,
+        );
+        expect(tester.widget<SwitchListTile>(syncSwitch).value, isTrue);
         await tester.tap(syncSwitch);
         await tester.pumpAndSettle();
         expect(
@@ -1257,6 +1268,37 @@ void main() {
           }
           return null;
         };
+
+        // 0. P1-7 / QA-SJ-01: Default newly provisioned account has syncProfileToPublicNostr == false
+        //    and routes strictly to private Community B-1 Blossom only!
+        expect(
+          facade.loadOwnProfile(isShop: false).syncProfileToPublicNostr,
+          isFalse,
+        );
+        final ProfileOperationResult defaultPrivateRes =
+            await facade.uploadAndSaveOwnProfilePhoto(
+          isShop: false,
+          image: picked,
+          isBanner: false,
+        );
+        expect(
+          defaultPrivateRes.success,
+          isTrue,
+          reason: defaultPrivateRes.message,
+        );
+        expect(dispatchedUploads, equals(<String>['upload_blossom_image_file']));
+        expect(capturedPublishCmd!['picture_url'], equals(expectedCommunityUrl));
+        expect(capturedPublishCmd!.containsKey('public_picture_url'), isFalse);
+
+        // 1. Explicitly opt in via setSyncProfileToPublicNostr(true) -> Dual-Upload BOTH Public & Community B-1!
+        expect(facade.setSyncProfileToPublicNostr(true).success, isTrue);
+        expect(
+          facade.loadOwnProfile(isShop: false).syncProfileToPublicNostr,
+          isTrue,
+        );
+        dispatchedUploads.clear();
+        stagedPathsSeen.clear();
+        capturedPublishCmd = null;
 
         final ProfileOperationResult dualAvatarRes =
             await facade.uploadAndSaveOwnProfilePhoto(

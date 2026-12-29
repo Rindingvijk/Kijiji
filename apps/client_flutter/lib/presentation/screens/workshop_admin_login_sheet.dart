@@ -15,6 +15,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
 import '../../application/screen_security_controller.dart';
+import '../../l10n/app_strings.dart';
 import '../theme.dart';
 import '../widgets/rounded_sheet.dart';
 import '../widgets/stift_icon.dart';
@@ -271,6 +272,26 @@ class _WorkshopAdminLoginSheetState extends State<WorkshopAdminLoginSheet> {
     _inputController.dispose();
     _sheetExtentNotifier.dispose();
     super.dispose();
+  }
+
+  Future<void> _scanAdminQr() async {
+    if (_isBusy) return;
+    final AppLanguage lang = resolveAppLanguage(context);
+    final QrScanResult scan =
+        await QrScannerBridge.shared.scanQr(QrScanMode.admin);
+    if (!mounted || scan.isCancelled) return;
+    if (!scan.isSuccess || scan.payload == null || scan.payload!.isEmpty) {
+      setState(() {
+        _errorCode = scan.errorCode;
+        _errorMessage = friendlyWalletErrorMessage(
+          lang,
+          scan.errorCode ?? 'CAMERA_UNAVAILABLE',
+        );
+      });
+      return;
+    }
+    _inputController.text = scan.payload!;
+    await _resolveInput();
   }
 
   Future<void> _resolveInput() async {
@@ -650,22 +671,48 @@ class _WorkshopAdminLoginSheetState extends State<WorkshopAdminLoginSheet> {
             ),
           ),
           const SizedBox(height: 16),
-          TextField(
-            key: const Key('admin_login_input_field'),
-            controller: _inputController,
-            enabled: !_isBusy,
-            autocorrect: false,
-            enableSuggestions: false,
-            textInputAction: TextInputAction.done,
-            onSubmitted: (_) => _resolveInput().ignore(),
-            decoration: InputDecoration(
-              labelText: '8-character code or kijiji-admin-login:// link',
-              hintText: 'KJ48-AF1C',
-              filled: true,
-              fillColor: KijijiTokens.surfacePaper,
-              border: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(14),
-                borderSide: BorderSide.none,
+          SizedBox(
+            height: 48,
+            child: OutlinedButton.icon(
+              key: const Key('admin_login_scan_qr_btn'),
+              onPressed: _isBusy ? null : () => _scanAdminQr().ignore(),
+              style: OutlinedButton.styleFrom(
+                minimumSize: const Size(double.infinity, 48),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14),
+                ),
+              ),
+              icon: const KijijiStiftIcon(
+                StiftIconId.qrScan,
+                size: 18,
+                color: KijijiTokens.surfaceEspresso,
+              ),
+              label: Text(
+                AppStrings.t(resolveAppLanguage(context), 'qr_scan_button'),
+                style: const TextStyle(fontWeight: FontWeight.w800),
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Directionality(
+            textDirection: TextDirection.ltr,
+            child: TextField(
+              key: const Key('admin_login_input_field'),
+              controller: _inputController,
+              enabled: !_isBusy,
+              autocorrect: false,
+              enableSuggestions: false,
+              textInputAction: TextInputAction.done,
+              onSubmitted: (_) => _resolveInput().ignore(),
+              decoration: InputDecoration(
+                labelText: '8-character code or kijiji-admin-login:// link',
+                hintText: 'KJ48-AF1C',
+                filled: true,
+                fillColor: KijijiTokens.surfacePaper,
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  borderSide: BorderSide.none,
+                ),
               ),
             ),
           ),

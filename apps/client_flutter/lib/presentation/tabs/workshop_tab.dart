@@ -84,14 +84,34 @@ class WorkshopTabBody extends StatelessWidget {
     super.key,
     required this.snapshot,
     required this.onOpenTool,
+    this.canIssueAdminRemoteInvites = false,
+    this.onOpenAdminInvite,
   });
 
   final WorkshopSnapshot snapshot;
   final ValueChanged<WorkshopToolItem> onOpenTool;
+  final bool canIssueAdminRemoteInvites;
+  final VoidCallback? onOpenAdminInvite;
 
   @override
   Widget build(BuildContext context) {
-    if (snapshot.tools.isEmpty) {
+    final List<WorkshopToolItem> effectiveTools = <WorkshopToolItem>[
+      ...snapshot.tools,
+      if (canIssueAdminRemoteInvites &&
+          onOpenAdminInvite != null &&
+          !snapshot.tools.any((WorkshopToolItem t) => t.id == 'builtin_admin_remote_invite'))
+        const WorkshopToolItem(
+          id: 'builtin_admin_remote_invite',
+          title: 'Generate Admin Invite Code',
+          subtitle: 'Single-use remote invite link for a verified role',
+          iconId: 'shield',
+          kind: WorkshopToolKind.builtinDrawer,
+          drawerType: 'admin_remote_invite',
+          allowedRoles: <String>['owner', 'board_admin', 'moderator'],
+        ),
+    ];
+
+    if (effectiveTools.isEmpty) {
       return ListView(
         padding: const EdgeInsets.fromLTRB(16, 20, 16, 116),
         children: const <Widget>[
@@ -124,12 +144,19 @@ class WorkshopTabBody extends StatelessWidget {
             mainAxisSpacing: 12,
             mainAxisExtent: tileExtent,
           ),
-          itemCount: snapshot.tools.length,
+          itemCount: effectiveTools.length,
           itemBuilder: (BuildContext context, int index) {
-            final WorkshopToolItem tool = snapshot.tools[index];
+            final WorkshopToolItem tool = effectiveTools[index];
             return _WorkshopToolTile(
               tool: tool,
-              onTap: () => onOpenTool(tool),
+              onTap: () {
+                if (tool.drawerType == 'admin_remote_invite' &&
+                    onOpenAdminInvite != null) {
+                  onOpenAdminInvite!();
+                  return;
+                }
+                onOpenTool(tool);
+              },
             );
           },
         );

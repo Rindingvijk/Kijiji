@@ -10,11 +10,12 @@
 /// - Enforces Android `FLAG_SECURE` continuously via Tier-2 `ScreenSecurityController`.
 /// - Clears Spend PIN `TextEditingController` immediately on submit and on `dispose()`.
 
-import 'package:flutter/services.dart' show SystemUiOverlayStyle;
+import 'package:flutter/services.dart' show HapticFeedback, SystemUiOverlayStyle;
 import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
 import '../../application/screen_security_controller.dart';
+import '../../l10n/app_strings.dart';
 import '../theme.dart';
 import '../widgets/rounded_sheet.dart';
 import '../widgets/stift_icon.dart';
@@ -120,9 +121,72 @@ class _KijijiLockedSessionScreenState extends State<KijijiLockedSessionScreen> {
     }
   }
 
+  void _appendDigit(int digit) {
+    if (_unlocking || _pinController.text.length >= 12) return;
+    HapticFeedback.selectionClick().ignore();
+    setState(() {
+      _pinController.text = '${_pinController.text}$digit';
+      _errorMessage = null;
+    });
+  }
+
+  void _backspaceDigit() {
+    if (_unlocking || _pinController.text.isEmpty) return;
+    HapticFeedback.selectionClick().ignore();
+    setState(() {
+      _pinController.text =
+          _pinController.text.substring(0, _pinController.text.length - 1);
+      _errorMessage = null;
+    });
+  }
+
+  Widget _buildPinKey({
+    required Key key,
+    required String label,
+    required VoidCallback? onTap,
+    Widget? child,
+  }) {
+    return Expanded(
+      child: Padding(
+        padding: const EdgeInsets.all(3),
+        child: Semantics(
+          button: true,
+          label: label,
+          child: Material(
+            color: KijijiTokens.surfacePaper,
+            borderRadius: BorderRadius.circular(14),
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              key: key,
+              onTap: onTap,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 48, minWidth: 48),
+                child: Center(
+                  child: child ??
+                      Text(
+                        label,
+                        style: const TextStyle(
+                          fontSize: 20,
+                          fontWeight: FontWeight.w800,
+                          color: KijijiTokens.inkPrimary,
+                          fontFeatures: KijijiTokens.tabularFigures,
+                        ),
+                      ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    final AppLanguage lang = resolveAppLanguage(context);
     final double bottomSafe = effectiveBottomSafeInset(context);
+    final int pinLen = _pinController.text.length;
+    final int dotCount = pinLen <= 6 ? 6 : pinLen;
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: KijijiTokens.darkHeaderOverlayStyle,
       child: Scaffold(
@@ -239,6 +303,32 @@ class _KijijiLockedSessionScreenState extends State<KijijiLockedSessionScreen> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: <Widget>[
+                            // Unconditional LTR PIN dots (6 expanding up to 12, `DC-SJ-01`)
+                            Directionality(
+                              textDirection: TextDirection.ltr,
+                              child: Padding(
+                                padding: const EdgeInsets.only(bottom: 10),
+                                child: Wrap(
+                                  key: const Key('kijiji_unlock_pin_dots_row'),
+                                  alignment: WrapAlignment.center,
+                                  spacing: 8,
+                                  runSpacing: 6,
+                                  children:
+                                      List<Widget>.generate(dotCount, (int i) {
+                                    return Container(
+                                      width: 13,
+                                      height: 13,
+                                      decoration: BoxDecoration(
+                                        shape: BoxShape.circle,
+                                        color: i < pinLen
+                                            ? KijijiTokens.surfaceEspresso
+                                            : KijijiTokens.surfaceCappuccino,
+                                      ),
+                                    );
+                                  }),
+                                ),
+                              ),
+                            ),
                             Directionality(
                               textDirection: TextDirection.ltr,
                               child: TextField(
@@ -248,9 +338,13 @@ class _KijijiLockedSessionScreenState extends State<KijijiLockedSessionScreen> {
                                 keyboardType: TextInputType.number,
                                 autocorrect: false,
                                 enableSuggestions: false,
+                                maxLength: 12,
+                                onChanged: (_) => setState(() {}),
                                 onSubmitted: (_) => _submitUnlock().ignore(),
                                 decoration: InputDecoration(
+                                  counterText: '',
                                   labelText: 'Spend PIN',
+                                  hintText: AppStrings.t(lang, 'pin_numpad_hint'),
                                   filled: true,
                                   fillColor: KijijiTokens.surfaceEditorialTint,
                                   border: OutlineInputBorder(
@@ -258,6 +352,122 @@ class _KijijiLockedSessionScreenState extends State<KijijiLockedSessionScreen> {
                                     borderSide: BorderSide.none,
                                   ),
                                 ),
+                              ),
+                            ),
+                            const SizedBox(height: 10),
+                            // Full-width unconditional LTR `0–9` numpad (`DC-SJ-01`)
+                            Directionality(
+                              textDirection: TextDirection.ltr,
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: <Widget>[
+                                  Row(
+                                    children: <Widget>[
+                                      _buildPinKey(
+                                        key: const Key('pin_numpad_key_1'),
+                                        label: '1',
+                                        onTap: _unlocking
+                                            ? null
+                                            : () => _appendDigit(1),
+                                      ),
+                                      _buildPinKey(
+                                        key: const Key('pin_numpad_key_2'),
+                                        label: '2',
+                                        onTap: _unlocking
+                                            ? null
+                                            : () => _appendDigit(2),
+                                      ),
+                                      _buildPinKey(
+                                        key: const Key('pin_numpad_key_3'),
+                                        label: '3',
+                                        onTap: _unlocking
+                                            ? null
+                                            : () => _appendDigit(3),
+                                      ),
+                                    ],
+                                  ),
+                                  Row(
+                                    children: <Widget>[
+                                      _buildPinKey(
+                                        key: const Key('pin_numpad_key_4'),
+                                        label: '4',
+                                        onTap: _unlocking
+                                            ? null
+                                            : () => _appendDigit(4),
+                                      ),
+                                      _buildPinKey(
+                                        key: const Key('pin_numpad_key_5'),
+                                        label: '5',
+                                        onTap: _unlocking
+                                            ? null
+                                            : () => _appendDigit(5),
+                                      ),
+                                      _buildPinKey(
+                                        key: const Key('pin_numpad_key_6'),
+                                        label: '6',
+                                        onTap: _unlocking
+                                            ? null
+                                            : () => _appendDigit(6),
+                                      ),
+                                    ],
+                                  ),
+                                  Row(
+                                    children: <Widget>[
+                                      _buildPinKey(
+                                        key: const Key('pin_numpad_key_7'),
+                                        label: '7',
+                                        onTap: _unlocking
+                                            ? null
+                                            : () => _appendDigit(7),
+                                      ),
+                                      _buildPinKey(
+                                        key: const Key('pin_numpad_key_8'),
+                                        label: '8',
+                                        onTap: _unlocking
+                                            ? null
+                                            : () => _appendDigit(8),
+                                      ),
+                                      _buildPinKey(
+                                        key: const Key('pin_numpad_key_9'),
+                                        label: '9',
+                                        onTap: _unlocking
+                                            ? null
+                                            : () => _appendDigit(9),
+                                      ),
+                                    ],
+                                  ),
+                                  Row(
+                                    children: <Widget>[
+                                      const Expanded(child: SizedBox(height: 48)),
+                                      _buildPinKey(
+                                        key: const Key('pin_numpad_key_0'),
+                                        label: '0',
+                                        onTap: _unlocking
+                                            ? null
+                                            : () => _appendDigit(0),
+                                      ),
+                                      _buildPinKey(
+                                        key: const Key(
+                                          'pin_numpad_backspace_btn',
+                                        ),
+                                        label: AppStrings.t(
+                                          lang,
+                                          'pin_numpad_backspace',
+                                        ),
+                                        onTap: _unlocking || pinLen == 0
+                                            ? null
+                                            : _backspaceDigit,
+                                        child: KijijiStiftIcon(
+                                          StiftIconId.backspace,
+                                          size: 20,
+                                          color: pinLen == 0
+                                              ? KijijiTokens.inkMuted
+                                              : KijijiTokens.inkPrimary,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ],
                               ),
                             ),
                             if (_errorMessage != null) ...<Widget>[

@@ -208,6 +208,7 @@ Widget buildRootAppForUri(
   bool isSessionLocked = false,
   SpendPinUnlockCallback? onUnlockWithPin,
   bool forceOnboardingComplete = false,
+  String? initialCommunityInviteUri,
 }) {
   if (isWeb && baseUri.queryParameters.containsKey('pos_display')) {
     final String posDisplayToken =
@@ -266,6 +267,7 @@ Widget buildRootAppForUri(
             facade: bootstrapResult.facade!,
             onOnboardingComplete: onOnboardingComplete ?? () {},
             screenSecurity: screenSecurityController,
+            initialCommunityInviteUri: initialCommunityInviteUri,
           ),
         ),
       );
@@ -307,6 +309,7 @@ class KijijiRootBootstrapHost extends StatefulWidget {
     required this.screenSecurityController,
     this.bootstrapLoader,
     this.nowProvider,
+    this.appDeepLinkBridge,
   });
 
   final Uri baseUri;
@@ -315,6 +318,7 @@ class KijijiRootBootstrapHost extends StatefulWidget {
   final ScreenSecurityController screenSecurityController;
   final Future<RuntimeBootstrapResult> Function()? bootstrapLoader;
   final DateTime Function()? nowProvider;
+  final AppDeepLinkBridge? appDeepLinkBridge;
 
   @override
   State<KijijiRootBootstrapHost> createState() =>
@@ -332,6 +336,45 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost>
   bool _backgroundPrivacyLockHeld = false;
   bool _lockingSession = false;
   DateTime? _backgroundedAt;
+  String? _pendingOnboardingInviteUri;
+
+  AppDeepLinkBridge get _appDeepLinkBridge =>
+      widget.appDeepLinkBridge ?? AppDeepLinkBridge.shared;
+
+  void _syncDeepLinkSessionGuard() {
+    if (widget.isWeb) return;
+    final RuntimeBootstrapResult? res = _result;
+    final bool unlocked = _isUnlockedNormalShellReady();
+    final bool provisioned =
+        res != null && res.isReady && (res.hasPersonalVault || _hasCompletedOnboarding);
+    _appDeepLinkBridge.updateSessionGuard(
+      isSessionUnlocked: unlocked,
+      isDeviceProvisioned: provisioned,
+    );
+  }
+
+  Future<void> _maybeConsumeOnboardingInviteDeepLink() async {
+    if (widget.isWeb || _isUnlockedNormalShellReady()) return;
+    final RuntimeBootstrapResult? res = _result;
+    if (res == null ||
+        !res.isReady ||
+        !res.isNativeAndroidRuntime ||
+        res.hasPersonalVault ||
+        _hasCompletedOnboarding) {
+      return;
+    }
+    try {
+      final ParsedAppDeepLink? link =
+          await _appDeepLinkBridge.consumePendingUri(
+        isSessionUnlocked: false,
+        isDeviceProvisioned: false,
+      );
+      if (!mounted || link == null || !link.isCommunityInvite) return;
+      setState(() => _pendingOnboardingInviteUri = link.rawUri);
+    } on Object {
+      // Fail-closed: never crash onboarding if deep-link channel is absent.
+    }
+  }
 
   DateTime _now() => (widget.nowProvider ?? DateTime.now)();
 
@@ -397,8 +440,10 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost>
       _booting = false;
       _hasCompletedOnboarding =
           !initial.isNativeAndroidRuntime || initial.hasPersonalVault;
+      _syncDeepLinkSessionGuard();
       if (!_isUnlockedNormalShellReady()) {
         _acquireBootOrTeardownLockSync();
+        _maybeConsumeOnboardingInviteDeepLink().ignore();
       } else if (!widget.isWeb) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted && _isUnlockedNormalShellReady()) {
@@ -411,6 +456,7 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost>
       // SEC-B1-01 #1: Hold explicit ref-counted FLAG_SECURE lock throughout
       // cold-start splash, async bootstrap, error app, and onboarding/locked flows.
       _acquireBootOrTeardownLockSync();
+      _syncDeepLinkSessionGuard();
       _runInitialBootstrap().ignore();
     }
   }
@@ -445,8 +491,11 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost>
       _hasCompletedOnboarding =
           !res.isNativeAndroidRuntime || res.hasPersonalVault;
     });
+    _syncDeepLinkSessionGuard();
     if (_isUnlockedNormalShellReady()) {
       _scheduleReleaseBootLockIfUnlocked();
+    } else {
+      _maybeConsumeOnboardingInviteDeepLink().ignore();
     }
   }
 
@@ -481,8 +530,11 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost>
     if (previousFacade != null && !identical(previousFacade, next.facade)) {
       await previousFacade.disposeAndDrain();
     }
+    _syncDeepLinkSessionGuard();
     if (_isUnlockedNormalShellReady()) {
       _scheduleReleaseBootLockIfUnlocked();
+    } else {
+      _maybeConsumeOnboardingInviteDeepLink().ignore();
     }
   }
 
@@ -539,6 +591,12 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost>
       // SEC-B1-01 #1: Re-assert FLAG_SECURE BEFORE async wipe & disposeAndDrain
       // so no sensitive frame can be captured during lock teardown!
       await _acquireBootOrTeardownLock();
+      // SEC-SJ-03: Unconditionally clear any buffered deep-link URIs on lock!
+      _appDeepLinkBridge.updateSessionGuard(
+        isSessionUnlocked: false,
+        isDeviceProvisioned: true,
+      );
+      _appDeepLinkBridge.clearPendingUri().ignore();
       final AppRuntimeFacade? current = _result?.facade;
       if (current != null) {
         try {
@@ -563,6 +621,14 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost>
 
   Future<void> _handleResetToOnboarding() async {
     await _acquireBootOrTeardownLock();
+    // SEC-SJ-01 & SEC-SJ-03: Wipe hardware biometric PIN material and buffered deep links on device reset!
+    BiometricAuthBridge.shared.wipeAllSlots().ignore();
+    _appDeepLinkBridge.clearPendingUri().ignore();
+    _pendingOnboardingInviteUri = null;
+    _appDeepLinkBridge.updateSessionGuard(
+      isSessionUnlocked: false,
+      isDeviceProvisioned: false,
+    );
     final RuntimeBootstrapResult? previous = _result;
     final AppRuntimeFacade? current = previous?.facade;
     final bool isNativeRuntime =
@@ -653,6 +719,7 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost>
       _hasCompletedOnboarding = true;
       _isSessionLocked = false;
     });
+    _syncDeepLinkSessionGuard();
     _scheduleReleaseBootLockIfUnlocked();
     return pinRes;
   }
@@ -660,6 +727,7 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _appDeepLinkBridge.clearPendingUri().ignore();
     if (_backgroundPrivacyLockHeld) {
       _backgroundPrivacyLockHeld = false;
       widget.screenSecurityController.releaseSensitiveLock().ignore();
@@ -688,7 +756,11 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost>
       screenSecurityController: widget.screenSecurityController,
       onRetryBootstrap: _retrying ? null : () => _retryBootstrap().ignore(),
       onOnboardingComplete: () {
-        setState(() => _hasCompletedOnboarding = true);
+        setState(() {
+          _hasCompletedOnboarding = true;
+          _pendingOnboardingInviteUri = null;
+        });
+        _syncDeepLinkSessionGuard();
         _scheduleReleaseBootLockIfUnlocked();
       },
       onLockRequested: resolved.isNativeAndroidRuntime
@@ -705,6 +777,7 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost>
       isSessionLocked: _isSessionLocked,
       onUnlockWithPin: _handleUnlockWithPin,
       forceOnboardingComplete: _hasCompletedOnboarding,
+      initialCommunityInviteUri: _pendingOnboardingInviteUri,
     );
   }
 }

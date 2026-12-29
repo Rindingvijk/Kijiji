@@ -863,6 +863,583 @@ class AppStrings {
       AppLanguage.sw: 'Gusa kuona kitambulisho',
       AppLanguage.ur: 'آئی ڈی دیکھنے کے لیے ٹیپ کریں',
     },
+    // ---- Sprint J Wave 1 (`ADR-0006` §19, `DC-SJ-01`..`DC-SJ-08`) ----
+    'pin_numpad_title': <AppLanguage, String>{
+      AppLanguage.en: 'Enter Spend PIN',
+      AppLanguage.fr: 'Saisir le code PIN',
+      AppLanguage.sw: 'Weka PIN ya Matumizi',
+      AppLanguage.ur: 'خرچ پن درج کریں',
+    },
+    'pin_numpad_shop_title': <AppLanguage, String>{
+      AppLanguage.en: 'Enter Shop Spend PIN',
+      AppLanguage.fr: 'Saisir le PIN Boutique',
+      AppLanguage.sw: 'Weka PIN ya Duka',
+      AppLanguage.ur: 'دکان کا خرچ پن درج کریں',
+    },
+    'pin_numpad_hint': <AppLanguage, String>{
+      AppLanguage.en: '4 to 12 digits',
+      AppLanguage.fr: '4 à 12 chiffres',
+      AppLanguage.sw: 'Tarakimu 4 hadi 12',
+      AppLanguage.ur: '4 سے 12 ہندسے',
+    },
+    'pin_numpad_unlock': <AppLanguage, String>{
+      AppLanguage.en: 'Unlock',
+      AppLanguage.fr: 'Déverrouiller',
+      AppLanguage.sw: 'Fungua',
+      AppLanguage.ur: 'ان لاک کریں',
+    },
+    'pin_numpad_confirm': <AppLanguage, String>{
+      AppLanguage.en: 'Confirm',
+      AppLanguage.fr: 'Confirmer',
+      AppLanguage.sw: 'Thibitisha',
+      AppLanguage.ur: 'تصدیق کریں',
+    },
+    'pin_numpad_backspace': <AppLanguage, String>{
+      AppLanguage.en: 'Delete digit',
+      AppLanguage.fr: 'Effacer le chiffre',
+      AppLanguage.sw: 'Futa tarakimu',
+      AppLanguage.ur: 'ہندسہ حذف کریں',
+    },
+    'pin_numpad_use_pin': <AppLanguage, String>{
+      AppLanguage.en: 'Use PIN',
+      AppLanguage.fr: 'Utiliser le PIN',
+      AppLanguage.sw: 'Tumia PIN',
+      AppLanguage.ur: 'پن استعمال کریں',
+    },
+    'pin_numpad_use_biometrics': <AppLanguage, String>{
+      AppLanguage.en: 'Use Biometrics',
+      AppLanguage.fr: 'Utiliser la biométrie',
+      AppLanguage.sw: 'Tumia Alama ya Kidole',
+      AppLanguage.ur: 'بایومیٹرکس استعمال کریں',
+    },
+    'biometric_unlock_title': <AppLanguage, String>{
+      AppLanguage.en: 'Biometric Unlock',
+      AppLanguage.fr: 'Déverrouillage biométrique',
+      AppLanguage.sw: 'Kufungua kwa Alama ya Kidole',
+      AppLanguage.ur: 'بایومیٹرک ان لاک',
+    },
+    'biometric_unlock_subtitle': <AppLanguage, String>{
+      AppLanguage.en:
+          'Unlock your Spend PIN with hardware fingerprint or face ID.',
+      AppLanguage.fr:
+          'Déverrouillez votre PIN par empreinte ou visage sécurisé.',
+      AppLanguage.sw:
+          'Fungua PIN yako ya matumizi kwa alama ya kidole au uso.',
+      AppLanguage.ur:
+          'اپنا خرچ پن ہارڈ ویئر فنگر پرنٹ یا فیس آئی ڈی سے ان لاک کریں۔',
+    },
+    'biometric_invalidated_banner': <AppLanguage, String>{
+      AppLanguage.en:
+          'Your device biometrics changed. Enter your Spend PIN and re-enable biometrics in Settings.',
+      AppLanguage.fr:
+          'La biométrie de cet appareil a changé. Saisissez votre PIN puis réactivez-la dans Paramètres.',
+      AppLanguage.sw:
+          'Alama za kidole za kifaa zimebadilika. Weka PIN kisha washa tena kwenye Mipangilio.',
+      AppLanguage.ur:
+          'آپ کے آلے کے بایومیٹرکس تبدیل ہو گئے ہیں۔ اپنا پن درج کریں اور سیٹنگز میں دوبارہ فعال کریں۔',
+    },
+    'qr_scan_button': <AppLanguage, String>{
+      AppLanguage.en: 'Scan QR',
+      AppLanguage.fr: 'Scanner QR',
+      AppLanguage.sw: 'Skani QR',
+      AppLanguage.ur: 'QR اسکین کریں',
+    },
+    'qr_paste_or_manual': <AppLanguage, String>{
+      AppLanguage.en: 'Paste / Enter Manually',
+      AppLanguage.fr: 'Coller / Saisir manuellement',
+      AppLanguage.sw: 'Bandika / Ingiza Mwenyewe',
+      AppLanguage.ur: 'پیسٹ کریں / دستی درج کریں',
+    },
+    'qr_camera_denied': <AppLanguage, String>{
+      AppLanguage.en:
+          'Camera access is turned off. You can paste or type the code manually instead.',
+      AppLanguage.fr:
+          "L'accès caméra est désactivé. Vous pouvez coller ou saisir le code manuellement.",
+      AppLanguage.sw:
+          'Ruhusa ya kamera imezimwa. Unaweza kubandika au kuandika mwenyewe.',
+      AppLanguage.ur:
+          'کیمرہ کی اجازت بند ہے۔ آپ اس کے بجائے کوڈ دستی طور پر پیسٹ یا درج کر سکتے ہیں۔',
+    },
+    'qr_camera_unavailable': <AppLanguage, String>{
+      AppLanguage.en:
+          'Camera is unavailable on this device. Paste or enter the code manually.',
+      AppLanguage.fr:
+          'Caméra indisponible sur cet appareil. Collez ou saisissez manuellement.',
+      AppLanguage.sw:
+          'Kamera haipatikani kwenye kifaa hiki. Bandika au ingiza mwenyewe.',
+      AppLanguage.ur:
+          'اس آلے پر کیمرہ دستیاب نہیں ہے۔ کوڈ دستی طور پر پیسٹ یا درج کریں۔',
+    },
+    'qr_payload_rejected': <AppLanguage, String>{
+      AppLanguage.en: 'That QR code is not valid for this action.',
+      AppLanguage.fr: 'Ce code QR ne convient pas à cette action.',
+      AppLanguage.sw: 'Msimbo huu wa QR haufai kwa kitendo hiki.',
+      AppLanguage.ur: 'یہ QR کوڈ اس عمل کے لیے درست نہیں ہے۔',
+    },
+    'qr_key_wrong_mode': <AppLanguage, String>{
+      AppLanguage.en:
+          'For your safety, secret recovery keys can only be scanned inside Account Restore.',
+      AppLanguage.fr:
+          'Par sécurité, les clés secrètes ne peuvent être scannées que dans Restauration.',
+      AppLanguage.sw:
+          'Kwa usalama wako, funguo za siri zinaweza kuskaniwa tu wakati wa Kurejesha Akaunti.',
+      AppLanguage.ur:
+          'آپ کی حفاظت کے لیے، خفیہ ریکوری کلید صرف اکاؤنٹ بحالی میں اسکین کی جا سکتی ہے۔',
+    },
+    'send_to_placeholder': <AppLanguage, String>{
+      AppLanguage.en: 'Paste invoice, address, or pick neighbor',
+      AppLanguage.fr: 'Coller facture, adresse ou choisir voisin',
+      AppLanguage.sw: 'Bandika ankara, anwani au chagua jirani',
+      AppLanguage.ur: 'انوائس، پتہ پیسٹ کریں یا پڑوسی منتخب کریں',
+    },
+    'send_paste': <AppLanguage, String>{
+      AppLanguage.en: 'Paste',
+      AppLanguage.fr: 'Coller',
+      AppLanguage.sw: 'Bandika',
+      AppLanguage.ur: 'پیسٹ',
+    },
+    'send_neighbors': <AppLanguage, String>{
+      AppLanguage.en: 'Neighbors',
+      AppLanguage.fr: 'Voisins',
+      AppLanguage.sw: 'Majirani',
+      AppLanguage.ur: 'پڑوسی',
+    },
+    'contacts_neighbors_in': <AppLanguage, String>{
+      AppLanguage.en: 'Neighbors in {community}',
+      AppLanguage.fr: 'Voisins dans {community}',
+      AppLanguage.sw: 'Majirani katika {community}',
+      AppLanguage.ur: '{community} میں پڑوسی',
+    },
+    'contacts_external': <AppLanguage, String>{
+      AppLanguage.en: 'External Contacts',
+      AppLanguage.fr: 'Contacts externes',
+      AppLanguage.sw: 'Anwani za Nje',
+      AppLanguage.ur: 'بیرونی رابطے',
+    },
+    'sending_payment': <AppLanguage, String>{
+      AppLanguage.en: 'Sending payment…',
+      AppLanguage.fr: 'Envoi du paiement…',
+      AppLanguage.sw: 'Inatuma malipo…',
+      AppLanguage.ur: 'ادائیگی بھیجی جا رہی ہے…',
+    },
+    'payment_sent_title': <AppLanguage, String>{
+      AppLanguage.en: 'Sent!',
+      AppLanguage.fr: 'Envoyé !',
+      AppLanguage.sw: 'Imetumwa!',
+      AppLanguage.ur: 'بھیج دیا گیا!',
+    },
+    'payment_received_title': <AppLanguage, String>{
+      AppLanguage.en: 'Received!',
+      AppLanguage.fr: 'Reçu !',
+      AppLanguage.sw: 'Imepokelewa!',
+      AppLanguage.ur: 'وصول ہو گیا!',
+    },
+    'payment_received_done': <AppLanguage, String>{
+      AppLanguage.en: 'Done',
+      AppLanguage.fr: 'Terminé',
+      AppLanguage.sw: 'Imekamilika',
+      AppLanguage.ur: 'مکمل',
+    },
+    'pay_any_amount': <AppLanguage, String>{
+      AppLanguage.en: 'Any amount',
+      AppLanguage.fr: 'Montant libre',
+      AppLanguage.sw: 'Kiasi chochote',
+      AppLanguage.ur: 'کوئی بھی رقم',
+    },
+    'pay_action': <AppLanguage, String>{
+      AppLanguage.en: 'Pay',
+      AppLanguage.fr: 'Payer',
+      AppLanguage.sw: 'Lipa',
+      AppLanguage.ur: 'ادا کریں',
+    },
+    'update_available_title': <AppLanguage, String>{
+      AppLanguage.en: 'Kijiji {version} is available',
+      AppLanguage.fr: 'Kijiji {version} est disponible',
+      AppLanguage.sw: 'Kijiji {version} inapatikana',
+      AppLanguage.ur: 'Kijiji {version} دستیاب ہے',
+    },
+    'update_download': <AppLanguage, String>{
+      AppLanguage.en: 'Download',
+      AppLanguage.fr: 'Télécharger',
+      AppLanguage.sw: 'Pakua',
+      AppLanguage.ur: 'ڈاؤن لوڈ کریں',
+    },
+    'update_dismiss': <AppLanguage, String>{
+      AppLanguage.en: 'Dismiss',
+      AppLanguage.fr: 'Ignorer',
+      AppLanguage.sw: 'Ondoa',
+      AppLanguage.ur: 'بند کریں',
+    },
+    'restore_picker_title': <AppLanguage, String>{
+      AppLanguage.en: 'How would you like to restore?',
+      AppLanguage.fr: 'Comment souhaitez-vous restaurer ?',
+      AppLanguage.sw: 'Ungependa kurejesha vipi?',
+      AppLanguage.ur: 'آپ کیسے بحال کرنا چاہتے ہیں؟',
+    },
+    'restore_option_full_title': <AppLanguage, String>{
+      AppLanguage.en: 'Full Account Restore',
+      AppLanguage.fr: 'Restauration complète du compte',
+      AppLanguage.sw: 'Rejesha Akaunti Kamili',
+      AppLanguage.ur: 'مکمل اکاؤنٹ بحالی',
+    },
+    'restore_option_full_desc': <AppLanguage, String>{
+      AppLanguage.en:
+          'Restore your profile, chats, and Bitcoin wallet with your Backup Card and 12 words.',
+      AppLanguage.fr:
+          'Restaurez profil, discussions et portefeuille avec votre Carte de sauvegarde et vos 12 mots.',
+      AppLanguage.sw:
+          'Rejesha wasifu, mazungumzo na pochi kwa Kadi ya Akiba na maneno 12.',
+      AppLanguage.ur:
+          'اپنے بیک اپ کارڈ اور 12 الفاظ سے پروفائل، چیٹس اور بٹ کوائن والیٹ بحال کریں۔',
+    },
+    'restore_option_wallet_only_title': <AppLanguage, String>{
+      AppLanguage.en: 'Bitcoin Wallet Only (12 Words)',
+      AppLanguage.fr: 'Portefeuille Bitcoin uniquement (12 mots)',
+      AppLanguage.sw: 'Pochi ya Bitcoin Pekee (Maneno 12)',
+      AppLanguage.ur: 'صرف بٹ کوائن والیٹ (12 الفاظ)',
+    },
+    'restore_option_wallet_only_desc': <AppLanguage, String>{
+      AppLanguage.en:
+          'Recover your Bitcoin balance using your 12 recovery words and start a fresh profile.',
+      AppLanguage.fr:
+          'Récupérez votre solde Bitcoin avec vos 12 mots et démarrez un nouveau profil.',
+      AppLanguage.sw:
+          'Rejesha salio lako la Bitcoin kwa maneno 12 na uanze wasifu mpya.',
+      AppLanguage.ur:
+          'اپنے 12 ریکوری الفاظ سے بٹ کوائن بیلنس بحال کریں اور نیا پروفائل شروع کریں۔',
+    },
+    'reveal_words_title': <AppLanguage, String>{
+      AppLanguage.en: 'View my 12 recovery words',
+      AppLanguage.fr: 'Voir mes 12 mots de récupération',
+      AppLanguage.sw: 'Onyesha maneno yangu 12 ya kurejesha',
+      AppLanguage.ur: 'میرے 12 ریکوری الفاظ دیکھیں',
+    },
+    'reveal_words_subtitle': <AppLanguage, String>{
+      AppLanguage.en:
+          'Write these words down on paper. Never screenshot or share them.',
+      AppLanguage.fr:
+          'Notez ces mots sur papier. Ne faites jamais de capture et ne les partagez pas.',
+      AppLanguage.sw:
+          'Andika maneno haya kwenye karatasi. Usipige picha ya skrini wala kuyashiriki.',
+      AppLanguage.ur:
+          'یہ الفاظ کاغذ پر لکھ لیں۔ کبھی اسکرین شاٹ نہ لیں اور نہ کسی سے شیئر کریں۔',
+    },
+    'reveal_words_countdown': <AppLanguage, String>{
+      AppLanguage.en: 'Hides in {s}s',
+      AppLanguage.fr: 'Masqué dans {s}s',
+      AppLanguage.sw: 'Yatafichwa baada ya sekunde {s}',
+      AppLanguage.ur: '{s} سیکنڈ میں چھپ جائے گا',
+    },
+    'onboarding_name_title': <AppLanguage, String>{
+      AppLanguage.en: 'What should neighbors call you?',
+      AppLanguage.fr: 'Comment vos voisins doivent-ils vous appeler ?',
+      AppLanguage.sw: 'Majirani wakuite nani?',
+      AppLanguage.ur: 'پڑوسی آپ کو کیا بلائیں؟',
+    },
+    'onboarding_name_label': <AppLanguage, String>{
+      AppLanguage.en: 'Display name',
+      AppLanguage.fr: "Nom d'affichage",
+      AppLanguage.sw: 'Jina la kuonyesha',
+      AppLanguage.ur: 'ظاہری نام',
+    },
+    'onboarding_name_skip': <AppLanguage, String>{
+      AppLanguage.en: 'Skip for now',
+      AppLanguage.fr: 'Passer pour le moment',
+      AppLanguage.sw: 'Ruka kwa sasa',
+      AppLanguage.ur: 'فی الحال چھوڑ دیں',
+    },
+    'onboarding_name_continue': <AppLanguage, String>{
+      AppLanguage.en: 'Continue',
+      AppLanguage.fr: 'Continuer',
+      AppLanguage.sw: 'Endelea',
+      AppLanguage.ur: 'جاری رکھیں',
+    },
+    'shop_setup_cta': <AppLanguage, String>{
+      AppLanguage.en: 'Set up my Shop Wallet',
+      AppLanguage.fr: 'Configurer mon portefeuille Boutique',
+      AppLanguage.sw: 'Weka Pochi ya Duka langu',
+      AppLanguage.ur: 'میرا دکان والیٹ سیٹ اپ کریں',
+    },
+    'shop_setup_subtitle': <AppLanguage, String>{
+      AppLanguage.en:
+          'Create your dedicated shop wallet and POS counter for customer payments.',
+      AppLanguage.fr:
+          'Créez votre portefeuille boutique et caisse POS dédiés aux clients.',
+      AppLanguage.sw:
+          'Unda pochi ya duka lako na kaunta ya malipo ya wateja.',
+      AppLanguage.ur:
+          'گاہکوں کی ادائیگیوں کے لیے اپنا علیحدہ دکان والیٹ اور POS کاؤنٹر بنائیں۔',
+    },
+    'external_receive_banner': <AppLanguage, String>{
+      AppLanguage.en:
+          'Lightning payments route to {external}; instant peer & on-chain route to your Kijiji wallet.',
+      AppLanguage.fr:
+          'Les paiements Lightning vont vers {external} ; les paiements instantanés et on-chain vont vers Kijiji.',
+      AppLanguage.sw:
+          'Malipo ya Lightning yanaenda kwa {external}; malipo ya papo hapo na on-chain yanaenda kwenye pochi yako ya Kijiji.',
+      AppLanguage.ur:
+          'لائٹننگ ادائیگیاں {external} پر جائیں گی؛ فوری اور آن چین ادائیگیاں آپ کے Kijiji والیٹ میں آئیں گی۔',
+    },
+    'admin_invite_title': <AppLanguage, String>{
+      AppLanguage.en: 'Generate Admin Invite Code',
+      AppLanguage.fr: "Générer un code d'invitation Admin",
+      AppLanguage.sw: 'Unda Msimbo wa Mwaliko wa Msimamizi',
+      AppLanguage.ur: 'ایڈمن دعوتی کوڈ بنائیں',
+    },
+    'admin_invite_subtitle': <AppLanguage, String>{
+      AppLanguage.en:
+          'Create a single-use remote invite link for a verified role.',
+      AppLanguage.fr:
+          "Créez un lien d'invitation unique à distance pour un rôle vérifié.",
+      AppLanguage.sw:
+          'Unda kiungo cha mwaliko wa mbali cha matumizi moja.',
+      AppLanguage.ur:
+          'تصدیق شدہ کردار کے لیے ایک بار استعمال ہونے والا دعوتی لنک بنائیں۔',
+    },
+    'admin_invite_copy_code': <AppLanguage, String>{
+      AppLanguage.en: 'Copy Code',
+      AppLanguage.fr: 'Copier le code',
+      AppLanguage.sw: 'Nakili Msimbo',
+      AppLanguage.ur: 'کوڈ کاپی کریں',
+    },
+    'physical_qr_generate_fresh': <AppLanguage, String>{
+      AppLanguage.en: 'Generate Fresh QR',
+      AppLanguage.fr: 'Générer un nouveau QR',
+      AppLanguage.sw: 'Unda QR Mpya',
+      AppLanguage.ur: 'نیا QR بنائیں',
+    },
+    'physical_qr_in_person_only': <AppLanguage, String>{
+      AppLanguage.en:
+          'In-person only · Show this QR directly to your neighbor. Expires in {s}s.',
+      AppLanguage.fr:
+          'En personne uniquement · Montrez ce QR à votre voisin. Expire dans {s}s.',
+      AppLanguage.sw:
+          'Ana kwa ana pekee · Onyesha QR hii kwa jirani yako. Inaisha baada ya sekunde {s}.',
+      AppLanguage.ur:
+          'صرف روبرو · یہ QR اپنے پڑوسی کو دکھائیں۔ {s} سیکنڈ میں ختم ہو جائے گا۔',
+    },
+    'physical_qr_expired': <AppLanguage, String>{
+      AppLanguage.en: 'QR expired. Generate a fresh QR to invite a neighbor.',
+      AppLanguage.fr: 'QR expiré. Générez un nouveau QR pour inviter un voisin.',
+      AppLanguage.sw: 'QR imeisha muda. Unda QR mpya kumwalika jirani.',
+      AppLanguage.ur: 'QR کی مدت ختم ہو گئی۔ پڑوسی کو مدعو کرنے کے لیے نیا QR بنائیں۔',
+    },
+    'filter_label': <AppLanguage, String>{
+      AppLanguage.en: 'Filter',
+      AppLanguage.fr: 'Filtrer',
+      AppLanguage.sw: 'Chuja',
+      AppLanguage.ur: 'فلٹر',
+    },
+    'clear_filters': <AppLanguage, String>{
+      AppLanguage.en: 'Clear filters',
+      AppLanguage.fr: 'Effacer les filtres',
+      AppLanguage.sw: 'Ondoa vichujio',
+      AppLanguage.ur: 'فلٹر صاف کریں',
+    },
+    'quoted_note_unavailable': <AppLanguage, String>{
+      AppLanguage.en: 'Quoted note unavailable',
+      AppLanguage.fr: 'Note citée indisponible',
+      AppLanguage.sw: 'Ujumbe ulionukuliwa haupatikani',
+      AppLanguage.ur: 'حوالہ شدہ نوٹ دستیاب نہیں ہے',
+    },
+    'show_more': <AppLanguage, String>{
+      AppLanguage.en: 'Show more',
+      AppLanguage.fr: 'Afficher plus',
+      AppLanguage.sw: 'Onyesha zaidi',
+      AppLanguage.ur: 'مزید دکھائیں',
+    },
+    'show_less': <AppLanguage, String>{
+      AppLanguage.en: 'Show less',
+      AppLanguage.fr: 'Afficher moins',
+      AppLanguage.sw: 'Onyesha kidogo',
+      AppLanguage.ur: 'کم دکھائیں',
+    },
+    'cached_rate_note': <AppLanguage, String>{
+      AppLanguage.en: 'Cached rate',
+      AppLanguage.fr: 'Taux en cache',
+      AppLanguage.sw: 'Kiwango kilichohifadhiwa',
+      AppLanguage.ur: 'محفوظ شدہ شرح',
+    },
+    'outbox_queue_title': <AppLanguage, String>{
+      AppLanguage.en: 'Pending Sync Queue',
+      AppLanguage.fr: "File d'attente de synchronisation",
+      AppLanguage.sw: 'Foleni ya Usawazishaji',
+      AppLanguage.ur: 'زیر التواء سنک قطار',
+    },
+    'outbox_clear_item': <AppLanguage, String>{
+      AppLanguage.en: 'Remove',
+      AppLanguage.fr: 'Retirer',
+      AppLanguage.sw: 'Ondoa',
+      AppLanguage.ur: 'ہٹائیں',
+    },
+    'deeplink_confirm_join_title': <AppLanguage, String>{
+      AppLanguage.en: 'Join Community?',
+      AppLanguage.fr: 'Rejoindre la communauté ?',
+      AppLanguage.sw: 'Jiunge na Jamii?',
+      AppLanguage.ur: 'کمیونٹی میں شامل ہوں؟',
+    },
+    'deeplink_confirm_join_body': <AppLanguage, String>{
+      AppLanguage.en: 'You opened an invite link for {host}. Would you like to join?',
+      AppLanguage.fr: "Vous avez ouvert un lien d'invitation pour {host}. Voulez-vous rejoindre ?",
+      AppLanguage.sw: 'Umefungua kiungo cha mwaliko kwa {host}. Ungependa kujiunga?',
+      AppLanguage.ur: 'آپ نے {host} کے لیے دعوتی لنک کھولا ہے۔ کیا آپ شامل ہونا چاہتے ہیں؟',
+    },
+    'err_admin_invite_denied': <AppLanguage, String>{
+      AppLanguage.en: 'Only community admins can create invite codes for this role.',
+      AppLanguage.fr: 'Seuls les administrateurs peuvent créer des codes pour ce rôle.',
+      AppLanguage.sw: 'Wasimamizi wa jamii pekee wanaweza kuunda misimbo kwa jukumu hili.',
+      AppLanguage.ur: 'صرف کمیونٹی ایڈمن اس کردار کے لیے دعوتی کوڈ بنا سکتے ہیں۔',
+    },
+    'continue_cta': <AppLanguage, String>{
+      AppLanguage.en: 'Continue',
+      AppLanguage.fr: 'Continuer',
+      AppLanguage.sw: 'Endelea',
+      AppLanguage.ur: 'جاری رکھیں',
+    },
+    'filter_button': <AppLanguage, String>{
+      AppLanguage.en: 'Filter',
+      AppLanguage.fr: 'Filtrer',
+      AppLanguage.sw: 'Chuja',
+      AppLanguage.ur: 'فلٹر',
+    },
+    'filter_sheet_title': <AppLanguage, String>{
+      AppLanguage.en: 'Filter & Search',
+      AppLanguage.fr: 'Filtrer et rechercher',
+      AppLanguage.sw: 'Chuja na Tafuta',
+      AppLanguage.ur: 'فلٹر اور تلاش',
+    },
+    'manual_fallback_paste': <AppLanguage, String>{
+      AppLanguage.en: 'Paste manually',
+      AppLanguage.fr: 'Coller manuellement',
+      AppLanguage.sw: 'Bandika mwenyewe',
+      AppLanguage.ur: 'خود پیسٹ کریں',
+    },
+    'pay_cta': <AppLanguage, String>{
+      AppLanguage.en: 'Pay',
+      AppLanguage.fr: 'Payer',
+      AppLanguage.sw: 'Lipa',
+      AppLanguage.ur: 'ادائیگی کریں',
+    },
+    'pay_paid': <AppLanguage, String>{
+      AppLanguage.en: 'Paid',
+      AppLanguage.fr: 'Payé',
+      AppLanguage.sw: 'Imelipwa',
+      AppLanguage.ur: 'ادا کر دیا گیا',
+    },
+    'restore_option_full_subtitle': <AppLanguage, String>{
+      AppLanguage.en: 'Restore your community profile, chats, and optional 12-word Bitcoin wallet using your private backup key.',
+      AppLanguage.fr: 'Restaurez votre profil, vos discussions et votre portefeuille Bitcoin (12 mots) avec votre clé de sauvegarde.',
+      AppLanguage.sw: 'Rejesha wasifu wako, gumzo, na pochi ya Bitcoin ya maneno 12 kwa ufunguo wako wa nakala rudufu.',
+      AppLanguage.ur: 'اپنی بیک اپ کلید کے ذریعے اپنا پروفائل، چیٹس اور 12 الفاظ والا بٹ کوائن والٹ بحال کریں۔',
+    },
+    'restore_option_wallet_only_subtitle': <AppLanguage, String>{
+      AppLanguage.en: 'Restore your Bitcoin balance using your 12 recovery words and start fresh with a new community profile.',
+      AppLanguage.fr: 'Restaurez votre solde Bitcoin avec vos 12 mots de récupération et démarrez un nouveau profil.',
+      AppLanguage.sw: 'Rejesha salio lako la Bitcoin kwa maneno yako 12 ya urejeshaji na uanze na wasifu mpya.',
+      AppLanguage.ur: 'اپنے 12 بحالی الفاظ سے اپنا بٹ کوائن بیلنس بحال کریں اور نئے پروفائل سے آغاز کریں۔',
+    },
+    'physical_qr_face_to_face_note': <AppLanguage, String>{
+      AppLanguage.en: 'Show this QR face-to-face to a neighbor standing beside you. No GPS or location is ever collected, and each single-use invite expires automatically after 90 seconds.',
+      AppLanguage.fr: 'Montrez ce QR en personne à un voisin près de vous. Aucune donnée GPS n’est collectée et chaque invitation expire après 90 secondes.',
+      AppLanguage.sw: 'Onyesha msimbo huu ana kwa ana kwa jirani aliye karibu nawe. Hakuna GPS inayokusanywa na mwaliko huu huisha baada ya sekunde 90.',
+      AppLanguage.ur: 'یہ کیو آر کوڈ اپنے قریب کھڑے پڑوسی کو روبرو دکھائیں۔ کوئی جی پی ایس محفوظ نہیں ہوتا اور یہ دعوت نامہ 90 سیکنڈ بعد خود ختم ہو جاتا ہے۔',
+    },
+    'physical_qr_expires_in_s': <AppLanguage, String>{
+      AppLanguage.en: 'Expires in {s}s',
+      AppLanguage.fr: 'Expire dans {s} s',
+      AppLanguage.sw: 'Itaisha baada ya sekunde {s}',
+      AppLanguage.ur: '{s} سیکنڈ میں ختم',
+    },
+    'physical_qr_generating': <AppLanguage, String>{
+      AppLanguage.en: 'Generating invite QR…',
+      AppLanguage.fr: 'Création du QR d’invitation…',
+      AppLanguage.sw: 'Inaunda msimbo wa mwaliko…',
+      AppLanguage.ur: 'دعوتی کیو آر تیار کیا جا رہا ہے…',
+    },
+    'physical_qr_show_manual': <AppLanguage, String>{
+      AppLanguage.en: 'Show manual code',
+      AppLanguage.fr: 'Afficher le code manuel',
+      AppLanguage.sw: 'Onyesha msimbo wa kuandika',
+      AppLanguage.ur: 'دستی کوڈ دکھائیں',
+    },
+    'physical_qr_hide_manual': <AppLanguage, String>{
+      AppLanguage.en: 'Hide manual code',
+      AppLanguage.fr: 'Masquer le code manuel',
+      AppLanguage.sw: 'Ficha msimbo wa kuandika',
+      AppLanguage.ur: 'دستی کوڈ چھپائیں',
+    },
+    'onboarding_name_subtitle': <AppLanguage, String>{
+      AppLanguage.en: 'Adding your name helps neighbors recognize you in Townsquare and Chats. You can change it anytime.',
+      AppLanguage.fr: 'Ajouter votre nom aide vos voisins à vous reconnaître. Vous pouvez le modifier à tout moment.',
+      AppLanguage.sw: 'Kuongeza jina lako husaidia majirani kukutambua. Unaweza kulibadilisha wakati wowote.',
+      AppLanguage.ur: 'اپنا نام شامل کرنے سے پڑوسیوں کو آپ کو پہچاننے میں آسانی ہوگی۔ آپ اسے کبھی بھی تبدیل کر سکتے ہیں۔',
+    },
+    'onboarding_name_hint': <AppLanguage, String>{
+      AppLanguage.en: 'e.g. Amina',
+      AppLanguage.fr: 'ex. Amina',
+      AppLanguage.sw: 'k.m. Amina',
+      AppLanguage.ur: 'مثلاً آمنہ',
+    },
+    'filter_all': <AppLanguage, String>{
+      AppLanguage.en: 'All',
+      AppLanguage.fr: 'Tout',
+      AppLanguage.sw: 'Zote',
+      AppLanguage.ur: 'سب',
+    },
+    'filter_discounts': <AppLanguage, String>{
+      AppLanguage.en: 'Discounts',
+      AppLanguage.fr: 'Offres',
+      AppLanguage.sw: 'Punguzo',
+      AppLanguage.ur: 'رعایتیں',
+    },
+    'filter_photos': <AppLanguage, String>{
+      AppLanguage.en: 'Photos',
+      AppLanguage.fr: 'Photos',
+      AppLanguage.sw: 'Picha',
+      AppLanguage.ur: 'تصاویر',
+    },
+    'filter_events': <AppLanguage, String>{
+      AppLanguage.en: 'Events',
+      AppLanguage.fr: 'Événements',
+      AppLanguage.sw: 'Matukio',
+      AppLanguage.ur: 'تقریبات',
+    },
+    'filter_saved': <AppLanguage, String>{
+      AppLanguage.en: 'Saved',
+      AppLanguage.fr: 'Enregistrés',
+      AppLanguage.sw: 'Zilizohifadhiwa',
+      AppLanguage.ur: 'محفوظ شدہ',
+    },
+    'filter_24h': <AppLanguage, String>{
+      AppLanguage.en: '24h',
+      AppLanguage.fr: '24 h',
+      AppLanguage.sw: 'Saa 24',
+      AppLanguage.ur: '24 گھنٹے',
+    },
+    'filter_search_hint': <AppLanguage, String>{
+      AppLanguage.en: 'Search posts or #hashtag…',
+      AppLanguage.fr: 'Rechercher des publications ou #mot-clic…',
+      AppLanguage.sw: 'Tafuta machapisho au #hashtag…',
+      AppLanguage.ur: 'پوسٹس یا #ہیش ٹیگ تلاش کریں…',
+    },
+    'rate_timeframe_1w': <AppLanguage, String>{
+      AppLanguage.en: '1 week Bitcoin rate history',
+      AppLanguage.fr: 'Historique Bitcoin sur 1 semaine',
+      AppLanguage.sw: 'Historia ya kiwango cha Bitcoin wiki 1',
+      AppLanguage.ur: '1 ہفتے کی بٹ کوائن شرح تاریخ',
+    },
+    'rate_timeframe_1m': <AppLanguage, String>{
+      AppLanguage.en: '1 month Bitcoin rate history',
+      AppLanguage.fr: 'Historique Bitcoin sur 1 mois',
+      AppLanguage.sw: 'Historia ya kiwango cha Bitcoin mwezi 1',
+      AppLanguage.ur: '1 ماہ کی بٹ کوائن شرح تاریخ',
+    },
+    'rate_timeframe_1y': <AppLanguage, String>{
+      AppLanguage.en: '1 year Bitcoin rate history',
+      AppLanguage.fr: 'Historique Bitcoin sur 1 an',
+      AppLanguage.sw: 'Historia ya kiwango cha Bitcoin mwaka 1',
+      AppLanguage.ur: '1 سال کی بٹ کوائن شرح تاریخ',
+    },
   };
 
   /// All registered localization keys.
@@ -975,6 +1552,18 @@ String friendlyWalletErrorMessage(
       return AppStrings.t(lang, 'err_profile_metadata_invalid');
     case 'ZERO_GPS_VIOLATION':
       return AppStrings.t(lang, 'err_zero_gps_violation');
+    case 'RELAY_CHANNEL_ACL_DENIED':
+      return AppStrings.t(lang, 'err_admin_invite_denied');
+    case 'CAMERA_PERMISSION_DENIED':
+      return AppStrings.t(lang, 'qr_camera_denied');
+    case 'CAMERA_UNAVAILABLE':
+      return AppStrings.t(lang, 'qr_camera_unavailable');
+    case 'QR_PAYLOAD_REJECTED':
+      return AppStrings.t(lang, 'qr_payload_rejected');
+    case 'QR_KEY_IN_WRONG_MODE':
+      return AppStrings.t(lang, 'qr_key_wrong_mode');
+    case 'BIOMETRIC_INVALIDATED':
+      return AppStrings.t(lang, 'biometric_invalidated_banner');
     default:
       // Fail-closed: NEVER echo raw `res.message`, internal details, or `WALLET_*` codes.
       assert(fallback == null || fallback.isNotEmpty || fallback.isEmpty);

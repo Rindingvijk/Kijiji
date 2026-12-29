@@ -390,8 +390,6 @@ void main() {
 
     await tester.tap(find.byKey(const Key('wallet_action_send_btn')));
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const Key('amount_sheet_recipient_chip')));
-    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('amount_quick_contact_contact_1')));
     await tester.pumpAndSettle();
     // Enter 150 KES (= 1,500 sats) via built-in 3x4 keypad

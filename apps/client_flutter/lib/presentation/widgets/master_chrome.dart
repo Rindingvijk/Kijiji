@@ -229,7 +229,7 @@ StiftIconId tabStiftIconFor(AppTab tab) {
     case AppTab.classroom:
       return StiftIconId.graduationCap;
     case AppTab.townsquare:
-      return StiftIconId.megaphone;
+      return StiftIconId.kijijiK;
     case AppTab.workshop:
       return kWorkshopTabStiftIcon;
     case AppTab.wallet:

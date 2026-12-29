@@ -23,7 +23,10 @@ use core_types::{
 };
 use http_body_util::BodyExt;
 use relay_server::{
-    admission::{parse_issue_invite_cli, run_issue_invite, MAX_ACTIVE_ADMISSION_INVITES},
+    admission::{
+        parse_issue_invite_cli, run_issue_invite, MAX_ACTIVE_ADMISSION_INVITES,
+        MAX_ACTIVE_PHYSICAL_QR_INVITES,
+    },
     db::{init_relay_db_pool, BindParam, RelayDbPool},
     startup_preflight::RelayServerConfig,
     ws_transport::{build_router, RelayAppState},
@@ -2453,6 +2456,421 @@ async fn nip11_root_dynamically_reflects_live_member_and_verified_merchant_count
         doc4["circular_economy_profile"]["directory_card"]["verified_merchant_count"],
         0
     );
+
+    drop(app);
+    drop(state);
+    pool.close().await;
+}
+
+/// Sprint J `SEC-SJ-04`: `POST /api/v1/admission/physical-qr-invite` enforces NIP-98 auth + replay,
+/// tightened `can_role_issue_physical_qr` denying `Tourist`/`ProbationMember`/`ShopManager`/`CashierPos`/banned,
+/// hardcoded `90 s`/`max_uses=1`/`neighbor`, `5/hr` per-member rate limit, partitioned `500` vs Steward `1_000`
+/// active ceilings, atomic `0`-migration auto-revocation, `PHYSICAL_QR_INVITE_ISSUED` audit chain,
+/// `Cache-Control: no-store`, and real end-to-end redemption via `POST /api/v1/admission/redeem`.
+#[tokio::test]
+async fn sprint_j_sec_sj_04_physical_qr_invite_rbac_rate_limit_partition_autorevoke_and_redeem() {
+    let sandbox = RepoLocalSandbox::new("sprint_j_sec_sj_04");
+    let pool = init_relay_db_pool(&sandbox.sqlite_url(), "t-sj04-db")
+        .await
+        .unwrap();
+    let clock = Arc::new(VirtualClock::new(1_766_966_400));
+    let rng = Arc::new(SeededDeterministicRng::new(9040));
+
+    let owner = SeparatedKeyVault::generate_new(rng.as_ref(), "111111", "t-own").unwrap();
+    let lnurl = SeparatedKeyVault::generate_new(rng.as_ref(), "222222", "t-lnurl").unwrap();
+    let cfg = make_config(owner.nostr_pubkey_hex64(), lnurl.nostr_pubkey_hex64());
+    let state = RelayAppState::try_new(
+        pool.clone(),
+        cfg,
+        clock.clone(),
+        rng.clone(),
+        "t-sj04-boot",
+    )
+    .await
+    .unwrap();
+    let app = build_router(state.clone());
+    let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+    let neighbor = SeparatedKeyVault::generate_new(rng.as_ref(), "310001", "t-nb").unwrap();
+    let probation = SeparatedKeyVault::generate_new(rng.as_ref(), "310002", "t-pr").unwrap();
+    let tourist = SeparatedKeyVault::generate_new(rng.as_ref(), "310003", "t-tr").unwrap();
+    let shop_mgr = SeparatedKeyVault::generate_new(rng.as_ref(), "310004", "t-sm").unwrap();
+    let cashier = SeparatedKeyVault::generate_new(rng.as_ref(), "310005", "t-ca").unwrap();
+    let banned_nb = SeparatedKeyVault::generate_new(rng.as_ref(), "310006", "t-bn").unwrap();
+    let newcomer1 = SeparatedKeyVault::generate_new(rng.as_ref(), "310007", "t-nc1").unwrap();
+    let newcomer2 = SeparatedKeyVault::generate_new(rng.as_ref(), "310008", "t-nc2").unwrap();
+
+    state
+        .upsert_member(neighbor.nostr_pubkey_hex64(), &[CommunityRole::Neighbor], &[], false, "t-m1")
+        .await
+        .unwrap();
+    state
+        .upsert_member(probation.nostr_pubkey_hex64(), &[CommunityRole::ProbationMember], &[], false, "t-m2")
+        .await
+        .unwrap();
+    state
+        .upsert_member(tourist.nostr_pubkey_hex64(), &[CommunityRole::Tourist], &[], false, "t-m3")
+        .await
+        .unwrap();
+    state
+        .upsert_member(shop_mgr.nostr_pubkey_hex64(), &[CommunityRole::ShopManager], &[], false, "t-m4")
+        .await
+        .unwrap();
+    state
+        .upsert_member(cashier.nostr_pubkey_hex64(), &[CommunityRole::CashierPos], &[], false, "t-m5")
+        .await
+        .unwrap();
+    state
+        .upsert_member(banned_nb.nostr_pubkey_hex64(), &[CommunityRole::Neighbor], &[], true, "t-m6")
+        .await
+        .unwrap();
+
+    let empty_body = "{}".to_string();
+    let empty_sha = sha256_hex(empty_body.as_bytes());
+
+    // 1. Tightened RBAC denies Tourist, ProbationMember, ShopManager, CashierPos, banned Neighbor, and non-member
+    for (idx, (actor, label)) in [
+        (&tourist, "tourist"),
+        (&probation, "probation"),
+        (&shop_mgr, "shop_manager"),
+        (&cashier, "cashier_pos"),
+        (&banned_nb, "banned_neighbor"),
+        (&newcomer1, "non_member"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let auth = sign_nip98_for(
+            actor,
+            RELAY_ORIGIN,
+            "POST",
+            "/api/v1/admission/physical-qr-invite",
+            Some(&empty_sha),
+            &format!("pqr-deny-{idx}"),
+            clock.now_unix(),
+            "",
+        );
+        let (st, _js) = send_admission_req(
+            &app,
+            Method::POST,
+            "/api/v1/admission/physical-qr-invite",
+            Some(auth),
+            empty_body.clone(),
+            loopback,
+            Some("198.51.100.20"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "expected 403 for {label}");
+    }
+
+    // 2. Client override attempt (`ttl_seconds`) fails closed `400 ADMISSION_INVITE_MALFORMED`
+    let override_body = serde_json::json!({"ttl_seconds": 3600}).to_string();
+    let override_auth = sign_nip98_for(
+        &neighbor,
+        RELAY_ORIGIN,
+        "POST",
+        "/api/v1/admission/physical-qr-invite",
+        Some(&sha256_hex(override_body.as_bytes())),
+        "pqr-override",
+        clock.now_unix(),
+        "",
+    );
+    let (st_ov, js_ov) = send_admission_req(
+        &app,
+        Method::POST,
+        "/api/v1/admission/physical-qr-invite",
+        Some(override_auth),
+        override_body,
+        loopback,
+        Some("198.51.100.21"),
+    )
+    .await;
+    assert_eq!(st_ov, StatusCode::BAD_REQUEST);
+    assert_eq!(js_ov["error"], "ADMISSION_INVITE_MALFORMED");
+
+    // 3. Valid Neighbor issuance #1 -> 201 + Cache-Control: no-store + exact 90s schema + no plaintext in DB
+    let auth1 = sign_nip98_for(
+        &neighbor,
+        RELAY_ORIGIN,
+        "POST",
+        "/api/v1/admission/physical-qr-invite",
+        Some(&empty_sha),
+        "pqr-ok-1",
+        clock.now_unix(),
+        "",
+    );
+    let req1 = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/admission/physical-qr-invite")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-nostr-auth", auth1.clone())
+        .body(Body::from(empty_body.clone()))
+        .unwrap();
+    let resp1 = app.clone().oneshot(req1).await.unwrap();
+    assert_eq!(resp1.status(), StatusCode::CREATED);
+    assert_eq!(
+        resp1
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let body1_bytes = resp1.into_body().collect().await.unwrap().to_bytes();
+    let js1: Value = serde_json::from_slice(&body1_bytes).unwrap();
+    assert_eq!(js1["ttl_seconds"], 90);
+    assert_eq!(js1["issued_at_unix"], clock.now_unix());
+    assert_eq!(js1["expires_at_unix"], clock.now_unix() + 90);
+    let qr_uri_1 = js1["qr_uri"].as_str().unwrap().to_string();
+    assert!(qr_uri_1.starts_with("nostr+community://relay.m22b.example?invite=inv_"));
+    let code_1 = qr_uri_1.split("?invite=").nth(1).unwrap().to_string();
+    assert_eq!(code_1.len(), 36);
+    assert_eq!(
+        js1["token_preview"].as_str().unwrap(),
+        format!("{}…", &code_1[..12])
+    );
+
+    // Replay of auth1 -> 401
+    let (st_rep, _) = send_admission_req(
+        &app,
+        Method::POST,
+        "/api/v1/admission/physical-qr-invite",
+        Some(auth1),
+        empty_body.clone(),
+        loopback,
+        Some("198.51.100.22"),
+    )
+    .await;
+    assert_eq!(st_rep, StatusCode::UNAUTHORIZED);
+
+    // 4. Issuance #2 atomically revokes QR #1; QR #1 fails redeem, QR #2 succeeds redeem (once only!)
+    let auth2 = sign_nip98_for(
+        &neighbor,
+        RELAY_ORIGIN,
+        "POST",
+        "/api/v1/admission/physical-qr-invite",
+        Some(&empty_sha),
+        "pqr-ok-2",
+        clock.now_unix(),
+        "",
+    );
+    let (st2, js2) = send_admission_req(
+        &app,
+        Method::POST,
+        "/api/v1/admission/physical-qr-invite",
+        Some(auth2),
+        empty_body.clone(),
+        loopback,
+        Some("198.51.100.23"),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::CREATED);
+    let code_2 = js2["qr_uri"]
+        .as_str()
+        .unwrap()
+        .split("?invite=")
+        .nth(1)
+        .unwrap()
+        .to_string();
+    assert_ne!(code_1, code_2);
+
+    // QR #1 must be revoked in DB and rejected on /redeem
+    let revoked_1 = pool
+        .fetch_scalar_i64(
+            "SELECT revoked FROM admission_invites WHERE code_sha256 = ?1",
+            &[BindParam::Text(&sha256_hex(code_1.as_bytes()))],
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoked_1, 1, "issuing fresh physical QR MUST atomically revoke prior QR");
+
+    let redeem1_body = serde_json::json!({"invite_code": code_1}).to_string();
+    let (st_r1, _) = send_admission_req(
+        &app,
+        Method::POST,
+        "/api/v1/admission/redeem",
+        Some(sign_nip98_for(
+            &newcomer1,
+            RELAY_ORIGIN,
+            "POST",
+            "/api/v1/admission/redeem",
+            Some(&sha256_hex(redeem1_body.as_bytes())),
+            "pqr-red-1",
+            clock.now_unix(),
+            "",
+        )),
+        redeem1_body,
+        loopback,
+        Some("198.51.100.24"),
+    )
+    .await;
+    assert_eq!(st_r1, StatusCode::FORBIDDEN);
+
+    // QR #2 redeems cleanly -> Neighbor admitted!
+    let redeem2_body = serde_json::json!({"invite_code": code_2.clone()}).to_string();
+    let (st_r2, js_r2) = send_admission_req(
+        &app,
+        Method::POST,
+        "/api/v1/admission/redeem",
+        Some(sign_nip98_for(
+            &newcomer1,
+            RELAY_ORIGIN,
+            "POST",
+            "/api/v1/admission/redeem",
+            Some(&sha256_hex(redeem2_body.as_bytes())),
+            "pqr-red-2",
+            clock.now_unix(),
+            "",
+        )),
+        redeem2_body.clone(),
+        loopback,
+        Some("198.51.100.25"),
+    )
+    .await;
+    assert_eq!(st_r2, StatusCode::OK);
+    assert_eq!(js_r2, serde_json::json!({"admitted": true, "role": "neighbor"}));
+
+    // Second claimant on QR #2 fails (max_uses = 1)
+    let (st_r2_dup, _) = send_admission_req(
+        &app,
+        Method::POST,
+        "/api/v1/admission/redeem",
+        Some(sign_nip98_for(
+            &newcomer2,
+            RELAY_ORIGIN,
+            "POST",
+            "/api/v1/admission/redeem",
+            Some(&sha256_hex(redeem2_body.as_bytes())),
+            "pqr-red-2-dup",
+            clock.now_unix(),
+            "",
+        )),
+        redeem2_body,
+        loopback,
+        Some("198.51.100.26"),
+    )
+    .await;
+    assert_eq!(st_r2_dup, StatusCode::FORBIDDEN);
+
+    // 5. Rate limit: issuances #3, #4, #5 succeed; #6 within 3_600 s returns 429 RELAY_RATE_LIMITED
+    for n in 3..=5 {
+        let (st, _) = send_admission_req(
+            &app,
+            Method::POST,
+            "/api/v1/admission/physical-qr-invite",
+            Some(sign_nip98_for(
+                &neighbor,
+                RELAY_ORIGIN,
+                "POST",
+                "/api/v1/admission/physical-qr-invite",
+                Some(&empty_sha),
+                &format!("pqr-ok-{n}"),
+                clock.now_unix(),
+                "",
+            )),
+            empty_body.clone(),
+            loopback,
+            Some("198.51.100.27"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "expected 201 for issuance #{n}");
+    }
+    let (st6, js6) = send_admission_req(
+        &app,
+        Method::POST,
+        "/api/v1/admission/physical-qr-invite",
+        Some(sign_nip98_for(
+            &neighbor,
+            RELAY_ORIGIN,
+            "POST",
+            "/api/v1/admission/physical-qr-invite",
+            Some(&empty_sha),
+            "pqr-rl-6",
+            clock.now_unix(),
+            "",
+        )),
+        empty_body.clone(),
+        loopback,
+        Some("198.51.100.28"),
+    )
+    .await;
+    assert_eq!(st6, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(js6["error"], "RELAY_RATE_LIMITED");
+
+    // Verify hash-chained audit log includes `PHYSICAL_QR_INVITE_ISSUED` with 0 raw codes
+    let chain = load_audit_chain(&pool).await;
+    verify_audit_chain(&chain, "t-sj04-chain").unwrap();
+    assert!(chain.iter().any(|e| e.action == "PHYSICAL_QR_INVITE_ISSUED"));
+
+    // 6. Partitioned ceiling: fill 500 active 90s physical QRs -> physical QR hits 429 while Steward invite STILL succeeds!
+    clock.advance_seconds(3_601);
+    let now = clock.now_unix();
+    for i in 0..MAX_ACTIVE_PHYSICAL_QR_INVITES {
+        let fake_sha = sha256_hex(format!("phys-cap-{i}").as_bytes());
+        let fake_issuer = format!("{:064x}", i + 100);
+        pool.execute(
+            "INSERT INTO admission_invites \
+             (code_sha256, target_role, issued_by_pubkey, issued_at_unix, expires_at_unix, max_uses, uses, revoked) \
+             VALUES (?1, 'neighbor', ?2, ?3, ?4, 1, 0, 0)",
+            &[
+                BindParam::Text(&fake_sha),
+                BindParam::Text(&fake_issuer),
+                BindParam::I64(now),
+                BindParam::I64(now + 90),
+            ],
+        )
+        .await
+        .unwrap();
+    }
+
+    let (st_cap, js_cap) = send_admission_req(
+        &app,
+        Method::POST,
+        "/api/v1/admission/physical-qr-invite",
+        Some(sign_nip98_for(
+            &neighbor,
+            RELAY_ORIGIN,
+            "POST",
+            "/api/v1/admission/physical-qr-invite",
+            Some(&empty_sha),
+            "pqr-cap-hit",
+            clock.now_unix(),
+            "",
+        )),
+        empty_body,
+        loopback,
+        Some("198.51.100.29"),
+    )
+    .await;
+    assert_eq!(st_cap, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(js_cap["error"], "RELAY_RATE_LIMITED");
+
+    // Steward invite MUST NOT be starved by 500 physical QR invites!
+    let steward_body = serde_json::json!({
+        "target_role": "neighbor",
+        "ttl_seconds": 3600,
+        "max_uses": 1
+    })
+    .to_string();
+    let (st_stw, _) = send_admission_req(
+        &app,
+        Method::POST,
+        "/api/v1/admission/invites",
+        Some(sign_nip98_for(
+            &owner,
+            RELAY_ORIGIN,
+            "POST",
+            "/api/v1/admission/invites",
+            Some(&sha256_hex(steward_body.as_bytes())),
+            "pqr-steward-unstarved",
+            clock.now_unix(),
+            "",
+        )),
+        steward_body,
+        loopback,
+        Some("198.51.100.30"),
+    )
+    .await;
+    assert_eq!(st_stw, StatusCode::CREATED);
 
     drop(app);
     drop(state);

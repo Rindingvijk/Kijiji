@@ -1336,12 +1336,14 @@ void main() {
         findsOneWidget,
       );
 
-      // 24h filter excludes 3d-old ts_intl_3!
+      // 24h filter (inside compact International Filter sheet per `R-08`) excludes 3d-old ts_intl_3!
       await tester.drag(find.byType(ListView).first, const Offset(0, 400));
       await tester.pumpAndSettle();
       await tester.ensureVisible(
-        find.byKey(const Key('townsquare_intl_filter_24h')),
+        find.byKey(const Key('townsquare_intl_filter_sheet_btn')),
       );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('townsquare_intl_filter_sheet_btn')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('townsquare_intl_filter_24h')));
       await tester.pumpAndSettle();

@@ -18,6 +18,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
 import '../../application/screen_security_controller.dart';
+import '../../l10n/app_strings.dart';
 import '../theme.dart';
 import '../widgets/blossom_image.dart';
 import '../widgets/empty_state_sticker.dart';
@@ -109,7 +110,21 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
   String? _errorTraceId;
   String? _payingMessageId;
   final Set<String> _paidMessageIds = <String>{};
+  List<CommunityMemberEntry> _directoryMembers = const <CommunityMemberEntry>[];
   ScreenSecurityController? _activeScreenSecurity;
+
+  Future<void> _loadMemberDirectory() async {
+    try {
+      final CommunityMemberDirectoryResult res =
+          await widget.facade.loadCommunityMemberDirectory();
+      if (!mounted || !res.success) return;
+      setState(() {
+        _directoryMembers = res.members;
+      });
+    } on Object {
+      // Non-fatal; locally cached profiles remain available.
+    }
+  }
 
   @override
   void initState() {
@@ -144,6 +159,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
         ScreenSecurityScope.readOf(context) ??
         ScreenSecurityController.shared;
     _activeScreenSecurity!.acquireSensitiveLock().ignore();
+    _loadMemberDirectory();
   }
 
   @override
@@ -252,6 +268,25 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
       final String pk = p.pubkey.trim();
       if (pk.isEmpty || ownPubkeys.contains(pk)) continue;
       byPubkey[pk] = p;
+    }
+    for (final CommunityMemberEntry m in _directoryMembers) {
+      final String pk = m.pubkey.trim();
+      if (pk.isEmpty || ownPubkeys.contains(pk) || byPubkey.containsKey(pk)) {
+        continue;
+      }
+      byPubkey[pk] = UserProfileModel(
+        pubkey: pk,
+        isShopProfile: false,
+        displayName: m.displayName,
+        handle: m.handle,
+        pictureUrl: m.pictureUrl,
+        lud16: m.lud16,
+        isVerifiedMerchant: m.isVerifiedMerchant,
+        isCommunitySteward: m.isCommunitySteward,
+        roleBadge: m.isVerifiedMerchant
+            ? 'Verified Merchant'
+            : (m.isCommunitySteward ? 'Community Steward' : 'Neighbor'),
+      );
     }
     for (final PrivateDmMessage dm in widget.facade.loadPrivateDms()) {
       final String pk = dm.peerPubkey.trim();
@@ -553,6 +588,9 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
     required double topSafePadding,
   }) {
     final String query = _contactQuery.trim().toLowerCase();
+    final String? decodedQueryPubkey = query.isNotEmpty
+        ? ExternalMediaLinkSanitizer.decodeNip19NpubOrHex64(query)
+        : null;
     final List<UserProfileModel> filteredPeers = query.isEmpty
         ? peers
         : peers.where((UserProfileModel peer) {
@@ -560,8 +598,27 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                 peer.displayName.toLowerCase().contains(query);
             final bool matchesHandle =
                 (peer.handle ?? '').toLowerCase().contains(query);
-            return matchesName || matchesHandle;
+            final bool matchesPubkey = decodedQueryPubkey != null &&
+                peer.pubkey.trim().toLowerCase() == decodedQueryPubkey;
+            return matchesName || matchesHandle || matchesPubkey;
           }).toList();
+    if (decodedQueryPubkey != null &&
+        !widget.facade.isActiveMemberTourist &&
+        !filteredPeers.any(
+          (UserProfileModel p) =>
+              p.pubkey.trim().toLowerCase() == decodedQueryPubkey,
+        )) {
+      filteredPeers.add(
+        UserProfileModel(
+          pubkey: decodedQueryPubkey,
+          isShopProfile: false,
+          displayName: query.startsWith('npub1')
+              ? '${query.substring(0, 12)}…${query.substring(query.length - 4)}'
+              : '${decodedQueryPubkey.substring(0, 10)}…',
+          roleBadge: 'Nostr Member',
+        ),
+      );
+    }
     final double bottomInset = MediaQuery.viewInsetsOf(context).bottom;
     final double bottomSafe = effectiveBottomSafeInset(context);
 
@@ -624,7 +681,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
             controller: _contactSearchController,
             onChanged: (String value) => setState(() => _contactQuery = value),
             decoration: InputDecoration(
-              hintText: 'Search contacts…',
+              hintText: 'Search neighbors, @handle, or npub1…',
               prefixIcon: const Padding(
                 padding: EdgeInsets.all(12),
                 child: KijijiStiftIcon(
@@ -766,10 +823,15 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
     final double maxBubbleWidth =
         math.min(260.0, MediaQuery.sizeOf(context).width * 0.76);
 
+    // A-P0-2 (`SEC-SJ-10`): Defense-in-depth structured JSON exclusion of
+    // `classroom_progress` envelopes so raw Classroom JSON never renders in DM UI.
+    final List<PrivateDmMessage> visibleMessages = messages
+        .where((PrivateDmMessage m) => !isClassroomProgressEnvelope(m.body))
+        .toList(growable: false);
     final List<Widget> threadChildren = <Widget>[];
     String? lastDayKey;
-    for (int i = 0; i < messages.length; i++) {
-      final PrivateDmMessage msg = messages[i];
+    for (int i = 0; i < visibleMessages.length; i++) {
+      final PrivateDmMessage msg = visibleMessages[i];
       final String? dayKey = _calendarDayKey(msg.createdAtUnix);
       if (dayKey != null && dayKey != lastDayKey) {
         lastDayKey = dayKey;
@@ -780,9 +842,9 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
           ),
         );
       }
-      final bool nextSameSender = (i + 1) < messages.length &&
-          messages[i + 1].isOutgoing == msg.isOutgoing &&
-          _calendarDayKey(messages[i + 1].createdAtUnix) == dayKey;
+      final bool nextSameSender = (i + 1) < visibleMessages.length &&
+          visibleMessages[i + 1].isOutgoing == msg.isOutgoing &&
+          _calendarDayKey(visibleMessages[i + 1].createdAtUnix) == dayKey;
       final double bottomGap = nextSameSender ? 3.0 : 8.0;
       final ParsedDmPaymentRequest? parsedRequest =
           parseDmPaymentRequest(msg.body);
@@ -796,13 +858,27 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
           ),
         );
       } else {
-        threadChildren.add(
-          _buildTextMessageBubble(
-            msg: msg,
-            maxWidth: maxBubbleWidth,
-            bottomMargin: bottomGap,
-          ),
-        );
+        final ChatPaymentCardMatch? linearPay =
+            scanLinearChatPaymentRequest(msg.body);
+        if (linearPay != null) {
+          threadChildren.add(
+            _buildLinearPayCardBubble(
+              msg: msg,
+              match: linearPay,
+              peerDisplayName: selectedPeer.displayName,
+              snapshot: snapshot,
+              bottomMargin: bottomGap,
+            ),
+          );
+        } else {
+          threadChildren.add(
+            _buildTextMessageBubble(
+              msg: msg,
+              maxWidth: maxBubbleWidth,
+              bottomMargin: bottomGap,
+            ),
+          );
+        }
       }
     }
 
@@ -923,9 +999,9 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
         if (widget.initialProductContext != null)
           _buildProductContextCard(widget.initialProductContext!, snapshot),
 
-        // Scrollable Message History
+        // Scrollable Message History (`A-P0-3`: `reverse: true` anchored to newest!)
         Expanded(
-          child: messages.isEmpty
+          child: visibleMessages.isEmpty
               ? ListView(
                   controller: scrollController,
                   padding: const EdgeInsetsDirectional.fromSTEB(16, 28, 16, 24),
@@ -940,9 +1016,11 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                   ],
                 )
               : ListView(
+                  key: const Key('dm_messages_list_view'),
                   controller: scrollController,
+                  reverse: true,
                   padding: const EdgeInsetsDirectional.fromSTEB(14, 12, 14, 12),
-                  children: threadChildren,
+                  children: threadChildren.reversed.toList(growable: false),
                 ),
         ),
 
@@ -1196,6 +1274,160 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
               fontSize: 11,
               fontWeight: FontWeight.w700,
               color: KijijiTokens.inkSecondary,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Linear-scanned inline Payment Card (`R-04`, `SEC-SJ-10`, `DC-SJ-04`) for
+  /// amountless BOLT11, Regtest `lnbcrt`, Spark addresses, LNURL, or `handle@domain`.
+  /// Opens `BitcoinAmountSheet` prefilled — NEVER auto-pays on tap!
+  Widget _buildLinearPayCardBubble({
+    required PrivateDmMessage msg,
+    required ChatPaymentCardMatch match,
+    required String peerDisplayName,
+    required HomeSnapshot snapshot,
+    double bottomMargin = 8.0,
+  }) {
+    final AppLanguage lang = resolveAppLanguage(context);
+    final bool outgoing = msg.isOutgoing;
+    final bool isPaid = _paidMessageIds.contains(msg.id);
+    final String amountText = match.verifiedAmountSats != null
+        ? '${formatGroupedInt(match.verifiedAmountSats!)} sats'
+        : AppStrings.t(lang, 'pay_any_amount');
+
+    return Padding(
+      padding: EdgeInsets.only(bottom: bottomMargin),
+      child: Align(
+        alignment: outgoing
+            ? AlignmentDirectional.centerEnd
+            : AlignmentDirectional.centerStart,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 270),
+          child: Container(
+            key: Key('dm_linear_pay_card_${msg.id}'),
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: outgoing
+                  ? KijijiTokens.surfaceEspresso
+                  : KijijiTokens.surfacePaper,
+              borderRadius: BorderRadius.circular(18),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                Row(
+                  children: <Widget>[
+                    KijijiStiftIcon(
+                      StiftIconId.bolt,
+                      size: 16,
+                      color: outgoing
+                          ? KijijiTokens.surfaceSunGold
+                          : KijijiTokens.accentBitcoinInk,
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Directionality(
+                        textDirection: TextDirection.ltr,
+                        child: Text(
+                          amountText,
+                          key: Key('dm_linear_pay_amount_${msg.id}'),
+                          style: TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w800,
+                            fontFeatures: KijijiTokens.tabularFigures,
+                            color: outgoing
+                                ? Colors.white
+                                : KijijiTokens.inkPrimary,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 4),
+                Directionality(
+                  textDirection: TextDirection.ltr,
+                  child: Text(
+                    match.displayTarget,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontFamily: 'monospace',
+                      color: outgoing
+                          ? KijijiTokens.inkOnEspressoMuted
+                          : KijijiTokens.inkSecondary,
+                    ),
+                  ),
+                ),
+                if (match.sanitizedNote != null &&
+                    match.sanitizedNote!.isNotEmpty) ...<Widget>[
+                  const SizedBox(height: 4),
+                  Text(
+                    match.sanitizedNote!,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: outgoing
+                          ? KijijiTokens.inkOnEspresso
+                          : KijijiTokens.inkSecondary,
+                    ),
+                  ),
+                ],
+                if (!outgoing) ...<Widget>[
+                  const SizedBox(height: 10),
+                  FilledButton(
+                    key: Key('dm_linear_pay_btn_${msg.id}'),
+                    style: FilledButton.styleFrom(
+                      minimumSize: const Size(double.infinity, 44),
+                      backgroundColor: isPaid
+                          ? KijijiTokens.statusPositiveTint
+                          : KijijiTokens.accentBitcoin,
+                      foregroundColor: isPaid
+                          ? KijijiTokens.statusPositiveInk
+                          : KijijiTokens.surfaceEspresso,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                    ),
+                    onPressed: isPaid
+                        ? null
+                        : () async {
+                            final WalletOperationResult? res =
+                                await showBitcoinAmountSheet(
+                              context: context,
+                              mode: BitcoinAmountSheetMode.send,
+                              facade: widget.facade,
+                              snapshot: widget.facade.loadHomeSnapshot(),
+                              recipientTarget: match.paymentTarget,
+                              recipientDisplayName: peerDisplayName,
+                              itemTitle: match.sanitizedNote,
+                              initialAmountSats: match.verifiedAmountSats,
+                              lockAmountToInvoice:
+                                  match.verifiedAmountSats != null,
+                              screenSecurity: widget.screenSecurity,
+                              onStateChanged: widget.onMessageSent,
+                              onOpenBackupKit: widget.onOpenBackupKit,
+                            );
+                            if (mounted && res != null && res.success) {
+                              setState(() => _paidMessageIds.add(msg.id));
+                              widget.onMessageSent();
+                            }
+                          },
+                    child: Text(
+                      AppStrings.t(lang, isPaid ? 'pay_paid' : 'pay_cta'),
+                      style: const TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  ),
+                ],
+              ],
             ),
           ),
         ),

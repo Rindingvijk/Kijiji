@@ -75,7 +75,9 @@ RUN curl -fsSL "${CMDLINE_TOOLS_URL}" -o /tmp/cmdline-tools.zip \
         "build-tools;36.0.0" \
         "ndk;28.2.13676358"
 
-# 5. Pre-bake strictly offline Cargo, Pub, and Gradle dependency caches into /opt/pca-cache/,
+# 5. Pre-bake strictly offline Cargo, Pub, and Gradle dependency caches into /opt/pca-cache/
+#    (including pinned pure-FOSS Apache-2.0 CameraX 1.4.2, ZXing 3.5.3, and Biometric 1.1.0 Maven artifacts),
+#    fail closed if any GMS/Firebase/MLKit artifact enters the Gradle cache (`SEC-SJ-09`),
 #    then remove all temporary warmup workspace files and mutable Gradle daemon/build-cache state.
 COPY Cargo.toml Cargo.lock /tmp/warmup/
 COPY crates /tmp/warmup/crates
@@ -101,6 +103,16 @@ RUN mkdir -p /opt/pca-cache/cargo-home /opt/pca-cache/pub-cache /opt/pca-cache/g
              --split-per-abi \
              --no-pub \
              --target-platform android-arm64,android-arm) \
+    && bad_gradle_deps="$(find /opt/pca-cache/gradle-home/caches -maxdepth 6 \( \
+            -path '*/com.google.android.gms*' -o \
+            -path '*/com.google.firebase*' -o \
+            -path '*/com.google.mlkit*' \
+        \) -print)" \
+    && if [ -n "${bad_gradle_deps}" ]; then \
+        echo "FATAL [SEC-SJ-09]: Forbidden GMS/Firebase/MLKit artifact in offline Gradle cache:" >&2; \
+        printf '%s\n' "${bad_gradle_deps}" >&2; \
+        exit 1; \
+    fi \
     && rm -rf /tmp/warmup \
         /opt/pca-cache/gradle-home/daemon \
         /opt/pca-cache/gradle-home/caches/build-cache-* \

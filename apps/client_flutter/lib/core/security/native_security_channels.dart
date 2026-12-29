@@ -10,6 +10,7 @@ import 'package:flutter/services.dart'
     show
         Clipboard,
         ClipboardData,
+        MethodCall,
         MethodChannel,
         MissingPluginException,
         PlatformException;
@@ -254,6 +255,359 @@ class ScreenSecurityChannel {
       return false;
     } on Object {
       return false;
+    }
+  }
+}
+
+/// Raw Tier-1 return payload from Android `QrScannerBridge` (`org.kijiji.community/qr_scanner`,
+/// `ADR-0002` Sprint J Addendum, `SEC-SJ-02`).
+class QrScannerChannelResponse {
+  QrScannerChannelResponse({
+    this.text,
+    this.secretBytes,
+    this.errorCode,
+    this.cancelled = false,
+  });
+
+  final String? text;
+  final Uint8List? secretBytes;
+  final String? errorCode;
+  final bool cancelled;
+
+  void wipeSecretBytes() {
+    safeZeroizeBytes(secretBytes);
+  }
+
+  @override
+  String toString() =>
+      'QrScannerChannelResponse(cancelled: $cancelled, '
+      'hasText: ${text != null && text!.isNotEmpty}, '
+      'hasSecretBytes: ${secretBytes != null && secretBytes!.isNotEmpty}, '
+      'errorCode: $errorCode)';
+}
+
+/// Tier-1 client for Android pure-FOSS CameraX + ZXing QR Scanner channel
+/// (`org.kijiji.community/qr_scanner`, `SEC-SJ-02`).
+class QrScannerChannel {
+  const QrScannerChannel({
+    MethodChannel channel = const MethodChannel(channelName),
+  }) : _channel = channel;
+
+  static const String channelName = 'org.kijiji.community/qr_scanner';
+  static const String scanQrMethodName = 'scanQr';
+
+  final MethodChannel _channel;
+
+  Future<QrScannerChannelResponse> scanQr({required String mode}) async {
+    Uint8List? rawBytes;
+    Uint8List? ownedBytes;
+    try {
+      final Object? raw = await _channel.invokeMethod<Object?>(
+        scanQrMethodName,
+        <String, Object>{'mode': mode},
+      );
+      if (raw == null) {
+        return QrScannerChannelResponse(cancelled: true);
+      }
+      if (raw is Uint8List) {
+        rawBytes = raw;
+        if (raw.isEmpty) {
+          return QrScannerChannelResponse(cancelled: true);
+        }
+        ownedBytes = Uint8List(raw.length)..setAll(0, raw);
+        final Uint8List transferred = ownedBytes;
+        ownedBytes = null;
+        return QrScannerChannelResponse(secretBytes: transferred);
+      }
+      if (raw is String) {
+        final String trimmed = raw.trim();
+        if (trimmed.isEmpty) {
+          return QrScannerChannelResponse(cancelled: true);
+        }
+        return QrScannerChannelResponse(text: trimmed);
+      }
+      if (raw is Map<Object?, Object?>) {
+        final Object? mapCancelled = raw['cancelled'];
+        if (mapCancelled == true) {
+          return QrScannerChannelResponse(cancelled: true);
+        }
+        final Object? mapBytes = raw['bytes'] ?? raw['payloadBytes'];
+        if (mapBytes is Uint8List) {
+          rawBytes = mapBytes;
+          if (mapBytes.isEmpty) {
+            return QrScannerChannelResponse(cancelled: true);
+          }
+          ownedBytes = Uint8List(mapBytes.length)..setAll(0, mapBytes);
+          final Uint8List transferred = ownedBytes;
+          ownedBytes = null;
+          return QrScannerChannelResponse(secretBytes: transferred);
+        }
+        final Object? mapPayload = raw['payload'] ?? raw['text'];
+        if (mapPayload is String && mapPayload.trim().isNotEmpty) {
+          return QrScannerChannelResponse(text: mapPayload.trim());
+        }
+        final Object? mapError = raw['errorCode'];
+        if (mapError is String && mapError.trim().isNotEmpty) {
+          return QrScannerChannelResponse(errorCode: mapError.trim());
+        }
+      }
+      return QrScannerChannelResponse(errorCode: 'QR_PAYLOAD_REJECTED');
+    } on MissingPluginException {
+      return QrScannerChannelResponse(errorCode: 'CAMERA_UNAVAILABLE');
+    } on PlatformException catch (e) {
+      final String code = e.code.trim().toUpperCase();
+      if (code == 'QR_SCAN_CANCELLED' || code == 'CANCELLED') {
+        return QrScannerChannelResponse(cancelled: true);
+      }
+      if (code == 'CAMERA_PERMISSION_DENIED' ||
+          code == 'CAMERA_UNAVAILABLE' ||
+          code == 'QR_PAYLOAD_REJECTED' ||
+          code == 'QR_KEY_IN_WRONG_MODE') {
+        return QrScannerChannelResponse(errorCode: code);
+      }
+      return QrScannerChannelResponse(errorCode: 'CAMERA_UNAVAILABLE');
+    } on Object {
+      return QrScannerChannelResponse(errorCode: 'CAMERA_UNAVAILABLE');
+    } finally {
+      safeZeroizeBytes(rawBytes);
+      safeZeroizeBytes(ownedBytes);
+    }
+  }
+}
+
+/// Raw Tier-1 biometric unlock payload returning an owned mutable [Uint8List]
+/// (`ADR-0002` Sprint J Addendum, `SEC-SJ-01` — zero immutable Dart `String` PIN payloads!).
+class BiometricUnlockChannelPayload {
+  BiometricUnlockChannelPayload({
+    this.pinBytes,
+    this.errorCode,
+    this.cancelled = false,
+  });
+
+  final Uint8List? pinBytes;
+  final String? errorCode;
+  final bool cancelled;
+
+  bool get success => pinBytes != null && pinBytes!.isNotEmpty && errorCode == null;
+
+  void wipePinBytes() {
+    safeZeroizeBytes(pinBytes);
+  }
+
+  @override
+  String toString() =>
+      'BiometricUnlockChannelPayload(success: $success, cancelled: $cancelled, '
+      'errorCode: $errorCode, pinBytes: <REDACTED_PIN>)';
+}
+
+/// Tier-1 client for Android hardware-backed `BIOMETRIC_STRONG` Spend-PIN channel
+/// (`org.kijiji.community/biometric_auth`, `SEC-SJ-01`).
+class BiometricAuthChannel {
+  const BiometricAuthChannel({
+    MethodChannel channel = const MethodChannel(channelName),
+  }) : _channel = channel;
+
+  static const String channelName = 'org.kijiji.community/biometric_auth';
+  static const String isBiometricAvailableMethodName = 'isBiometricAvailable';
+  static const String hasEnrolledBiometricPinMethodName =
+      'hasEnrolledBiometricPin';
+  static const String enrollBiometricPinMethodName = 'enrollBiometricPin';
+  static const String unlockBiometricPinMethodName = 'unlockBiometricPin';
+  static const String wipeBiometricPinMethodName = 'wipeBiometricPin';
+
+  final MethodChannel _channel;
+
+  Future<bool> isBiometricAvailable() async {
+    try {
+      final Object? raw = await _channel.invokeMethod<Object?>(
+        isBiometricAvailableMethodName,
+      );
+      return raw == true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    } on Object {
+      return false;
+    }
+  }
+
+  Future<bool> hasEnrolledBiometricPin({required String slot}) async {
+    try {
+      final Object? raw = await _channel.invokeMethod<Object?>(
+        hasEnrolledBiometricPinMethodName,
+        <String, Object>{'slot': slot},
+      );
+      return raw == true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    } on Object {
+      return false;
+    }
+  }
+
+  /// Enrolls [pinBytes] into Android hardware-backed `BIOMETRIC_STRONG` `CryptoObject`.
+  /// Copies [pinBytes] transiently for dispatch and wipes the local copy in `finally`.
+  Future<({bool success, String? errorCode})> enrollBiometricPin({
+    required String slot,
+    required Uint8List pinBytes,
+  }) async {
+    if (pinBytes.isEmpty) {
+      return (success: false, errorCode: 'PIN_FORMAT_INVALID');
+    }
+    final Uint8List transientCopy = Uint8List.fromList(pinBytes);
+    try {
+      final Object? raw = await _channel.invokeMethod<Object?>(
+        enrollBiometricPinMethodName,
+        <String, Object>{
+          'slot': slot,
+          'pinBytes': transientCopy,
+        },
+      );
+      if (raw == true) {
+        return (success: true, errorCode: null);
+      }
+      return (success: false, errorCode: 'BIOMETRIC_UNAVAILABLE');
+    } on MissingPluginException {
+      return (success: false, errorCode: 'BIOMETRIC_UNAVAILABLE');
+    } on PlatformException catch (e) {
+      final String code = e.code.trim().toUpperCase();
+      if (code == 'BIOMETRIC_CANCELED' ||
+          code == 'BIOMETRIC_CANCELLED' ||
+          code == 'USER_CANCELED' ||
+          code == 'USER_CANCELLED') {
+        return (success: false, errorCode: 'BIOMETRIC_CANCELED');
+      }
+      return (
+        success: false,
+        errorCode: code.isEmpty ? 'BIOMETRIC_UNAVAILABLE' : code,
+      );
+    } on Object {
+      return (success: false, errorCode: 'BIOMETRIC_UNAVAILABLE');
+    } finally {
+      safeZeroizeBytes(transientCopy);
+    }
+  }
+
+  /// Authenticates with `BIOMETRIC_STRONG` and unwraps the slot Spend PIN strictly
+  /// into an owned mutable [Uint8List] buffer (caller MUST wipe in `finally`).
+  Future<BiometricUnlockChannelPayload> unlockBiometricPin({
+    required String slot,
+  }) async {
+    Uint8List? rawBytes;
+    Uint8List? ownedBytes;
+    try {
+      final Object? raw = await _channel.invokeMethod<Object?>(
+        unlockBiometricPinMethodName,
+        <String, Object>{'slot': slot},
+      );
+      if (raw == null) {
+        return BiometricUnlockChannelPayload(cancelled: true);
+      }
+      if (raw is Uint8List) {
+        rawBytes = raw;
+        if (raw.isEmpty) {
+          return BiometricUnlockChannelPayload(errorCode: 'BIOMETRIC_UNAVAILABLE');
+        }
+        ownedBytes = Uint8List(raw.length)..setAll(0, raw);
+        final Uint8List transferred = ownedBytes;
+        ownedBytes = null;
+        return BiometricUnlockChannelPayload(pinBytes: transferred);
+      }
+      if (raw is Map<Object?, Object?>) {
+        final Object? mapBytes = raw['pinBytes'];
+        if (mapBytes is Uint8List && mapBytes.isNotEmpty) {
+          rawBytes = mapBytes;
+          ownedBytes = Uint8List(mapBytes.length)..setAll(0, mapBytes);
+          final Uint8List transferred = ownedBytes;
+          ownedBytes = null;
+          return BiometricUnlockChannelPayload(pinBytes: transferred);
+        }
+      }
+      return BiometricUnlockChannelPayload(errorCode: 'BIOMETRIC_UNAVAILABLE');
+    } on MissingPluginException {
+      return BiometricUnlockChannelPayload(errorCode: 'BIOMETRIC_UNAVAILABLE');
+    } on PlatformException catch (e) {
+      final String code = e.code.trim().toUpperCase();
+      if (code == 'BIOMETRIC_CANCELED' ||
+          code == 'BIOMETRIC_CANCELLED' ||
+          code == 'USER_CANCELED' ||
+          code == 'USER_CANCELLED') {
+        return BiometricUnlockChannelPayload(cancelled: true);
+      }
+      if (code == 'BIOMETRIC_INVALIDATED' ||
+          code == 'KEY_PERMANENTLY_INVALIDATED') {
+        return BiometricUnlockChannelPayload(errorCode: 'BIOMETRIC_INVALIDATED');
+      }
+      return BiometricUnlockChannelPayload(
+        errorCode: code.isEmpty ? 'BIOMETRIC_UNAVAILABLE' : code,
+      );
+    } on Object {
+      return BiometricUnlockChannelPayload(errorCode: 'BIOMETRIC_UNAVAILABLE');
+    } finally {
+      safeZeroizeBytes(rawBytes);
+      safeZeroizeBytes(ownedBytes);
+    }
+  }
+
+  Future<bool> wipeBiometricPin({required String slot}) async {
+    try {
+      final Object? raw = await _channel.invokeMethod<Object?>(
+        wipeBiometricPinMethodName,
+        <String, Object>{'slot': slot},
+      );
+      return raw == true;
+    } on MissingPluginException {
+      return true;
+    } on PlatformException {
+      return false;
+    } on Object {
+      return false;
+    }
+  }
+}
+
+/// Tier-1 client for Android App Deep-Link Bridge (`org.kijiji.community/app_deeplink`,
+/// `ADR-0002` Sprint J Addendum, `SEC-SJ-03`).
+class AppDeepLinkChannel {
+  const AppDeepLinkChannel({
+    MethodChannel channel = const MethodChannel(channelName),
+  }) : _channel = channel;
+
+  static const String channelName = 'org.kijiji.community/app_deeplink';
+  static const String consumePendingUriMethodName = 'consumePendingUri';
+  static const String clearPendingUriMethodName = 'clearPendingUri';
+  static const String onAppDeepLinkUriEventName = 'onAppDeepLinkUri';
+
+  final MethodChannel _channel;
+
+  void setMethodCallHandler(Future<dynamic> Function(MethodCall call)? handler) {
+    _channel.setMethodCallHandler(handler);
+  }
+
+  Future<String?> consumePendingUri() async {
+    try {
+      return await _channel.invokeMethod<String>(consumePendingUriMethodName);
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    } on Object {
+      return null;
+    }
+  }
+
+  Future<void> clearPendingUri() async {
+    try {
+      await _channel.invokeMethod<void>(clearPendingUriMethodName);
+    } on MissingPluginException {
+      // Non-Android / headless test host.
+    } on PlatformException {
+      // Ignore cleanup failure cleanly.
+    } on Object {
+      // Ignore cleanup failure cleanly.
     }
   }
 }

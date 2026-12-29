@@ -19,11 +19,13 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
 import '../../application/screen_security_controller.dart';
+import '../../l10n/app_strings.dart';
 import '../theme.dart';
 import '../widgets/blossom_image.dart';
 import '../widgets/photo_lightbox.dart';
 import '../widgets/rounded_sheet.dart';
 import '../widgets/stift_icon.dart';
+import 'bitcoin_amount_sheet.dart';
 
 enum _GroupChatMenuAction { leave, archive }
 
@@ -590,11 +592,14 @@ class _GroupChatSheetState extends State<GroupChatSheet> {
                           ],
                         )
                       : ListView.builder(
+                          key: const Key('group_messages_list_view'),
                           controller: scrollController,
+                          reverse: true,
                           padding:
                               const EdgeInsetsDirectional.fromSTEB(12, 12, 12, 14),
                           itemCount: messages.length,
-                          itemBuilder: (_, int i) {
+                          itemBuilder: (_, int revIdx) {
+                            final int i = messages.length - 1 - revIdx;
                             final GroupChatMessageModel msg = messages[i];
                             final bool outgoing = msg.isOutgoing;
                             final bool prevSameSender = i > 0 &&
@@ -608,6 +613,8 @@ class _GroupChatSheetState extends State<GroupChatSheet> {
                                         msg.senderPubkey;
                             final double bottomGap =
                                 nextSameSender ? 3.0 : 8.0;
+                            final ChatPaymentCardMatch? payCard =
+                                scanLinearChatPaymentRequest(msg.body);
 
                             final Widget timeWidget = Directionality(
                               textDirection: TextDirection.ltr,
@@ -736,7 +743,8 @@ class _GroupChatSheetState extends State<GroupChatSheet> {
                                           ),
                                         ),
                                       ],
-                                      if (msg.body.trim().isNotEmpty)
+                                      if (msg.body.trim().isNotEmpty &&
+                                          payCard == null)
                                         Text(
                                           msg.body,
                                           style: TextStyle(
@@ -747,6 +755,142 @@ class _GroupChatSheetState extends State<GroupChatSheet> {
                                                 : KijijiTokens.inkPrimary,
                                           ),
                                         ),
+                                      if (payCard != null) ...<Widget>[
+                                        Container(
+                                          key: Key('group_pay_card_${msg.id}'),
+                                          padding: const EdgeInsets.only(top: 4),
+                                          child: Column(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.stretch,
+                                            children: <Widget>[
+                                              Row(
+                                                children: <Widget>[
+                                                  KijijiStiftIcon(
+                                                    StiftIconId.bolt,
+                                                    size: 15,
+                                                    color: outgoing
+                                                        ? KijijiTokens
+                                                            .surfaceSunGold
+                                                        : KijijiTokens
+                                                            .accentBitcoinInk,
+                                                  ),
+                                                  const SizedBox(width: 5),
+                                                  Expanded(
+                                                    child: Directionality(
+                                                      textDirection:
+                                                          TextDirection.ltr,
+                                                      child: Text(
+                                                        payCard.verifiedAmountSats !=
+                                                                null
+                                                            ? '${formatGroupedInt(payCard.verifiedAmountSats!)} sats'
+                                                            : AppStrings.t(
+                                                                resolveAppLanguage(
+                                                                  context,
+                                                                ),
+                                                                'pay_any_amount',
+                                                              ),
+                                                        style: TextStyle(
+                                                          fontSize: 14,
+                                                          fontWeight:
+                                                              FontWeight.w800,
+                                                          fontFeatures:
+                                                              KijijiTokens
+                                                                  .tabularFigures,
+                                                          color: outgoing
+                                                              ? Colors.white
+                                                              : KijijiTokens
+                                                                  .inkPrimary,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                              const SizedBox(height: 2),
+                                              Directionality(
+                                                textDirection: TextDirection.ltr,
+                                                child: Text(
+                                                  payCard.displayTarget,
+                                                  maxLines: 1,
+                                                  overflow:
+                                                      TextOverflow.ellipsis,
+                                                  style: TextStyle(
+                                                    fontSize: 11,
+                                                    fontFamily: 'monospace',
+                                                    color: outgoing
+                                                        ? KijijiTokens
+                                                            .inkOnEspressoMuted
+                                                        : KijijiTokens
+                                                            .inkSecondary,
+                                                  ),
+                                                ),
+                                              ),
+                                              if (!outgoing) ...<Widget>[
+                                                const SizedBox(height: 8),
+                                                FilledButton(
+                                                  key: Key(
+                                                    'group_pay_btn_${msg.id}',
+                                                  ),
+                                                  style: FilledButton.styleFrom(
+                                                    minimumSize:
+                                                        const Size(44, 44),
+                                                    backgroundColor:
+                                                        KijijiTokens
+                                                            .accentBitcoin,
+                                                    foregroundColor:
+                                                        KijijiTokens
+                                                            .surfaceEspresso,
+                                                    shape:
+                                                        RoundedRectangleBorder(
+                                                      borderRadius:
+                                                          BorderRadius.circular(
+                                                        12,
+                                                      ),
+                                                    ),
+                                                  ),
+                                                  onPressed: () {
+                                                    showBitcoinAmountSheet(
+                                                      context: context,
+                                                      mode:
+                                                          BitcoinAmountSheetMode
+                                                              .send,
+                                                      facade: widget.facade,
+                                                      snapshot: widget.facade
+                                                          .loadHomeSnapshot(),
+                                                      recipientTarget:
+                                                          payCard.paymentTarget,
+                                                      recipientDisplayName:
+                                                          msg.senderName,
+                                                      itemTitle:
+                                                          payCard.sanitizedNote,
+                                                      initialAmountSats: payCard
+                                                          .verifiedAmountSats,
+                                                      lockAmountToInvoice: payCard
+                                                              .verifiedAmountSats !=
+                                                          null,
+                                                      screenSecurity:
+                                                          widget.screenSecurity,
+                                                      onStateChanged:
+                                                          widget.onStateChanged,
+                                                    ).ignore();
+                                                  },
+                                                  child: Text(
+                                                    AppStrings.t(
+                                                      resolveAppLanguage(context),
+                                                      'pay_cta',
+                                                    ),
+                                                    style: const TextStyle(
+                                                      fontSize: 13,
+                                                      fontWeight:
+                                                          FontWeight.w800,
+                                                    ),
+                                                  ),
+                                                ),
+                                              ],
+                                            ],
+                                          ),
+                                        ),
+                                      ],
                                   ],
                                 ),
                               ),

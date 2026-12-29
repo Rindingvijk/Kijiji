@@ -61,3 +61,15 @@ kotlin {
 flutter {
     source = "../.."
 }
+
+dependencies {
+    // Pure-FOSS Apache-2.0 native Android CameraX + ZXing QR & BiometricPrompt bridges
+    // (ADR-0002 Sprint J Addendum, SEC-SJ-01/02/09: 0 GMS, 0 Firebase, 0 MLKit).
+    implementation("androidx.camera:camera-core:1.4.2")
+    implementation("androidx.camera:camera-camera2:1.4.2")
+    implementation("androidx.camera:camera-lifecycle:1.4.2")
+    implementation("androidx.camera:camera-view:1.4.2")
+    implementation("com.google.zxing:core:3.5.3")
+    implementation("androidx.biometric:biometric:1.1.0")
+    testImplementation("junit:junit:4.13.2")
+}

@@ -458,6 +458,36 @@ impl OutboxStore {
     }
 
     #[must_use]
+    pub fn count_by_scope(&self) -> (usize, usize) {
+        let mut local = 0usize;
+        let mut public = 0usize;
+        for entry in &self.entries {
+            match entry.origin_scope {
+                RelayScope::LocalCommunity => local += 1,
+                RelayScope::PublicInternational => public += 1,
+            }
+        }
+        (local, public)
+    }
+
+    /// Removes ALL queued entries matching `event_id` (across local or public fan-out),
+    /// unconditionally zeroizing each removed entry's envelope before drop (`SEC-SJ-09`).
+    pub fn remove_all_by_event_id_zeroizing(&mut self, event_id: &str) -> usize {
+        let mut removed = 0usize;
+        let mut idx = 0usize;
+        while idx < self.entries.len() {
+            if self.entries[idx].event.id == event_id {
+                let mut entry = self.entries.remove(idx);
+                entry.zeroize_fields();
+                removed += 1;
+            } else {
+                idx += 1;
+            }
+        }
+        removed
+    }
+
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }

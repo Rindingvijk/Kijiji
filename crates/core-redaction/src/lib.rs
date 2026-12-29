@@ -70,7 +70,17 @@ impl ScrubOutcome {
 #[must_use]
 pub fn classify_forbidden_key(key: &str) -> Option<RedactionClass> {
     let k = key.to_ascii_lowercase();
-    if matches_any(&k, &["mnemonic", "seed_phrase", "wallet_seed", "bip39"]) {
+    if matches_any(
+        &k,
+        &[
+            "mnemonic",
+            "wallet_mnemonic",
+            "recovery_mnemonic",
+            "seed_phrase",
+            "wallet_seed",
+            "bip39",
+        ],
+    ) {
         return Some(RedactionClass::Bip39MnemonicOrSeed);
     }
     if matches_any(&k, &["spark_key", "spark_share", "recovery_bundle"]) {
@@ -84,6 +94,7 @@ pub fn classify_forbidden_key(key: &str) -> Option<RedactionClass> {
             "private_key",
             "privkey",
             "spend_pin",
+            "biometric_pin",
             "passphrase",
             "secret_key",
             "master_storage_key",
@@ -156,6 +167,8 @@ pub fn classify_forbidden_key(key: &str) -> Option<RedactionClass> {
         &k,
         &[
             "invite_code",
+            "invite_uri",
+            "qr_uri",
             "claim_code",
             "pairing_code",
             "pos_pairing",
@@ -340,6 +353,8 @@ pub fn scrub_text_value(value: &str) -> ScrubOutcome {
         || lower.contains("ncryptsec1")
         || lower.contains("passphrase=")
         || lower.contains("spend_pin=")
+        || contains_key_value_marker(&lower, "spend_pin")
+        || contains_key_value_marker(&lower, "biometric_pin")
         || lower.contains("privkey=")
         || lower.contains("private_key=")
         || contains_key_value_marker(&lower, "master_storage_key")
@@ -426,6 +441,8 @@ pub fn scrub_text_value(value: &str) -> ScrubOutcome {
         || lower.contains("pos_pair:")
         || lower.contains("invite_code=")
         || contains_key_value_marker(&lower, "invite_code")
+        || contains_key_value_marker(&lower, "invite_uri")
+        || contains_key_value_marker(&lower, "qr_uri")
         || contains_key_value_marker(&lower, "pairing_code")
         || contains_key_value_marker(&lower, "delegation_token")
         || contains_key_value_marker(&lower, "poll_secret")
@@ -532,6 +549,9 @@ pub fn scrub_text_value(value: &str) -> ScrubOutcome {
     // Class 1: BIP-39 12/24-word mnemonics (standalone OR embedded in longer messages, any case)
     if lower.contains("mnemonic=")
         || lower.contains("seed_phrase=")
+        || contains_key_value_marker(&lower, "mnemonic")
+        || contains_key_value_marker(&lower, "wallet_mnemonic")
+        || contains_key_value_marker(&lower, "recovery_mnemonic")
         || contains_embedded_bip39_mnemonic(&lower)
     {
         push_unique(&mut matched, RedactionClass::Bip39MnemonicOrSeed);
@@ -1805,6 +1825,54 @@ mod tests {
             let out = scrub_text_value(benign);
             assert!(!out.had_leak(), "unexpected false positive on {benign:?}");
             assert_eq!(out.scrubbed, benign);
+        }
+    }
+
+    #[test]
+    fn sprint_j_sec_sj_09_stage1_key_and_value_redaction_for_qr_invite_biometric_and_mnemonic() {
+        let cases = [
+            ("qr_uri", RedactionClass::InviteOrPosPairingCode),
+            ("invite_uri", RedactionClass::InviteOrPosPairingCode),
+            ("biometric_pin", RedactionClass::NostrSecretOrPin),
+            ("wallet_mnemonic", RedactionClass::Bip39MnemonicOrSeed),
+            ("recovery_mnemonic", RedactionClass::Bip39MnemonicOrSeed),
+        ];
+
+        for (marker, expected_class) in cases {
+            for key_variant in [
+                marker.to_string(),
+                marker.to_ascii_uppercase(),
+                format!("payload.{marker}"),
+            ] {
+                assert_eq!(
+                    classify_forbidden_key(&key_variant),
+                    Some(expected_class),
+                    "expected {expected_class:?} for key={key_variant}"
+                );
+                let gate = RedactionGate::new();
+                let err = gate
+                    .emit(sample_record(&key_variant, "synthetic-sensitive-value"))
+                    .unwrap_err();
+                assert_eq!(err.code, ErrorCode::TelemetryRedactionBreach);
+                assert!(gate.is_redaction_halt_tripped());
+                assert!(gate.assert_zero_deny_list_leaks().is_ok());
+            }
+
+            for sample in [
+                format!("{marker}=synthetic-sensitive-value"),
+                format!("{}: synthetic-sensitive-value", marker.to_ascii_uppercase()),
+                format!(r#"{{"{marker}":"synthetic-sensitive-value"}}"#),
+                format!("error formatting field {marker}: synthetic-sensitive-value"),
+            ] {
+                let out = scrub_text_value(&sample);
+                assert!(out.had_leak(), "expected value-level leak for {sample}");
+                assert!(
+                    out.matched_classes.contains(&expected_class),
+                    "expected {expected_class:?} for {sample}, got {:?}",
+                    out.matched_classes
+                );
+                assert_eq!(out.scrubbed, REDACTED_TOKEN);
+            }
         }
     }
 }

@@ -820,7 +820,13 @@ void main() {
           findsOneWidget,
         );
         expect(find.textContaining('@npub1q8x2…abcd'), findsOneWidget);
-        expect(find.textContaining('[Quoted post]'), findsOneWidget);
+        // R-14 (`DC-SJ-05`): Literal `[Quoted post]` replaced by calm Warm Paper Quote Card / unavailable fallback!
+        expect(find.textContaining('[Quoted post]'), findsNothing);
+        expect(
+          find.byKey(const Key('townsquare_quote_unavailable_intl_human_1')),
+          findsOneWidget,
+        );
+        expect(find.text('Quoted note unavailable'), findsOneWidget);
         expect(find.textContaining(imgUrl), findsNothing);
         expect(
           find.byKey(const Key('intl_direct_image_intl_human_1_0')),

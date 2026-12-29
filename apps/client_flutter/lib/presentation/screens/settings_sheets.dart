@@ -9,6 +9,8 @@
 /// Strictly Tier 3 (`DAG-03`): ZERO `dart:ffi`, `dart:io`, `dart:js_interop`,
 /// `lib/core/security/`, or `rust_ffi_runtime_facade.dart` imports. Strictly Stift icons only.
 
+import 'dart:typed_data';
+
 import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 import 'package:material_ui/material_ui.dart';
@@ -18,6 +20,8 @@ import '../../application/screen_security_controller.dart';
 import '../../l10n/app_strings.dart';
 import '../theme.dart';
 import '../widgets/empty_state_sticker.dart';
+import '../widgets/pin_numpad_sheet.dart';
+import '../widgets/recovery_mnemonic_reveal_sheet.dart';
 import '../widgets/rounded_sheet.dart';
 import '../widgets/stift_icon.dart';
 
@@ -810,6 +814,13 @@ class _SettingsPrivacySafetySheetState
   bool _isResetting = false;
   String? _statusMessage;
   bool _statusIsError = false;
+  bool _biometricAvailable = false;
+  bool _biometricEnrolled = false;
+  bool _biometricInvalidated = false;
+  bool _biometricBusy = false;
+  List<OutboxQueueItem> _outboxItems = const <OutboxQueueItem>[];
+  bool _outboxExpanded = false;
+  bool _outboxLoading = false;
 
   @override
   void initState() {
@@ -819,7 +830,137 @@ class _SettingsPrivacySafetySheetState
     } on StateError {
       _prefs = SettingsPreferencesModel.defaults;
     }
+    _biometricInvalidated =
+        BiometricAuthBridge.shared.hasInvalidationNotice(ProfileSlot.personal);
+    if (!widget.isWebSurface) {
+      _loadBiometricState().ignore();
+    }
     _refreshMutedUsers();
+  }
+
+  Future<void> _loadBiometricState() async {
+    final bool avail = await BiometricAuthBridge.shared
+        .isBiometricAvailable(isWebSurface: widget.isWebSurface);
+    if (!mounted) return;
+    bool enrolled = false;
+    if (avail) {
+      enrolled = await BiometricAuthBridge.shared.hasEnrolledBiometricPin(
+        slot: ProfileSlot.personal,
+        isWebSurface: widget.isWebSurface,
+      );
+    }
+    if (!mounted) return;
+    setState(() {
+      _biometricAvailable = avail;
+      _biometricEnrolled = enrolled;
+      _biometricInvalidated = BiometricAuthBridge.shared
+          .hasInvalidationNotice(ProfileSlot.personal);
+    });
+  }
+
+  Future<void> _toggleBiometricUnlock(bool enable) async {
+    if (_biometricBusy || widget.isWebSurface) return;
+    final AppLanguage lang = resolveAppLanguage(context);
+    if (!enable) {
+      setState(() => _biometricBusy = true);
+      await BiometricAuthBridge.shared.wipeBiometricPin(ProfileSlot.personal);
+      if (!mounted) return;
+      setState(() {
+        _biometricEnrolled = false;
+        _biometricInvalidated = false;
+        _biometricBusy = false;
+        _statusMessage = 'Biometric unlock turned off.';
+        _statusIsError = false;
+      });
+      return;
+    }
+
+    // SEC-SJ-01: Require live Rust Spend PIN verification BEFORE biometric enrollment!
+    setState(() => _biometricBusy = true);
+    bool enrolledOk = false;
+    String? failMsg;
+    try {
+      final SpendPinNumpadResult? pinOutcome = await showSpendPinNumpadSheet(
+        context: context,
+        facade: widget.facade,
+        slot: ProfileSlot.personal,
+        title: AppStrings.t(lang, 'biometric_unlock_title'),
+        subtitle: 'Confirm your Spend PIN to enable hardware biometric unlock.',
+        allowBiometrics: false,
+        onSubmitPinBytes: (Uint8List pinBytes) async {
+          final BiometricActionResult bioRes = await BiometricAuthBridge.shared
+              .enrollWithLivePinVerification(
+            facade: widget.facade,
+            slot: ProfileSlot.personal,
+            pinBytes: pinBytes,
+          );
+          if (bioRes.success) {
+            enrolledOk = true;
+            return const WalletOperationResult(
+              success: true,
+              message: 'Biometric unlock enabled.',
+            );
+          }
+          failMsg = bioRes.cancelled ? null : bioRes.message;
+          return WalletOperationResult(
+            success: false,
+            errorCode: bioRes.cancelled
+                ? 'BIOMETRIC_CANCELED'
+                : (bioRes.errorCode ?? 'PIN_LOCKED_COOLDOWN'),
+            message: bioRes.message,
+          );
+        },
+      );
+      if (pinOutcome != null && pinOutcome.unlocked) {
+        enrolledOk = true;
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _biometricBusy = false;
+          if (enrolledOk) {
+            _biometricEnrolled = true;
+            _biometricInvalidated = false;
+            _statusMessage = 'Biometric unlock enabled.';
+            _statusIsError = false;
+          } else if (failMsg != null) {
+            _statusMessage = failMsg;
+            _statusIsError = true;
+          }
+        });
+      }
+    }
+  }
+
+  Future<void> _loadOutboxQueue() async {
+    if (_outboxLoading) return;
+    setState(() => _outboxLoading = true);
+    try {
+      final OutboxInspectResult res = await widget.facade.inspectOutboxQueue();
+      if (!mounted) return;
+      setState(() {
+        _outboxItems = res.items;
+        _outboxLoading = false;
+      });
+    } on Object {
+      if (!mounted) return;
+      setState(() => _outboxLoading = false);
+    }
+  }
+
+  Future<void> _clearOutboxItem(String outboxId) async {
+    final SimpleActionResult res = await widget.facade.clearOutboxItem(outboxId);
+    if (!mounted) return;
+    setState(() {
+      if (res.success) {
+        _outboxItems = _outboxItems
+            .where((OutboxQueueItem it) => it.outboxId != outboxId)
+            .toList(growable: false);
+      }
+      _statusMessage = res.message;
+      _statusIsError = !res.success;
+    });
+    widget.onStateChanged?.call();
   }
 
   void _refreshMutedUsers() {
@@ -880,6 +1021,11 @@ class _SettingsPrivacySafetySheetState
     setState(() {
       _statusMessage = res.message;
       _statusIsError = !res.success;
+      if (res.success) {
+        // LOW-SJ-W1-03: Reflect wiped biometric credentials immediately in the Settings toggle!
+        _biometricEnrolled = false;
+        _biometricInvalidated = false;
+      }
     });
     if (res.success) {
       widget.onStateChanged?.call();
@@ -1212,6 +1358,99 @@ class _SettingsPrivacySafetySheetState
                   ),
                 ),
               ),
+              // A-P0-4 (`SEC-SJ-05`, `DC-SJ-07`): PIN-gated `FLAG_SECURE` 12-word reveal
+              const SizedBox(height: 10),
+              SizedBox(
+                width: double.infinity,
+                child: OutlinedButton.icon(
+                  key: const Key('settings_reveal_words_btn'),
+                  onPressed: widget.isWebSurface
+                      ? null
+                      : () => showRecoveryMnemonicRevealSheet(
+                            context: context,
+                            facade: widget.facade,
+                          ).ignore(),
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(double.infinity, 44),
+                  ),
+                  icon: const KijijiStiftIcon(StiftIconId.eye, size: 17),
+                  label: Text(
+                    widget.isWebSurface
+                        ? '${AppStrings.t(resolveAppLanguage(context), 'reveal_words_title')} (Phone app only)'
+                        : AppStrings.t(
+                            resolveAppLanguage(context),
+                            'reveal_words_title',
+                          ),
+                  ),
+                ),
+              ),
+              // R-05 (`SEC-SJ-01`, `DC-SJ-01`): Hardware BIOMETRIC_STRONG opt-in toggle
+              if (!widget.isWebSurface && _biometricAvailable) ...<Widget>[
+                const SizedBox(height: 10),
+                if (_biometricInvalidated) ...<Widget>[
+                  Semantics(
+                    liveRegion: true,
+                    child: Container(
+                      key: const Key('settings_biometric_invalidated_banner'),
+                      margin: const EdgeInsets.only(bottom: 8),
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: KijijiTokens.statusCautionTint,
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Text(
+                        AppStrings.t(
+                          resolveAppLanguage(context),
+                          'biometric_invalidated_banner',
+                        ),
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                          color: KijijiTokens.inkPrimary,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+                Material(
+                  color: KijijiTokens.surfacePaper,
+                  borderRadius: BorderRadius.circular(14),
+                  clipBehavior: Clip.antiAlias,
+                  child: SwitchListTile(
+                    key: const Key('settings_biometric_unlock_switch'),
+                    secondary: const KijijiStiftIcon(
+                      StiftIconId.fingerprint,
+                      size: 20,
+                      color: KijijiTokens.surfaceEspresso,
+                    ),
+                    title: Text(
+                      AppStrings.t(
+                        resolveAppLanguage(context),
+                        'biometric_unlock_title',
+                      ),
+                      style: const TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w800,
+                        color: KijijiTokens.inkPrimary,
+                      ),
+                    ),
+                    subtitle: Text(
+                      AppStrings.t(
+                        resolveAppLanguage(context),
+                        'biometric_unlock_subtitle',
+                      ),
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        color: KijijiTokens.inkSecondary,
+                      ),
+                    ),
+                    value: _biometricEnrolled,
+                    onChanged: _biometricBusy
+                        ? null
+                        : (bool next) => _toggleBiometricUnlock(next).ignore(),
+                  ),
+                ),
+              ],
               if (!widget.isWebSurface &&
                   widget.onLockAppRequested != null) ...<Widget>[
                 const SizedBox(height: 10),
@@ -1258,6 +1497,143 @@ class _SettingsPrivacySafetySheetState
                     label: const Text('Lock & Wipe Session'),
                   ),
                 ),
+              ],
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+
+        // 3b. P1-7 (`SEC-SJ-09`): Authenticated Non-Secret Pending Outbox Queue Inspector
+        BorderlessCard(
+          key: const Key('settings_outbox_inspector_card'),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              InkWell(
+                key: const Key('settings_outbox_inspector_toggle'),
+                borderRadius: BorderRadius.circular(12),
+                onTap: () {
+                  final bool next = !_outboxExpanded;
+                  setState(() => _outboxExpanded = next);
+                  if (next) _loadOutboxQueue().ignore();
+                },
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 4),
+                  child: Row(
+                    children: <Widget>[
+                      const KijijiStiftIcon(
+                        StiftIconId.sync,
+                        size: 18,
+                        color: KijijiTokens.surfaceEspresso,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          AppStrings.t(
+                            resolveAppLanguage(context),
+                            'outbox_queue_title',
+                          ),
+                          style: const TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w800,
+                            color: KijijiTokens.inkPrimary,
+                          ),
+                        ),
+                      ),
+                      KijijiStiftIcon(
+                        _outboxExpanded
+                            ? StiftIconId.chevronUp
+                            : StiftIconId.chevronDown,
+                        size: 18,
+                        color: KijijiTokens.inkSecondary,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              if (_outboxExpanded) ...<Widget>[
+                const SizedBox(height: 8),
+                if (_outboxLoading)
+                  const Center(
+                    child: Padding(
+                      padding: EdgeInsets.all(8),
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    ),
+                  )
+                else if (_outboxItems.isEmpty)
+                  const Text(
+                    'All community updates are synced.',
+                    key: Key('settings_outbox_empty_text'),
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      color: KijijiTokens.inkSecondary,
+                    ),
+                  )
+                else
+                  ..._outboxItems.map((OutboxQueueItem item) {
+                    return Container(
+                      key: Key('settings_outbox_item_${item.outboxId}'),
+                      margin: const EdgeInsets.only(bottom: 6),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 8,
+                      ),
+                      decoration: BoxDecoration(
+                        color: KijijiTokens.surfacePaper,
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Row(
+                        children: <Widget>[
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: <Widget>[
+                                Text(
+                                  '${item.scope} · kind ${item.kind} (${item.attempts} tries)',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w800,
+                                    color: KijijiTokens.inkPrimary,
+                                  ),
+                                ),
+                                if (item.relayHost.isNotEmpty)
+                                  Directionality(
+                                    textDirection: TextDirection.ltr,
+                                    child: Text(
+                                      item.relayHost,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        fontSize: 11,
+                                        fontFamily: 'monospace',
+                                        color: KijijiTokens.inkSecondary,
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                          TextButton(
+                            key: Key('settings_outbox_clear_${item.outboxId}'),
+                            style: TextButton.styleFrom(
+                              minimumSize: const Size(44, 44),
+                              foregroundColor: KijijiTokens.statusDanger,
+                            ),
+                            onPressed: () =>
+                                _clearOutboxItem(item.outboxId).ignore(),
+                            child: Text(
+                              AppStrings.t(
+                                resolveAppLanguage(context),
+                                'outbox_clear_item',
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  }),
               ],
             ],
           ),
@@ -1645,19 +2021,25 @@ class _ChangeSpendPinDialogState extends State<_ChangeSpendPinDialog> {
         });
         return;
       }
+      final ProfileSlot changedSlot =
+          _isShopSlot ? ProfileSlot.shop : ProfileSlot.personal;
       final SimpleActionResult res = widget.facade.changeSpendPin(
         currentPin: current,
         newPin: next,
-        slot: _isShopSlot ? ProfileSlot.shop : ProfileSlot.personal,
+        slot: changedSlot,
       );
       if (res.success) {
+        // SEC-SJ-01: Immediately wipe enrolled biometric PIN blob on PIN change!
+        BiometricAuthBridge.shared.wipeBiometricPin(changedSlot).ignore();
         Navigator.of(context).pop(res);
         return;
       }
       setState(() {
-        _errorText = res.errorCode != null
-            ? '${res.message} (${res.errorCode})'
-            : res.message;
+        _errorText = friendlyWalletErrorMessage(
+          resolveAppLanguage(context),
+          res.errorCode,
+          res.message,
+        );
       });
     } finally {
       _currentPinCtrl.clear();

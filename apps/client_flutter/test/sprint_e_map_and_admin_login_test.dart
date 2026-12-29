@@ -526,7 +526,7 @@ void main() {
   });
 
   group('5. Static Zero-Permission, Zero-BTCMap, Stift-Only & DAG-03 Guard', () {
-    test('AndroidManifest.xml retains strictly INTERNET permission only & registers kijiji-admin-login://v1 deep-link', () {
+    test('AndroidManifest.xml retains strictly ADR-0002 Sprint J allowlist (INTERNET, CAMERA, USE_BIOMETRIC) & registers kijiji-admin-login://v1 deep-link', () {
       final File manifest = File('android/app/src/main/AndroidManifest.xml');
       expect(manifest.existsSync(), isTrue);
       final String xml = manifest.readAsStringSync();
@@ -535,11 +535,19 @@ void main() {
           .allMatches(xml)
           .map((RegExpMatch m) => m.group(0)!)
           .toList();
-      expect(permissions.length, equals(1), reason: 'Strictly INTERNET permission only');
-      expect(permissions.single, contains('android.permission.INTERNET'));
-      expect(xml, isNot(contains('android.permission.CAMERA')));
+      expect(
+        permissions.length,
+        equals(3),
+        reason: 'Strictly INTERNET, CAMERA, and USE_BIOMETRIC per ADR-0002 Sprint J Addendum',
+      );
+      expect(xml, contains('android.permission.INTERNET'));
+      expect(xml, contains('android.permission.CAMERA'));
+      expect(xml, contains('android.permission.USE_BIOMETRIC'));
       expect(xml, isNot(contains('ACCESS_FINE_LOCATION')));
       expect(xml, isNot(contains('ACCESS_COARSE_LOCATION')));
+      expect(xml, isNot(contains('READ_CONTACTS')));
+      expect(xml, isNot(contains('RECORD_AUDIO')));
+      expect(xml, isNot(contains('WRITE_EXTERNAL_STORAGE')));
       expect(xml, contains('android:scheme="kijiji-admin-login"'));
       expect(xml, contains('android:host="v1"'));
     });

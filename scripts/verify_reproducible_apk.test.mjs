@@ -7,9 +7,11 @@ import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 import { REQUIRED_PROD_EXPORTS, FORBIDDEN_TEST_EXPORTS } from "./check_prod_ffi_exports.mjs";
 import {
+  ALLOWED_ANDROID_PERMISSIONS,
   ALLOWED_FLUTTER_COMPILE_ONLY_PLAY_STUBS,
   MAX_APK_BYTES,
   MAX_SPARK_APK_BYTES,
+  REQUIRED_FOSS_ANDROID_GRADLE_DEPS,
   assertKeylessFossEnvironment,
   auditApkBuffer,
   auditApkEntries,
@@ -21,6 +23,7 @@ import {
   parseZipCentralDirectory,
   scanDexBufferForForbiddenClasses,
   stripKotlinGradleComments,
+  stripXmlComments,
   verifyTwoDirs,
 } from "./verify_reproducible_apk.mjs";
 
@@ -570,6 +573,7 @@ test("SEC-P5S4D-04: auditNoCiSigningKeys passes on real workspace and rejects .p
         "/* includeInApk = false; includeInBundle = false */",
         'signingConfigs.create("release") { storePassword = "x" }',
         'signingConfig = signingConfigs["debug"]',
+        'implementation("com.google.mlkit:barcode-scanning:17.2.0")',
       ].join("\n"),
     );
     fs.writeFileSync(
@@ -578,7 +582,15 @@ test("SEC-P5S4D-04: auditNoCiSigningKeys passes on real workspace and rejects .p
     );
     fs.writeFileSync(
       path.join(fakeRepo, "apps", "client_flutter", "android", "app", "src", "main", "AndroidManifest.xml"),
-      '<manifest><uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" /></manifest>',
+      [
+        "<manifest>",
+        '  <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />',
+        '  <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />',
+        '  <uses-feature android:name="android.hardware.camera" android:required="true" />',
+        '  <!-- <uses-feature android:name="android.hardware.camera" android:required="false" /> -->',
+        '  <application><activity android:name=".security.QrScannerActivity" android:exported="true" /></application>',
+        "</manifest>",
+      ].join("\n"),
     );
     fs.writeFileSync(
       path.join(fakeRepo, ".ci", "reproducible-apk", "Dockerfile"),
@@ -595,12 +607,23 @@ test("SEC-P5S4D-04: auditNoCiSigningKeys passes on real workspace and rejects .p
     assert.ok(bad.errors.some((e) => e.includes("dependenciesInfo")));
     assert.ok(bad.errors.some((e) => e.includes("secrets.*")));
     assert.ok(bad.errors.some((e) => e.includes("Zero-GPS")));
+    assert.ok(bad.errors.some((e) => e.includes("positive 3-permission allowlist") && e.includes("REQUEST_INSTALL_PACKAGES")));
+    assert.ok(bad.errors.some((e) => e.includes('android.hardware.camera" android:required="false"')));
+    assert.ok(bad.errors.some((e) => e.includes('QrScannerActivity MUST set android:exported="false"')));
+    assert.ok(bad.errors.some((e) => e.includes("androidx.camera:camera-core:1.4.2")));
+    assert.ok(bad.errors.some((e) => e.includes("com.google.zxing:core:3.5.3")));
+    assert.ok(bad.errors.some((e) => e.includes("androidx.biometric:biometric:1.1.0")));
+    assert.ok(bad.errors.some((e) => e.includes("GMS, Firebase, or MLKit")));
     assert.ok(bad.errors.some((e) => e.includes("@sha256:")));
     assert.ok(bad.errors.some((e) => e.includes("distributionSha256Sum")));
     assert.ok(bad.errors.some((e) => e.includes("protobuf-compiler")));
     assert.ok(bad.errors.some((e) => e.includes("libprotobuf-dev")));
     assert.ok(bad.errors.some((e) => e.includes("CMDLINE_TOOLS_SHA256")));
     assert.ok(bad.errors.some((e) => e.includes("minSdk = maxOf(flutter.minSdkVersion, 24)")));
+
+    assert.equal(ALLOWED_ANDROID_PERMISSIONS.size, 3);
+    assert.equal(REQUIRED_FOSS_ANDROID_GRADLE_DEPS.length, 6);
+    assert.equal(stripXmlComments("<a><!-- hidden --></a>"), "<a></a>");
 
     assert.equal(assertKeylessFossEnvironment({}).ok, true);
     assert.equal(assertKeylessFossEnvironment({ PCA_BREEZ_API_KEY: "non-empty" }).ok, false);

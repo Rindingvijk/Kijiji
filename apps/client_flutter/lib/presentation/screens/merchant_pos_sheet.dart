@@ -8,12 +8,17 @@
 ///
 /// Strictly Tier 3 (`DAG-03`): ZERO `dart:ffi` or `lib/core/security/` imports.
 
+import 'dart:convert' show utf8;
+import 'dart:typed_data';
+
 import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
 import '../../application/screen_security_controller.dart';
+import '../../l10n/app_strings.dart';
 import '../theme.dart';
+import '../widgets/pin_numpad_sheet.dart';
 import '../widgets/rounded_sheet.dart';
 import '../widgets/stift_icon.dart';
 import 'customer_pos_display_screen.dart';
@@ -75,6 +80,49 @@ class _MerchantPosSheetState extends State<MerchantPosSheet> {
   String? _staffStatusMessage;
   String? _staffStatusTraceId;
   bool _staffStatusIsError = false;
+  bool _shopVaultCreated = false;
+  List<CommunityMemberEntry> _neighbors = const <CommunityMemberEntry>[];
+
+  Future<void> _loadNeighborsForCashierPicker() async {
+    try {
+      final CommunityMemberDirectoryResult res =
+          await widget.facade.loadCommunityMemberDirectory();
+      if (!mounted || !res.success) return;
+      setState(() => _neighbors = res.members);
+    } on Object {
+      // Non-fatal; manual npub1.../64-hex input remains available.
+    }
+  }
+
+  Future<void> _setupShopWalletGuided() async {
+    final AppLanguage lang = resolveAppLanguage(context);
+    final SpendPinNumpadResult? pinOutcome = await showSpendPinNumpadSheet(
+      context: context,
+      facade: widget.facade,
+      slot: ProfileSlot.shop,
+      title: AppStrings.t(lang, 'shop_setup_cta'),
+      subtitle: 'Choose a 4 to 12 digit Shop Spend PIN for your Shop Wallet.',
+      confirmLabel: 'Create Shop Wallet',
+      allowBiometrics: false,
+      screenSecurity: _activeScreenSecurity,
+      onSubmitPinBytes: (Uint8List pinBytes) async {
+        try {
+          final String pin = utf8.decode(pinBytes, allowMalformed: false).trim();
+          return widget.facade.provisionShopWallet(pin);
+        } finally {
+          AppRuntimeFacade.zeroizeByteBuffer(pinBytes);
+        }
+      },
+    );
+    if (!mounted || pinOutcome == null || !pinOutcome.unlocked) return;
+    setState(() {
+      _shopVaultCreated = true;
+      _staffStatusMessage = 'Shop Wallet created cleanly.';
+      _staffStatusIsError = false;
+      _staffStatusTraceId = null;
+    });
+    widget.onStateChanged();
+  }
 
   @override
   void initState() {
@@ -84,6 +132,7 @@ class _MerchantPosSheetState extends State<MerchantPosSheet> {
         ScreenSecurityScope.readOf(context) ??
         ScreenSecurityController.shared;
     _activeScreenSecurity!.acquireSensitiveLock().ignore();
+    _loadNeighborsForCashierPicker();
   }
 
   @override
@@ -192,16 +241,18 @@ class _MerchantPosSheetState extends State<MerchantPosSheet> {
           'c0ffee00112233445566778899aabbccddeeff00112233445566778899aa$suffix';
     } else {
       final String entered = _staffPubkeyController.text.trim();
-      if (!_hex64Pattern.hasMatch(entered)) {
+      final String? decodedHex =
+          ExternalMediaLinkSanitizer.decodeNip19NpubOrHex64(entered);
+      if (decodedHex == null || !_hex64Pattern.hasMatch(decodedHex)) {
         setState(() {
           _staffStatusMessage =
-              'Enter a valid 64-character lowercase hex cashier device key.';
+              'Pick a neighbor below or enter a valid npub1… or 64-character hex device key.';
           _staffStatusTraceId = null;
           _staffStatusIsError = true;
         });
         return;
       }
-      staffPubkey = entered;
+      staffPubkey = decodedHex;
     }
 
     final StaffPairingResult res = widget.facade.claimStaffPairing(
@@ -323,6 +374,70 @@ class _MerchantPosSheetState extends State<MerchantPosSheet> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
+          // A-P0-5: Guided "Set up my Shop Wallet" card whenever a Verified Merchant has !hasShopVault
+          if (widget.snapshot.isMerchantOrStaff &&
+              !widget.snapshot.hasShopVault &&
+              !_shopVaultCreated &&
+              !widget.facade.isWebSurface) ...<Widget>[
+            Container(
+              key: const Key('pos_setup_shop_wallet_card'),
+              margin: const EdgeInsets.only(bottom: 12),
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: KijijiTokens.surfaceSunGold,
+                borderRadius: BorderRadius.circular(18),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Text(
+                    AppStrings.t(
+                      resolveAppLanguage(context),
+                      'shop_setup_cta',
+                    ),
+                    style: const TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w800,
+                      color: KijijiTokens.surfaceEspresso,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    AppStrings.t(
+                      resolveAppLanguage(context),
+                      'shop_setup_subtitle',
+                    ),
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      height: 1.38,
+                      color: KijijiTokens.surfaceEspresso,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  FilledButton.icon(
+                    key: const Key('pos_setup_shop_wallet_btn'),
+                    style: FilledButton.styleFrom(
+                      minimumSize: const Size(double.infinity, 48),
+                      backgroundColor: KijijiTokens.surfaceEspresso,
+                      foregroundColor: Colors.white,
+                    ),
+                    onPressed: () => _setupShopWalletGuided().ignore(),
+                    icon: const KijijiStiftIcon(
+                      StiftIconId.wallet,
+                      size: 17,
+                      color: Colors.white,
+                    ),
+                    label: Text(
+                      AppStrings.t(
+                        resolveAppLanguage(context),
+                        'shop_setup_cta',
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
           // 1. Edit Shop Profile Shortcut Card
           Container(
             key: const Key('shop_mgmt_profile_card'),
@@ -568,23 +683,66 @@ class _MerchantPosSheetState extends State<MerchantPosSheet> {
                         ),
                         if (!widget.facade.supportsDemoBackupUnlock) ...<Widget>[
                           const SizedBox(height: 8),
-                          TextField(
-                            key: const Key('pos_staff_pubkey_input'),
-                            controller: _staffPubkeyController,
-                            autocorrect: false,
-                            enableSuggestions: false,
-                            style: const TextStyle(
-                              fontSize: 12,
-                              fontFamily: 'monospace',
+                          if (_neighbors.isNotEmpty) ...<Widget>[
+                            SingleChildScrollView(
+                              key: const Key('pos_cashier_neighbor_picker'),
+                              scrollDirection: Axis.horizontal,
+                              child: Row(
+                                children: _neighbors.take(12).map((
+                                  CommunityMemberEntry neighbor,
+                                ) {
+                                  return Padding(
+                                    padding: const EdgeInsetsDirectional.only(
+                                      end: 6,
+                                    ),
+                                    child: ActionChip(
+                                      key: Key(
+                                        'pos_cashier_neighbor_${neighbor.pubkey}',
+                                      ),
+                                      backgroundColor:
+                                          KijijiTokens.surfaceCardWhite,
+                                      side: BorderSide.none,
+                                      label: Text(
+                                        neighbor.displayName,
+                                        style: const TextStyle(
+                                          fontSize: 11.5,
+                                          fontWeight: FontWeight.w700,
+                                          color: KijijiTokens.inkPrimary,
+                                        ),
+                                      ),
+                                      onPressed: () => setState(() {
+                                        _staffPubkeyController.text =
+                                            neighbor.npub.isNotEmpty
+                                                ? neighbor.npub
+                                                : neighbor.pubkey;
+                                      }),
+                                    ),
+                                  );
+                                }).toList(growable: false),
+                              ),
                             ),
-                            decoration: InputDecoration(
-                              labelText: 'Cashier Device Key (64-hex)',
-                              hintText: 'Paste 64-char lowercase hex key',
-                              filled: true,
-                              fillColor: KijijiTokens.surfaceCardWhite,
-                              border: OutlineInputBorder(
-                                borderRadius: BorderRadius.circular(12),
-                                borderSide: BorderSide.none,
+                            const SizedBox(height: 8),
+                          ],
+                          Directionality(
+                            textDirection: TextDirection.ltr,
+                            child: TextField(
+                              key: const Key('pos_staff_pubkey_input'),
+                              controller: _staffPubkeyController,
+                              autocorrect: false,
+                              enableSuggestions: false,
+                              style: const TextStyle(
+                                fontSize: 12,
+                                fontFamily: 'monospace',
+                              ),
+                              decoration: InputDecoration(
+                                labelText: 'Cashier npub1… or 64-hex key',
+                                hintText: 'npub1… or 64-char hex key',
+                                filled: true,
+                                fillColor: KijijiTokens.surfaceCardWhite,
+                                border: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(12),
+                                  borderSide: BorderSide.none,
+                                ),
                               ),
                             ),
                           ),

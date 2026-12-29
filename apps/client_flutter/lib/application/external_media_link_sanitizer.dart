@@ -85,7 +85,7 @@ class ExternalMediaLinkSanitizer {
     caseSensitive: false,
   );
   static final RegExp _nip27QuoteEntityPattern = RegExp(
-    r'nostr:(?:nevent1|note1|naddr1)[a-z0-9]{10,}',
+    r'nostr:((?:nevent1|note1|naddr1)[a-z0-9]{10,})',
     caseSensitive: false,
   );
 
@@ -382,6 +382,171 @@ class ExternalMediaLinkSanitizer {
     return ret;
   }
 
+  static List<int>? _convert5To8Bits(List<int> data5) {
+    int acc = 0;
+    int bits = 0;
+    final List<int> ret = <int>[];
+    for (final int value in data5) {
+      if (value < 0 || value > 31) return null;
+      acc = (acc << 5) | value;
+      bits += 5;
+      while (bits >= 8) {
+        bits -= 8;
+        ret.add((acc >> bits) & 0xff);
+      }
+    }
+    if (bits >= 5 || ((acc << (8 - bits)) & 0xff) != 0) {
+      return null;
+    }
+    return ret;
+  }
+
+  static String _bytes32ToHex(List<int> bytes) {
+    final StringBuffer sb = StringBuffer();
+    for (final int b in bytes) {
+      sb.write(b.toRadixString(16).padLeft(2, '0'));
+    }
+    return sb.toString();
+  }
+
+  static ({String hrp, List<int> payloadBytes})? _decodeBech32Strict(
+    String raw,
+  ) {
+    final String trimmed = raw.trim();
+    if (trimmed.length < 10 || trimmed.length > 1024) return null;
+    bool hasLower = false;
+    bool hasUpper = false;
+    for (int i = 0; i < trimmed.length; i++) {
+      final int c = trimmed.codeUnitAt(i);
+      if (c < 33 || c > 126) return null;
+      if (c >= 97 && c <= 122) hasLower = true;
+      if (c >= 65 && c <= 90) hasUpper = true;
+    }
+    if (hasLower && hasUpper) return null;
+    final String lower = trimmed.toLowerCase();
+    final int sep = lower.lastIndexOf('1');
+    if (sep <= 0 || lower.length - sep - 1 < 6) return null;
+    final String hrp = lower.substring(0, sep);
+    final String dataStr = lower.substring(sep + 1);
+    final List<int> data5 = List<int>.filled(dataStr.length, 0);
+    for (int i = 0; i < dataStr.length; i++) {
+      final int idx = _bech32Charset.indexOf(dataStr[i]);
+      if (idx < 0) return null;
+      data5[i] = idx;
+    }
+    if (_bech32Polymod(<int>[..._bech32HrpExpand(hrp), ...data5]) != 1) {
+      return null;
+    }
+    final List<int>? bytes =
+        _convert5To8Bits(data5.sublist(0, data5.length - 6));
+    if (bytes == null) return null;
+    return (hrp: hrp, payloadBytes: bytes);
+  }
+
+  /// Pure-Dart NIP-19 `npub1...` (with optional `nostr:` prefix) -> lowercase 64-hex pubkey
+  /// (`ADR-0006` §19.2 #4, `A-P0-5`, `A-P0-6`). Also accepts canonical 64-hex directly.
+  static String? decodeNip19NpubOrHex64(String raw) {
+    final String trimmed = raw.trim();
+    if (trimmed.isEmpty) return null;
+    if (_hex64Pattern.hasMatch(trimmed)) {
+      return trimmed.toLowerCase();
+    }
+    final String stripped = trimmed.toLowerCase().startsWith('nostr:')
+        ? trimmed.substring('nostr:'.length).trim()
+        : trimmed;
+    final ({String hrp, List<int> payloadBytes})? decoded =
+        _decodeBech32Strict(stripped);
+    if (decoded == null ||
+        decoded.hrp != 'npub' ||
+        decoded.payloadBytes.length != 32) {
+      return null;
+    }
+    return _bytes32ToHex(decoded.payloadBytes);
+  }
+
+  /// Pure-Dart 64-hex pubkey -> canonical NIP-19 `npub1...` Bech32 string.
+  static String? encodeHex64ToNip19Npub(String pubkeyHex64) {
+    final List<int>? bytes = _hexToBytes32(pubkeyHex64);
+    if (bytes == null) return null;
+    final List<int> data5 = _convert8To5Bits(bytes);
+    final List<int> checksum = _bech32CreateChecksum('npub', data5);
+    final StringBuffer sb = StringBuffer('npub1');
+    for (final int v in data5) {
+      sb.write(_bech32Charset[v]);
+    }
+    for (final int v in checksum) {
+      sb.write(_bech32Charset[v]);
+    }
+    return sb.toString();
+  }
+
+  /// Decodes a NIP-19 `note1...` or `nevent1...` entity (with optional `nostr:` prefix)
+  /// to its lowercase 64-hex event ID (`ADR-0006` §19.3 #1, `R-14`).
+  static String? decodeNip19QuoteEventIdHex64(String rawEntity) {
+    final String trimmed = rawEntity.trim();
+    if (trimmed.isEmpty) return null;
+    if (_hex64Pattern.hasMatch(trimmed)) {
+      return trimmed.toLowerCase();
+    }
+    final String stripped = trimmed.toLowerCase().startsWith('nostr:')
+        ? trimmed.substring('nostr:'.length).trim()
+        : trimmed;
+    final ({String hrp, List<int> payloadBytes})? decoded =
+        _decodeBech32Strict(stripped);
+    if (decoded == null) return null;
+    if (decoded.hrp == 'note' && decoded.payloadBytes.length == 32) {
+      return _bytes32ToHex(decoded.payloadBytes);
+    }
+    if (decoded.hrp == 'nevent') {
+      final List<int> tlv = decoded.payloadBytes;
+      int i = 0;
+      while (i + 2 <= tlv.length) {
+        final int t = tlv[i];
+        final int l = tlv[i + 1];
+        i += 2;
+        if (i + l > tlv.length) return null;
+        if (t == 0x00 && l == 32) {
+          return _bytes32ToHex(tlv.sublist(i, i + 32));
+        }
+        i += l;
+      }
+    }
+    return null;
+  }
+
+  /// Extracts unique canonical 64-hex quoted event IDs from NIP-27 `nostr:nevent1...` /
+  /// `nostr:note1...` mentions in [rawBody] plus optional [explicitQuotedIds] (`q` tags),
+  /// capped to [maxQuoted] (`R-14`, `max_quote_depth = 1`).
+  static List<String> extractQuotedEventIds(
+    String rawBody, {
+    List<String> explicitQuotedIds = const <String>[],
+    int maxQuoted = 3,
+  }) {
+    final List<String> out = <String>[];
+    final Set<String> seen = <String>{};
+    for (final String explicit in explicitQuotedIds) {
+      final String clean = explicit.trim().toLowerCase();
+      if (_hex64Pattern.hasMatch(clean) && seen.add(clean)) {
+        out.add(clean);
+        if (out.length >= maxQuoted) return List<String>.unmodifiable(out);
+      }
+    }
+    for (final RegExpMatch m in _nip27QuoteEntityPattern.allMatches(rawBody)) {
+      final String entity = m.group(1) ?? '';
+      final String? decoded = decodeNip19QuoteEventIdHex64(entity);
+      if (decoded != null && seen.add(decoded)) {
+        out.add(decoded);
+        if (out.length >= maxQuoted) break;
+      }
+    }
+    return List<String>.unmodifiable(out);
+  }
+
+  /// Returns `true` if [rawBody] contains at least one NIP-27 quote entity
+  /// (`nostr:nevent1...`, `nostr:note1...`, `nostr:naddr1...`).
+  static bool hasQuotedEntityToken(String rawBody) =>
+      _nip27QuoteEntityPattern.hasMatch(rawBody);
+
   /// Pure-Dart NIP-19 `nevent1...` Bech32 TLV encoder (`type 0` event id + optional `type 2` author pubkey).
   /// Returns `null` if [eventIdHex64] is not a canonical 64-character hex string.
   static String? encodeNip19Nevent({
@@ -520,6 +685,7 @@ class ExternalMediaLinkSanitizer {
   static String formatReadablePostBody(
     String raw, {
     Set<String> renderedImageUrls = const <String>{},
+    bool stripQuoteEntities = false,
   }) {
     if (raw.trim().isEmpty) {
       return '';
@@ -569,7 +735,10 @@ class ExternalMediaLinkSanitizer {
       return '@$entity';
     });
 
-    text = text.replaceAll(_nip27QuoteEntityPattern, '[Quoted post]');
+    text = text.replaceAll(
+      _nip27QuoteEntityPattern,
+      stripQuoteEntities ? '' : '[Quoted post]',
+    );
 
     final List<String> lines = text
         .split('\n')

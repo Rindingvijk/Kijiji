@@ -83,6 +83,37 @@ const FORBIDDEN_SECRET_REF_RE = /\bsecrets(?:\.[A-Za-z0-9_]+|\s*\[)/i;
 const FORBIDDEN_SIGNING_ASSIGN_RE = /\b(?:storePassword|keyPassword)\b\s*[:=]/i;
 const FORBIDDEN_GPS_PERM_RE =
   /android\.permission\.ACCESS_(?:FINE|COARSE|BACKGROUND)_LOCATION/i;
+const FORBIDDEN_GRADLE_DEP_RE =
+  /\b(?:com\.google\.android\.gms|com\.google\.firebase|com\.google\.mlkit)\b/i;
+
+/**
+ * Positive 3-permission AndroidManifest allowlist (`ADR-0002` Sprint J Addendum / `SEC-SJ-09`).
+ * Any `<uses-permission>` outside this exact set fails closed.
+ */
+export const ALLOWED_ANDROID_PERMISSIONS = Object.freeze(
+  new Set([
+    "android.permission.INTERNET",
+    "android.permission.CAMERA",
+    "android.permission.USE_BIOMETRIC",
+  ]),
+);
+
+/**
+ * Exact pinned pure-FOSS Apache-2.0 Android native dependencies (`ADR-0002` / `SEC-SJ-09`).
+ */
+export const REQUIRED_FOSS_ANDROID_GRADLE_DEPS = Object.freeze([
+  "androidx.camera:camera-core:1.4.2",
+  "androidx.camera:camera-camera2:1.4.2",
+  "androidx.camera:camera-lifecycle:1.4.2",
+  "androidx.camera:camera-view:1.4.2",
+  "com.google.zxing:core:3.5.3",
+  "androidx.biometric:biometric:1.1.0",
+]);
+
+/** Strips XML `<!-- ... -->` comments so commented attributes/tags cannot spoof static audits. */
+export function stripXmlComments(xml) {
+  return xml.replace(/<!--[\s\S]*?-->/g, "");
+}
 
 function walkFiles(dirPath, out = [], skipDirs = new Set([".gradle", "build", ".cxx", "target"])) {
   if (!fs.existsSync(dirPath)) return out;
@@ -812,6 +843,20 @@ export function auditNoCiSigningKeys(repoRoot) {
         "apps/client_flutter/android/app/build.gradle.kts must explicitly enforce minSdk = maxOf(flutter.minSdkVersion, 24) (SEC-P5S4D-05)",
       );
     }
+    for (const dep of REQUIRED_FOSS_ANDROID_GRADLE_DEPS) {
+      const escapedDep = dep.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const depRe = new RegExp(`["']${escapedDep}["']`);
+      if (!depRe.test(gradleCode)) {
+        errors.push(
+          `apps/client_flutter/android/app/build.gradle.kts must pin pure-FOSS dependency "${dep}" (ADR-0002 / SEC-SJ-09)`,
+        );
+      }
+    }
+    if (FORBIDDEN_GRADLE_DEP_RE.test(gradleCode)) {
+      errors.push(
+        "apps/client_flutter/android/app/build.gradle.kts must NEVER depend on GMS, Firebase, or MLKit (ADR-0002 / SEC-SJ-09)",
+      );
+    }
   }
 
   // Verify Gradle wrapper distributionSha256Sum pin.
@@ -833,7 +878,8 @@ export function auditNoCiSigningKeys(repoRoot) {
     }
   }
 
-  // Verify hardened AndroidManifest.xml (Zero-GPS, allowBackup=false, usesCleartextTraffic=false).
+  // Verify hardened AndroidManifest.xml (positive 3-permission allowlist, Zero-GPS,
+  // optional camera uses-feature, non-exported QrScannerActivity, allowBackup=false, usesCleartextTraffic=false).
   const manifestPath = path.join(
     repoRoot,
     "apps",
@@ -848,13 +894,66 @@ export function auditNoCiSigningKeys(repoRoot) {
     errors.push("Missing AndroidManifest.xml under apps/client_flutter/android/app/src/main/");
   } else {
     const manifest = fs.readFileSync(manifestPath, "utf8");
-    if (FORBIDDEN_GPS_PERM_RE.test(manifest)) {
+    const manifestCode = stripXmlComments(manifest);
+    const permTagRe = /<uses-permission(?:-sdk-23)?\b([^>]*)\/?>/gi;
+    const declaredPermissions = new Set();
+    let permMatch;
+    while ((permMatch = permTagRe.exec(manifestCode)) !== null) {
+      const attrs = permMatch[1];
+      const nameMatch = attrs.match(/\bandroid:name\s*=\s*["']([^"']+)["']/);
+      if (!nameMatch) {
+        errors.push("AndroidManifest.xml contains <uses-permission> without android:name");
+        continue;
+      }
+      const permName = nameMatch[1].trim();
+      declaredPermissions.add(permName);
+      if (FORBIDDEN_GPS_PERM_RE.test(permName)) {
+        errors.push(`AndroidManifest.xml violates Zero-GPS invariant (location permission found: ${permName})`);
+      } else if (!ALLOWED_ANDROID_PERMISSIONS.has(permName)) {
+        errors.push(
+          `AndroidManifest.xml violates positive 3-permission allowlist (unauthorized permission: ${permName}; allowed: ${[...ALLOWED_ANDROID_PERMISSIONS].join(", ")})`,
+        );
+      }
+    }
+    for (const requiredPerm of ALLOWED_ANDROID_PERMISSIONS) {
+      if (!declaredPermissions.has(requiredPerm)) {
+        errors.push(`AndroidManifest.xml must declare ${requiredPerm} (positive 3-permission allowlist)`);
+      }
+    }
+    if (FORBIDDEN_GPS_PERM_RE.test(manifestCode) && !errors.some((e) => e.includes("Zero-GPS"))) {
       errors.push("AndroidManifest.xml violates Zero-GPS invariant (location permission found)");
     }
-    if (!/android:allowBackup="false"/.test(manifest)) {
+
+    const featureTags = [...manifestCode.matchAll(/<uses-feature\b([^>]*)\/?>/gi)].map((m) => m[1]);
+    const hasOptionalCameraFeature = featureTags.some(
+      (attrs) =>
+        /\bandroid:name\s*=\s*["']android\.hardware\.camera["']/.test(attrs) &&
+        /\bandroid:required\s*=\s*["']false["']/.test(attrs),
+    );
+    if (!hasOptionalCameraFeature) {
+      errors.push(
+        'AndroidManifest.xml must declare <uses-feature android:name="android.hardware.camera" android:required="false" /> (SEC-SJ-09)',
+      );
+    }
+
+    const activityTags = [...manifestCode.matchAll(/<activity\b([^>]*)>/gi)].map((m) => m[1]);
+    const qrActivityTags = activityTags.filter((attrs) =>
+      /\bandroid:name\s*=\s*["'](?:org\.kijiji\.community)?\.security\.QrScannerActivity["']/.test(attrs),
+    );
+    if (qrActivityTags.length === 0) {
+      errors.push(
+        'AndroidManifest.xml must register .security.QrScannerActivity with android:exported="false" (SEC-SJ-02 / SEC-SJ-09)',
+      );
+    } else if (qrActivityTags.some((attrs) => !/\bandroid:exported\s*=\s*["']false["']/.test(attrs))) {
+      errors.push(
+        'AndroidManifest.xml .security.QrScannerActivity MUST set android:exported="false" (SEC-SJ-02 / SEC-SJ-09)',
+      );
+    }
+
+    if (!/\bandroid:allowBackup\s*=\s*["']false["']/.test(manifestCode)) {
       errors.push('AndroidManifest.xml must set android:allowBackup="false"');
     }
-    if (!/android:usesCleartextTraffic="false"/.test(manifest)) {
+    if (!/\bandroid:usesCleartextTraffic\s*=\s*["']false["']/.test(manifestCode)) {
       errors.push('AndroidManifest.xml must set android:usesCleartextTraffic="false"');
     }
   }

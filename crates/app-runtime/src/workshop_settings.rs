@@ -1024,7 +1024,7 @@ impl AppRuntime {
 
         let mut tools: Vec<WorkshopToolDto> = Vec::new();
 
-        // 1. Built-in Invite a Neighbor (90s Physical QR) — STRICTLY Neighbor+ (NEVER Tourist or ProbationMember!)
+        // 1. Built-in Invite a Neighbor (90s Physical QR) — STRICTLY Neighbor+ (NEVER Tourist, ProbationMember, or delegated shop staff!)
         if can_issue_qr {
             tools.push(WorkshopToolDto {
                 id: "builtin_invite_neighbor".to_string(),
@@ -1039,8 +1039,6 @@ impl AppRuntime {
                     "neighbor".to_string(),
                     "program_member".to_string(),
                     "verified_merchant".to_string(),
-                    "shop_manager".to_string(),
-                    "cashier_pos".to_string(),
                     "educator".to_string(),
                     "moderator".to_string(),
                     "board_admin".to_string(),
@@ -1172,11 +1170,13 @@ impl AppRuntime {
         trace_id: &str,
     ) -> Result<String, DomainError> {
         let _caller_pk = self.security.loaded_vault_pubkey(trace_id)?;
-        let active_comm = self
-            .communities
-            .lock()
-            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
-            .active();
+        let epoch = self.session_epoch.load(Ordering::SeqCst);
+        let (active_comm, caller_roles) = {
+            let g = self.communities.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            (g.active(), g.active_roles())
+        };
         if active_comm.community_id.is_empty() || active_comm.relay_url.is_empty() {
             return Err(DomainError::new(
                 ErrorCode::RelayMembershipDenied,
@@ -1185,20 +1185,81 @@ impl AppRuntime {
             )
             .with_detail("join a community before issuing physical QR invites"));
         }
-        if !can_role_issue_physical_qr(&[active_comm.role]) {
+        if !can_role_issue_physical_qr(&caller_roles) {
             return Err(DomainError::new(
                 ErrorCode::RelayChannelAclDenied,
                 "app-runtime",
                 trace_id,
             )
             .with_detail(
-                "Tourist and ProbationMember roles cannot issue 90s physical QR invites",
+                "Tourist, ProbationMember, and delegated shop staff roles cannot issue 90s physical QR invites",
             ));
         }
 
-        // SEC-S11-04: Canonicalize relay URL, RFC-3986 percent-encode query param, verify Zero-GPS,
-        // and expose strictly prefix-only `token_preview` (`&token[..12]…`).
         let canonical_relay = canonicalize_wss_relay_url(&active_comm.relay_url, trace_id)?;
+        let (_, active_host) = adapter_relay_sync::http_client::validate_relay_origin_for_https(
+            &canonical_relay,
+            trace_id,
+        )?;
+
+        // ADR-0006 §19.1 #1 (`SEC-SJ-04`): On live networks (non-example relay), issue a real
+        // single-use 90s admission invite via `POST /api/v1/admission/physical-qr-invite` (`NIP-98`).
+        if self.network.is_live_enabled() && !crate::is_example_demo_relay(&active_comm.relay_url) {
+            let body_sha = sha256_hex(b"{}");
+            let url = format!("https://{active_host}/api/v1/admission/physical-qr-invite");
+            let auth_json =
+                self.sign_nip98_http_auth_json("POST", &url, Some(&body_sha), false, trace_id)?;
+            let cancel_rx = self.cancel_tx.subscribe();
+            self.ensure_epoch_unchanged(epoch, trace_id)?;
+            let net = Arc::clone(&self.network);
+            let wss_owned = canonical_relay;
+            let tid = trace_id.to_string();
+            let resp = self.run_async(trace_id, async move {
+                net.issue_physical_qr_invite(&wss_owned, &auth_json, cancel_rx, &tid)
+                    .await
+            })?;
+            self.ensure_epoch_unchanged(epoch, trace_id)?;
+
+            if contains_gps_pattern(&resp.qr_uri.to_ascii_lowercase()) {
+                return Err(DomainError::new(
+                    ErrorCode::ZeroGpsViolation,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail("physical QR invite payload failed Zero-GPS check"));
+            }
+
+            {
+                let mut ws = self.workshop.lock().map_err(|_| {
+                    DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                })?;
+                if let Some(ref mut prev) = ws.active_physical_qr {
+                    prev.zeroize_fields();
+                }
+                ws.active_physical_qr = Some(ActivePhysicalQrNonce {
+                    token: resp.token_preview.clone(),
+                    issued_at_unix: resp.issued_at_unix,
+                    expires_at_unix: resp.expires_at_unix,
+                });
+            }
+
+            let out = serde_json::to_string(&serde_json::json!({
+                "qr_payload": resp.qr_uri.as_str(),
+                "qr_uri": resp.qr_uri.as_str(),
+                "token_preview": resp.token_preview.as_str(),
+                "issued_at_unix": resp.issued_at_unix,
+                "expires_at_unix": resp.expires_at_unix,
+                "ttl_seconds": resp.ttl_seconds,
+                "active_community_name": active_comm.name,
+            }))
+            .map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            });
+            drop(resp);
+            return out;
+        }
+
+        // Deterministic offline fallback for headless R3 / pilot preview tests (`SEC-S11-04`).
         let encoded_relay = percent_encode_rfc3986_query_value(&canonical_relay);
 
         let mut rand16 = [0u8; 16];
@@ -1238,11 +1299,169 @@ impl AppRuntime {
 
         serde_json::to_string(&serde_json::json!({
             "qr_payload": qr_payload,
+            "qr_uri": qr_payload,
             "token_preview": token_preview,
             "issued_at_unix": issued_at_unix,
             "expires_at_unix": expires_at_unix,
             "ttl_seconds": PHYSICAL_QR_TTL_SECONDS,
             "active_community_name": active_comm.name,
+        }))
+        .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))
+    }
+
+    /// Issues an Admin-only remote invite code (`Owner | BoardAdmin | Moderator` ONLY) via
+    /// `POST https://<active_relay_host>/api/v1/admission/invites` (`ADR-0006` §19.1 #2, `A-P0-1`).
+    pub(crate) fn issue_admin_remote_invite_inner(
+        &self,
+        target_role_raw: &str,
+        ttl_seconds: u64,
+        max_uses: u32,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        let _caller_pk = self.security.loaded_vault_pubkey(trace_id)?;
+        let epoch = self.session_epoch.load(Ordering::SeqCst);
+        let (active_comm, caller_roles) = {
+            let g = self.communities.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            (g.active(), g.active_roles())
+        };
+        if active_comm.community_id.is_empty() || active_comm.relay_url.is_empty() {
+            return Err(DomainError::new(
+                ErrorCode::RelayMembershipDenied,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("join a community before issuing admin invites"));
+        }
+
+        // Strict Admin RBAC (`Owner | BoardAdmin | Moderator` ONLY)
+        let is_owner_or_board = caller_roles
+            .iter()
+            .any(|r| matches!(r, CommunityRole::Owner | CommunityRole::BoardAdmin));
+        let is_moderator = caller_roles.contains(&CommunityRole::Moderator);
+        if !is_owner_or_board && !is_moderator {
+            return Err(DomainError::new(
+                ErrorCode::RelayChannelAclDenied,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("only Owner, BoardAdmin, or Moderator may issue remote admin invites"));
+        }
+
+        let target_role_norm = target_role_raw.trim().to_ascii_lowercase();
+        let parsed_target_role = match target_role_norm.as_str() {
+            "probation_member" => CommunityRole::ProbationMember,
+            "neighbor" => CommunityRole::Neighbor,
+            "program_member" => CommunityRole::ProgramMember,
+            "verified_merchant" => CommunityRole::VerifiedMerchant,
+            "educator" => CommunityRole::Educator,
+            _ => {
+                return Err(DomainError::new(
+                    ErrorCode::AdmissionInviteMalformed,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail("target_role must be one of the 5 non-steward grantable roles"));
+            }
+        };
+        // `steward_can_issue_role`: Moderator restricted strictly to probation_member | neighbor
+        if !is_owner_or_board
+            && !matches!(
+                parsed_target_role,
+                CommunityRole::ProbationMember | CommunityRole::Neighbor
+            )
+        {
+            return Err(DomainError::new(
+                ErrorCode::RelayChannelAclDenied,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("Moderator may only issue probation_member or neighbor invites"));
+        }
+        if !(300..=604_800).contains(&ttl_seconds) {
+            return Err(DomainError::new(
+                ErrorCode::AdmissionInviteMalformed,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("ttl_seconds must be within 300..=604800"));
+        }
+        if !(1..=100).contains(&max_uses) {
+            return Err(DomainError::new(
+                ErrorCode::AdmissionInviteMalformed,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("max_uses must be within 1..=100"));
+        }
+
+        let canonical_relay = canonicalize_wss_relay_url(&active_comm.relay_url, trace_id)?;
+        let (_, active_host) = adapter_relay_sync::http_client::validate_relay_origin_for_https(
+            &canonical_relay,
+            trace_id,
+        )?;
+
+        if self.network.is_live_enabled() && !crate::is_example_demo_relay(&active_comm.relay_url) {
+            let req_body = adapter_relay_sync::http_client::build_admin_remote_invite_request_body(
+                &target_role_norm,
+                ttl_seconds,
+                max_uses,
+            );
+            let body_sha = sha256_hex(req_body.as_bytes());
+            let url = format!("https://{active_host}/api/v1/admission/invites");
+            let auth_json =
+                self.sign_nip98_http_auth_json("POST", &url, Some(&body_sha), false, trace_id)?;
+            let cancel_rx = self.cancel_tx.subscribe();
+            self.ensure_epoch_unchanged(epoch, trace_id)?;
+            let net = Arc::clone(&self.network);
+            let wss_owned = canonical_relay;
+            let role_owned = target_role_norm.clone();
+            let tid = trace_id.to_string();
+            let resp = self.run_async(trace_id, async move {
+                net.issue_admin_remote_invite(
+                    &wss_owned,
+                    &role_owned,
+                    ttl_seconds,
+                    max_uses,
+                    &auth_json,
+                    cancel_rx,
+                    &tid,
+                )
+                .await
+            })?;
+            self.ensure_epoch_unchanged(epoch, trace_id)?;
+
+            let out = serde_json::to_string(&serde_json::json!({
+                "invite_code": resp.invite_code.as_str(),
+                "invite_uri": resp.invite_uri.as_str(),
+                "target_role": target_role_norm,
+                "expires_at_unix": resp.expires_at_unix,
+                "max_uses": resp.max_uses,
+            }))
+            .map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            });
+            drop(resp);
+            return out;
+        }
+
+        // Deterministic offline fallback for headless R3 / pilot tests (zeroizing code & URI on drop)
+        let mut raw_bytes = zeroize::Zeroizing::new([0u8; 16]);
+        self.entropy.fill_bytes(&mut raw_bytes[..]);
+        let invite_code = zeroize::Zeroizing::new(format!("inv_{}", hex::encode(*raw_bytes)));
+        let invite_uri = zeroize::Zeroizing::new(format!(
+            "nostr+community://{active_host}?invite={}",
+            invite_code.as_str()
+        ));
+        let now = self.security.now_unix();
+        let expires_at_unix = now.saturating_add(i64::try_from(ttl_seconds).unwrap_or(604_800));
+        serde_json::to_string(&serde_json::json!({
+            "invite_code": invite_code.as_str(),
+            "invite_uri": invite_uri.as_str(),
+            "target_role": target_role_norm,
+            "expires_at_unix": expires_at_unix,
+            "max_uses": max_uses,
         }))
         .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))
     }
@@ -3096,6 +3315,22 @@ mod tests {
         assert!(ids.contains(&"builtin_invite_neighbor"));
         assert!(ids.contains(&"builtin_community_info"));
         assert!(!ids.contains(&"builtin_local_ai"));
+        let invite_tool = def_tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == "builtin_invite_neighbor")
+            .unwrap();
+        let invite_roles: Vec<&str> = invite_tool["allowed_roles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r.as_str().unwrap())
+            .collect();
+        assert!(!invite_roles.contains(&"shop_manager"));
+        assert!(!invite_roles.contains(&"cashier_pos"));
+        assert!(!invite_roles.contains(&"tourist"));
+        assert!(!invite_roles.contains(&"probation_member"));
 
         // AI helper fails closed when disabled
         expect_err_code(
@@ -3109,8 +3344,13 @@ mod tests {
             ErrorCode::RelayChannelAclDenied,
         );
 
-        // 2. Tourist & ProbationMember strictly DENIED Physical QR invite & hidden from tools!
-        for denied_role in [CommunityRole::Tourist, CommunityRole::ProbationMember] {
+        // 2. Tourist, ProbationMember, ShopManager & CashierPos strictly DENIED Physical QR invite & hidden from tools!
+        for denied_role in [
+            CommunityRole::Tourist,
+            CommunityRole::ProbationMember,
+            CommunityRole::ShopManager,
+            CommunityRole::CashierPos,
+        ] {
             set_active_role(&rt, denied_role);
             let t_resp = expect_ok_json(dispatch_json(
                 &rt,

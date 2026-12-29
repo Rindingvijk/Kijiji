@@ -66,6 +66,15 @@ object KeystoreVaultBridge {
     private const val LEGACY_WRAPPED_MSK_ENC_FILENAME: String = "kijiji_msk.enc"
     private const val LEGACY_WRAPPED_MSK_ENC_TMP_FILENAME: String = "kijiji_msk.enc.tmp"
 
+    internal const val BIOMETRIC_KEY_ALIAS_PERSONAL: String =
+        "org.kijiji.community.biometric_pin_wrap.personal.v1"
+    internal const val BIOMETRIC_KEY_ALIAS_SHOP: String =
+        "org.kijiji.community.biometric_pin_wrap.shop.v1"
+    internal const val BIOMETRIC_PIN_FILENAME_PERSONAL: String = "kijiji_biopin_personal.bin"
+    internal const val BIOMETRIC_PIN_TMP_FILENAME_PERSONAL: String = "kijiji_biopin_personal.bin.tmp"
+    internal const val BIOMETRIC_PIN_FILENAME_SHOP: String = "kijiji_biopin_shop.bin"
+    internal const val BIOMETRIC_PIN_TMP_FILENAME_SHOP: String = "kijiji_biopin_shop.bin.tmp"
+
     private const val BLOB_VERSION_V1: Byte = 0x01
     private const val GCM_IV_LEN_BYTES: Int = 12
     private const val GCM_TAG_LEN_BITS: Int = 128
@@ -222,6 +231,11 @@ object KeystoreVaultBridge {
                 File(resolvedRoot, WRAPPED_MSK_TMP_FILENAME),
                 File(resolvedRoot, LEGACY_WRAPPED_MSK_ENC_FILENAME),
                 File(resolvedRoot, LEGACY_WRAPPED_MSK_ENC_TMP_FILENAME),
+                // SEC-SJ-01: Cascade wipe per-slot biometric wrapped Spend-PIN envelopes on device reset.
+                File(resolvedRoot, BIOMETRIC_PIN_FILENAME_PERSONAL),
+                File(resolvedRoot, BIOMETRIC_PIN_TMP_FILENAME_PERSONAL),
+                File(resolvedRoot, BIOMETRIC_PIN_FILENAME_SHOP),
+                File(resolvedRoot, BIOMETRIC_PIN_TMP_FILENAME_SHOP),
             )
             // Fail closed on any symlink or non-regular file BEFORE mutating disk or Keystore.
             for (candidate in vaultCandidates) {
@@ -243,10 +257,12 @@ object KeystoreVaultBridge {
         }
         canonicalRootDir?.let { fsyncDirectoryBestEffort(it) }
 
-        // Step 2: Delete Keystore wrapping key alias once vault files are gone.
+        // Step 2: Delete Keystore wrapping key alias and per-slot biometric Spend-PIN aliases once vault files are gone (`SEC-SJ-01`).
         val keyStore = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
-        if (keyStore.containsAlias(KEY_ALIAS)) {
-            keyStore.deleteEntry(KEY_ALIAS)
+        for (alias in listOf(KEY_ALIAS, BIOMETRIC_KEY_ALIAS_PERSONAL, BIOMETRIC_KEY_ALIAS_SHOP)) {
+            if (keyStore.containsAlias(alias)) {
+                keyStore.deleteEntry(alias)
+            }
         }
 
         // Step 3: Securely zero-overwrite & delete wrapped MSK files and fsync directory.

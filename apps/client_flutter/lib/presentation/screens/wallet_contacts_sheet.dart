@@ -11,7 +11,9 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
+import '../../l10n/app_strings.dart';
 import '../theme.dart';
+import '../widgets/blossom_image.dart';
 import '../widgets/empty_state_sticker.dart';
 import '../widgets/rounded_sheet.dart';
 import '../widgets/stift_icon.dart';
@@ -66,6 +68,33 @@ class _WalletContactsSheetState extends State<WalletContactsSheet> {
   bool _showAddForm = false;
   String _selectedRole = 'Neighbor';
   String? _error;
+  String _communityName = '';
+  List<CommunityMemberEntry> _neighbors = const <CommunityMemberEntry>[];
+
+  @override
+  void initState() {
+    super.initState();
+    _communityName = widget.facade.loadActiveCommunity().name;
+    _loadNeighbors();
+  }
+
+  Future<void> _loadNeighbors() async {
+    try {
+      final CommunityMemberDirectoryResult dir =
+          await widget.facade.loadCommunityMemberDirectory();
+      if (!mounted) return;
+      if (dir.success) {
+        setState(() {
+          if (dir.communityName.trim().isNotEmpty) {
+            _communityName = dir.communityName.trim();
+          }
+          _neighbors = dir.members;
+        });
+      }
+    } on Object {
+      // Non-fatal; external contacts remain accessible.
+    }
+  }
 
   @override
   void dispose() {
@@ -183,7 +212,17 @@ class _WalletContactsSheetState extends State<WalletContactsSheet> {
 
   @override
   Widget build(BuildContext context) {
+    final AppLanguage lang = resolveAppLanguage(context);
     final List<WalletContactItem> contacts = widget.facade.loadWalletContacts();
+    final List<CommunityMemberEntry> payableNeighbors = _neighbors
+        .where((CommunityMemberEntry m) => m.hasPaymentAddress)
+        .toList(growable: false);
+    final String neighborsHeader = AppStrings.t(lang, 'contacts_neighbors_in')
+        .replaceAll(
+          '{community}',
+          _communityName.isNotEmpty ? _communityName : 'Community',
+        );
+    final String? blossomOrigin = widget.facade.activeBlossomOriginUrl;
 
     return RoundedSheetFrame(
       key: const Key('wallet_contacts_sheet'),
@@ -290,21 +329,24 @@ class _WalletContactsSheetState extends State<WalletContactsSheet> {
                       ),
                     ),
                     const SizedBox(height: 8),
-                    TextField(
-                      key: const Key('contact_lud16_input'),
-                      controller: _lud16Controller,
-                      autocorrect: false,
-                      enableSuggestions: false,
-                      decoration: InputDecoration(
-                        labelText: 'Lightning Address',
-                        hintText:
-                            'njeri@${widget.facade.platformLnurlDomain.trim().isNotEmpty ? widget.facade.platformLnurlDomain.trim() : 'community.example'}',
-                        isDense: true,
-                        filled: true,
-                        fillColor: KijijiTokens.surfaceCardWhite,
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(12),
-                          borderSide: BorderSide.none,
+                    Directionality(
+                      textDirection: TextDirection.ltr,
+                      child: TextField(
+                        key: const Key('contact_lud16_input'),
+                        controller: _lud16Controller,
+                        autocorrect: false,
+                        enableSuggestions: false,
+                        decoration: InputDecoration(
+                          labelText: 'Lightning Address',
+                          hintText:
+                              'njeri@${widget.facade.platformLnurlDomain.trim().isNotEmpty ? widget.facade.platformLnurlDomain.trim() : 'community.example'}',
+                          isDense: true,
+                          filled: true,
+                          fillColor: KijijiTokens.surfaceCardWhite,
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(12),
+                            borderSide: BorderSide.none,
+                          ),
                         ),
                       ),
                     ),
@@ -351,6 +393,184 @@ class _WalletContactsSheetState extends State<WalletContactsSheet> {
               const SizedBox(height: 12),
             ],
 
+            // Section 1 (`R-03`): Auto-populated Neighbors in `<Community>`
+            if (payableNeighbors.isNotEmpty) ...<Widget>[
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Text(
+                  neighborsHeader,
+                  key: const Key('contacts_neighbors_section'),
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: 0.2,
+                    color: KijijiTokens.inkSecondary,
+                  ),
+                ),
+              ),
+              ...payableNeighbors.map((CommunityMemberEntry member) {
+                final String? avatarUrl =
+                    AppRuntimeFacade.sanitizePinnedBlossomImageUrl(
+                  member.pictureUrl,
+                  allowedBlossomOriginUrl: blossomOrigin,
+                );
+                final String roleLabel = member.isVerifiedMerchant
+                    ? 'Verified Merchant'
+                    : (member.isCommunitySteward
+                        ? 'Community Steward'
+                        : 'Neighbor');
+                return Container(
+                  key: Key('neighbor_row_${member.pubkey}'),
+                  margin: const EdgeInsets.only(bottom: 8),
+                  padding: const EdgeInsets.all(11),
+                  decoration: BoxDecoration(
+                    color: KijijiTokens.surfacePaper,
+                    borderRadius: BorderRadius.circular(18),
+                  ),
+                  child: Row(
+                    children: <Widget>[
+                      Expanded(
+                        child: InkWell(
+                          key: Key('neighbor_profile_tap_${member.pubkey}'),
+                          onTap: () {
+                            Navigator.of(context).pop();
+                            widget.onOpenProfile(member.pubkey);
+                          },
+                          borderRadius: BorderRadius.circular(12),
+                          child: Row(
+                            children: <Widget>[
+                              CircleAvatar(
+                                radius: 19,
+                                backgroundColor: KijijiTokens.surfaceSunGold,
+                                child: avatarUrl != null && avatarUrl.isNotEmpty
+                                    ? ClipOval(
+                                        child: KijijiBlossomImage(
+                                          facade: widget.facade,
+                                          imageUrl: avatarUrl,
+                                          allowedBlossomOriginUrl:
+                                              blossomOrigin,
+                                          width: 38,
+                                          height: 38,
+                                          fit: BoxFit.cover,
+                                          fallbackBuilder: (_) => Text(
+                                            _initialsFor(member.displayName),
+                                            style: const TextStyle(
+                                              fontSize: 12,
+                                              fontWeight: FontWeight.w800,
+                                              color:
+                                                  KijijiTokens.surfaceEspresso,
+                                            ),
+                                          ),
+                                        ),
+                                      )
+                                    : Text(
+                                        _initialsFor(member.displayName),
+                                        style: const TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w800,
+                                          color: KijijiTokens.surfaceEspresso,
+                                        ),
+                                      ),
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: <Widget>[
+                                    Text(
+                                      member.displayName,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        fontSize: 13.5,
+                                        fontWeight: FontWeight.w800,
+                                        color: KijijiTokens.inkPrimary,
+                                      ),
+                                    ),
+                                    Text(
+                                      roleLabel,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w700,
+                                        color: KijijiTokens.inkSecondary,
+                                      ),
+                                    ),
+                                    Directionality(
+                                      textDirection: TextDirection.ltr,
+                                      child: Text(
+                                        member.lud16 ?? '',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          fontSize: 11.5,
+                                          fontFamily: 'monospace',
+                                          color: KijijiTokens.inkMuted,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      FilledButton(
+                        key: Key('neighbor_pay_btn_${member.pubkey}'),
+                        onPressed: () {
+                          Navigator.of(context).pop();
+                          widget.onPayContact(
+                            WalletContactItem(
+                              id: 'dir_${member.pubkey}',
+                              displayName: member.displayName,
+                              lud16: member.lud16!,
+                              neighborhoodLabel: _communityName,
+                              roleBadge: roleLabel,
+                              pubkey: member.pubkey,
+                            ),
+                          );
+                        },
+                        style: FilledButton.styleFrom(
+                          backgroundColor: KijijiTokens.accentBitcoin,
+                          foregroundColor: KijijiTokens.surfaceEspresso,
+                          minimumSize: const Size(44, 44),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 6,
+                          ),
+                        ),
+                        child: Text(
+                          AppStrings.t(lang, 'pay_action'),
+                          maxLines: 1,
+                          softWrap: false,
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              }),
+              const SizedBox(height: 12),
+            ],
+
+            // Section 2 (`R-03`): Saved External Contacts
+            if (contacts.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Text(
+                  AppStrings.t(lang, 'contacts_external'),
+                  key: const Key('contacts_external_section'),
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: 0.2,
+                    color: KijijiTokens.inkSecondary,
+                  ),
+                ),
+              ),
+
             if (contacts.isEmpty)
               Center(
                 child: EmptyStateStickerView(
@@ -361,7 +581,7 @@ class _WalletContactsSheetState extends State<WalletContactsSheet> {
                       'Save trusted neighbors and local merchants for 1-tap Bitcoin payments.',
                   ctaLabel: 'Add First Contact',
                   onCtaPressed: () => setState(() => _showAddForm = true),
-                  imageSize: 140,
+                  imageSize: payableNeighbors.isEmpty ? 140 : 92,
                 ),
               )
             else

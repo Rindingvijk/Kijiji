@@ -165,14 +165,12 @@ void main() {
       await tester.tap(find.byKey(const Key('townsquare_thread_close_btn')));
       await tester.pumpAndSettle();
 
-      // Bookmark + reveal X-style collapsible Townsquare header + Saved filter
+      // Bookmark + reveal X-style collapsible Townsquare header + Saved filter (inside compact Filter sheet per `R-08`)
       await tester.tap(find.byKey(const Key('bookmark_post_ts_discount_1')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('dock_tab_townsquare')));
       await tester.pumpAndSettle();
-      await tester.ensureVisible(
-        find.byKey(const Key('townsquare_filter_saved')),
-      );
+      await tester.tap(find.byKey(const Key('townsquare_filter_sheet_btn')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('townsquare_filter_saved')));
       await tester.pumpAndSettle();
@@ -185,10 +183,8 @@ void main() {
         findsNothing,
       );
 
-      // Events filter + live Going RSVP count increment (8 -> 9)
-      await tester.ensureVisible(
-        find.byKey(const Key('townsquare_filter_events')),
-      );
+      // Events filter (inside compact Filter sheet per `R-08`) + live Going RSVP count increment (8 -> 9)
+      await tester.tap(find.byKey(const Key('townsquare_filter_sheet_btn')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('townsquare_filter_events')));
       await tester.pumpAndSettle();

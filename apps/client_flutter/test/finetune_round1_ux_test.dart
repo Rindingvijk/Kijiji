@@ -400,8 +400,6 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('wallet_action_send_btn')));
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const Key('amount_sheet_recipient_chip')));
-    await tester.pumpAndSettle();
     await tester.enterText(
       find.byKey(const Key('amount_sheet_recipient_input')),
       'mama.amina@kilifi.circular.example',
@@ -1227,7 +1225,7 @@ void main() {
     // Un-checksummed legacy string MUST be rejected fail-closed!
     expect(decodeMainnetBolt11Sats('lnbc35000n1pqpzry9x8gf2tvdw0s'), isNull);
 
-    // Non-https baseOrigin in buildPosDisplayShareUrl falls back to https://pay.kijiji.example
+    // Non-https baseOrigin in buildPosDisplayShareUrl falls back to https://getkijiji.com (`A-P0-5`, zero .example!)
     // and emits STRICTLY token-only `?pos_display=pos_<32hex>` (`SEC-P4S6-SPEC-05`)
     final FakeAppRuntimeFacade shareFacade = FakeAppRuntimeFacade(
       walletBackupState: WalletBackupState.active,
@@ -1238,11 +1236,11 @@ void main() {
         shareFacade.buildPosDisplayShareUrl(baseOrigin: 'javascript:alert(1)');
     expect(
       fallbackHttpUrl,
-      matches(RegExp(r'^https://pay\.kijiji\.example/\?pos_display=pos_[0-9a-f]{32}$')),
+      matches(RegExp(r'^https://getkijiji\.com/\?pos_display=pos_[0-9a-f]{32}$')),
     );
     expect(
       fallbackJsUrl,
-      matches(RegExp(r'^https://pay\.kijiji\.example/\?pos_display=pos_[0-9a-f]{32}$')),
+      matches(RegExp(r'^https://getkijiji\.com/\?pos_display=pos_[0-9a-f]{32}$')),
     );
     expect(fallbackHttpUrl, isNot(contains('inv=')));
     expect(fallbackHttpUrl, isNot(contains('sats=')));
@@ -1453,8 +1451,6 @@ void main() {
     await tester.tap(find.byKey(const Key('dock_tab_wallet')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('wallet_action_send_btn')));
-    await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const Key('amount_sheet_recipient_chip')));
     await tester.pumpAndSettle();
     await tester.enterText(
       find.byKey(const Key('amount_sheet_recipient_input')),

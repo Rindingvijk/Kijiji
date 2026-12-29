@@ -33,7 +33,7 @@ Every single tab starts with the **exact same Deep Espresso (`#1E1512`) top head
   1. **Home** — `house.svg`
   2. **Market** — `market-stall.svg`
   3. **Classroom** — `graduation-cap.svg`
-  4. **Townsquare** — `megaphone.svg`
+  4. **Townsquare** — `kijiji-k.svg`
   5. **Workshop** — `wrench.svg`
   6. **Wallet** — `bitcoin.svg` *(sovereign non-custodial wallet for **all** members)*
   7. **Settings** — `gear.svg`

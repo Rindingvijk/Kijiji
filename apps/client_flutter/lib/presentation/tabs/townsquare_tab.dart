@@ -78,6 +78,9 @@ class TownsquareTabBody extends StatelessWidget {
     this.onOpenGroupChat,
     this.onJoinGroup,
     this.zappingPostIds = const <String>{},
+    this.hydratedEngagement = const <String, TownsquareNoteEngagement>{},
+    this.hydratedQuotedNotes = const <String, QuotedNotePreview>{},
+    this.onOpenQuotedNote,
   });
 
   final AppRuntimeFacade? facade;
@@ -124,6 +127,9 @@ class TownsquareTabBody extends StatelessWidget {
   final ValueChanged<ChatGroupModel>? onOpenGroupChat;
   final ValueChanged<ChatGroupModel>? onJoinGroup;
   final Set<String> zappingPostIds;
+  final Map<String, TownsquareNoteEngagement> hydratedEngagement;
+  final Map<String, QuotedNotePreview> hydratedQuotedNotes;
+  final ValueChanged<QuotedNotePreview>? onOpenQuotedNote;
 
   String? get _allowedBlossomOrigin =>
       scope == TownsquareScope.international ? null : activeBlossomOriginUrl;
@@ -1397,10 +1403,69 @@ class TownsquareTabBody extends StatelessWidget {
     final Set<String> renderedImageUrls = directExternalImages
         .map((SanitizedExternalUrl u) => u.url)
         .toSet();
-    final String rawDisplayBody = post.isInternational
+    final List<String> quotedIds = <String>[];
+    final Set<String> seenQuotedIds = <String>{};
+    for (final String qid in <String>[
+      ...post.quotedEventIds,
+      ...ExternalMediaLinkSanitizer.extractQuotedEventIds(post.body),
+    ]) {
+      final String norm = qid.trim().toLowerCase();
+      if (norm.isNotEmpty && seenQuotedIds.add(norm)) {
+        quotedIds.add(norm);
+      }
+    }
+    final bool hasQuoteRef = quotedIds.isNotEmpty ||
+        ExternalMediaLinkSanitizer.hasQuotedEntityToken(post.body);
+    QuotedNotePreview? resolvedQuotePreview;
+    TownsquarePostItem? matchedLocalQuotedPost;
+    for (final String qid in quotedIds) {
+      final QuotedNotePreview? hydratedQuote = hydratedQuotedNotes[qid];
+      if (hydratedQuote != null) {
+        resolvedQuotePreview = hydratedQuote;
+        break;
+      }
+      for (final TownsquarePostItem candidate in posts) {
+        if (candidate.id.trim().toLowerCase() == qid &&
+            candidate.id != post.id) {
+          matchedLocalQuotedPost = candidate;
+          resolvedQuotePreview = QuotedNotePreview(
+            eventId: candidate.id,
+            pubkey: candidate.authorPubkey ?? '',
+            authorName: candidate.authorName,
+            contentPreview: candidate.body,
+            createdAtUnix: candidate.createdAtUnix,
+          );
+          break;
+        }
+      }
+      if (resolvedQuotePreview != null) break;
+    }
+
+    final TownsquareNoteEngagement? hydratedMetrics =
+        hydratedEngagement[post.id] ??
+            hydratedEngagement[post.id.trim().toLowerCase()];
+    final int displayRepliesCount = hydratedMetrics != null &&
+            hydratedMetrics.replyCount > post.repliesCount
+        ? hydratedMetrics.replyCount
+        : post.repliesCount;
+    final int displayRepostsCount = hydratedMetrics != null &&
+            hydratedMetrics.repostCount > post.repostsCount
+        ? hydratedMetrics.repostCount
+        : post.repostsCount;
+    final int displayLikesCount =
+        hydratedMetrics != null && hydratedMetrics.likeCount > post.likesCount
+            ? hydratedMetrics.likeCount
+            : post.likesCount;
+    final int displayZapsSats = hydratedMetrics != null &&
+            hydratedMetrics.zapTotalSats > post.zapsSats
+        ? hydratedMetrics.zapTotalSats
+        : post.zapsSats;
+
+    final String rawDisplayBody = (post.isInternational || hasQuoteRef)
         ? ExternalMediaLinkSanitizer.formatReadablePostBody(
             post.body,
             renderedImageUrls: renderedImageUrls,
+            stripQuoteEntities: true,
           )
         : post.body;
     final ({String? headline, String body}) articleFormatted =
@@ -1957,24 +2022,25 @@ class TownsquareTabBody extends StatelessWidget {
             const SizedBox(height: 8),
           ],
 
-          // Tappable post body -> opens Thread sheet
+          // Tappable post body -> opens Thread sheet, clamped to 8 lines with >= 44dp Show more/less (`R-14`, `DC-SJ-05`)
           if (displayBody.isNotEmpty)
-            InkWell(
-              key: Key('post_card_tap_${post.id}'),
-              onTap: onOpenThread != null ? () => onOpenThread!(post) : null,
-              borderRadius: BorderRadius.circular(10),
-              child: SizedBox(
-                width: double.infinity,
-                child: Text(
-                  displayBody,
-                  style: const TextStyle(
-                    fontSize: 13.5,
-                    height: 1.42,
-                    color: KijijiTokens.inkPrimary,
-                  ),
-                ),
-              ),
+            _ExpandablePostBody(
+              postId: post.id,
+              body: displayBody,
+              language: language,
+              onTapBody: onOpenThread != null ? () => onOpenThread!(post) : null,
             ),
+
+          // Borderless Warm Paper Quote Card (`max_quote_depth = 1`, `R-14`, `DC-SJ-05`)
+          if (hasQuoteRef) ...<Widget>[
+            const SizedBox(height: 8),
+            _buildQuotedNoteCard(
+              context,
+              postId: post.id,
+              preview: resolvedQuotePreview,
+              matchedLocalPost: matchedLocalQuotedPost,
+            ),
+          ],
 
           // Tappable #hashtag chips
           if (hashtags.isNotEmpty) ...<Widget>[
@@ -2136,7 +2202,7 @@ class TownsquareTabBody extends StatelessWidget {
                     _PostActionChip(
                       key: Key('reply_post_${post.id}'),
                       icon: StiftIconId.chatBubble,
-                      label: '${post.repliesCount}',
+                      label: '$displayRepliesCount',
                       onTap: onOpenThread != null
                           ? () => onOpenThread!(post)
                           : () {},
@@ -2151,7 +2217,7 @@ class TownsquareTabBody extends StatelessWidget {
                         labelColor: post.isRepostedByMe
                             ? KijijiTokens.statusPositiveInk
                             : KijijiTokens.inkSecondary,
-                        label: '${post.repostsCount}',
+                        label: '$displayRepostsCount',
                         onTap: onRepostPost != null
                             ? () => onRepostPost!(post)
                             : () {},
@@ -2166,7 +2232,7 @@ class TownsquareTabBody extends StatelessWidget {
                         labelColor: post.isLikedByMe
                             ? KijijiTokens.accentBitcoinInk
                             : KijijiTokens.inkSecondary,
-                        label: '${post.likesCount}',
+                        label: '$displayLikesCount',
                         onTap: onLikePost != null
                             ? () => onLikePost!(post)
                             : () {},
@@ -2175,11 +2241,14 @@ class TownsquareTabBody extends StatelessWidget {
                       key: Key('zap_post_${post.id}'),
                       icon: StiftIconId.bolt,
                       iconColor: KijijiTokens.accentBitcoinInk,
-                      label: formatGroupedInt(post.zapsSats),
+                      label: formatGroupedInt(displayZapsSats),
                       isLoading: zappingPostIds.contains(post.id),
                       loadingLabel: AppStrings.t(language, 'sending'),
                       semanticLabel: AppStrings.t(language, 'zap_action_label')
-                          .replaceAll('{sats}', formatGroupedInt(post.zapsSats)),
+                          .replaceAll(
+                            '{sats}',
+                            formatGroupedInt(displayZapsSats),
+                          ),
                       onTapHint: AppStrings.t(language, 'zap_tap_hint'),
                       onLongPressHint: onLongPressZapPost != null
                           ? AppStrings.t(language, 'zap_long_press_hint')
@@ -2332,6 +2401,241 @@ class TownsquareTabBody extends StatelessWidget {
           ],
         ),
       ),
+    );
+  }
+
+  /// Borderless Warm Paper (`#F7F1E8`, `14px` radius) Quote Card (`max_quote_depth = 1`).
+  Widget _buildQuotedNoteCard(
+    BuildContext context, {
+    required String postId,
+    required QuotedNotePreview? preview,
+    TownsquarePostItem? matchedLocalPost,
+  }) {
+    if (preview == null) {
+      return Container(
+        key: Key('townsquare_quote_unavailable_$postId'),
+        width: double.infinity,
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        decoration: BoxDecoration(
+          color: KijijiTokens.surfacePaper,
+          borderRadius: BorderRadius.circular(14),
+        ),
+        child: Row(
+          children: <Widget>[
+            const KijijiStiftIcon(
+              StiftIconId.chatBubble,
+              size: 14,
+              color: KijijiTokens.inkMuted,
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                AppStrings.t(language, 'quoted_note_unavailable'),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                  color: KijijiTokens.inkMuted,
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    // Strictly `max_quote_depth = 1`: strip any nested quote entity tokens inside quoted body.
+    final String cleanPreviewText =
+        ExternalMediaLinkSanitizer.formatReadablePostBody(
+      preview.contentPreview,
+      stripQuoteEntities: true,
+    ).trim();
+    final String authorLabel = preview.authorName.trim().isNotEmpty
+        ? preview.authorName.trim()
+        : (preview.pubkey.length >= 12
+            ? '${preview.pubkey.substring(0, 6)}…${preview.pubkey.substring(preview.pubkey.length - 4)}'
+            : 'Neighbor');
+    final String initials = _initialsForName(authorLabel);
+    final String? timeLabel = preview.createdAtUnix > 0
+        ? formatFeedTimestamp(preview.createdAtUnix, nowUnix: nowUnix)
+        : null;
+
+    return Material(
+      color: KijijiTokens.surfacePaper,
+      borderRadius: BorderRadius.circular(14),
+      child: InkWell(
+        key: Key('townsquare_quote_card_$postId'),
+        borderRadius: BorderRadius.circular(14),
+        onTap: () {
+          if (matchedLocalPost != null && onOpenThread != null) {
+            onOpenThread!(matchedLocalPost);
+          } else if (onOpenQuotedNote != null) {
+            onOpenQuotedNote!(preview);
+          }
+        },
+        child: Padding(
+          padding: const EdgeInsets.all(11),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Row(
+                children: <Widget>[
+                  Container(
+                    width: 22,
+                    height: 22,
+                    decoration: const BoxDecoration(
+                      color: KijijiTokens.surfaceCappuccino,
+                      shape: BoxShape.circle,
+                    ),
+                    child: Center(
+                      child: Text(
+                        initials,
+                        style: const TextStyle(
+                          fontSize: 9.5,
+                          fontWeight: FontWeight.w800,
+                          color: KijijiTokens.surfaceEspresso,
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 7),
+                  Expanded(
+                    child: Text(
+                      authorLabel,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w800,
+                        color: KijijiTokens.inkPrimary,
+                      ),
+                    ),
+                  ),
+                  if (timeLabel != null && timeLabel.isNotEmpty) ...<Widget>[
+                    const SizedBox(width: 6),
+                    Text(
+                      timeLabel,
+                      style: const TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        color: KijijiTokens.inkMuted,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+              if (cleanPreviewText.isNotEmpty) ...<Widget>[
+                const SizedBox(height: 6),
+                Text(
+                  cleanPreviewText,
+                  maxLines: 3,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    height: 1.38,
+                    color: KijijiTokens.inkSecondary,
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Feed note body clamped to `maxLines: 8` with a `>= 44dp` localized
+/// `"Show more"` / `"Show less"` toggle (`R-14`, `DC-SJ-05`).
+class _ExpandablePostBody extends StatefulWidget {
+  const _ExpandablePostBody({
+    required this.postId,
+    required this.body,
+    required this.language,
+    this.onTapBody,
+  });
+
+  final String postId;
+  final String body;
+  final AppLanguage language;
+  final VoidCallback? onTapBody;
+
+  @override
+  State<_ExpandablePostBody> createState() => _ExpandablePostBodyState();
+}
+
+class _ExpandablePostBodyState extends State<_ExpandablePostBody> {
+  static const int _collapsedMaxLines = 8;
+  static const TextStyle _bodyStyle = TextStyle(
+    fontSize: 13.5,
+    height: 1.42,
+    color: KijijiTokens.inkPrimary,
+  );
+
+  bool _expanded = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final TextDirection textDir = Directionality.of(context);
+    final TextScaler textScaler = MediaQuery.textScalerOf(context);
+    final double estimatedWidth =
+        (MediaQuery.sizeOf(context).width - 72.0).clamp(180.0, 560.0);
+    final TextPainter painter = TextPainter(
+      text: TextSpan(text: widget.body, style: _bodyStyle),
+      maxLines: _collapsedMaxLines,
+      textDirection: textDir,
+      textScaler: textScaler,
+    )..layout(maxWidth: estimatedWidth);
+    final bool exceedsLimit = painter.didExceedMaxLines;
+    painter.dispose();
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: <Widget>[
+        InkWell(
+          key: Key('post_card_tap_${widget.postId}'),
+          onTap: widget.onTapBody,
+          borderRadius: BorderRadius.circular(10),
+          child: SizedBox(
+            width: double.infinity,
+            child: Text(
+              widget.body,
+              maxLines: _expanded ? null : _collapsedMaxLines,
+              overflow:
+                  _expanded ? TextOverflow.visible : TextOverflow.ellipsis,
+              style: _bodyStyle,
+            ),
+          ),
+        ),
+        if (exceedsLimit)
+          Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: TextButton(
+              key: Key('townsquare_expand_btn_${widget.postId}'),
+              onPressed: () => setState(() => _expanded = !_expanded),
+              style: TextButton.styleFrom(
+                foregroundColor: KijijiTokens.accentBitcoinInk,
+                minimumSize: const Size(44, 44),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 4,
+                  vertical: 8,
+                ),
+                tapTargetSize: MaterialTapTargetSize.padded,
+              ),
+              child: Text(
+                AppStrings.t(
+                  widget.language,
+                  _expanded ? 'show_less' : 'show_more',
+                ),
+                style: const TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+            ),
+          ),
+      ],
     );
   }
 }

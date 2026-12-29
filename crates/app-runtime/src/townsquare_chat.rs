@@ -9,12 +9,19 @@
 //! - Encrypted SQLite persistence under `NS_APP_STATE` (`townsquare_chat_v1`) and clean reset on `LockAndWipeSession` & community switch.
 
 use super::{
-    network::{read_bounded_staged_file, validate_staged_file_path, StagingFileCleanupGuard},
-    outbox::{MAX_FEED_EVENTS_IN_RAM, MAX_SYNC_WATERMARK_FUTURE_SKEW_SECS},
+    network::{
+        read_bounded_staged_file, validate_staged_file_path, StagingFileCleanupGuard,
+        TOWNSQUARE_ENGAGEMENT_MAX_EVENTS, TOWNSQUARE_ENGAGEMENT_MAX_EVENT_IDS,
+        TOWNSQUARE_ENGAGEMENT_MAX_QUOTED_IDS, TOWNSQUARE_ENGAGEMENT_MAX_RELAYS,
+    },
+    outbox::{
+        is_readable_public_international_note, MAX_FEED_EVENTS_IN_RAM,
+        MAX_SYNC_WATERMARK_FUTURE_SKEW_SECS,
+    },
     security::NS_APP_STATE,
-    stamp_trace, validate_pinned_community_blossom_url, zeroize_envelope, AppRuntime,
-    APP_STATE_KEY_TOWNSQUARE_CHAT, MAX_CHANNEL_H_LEN, MAX_PRIVATE_DM_BYTES,
-    MAX_TOWNSQUARE_POST_BYTES,
+    stamp_trace, validate_international_profile_media_url, validate_pinned_community_blossom_url,
+    zeroize_envelope, AppRuntime, APP_STATE_KEY_TOWNSQUARE_CHAT, MAX_CHANNEL_H_LEN,
+    MAX_PRIVATE_DM_BYTES, MAX_TOWNSQUARE_POST_BYTES,
 };
 use adapter_blossom_security::strip_image_metadata_strict;
 use adapter_relay_sync::http_client::{
@@ -1589,11 +1596,12 @@ impl AppRuntime {
     ) -> (BTreeMap<String, u64>, u64) {
         let mut counts: BTreeMap<String, u64> = BTreeMap::new();
 
-        // 1. 1-on-1 NIP-17 DMs (LOW-02: muted senders never bump unread counts!)
+        // 1. 1-on-1 NIP-17 DMs (LOW-02: muted senders & A-P0-2/SEC-SJ-10 classroom_progress envelopes never bump unread counts!)
         if let Ok(dms) = self.private_dms.lock() {
             for dm in dms.iter() {
                 if own_pk == Some(dm.sender_pubkey.as_str())
                     || state.muted_pubkeys.contains(&dm.sender_pubkey)
+                    || crate::is_classroom_progress_dm_envelope(&dm.content)
                 {
                     continue;
                 }
@@ -6372,6 +6380,532 @@ impl AppRuntime {
         }))
         .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))
     }
+
+    /// Batched, bounded Townsquare engagement (`kinds: [1, 6, 7, 9735]`) & quoted-note (`kind:1` + `kind:0`)
+    /// hydration (`ADR-0006` §19.3 #1, `R-10`, `R-14`, `SEC-SJ-06`, `0` new C-ABI exports):
+    /// - Caps `event_ids <= 40`, `quoted_event_ids <= 20`, `<= 5` relays, `<= 1_000` global events, `8 s` deadline.
+    /// - Pre-egress `NEG-01` firewall unconditionally drops any local private event ID before any `PublicInternational` REQ.
+    /// - Verifies BIP-340 sigs, Zero-GPS, `["-"]` drop on Public, scope-correct `kind:9735` anti-spoofing,
+    ///   Local `can_read_event` + muted/banned + Classroom `kind:30023` mutual exclusion, `max_quote_depth = 1`,
+    ///   `content_preview <= 280`, strict scope-bound `author_picture_url` validation, and `session_epoch` commit re-check!
+    pub(crate) fn hydrate_townsquare_engagement_inner(
+        &self,
+        scope: RelayScope,
+        raw_event_ids: &[String],
+        raw_quoted_ids: &[String],
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        self.ensure_authenticated_session(trace_id)?;
+        let epoch = self.session_epoch.load(Ordering::SeqCst);
+        let now = self.security.now_unix();
+        let own_pk = self.security.loaded_vault_pubkey(trace_id).ok();
+
+        let (active_comm, active_roles, known_priv_origins) = {
+            let g = self.communities.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            (g.active(), g.active_roles(), g.known_private_origins())
+        };
+        let known_priv_hosts = self.known_private_hosts_snapshot();
+
+        // Collect all local private event IDs for pre-egress `NEG-01` firewall on PublicInternational
+        let local_private_ids: HashSet<String> = if scope == RelayScope::PublicInternational {
+            let mut set = HashSet::new();
+            if let Ok(feed) = self.townsquare_feed.lock() {
+                for (sc, ev) in feed.iter() {
+                    if *sc == RelayScope::LocalCommunity {
+                        set.insert(ev.id.clone());
+                    }
+                }
+            }
+            if let Ok(cache) = self.cached_local_events.lock() {
+                for ev in cache.iter() {
+                    set.insert(ev.id.clone());
+                }
+            }
+            if let Ok(cls) = self.classroom.lock() {
+                for courses in cls.syllabi_by_community.values() {
+                    for ev in courses.values() {
+                        set.insert(ev.id.clone());
+                    }
+                }
+                for lessons in cls.lessons_by_community.values() {
+                    for ev in lessons.values() {
+                        set.insert(ev.id.clone());
+                    }
+                }
+            }
+            if let Ok(mk) = self.market_listings.lock() {
+                for item in mk.iter() {
+                    set.insert(item.id.clone());
+                }
+            }
+            set
+        } else {
+            HashSet::new()
+        };
+
+        let mut clean_event_ids: Vec<String> = Vec::new();
+        for raw in raw_event_ids {
+            let norm = raw.trim().to_ascii_lowercase();
+            if is_canonical_hex64(&norm)
+                && !local_private_ids.contains(&norm)
+                && !clean_event_ids.contains(&norm)
+            {
+                clean_event_ids.push(norm);
+                if clean_event_ids.len() >= TOWNSQUARE_ENGAGEMENT_MAX_EVENT_IDS {
+                    break;
+                }
+            }
+        }
+        let mut clean_quoted_ids: Vec<String> = Vec::new();
+        for raw in raw_quoted_ids {
+            let norm = raw.trim().to_ascii_lowercase();
+            if is_canonical_hex64(&norm)
+                && !local_private_ids.contains(&norm)
+                && !clean_quoted_ids.contains(&norm)
+            {
+                clean_quoted_ids.push(norm);
+                if clean_quoted_ids.len() >= TOWNSQUARE_ENGAGEMENT_MAX_QUOTED_IDS {
+                    break;
+                }
+            }
+        }
+
+        // Determine scope-strict target relays
+        let (target_relays, nip42_signer_opt) = match scope {
+            RelayScope::PublicInternational => {
+                let configured_pub = self
+                    .public_relays
+                    .lock()
+                    .map(|g| g.relay_urls.clone())
+                    .unwrap_or_default();
+                let priv_hosts: Vec<String> = known_priv_origins
+                    .iter()
+                    .filter_map(|o| {
+                        adapter_relay_sync::extract_canonical_wss_host_port(o, trace_id)
+                            .ok()
+                            .map(|(h, _)| h)
+                    })
+                    .collect();
+                let clean: Vec<String> = configured_pub
+                    .into_iter()
+                    .filter(|u| {
+                        adapter_relay_sync::validate_public_wss_url(u, trace_id).is_ok()
+                            && adapter_relay_sync::extract_canonical_wss_host_port(u, trace_id)
+                                .ok()
+                                .is_some_and(|(h, _)| !priv_hosts.contains(&h))
+                    })
+                    .take(TOWNSQUARE_ENGAGEMENT_MAX_RELAYS)
+                    .collect();
+                (clean, None)
+            }
+            RelayScope::LocalCommunity => {
+                if active_comm.community_id.is_empty() || active_comm.relay_url.is_empty() {
+                    (Vec::new(), None)
+                } else {
+                    (
+                        vec![active_comm.relay_url.clone()],
+                        Some(self.make_nip42_signer(trace_id)),
+                    )
+                }
+            }
+        };
+
+        // Fetch batched wire engagement & quoted notes when target relays are configured
+        let wire_batch = if !target_relays.is_empty()
+            && (!clean_event_ids.is_empty() || !clean_quoted_ids.is_empty())
+        {
+            let cancel_rx = self.cancel_tx.subscribe();
+            self.ensure_epoch_unchanged(epoch, trace_id)?;
+            let net = Arc::clone(&self.network);
+            let relays_owned = target_relays;
+            let priv_owned = known_priv_origins.clone();
+            let ev_ids_owned = clean_event_ids.clone();
+            let q_ids_owned = clean_quoted_ids.clone();
+            let tid = trace_id.to_string();
+            self.run_async(trace_id, async move {
+                net.fetch_townsquare_engagement_batch(
+                    scope,
+                    &relays_owned,
+                    &priv_owned,
+                    &ev_ids_owned,
+                    &q_ids_owned,
+                    nip42_signer_opt,
+                    cancel_rx,
+                    &tid,
+                )
+                .await
+            })
+            .unwrap_or_default()
+        } else {
+            super::network::TownsquareEngagementWireBatch::default()
+        };
+
+        // SEC-SJ-06: Re-verify `session_epoch` strictly BEFORE committing any hydrated data!
+        self.ensure_epoch_unchanged(epoch, trace_id)?;
+
+        let clean_event_set: HashSet<&str> =
+            clean_event_ids.iter().map(String::as_str).collect();
+        let clean_quoted_set: HashSet<&str> =
+            clean_quoted_ids.iter().map(String::as_str).collect();
+        let max_created_at = now.saturating_add(MAX_SYNC_WATERMARK_FUTURE_SKEW_SECS);
+
+        let (muted_pubkeys, hidden_post_ids, local_policy_opt) = {
+            let st = self.townsquare_chat.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            let pol = if scope == RelayScope::LocalCommunity {
+                Some(self.build_channel_acl_policy(
+                    &active_comm.community_id,
+                    active_comm.role,
+                    own_pk.as_deref(),
+                    &st,
+                ))
+            } else {
+                None
+            };
+            (st.muted_pubkeys.clone(), st.hidden_post_ids.clone(), pol)
+        };
+
+        // Process remote engagement events (strictly <= 1_000, BIP-340 + scope + ACL verified)
+        for ev in wire_batch
+            .engagement_events
+            .into_iter()
+            .take(TOWNSQUARE_ENGAGEMENT_MAX_EVENTS)
+        {
+            if !is_canonical_hex64(&ev.id)
+                || !is_canonical_hex64(&ev.pubkey)
+                || ev.created_at > max_created_at
+            {
+                continue;
+            }
+            if verify_nostr_event_signature(&ev, trace_id).is_err()
+                || enforce_zero_gps_on_event(&ev, trace_id).is_err()
+            {
+                continue;
+            }
+            match scope {
+                RelayScope::PublicInternational => {
+                    if ev.has_nip70_protected_tag() || ev.first_tag_value("h").is_some() {
+                        continue;
+                    }
+                    if ev
+                        .tag_values("e")
+                        .iter()
+                        .any(|eid| local_private_ids.contains(&eid.to_ascii_lowercase()))
+                    {
+                        continue;
+                    }
+                }
+                RelayScope::LocalCommunity => {
+                    if ev.kind != KIND_ZAP_RECEIPT && !ev.has_nip70_protected_tag() {
+                        continue;
+                    }
+                    if muted_pubkeys.contains(&ev.pubkey) || hidden_post_ids.contains(&ev.id) {
+                        continue;
+                    }
+                    if let Some(ref pol) = local_policy_opt {
+                        if !can_read_event(&ev, &active_roles, pol) {
+                            continue;
+                        }
+                    }
+                }
+            }
+            let targets_requested = ev
+                .tag_values("e")
+                .iter()
+                .any(|eid| clean_event_set.contains(eid.to_ascii_lowercase().as_str()));
+            if !targets_requested && ev.kind != KIND_ZAP_RECEIPT {
+                continue;
+            }
+
+            match ev.kind {
+                1 => {
+                    if scope == RelayScope::PublicInternational
+                        && !is_readable_public_international_note(&ev)
+                    {
+                        continue;
+                    }
+                    let _ = self.ingest_synced_reply_kind1(scope, &ev, trace_id);
+                }
+                KIND_REPOST => {
+                    let _ = self.ingest_synced_repost_kind6(scope, &ev, trace_id);
+                }
+                KIND_REACTION => {
+                    let _ = self.ingest_synced_reaction_kind7(scope, &ev, trace_id);
+                }
+                KIND_ZAP_RECEIPT => {
+                    let _ = self.ingest_synced_zap_receipt_9735(scope, &ev, trace_id);
+                }
+                _ => {}
+            }
+        }
+
+        // Build scope-isolated temporary author metadata lookup from verified `kind:0` batch
+        let mut fetched_quoted_profiles: BTreeMap<String, (String, Option<String>)> =
+            BTreeMap::new();
+        for prof_ev in wire_batch
+            .quoted_author_profiles
+            .into_iter()
+            .take(TOWNSQUARE_ENGAGEMENT_MAX_QUOTED_IDS)
+        {
+            if prof_ev.kind != 0
+                || !is_canonical_hex64(&prof_ev.pubkey)
+                || verify_nostr_event_signature(&prof_ev, trace_id).is_err()
+                || enforce_zero_gps_on_event(&prof_ev, trace_id).is_err()
+            {
+                continue;
+            }
+            if scope == RelayScope::PublicInternational && prof_ev.has_nip70_protected_tag() {
+                continue;
+            }
+            if scope == RelayScope::LocalCommunity && !prof_ev.has_nip70_protected_tag() {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&prof_ev.content) else {
+                continue;
+            };
+            let Some(obj) = val.as_object() else {
+                continue;
+            };
+            let raw_name = obj
+                .get("display_name")
+                .or_else(|| obj.get("name"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.chars().count() <= 64
+                        && !has_forbidden_control_or_bidi(s, false)
+                        && reject_raw_html_or_script(s, trace_id).is_ok()
+                })
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("{}…", &prof_ev.pubkey[..8]));
+            let raw_pic = obj
+                .get("picture")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let validated_pic = match (scope, raw_pic) {
+                (RelayScope::PublicInternational, Some(u)) => {
+                    validate_international_profile_media_url(u, &known_priv_hosts, trace_id)
+                }
+                (RelayScope::LocalCommunity, Some(u)) => {
+                    validate_pinned_community_blossom_url(u, &active_comm.blossom_url, trace_id)
+                }
+                (_, None) => None,
+            };
+            fetched_quoted_profiles.insert(prof_ev.pubkey.clone(), (raw_name, validated_pic));
+            let _ = self.ingest_synced_profile_metadata_kind0(scope, &prof_ev, trace_id);
+        }
+
+        // Gather candidate quoted notes strictly from `wire_batch.quoted_notes` + scope-matching local RAM feed
+        let mut candidate_quotes: Vec<NostrEventEnvelope> = wire_batch.quoted_notes;
+        if let Ok(feed) = self.townsquare_feed.lock() {
+            for (sc, ev) in feed.iter() {
+                if *sc == scope
+                    && ev.kind == 1
+                    && clean_quoted_set.contains(ev.id.as_str())
+                    && !candidate_quotes.iter().any(|existing| existing.id == ev.id)
+                {
+                    candidate_quotes.push(ev.clone());
+                }
+            }
+        }
+
+        // Project strictly validated quoted notes (`max_quote_depth = 1`, `<= 280` chars plain text)
+        let mut quoted_notes: BTreeMap<String, QuotedNoteSummaryDto> = BTreeMap::new();
+        {
+            let p_guard = self.profiles.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            for q_ev in candidate_quotes {
+                if quoted_notes.len() >= TOWNSQUARE_ENGAGEMENT_MAX_QUOTED_IDS {
+                    break;
+                }
+                if q_ev.kind != 1
+                    || !clean_quoted_set.contains(q_ev.id.as_str())
+                    || quoted_notes.contains_key(&q_ev.id)
+                    || !is_canonical_hex64(&q_ev.pubkey)
+                    || q_ev.created_at > max_created_at
+                {
+                    continue;
+                }
+                if verify_nostr_event_signature(&q_ev, trace_id).is_err()
+                    || enforce_zero_gps_on_event(&q_ev, trace_id).is_err()
+                    || reject_raw_html_or_script(&q_ev.content, trace_id).is_err()
+                    || has_forbidden_control_or_bidi(&q_ev.content, true)
+                {
+                    continue;
+                }
+                match scope {
+                    RelayScope::PublicInternational => {
+                        if q_ev.has_nip70_protected_tag()
+                            || q_ev.first_tag_value("h").is_some()
+                            || !is_readable_public_international_note(&q_ev)
+                        {
+                            continue;
+                        }
+                    }
+                    RelayScope::LocalCommunity => {
+                        if !q_ev.has_nip70_protected_tag()
+                            || muted_pubkeys.contains(&q_ev.pubkey)
+                            || hidden_post_ids.contains(&q_ev.id)
+                        {
+                            continue;
+                        }
+                        if let Some(ref pol) = local_policy_opt {
+                            if !can_read_event(&q_ev, &active_roles, pol) {
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                // Resolve author name + strictly scope-validated avatar URL (`NEG-01`, `SEC-SJ-06`)
+                let (author_name, author_picture_url) =
+                    if let Some((n, pic)) = fetched_quoted_profiles.get(&q_ev.pubkey) {
+                        (n.clone(), pic.clone())
+                    } else {
+                        match scope {
+                            RelayScope::PublicInternational => {
+                                if let Some(rec) = p_guard.international_profiles.get(&q_ev.pubkey)
+                                {
+                                    let name = if !rec.display_name.trim().is_empty() {
+                                        rec.display_name.clone()
+                                    } else if !rec.name.trim().is_empty() {
+                                        rec.name.clone()
+                                    } else {
+                                        format!("{}…", &q_ev.pubkey[..8])
+                                    };
+                                    let pic = rec.picture.as_deref().and_then(|u| {
+                                        validate_international_profile_media_url(
+                                            u,
+                                            &known_priv_hosts,
+                                            trace_id,
+                                        )
+                                    });
+                                    (name, pic)
+                                } else {
+                                    (format!("{}…", &q_ev.pubkey[..8]), None)
+                                }
+                            }
+                            RelayScope::LocalCommunity => {
+                                if let Some(rec) = p_guard.synced_by_pubkey.get(&q_ev.pubkey) {
+                                    let name = if !rec.display_name.trim().is_empty() {
+                                        rec.display_name.clone()
+                                    } else if !rec.name.trim().is_empty() {
+                                        rec.name.clone()
+                                    } else {
+                                        format!("{}…", &q_ev.pubkey[..8])
+                                    };
+                                    let pic = rec.picture.as_deref().and_then(|u| {
+                                        validate_pinned_community_blossom_url(
+                                            u,
+                                            &active_comm.blossom_url,
+                                            trace_id,
+                                        )
+                                    });
+                                    (name, pic)
+                                } else {
+                                    (format!("{}…", &q_ev.pubkey[..8]), None)
+                                }
+                            }
+                        }
+                    };
+
+                let content_preview: String = q_ev.content.trim().chars().take(280).collect();
+                quoted_notes.insert(
+                    q_ev.id.clone(),
+                    QuotedNoteSummaryDto {
+                        event_id: q_ev.id,
+                        pubkey: q_ev.pubkey,
+                        author_name,
+                        author_picture_url,
+                        content_preview,
+                        created_at: q_ev.created_at,
+                    },
+                );
+            }
+        }
+
+        // Project scope-isolated engagement counts for all requested `clean_event_ids`
+        let mut engagement: BTreeMap<String, TownsquareEngagementCountsDto> = BTreeMap::new();
+        {
+            let st = self.townsquare_chat.lock().map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+            })?;
+            let zap_map = match scope {
+                RelayScope::LocalCommunity => &st.zap_totals_sats_local,
+                RelayScope::PublicInternational => &st.zap_totals_sats_public,
+            };
+            for eid in &clean_event_ids {
+                let reply_count = st
+                    .townsquare_replies
+                    .get(eid)
+                    .map(|list| {
+                        list.iter()
+                            .filter(|(sc, ev)| {
+                                *sc == scope && !st.muted_pubkeys.contains(&ev.pubkey)
+                            })
+                            .count() as u64
+                    })
+                    .unwrap_or(0);
+                let repost_count = st.repost_counts.get(eid).copied().unwrap_or(0);
+                let like_count = st.like_counts.get(eid).copied().unwrap_or(0);
+                let zap_total_sats = zap_map.get(eid).copied().unwrap_or(0);
+                engagement.insert(
+                    eid.clone(),
+                    TownsquareEngagementCountsDto {
+                        reply_count,
+                        repost_count,
+                        like_count,
+                        zap_total_sats,
+                    },
+                );
+            }
+        }
+
+        let scope_str = match scope {
+            RelayScope::LocalCommunity => "local_community",
+            RelayScope::PublicInternational => "public_international",
+        };
+        serde_json::to_string(&HydrateTownsquareEngagementResponseDto {
+            scope: scope_str.to_string(),
+            engagement,
+            quoted_notes,
+        })
+        .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))
+    }
+}
+
+/// Per-note aggregated engagement counts returned by `HydrateTownsquareEngagement` (`ADR-0006` §19.3 #1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TownsquareEngagementCountsDto {
+    pub reply_count: u64,
+    pub repost_count: u64,
+    pub like_count: u64,
+    pub zap_total_sats: u64,
+}
+
+/// Validated depth-1 quoted note summary returned by `HydrateTownsquareEngagement` (`ADR-0006` §19.3 #1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotedNoteSummaryDto {
+    pub event_id: String,
+    pub pubkey: String,
+    pub author_name: String,
+    pub author_picture_url: Option<String>,
+    pub content_preview: String,
+    pub created_at: i64,
+}
+
+/// Wire response DTO for `RuntimeCommand::HydrateTownsquareEngagement` (`ADR-0006` §19.3 #1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HydrateTownsquareEngagementResponseDto {
+    pub scope: String,
+    pub engagement: BTreeMap<String, TownsquareEngagementCountsDto>,
+    pub quoted_notes: BTreeMap<String, QuotedNoteSummaryDto>,
 }
 
 #[cfg(test)]

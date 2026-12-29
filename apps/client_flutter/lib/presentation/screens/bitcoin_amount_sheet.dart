@@ -10,12 +10,14 @@
 ///
 /// Strictly Tier 3 (`DAG-03`): ZERO `dart:ffi` or `lib/core/security/` imports.
 
-import 'dart:convert' show jsonDecode;
+import 'dart:convert' show jsonDecode, utf8;
+import 'dart:typed_data';
 
 import 'package:flutter/services.dart'
     show
         Clipboard,
         ClipboardData,
+        HapticFeedback,
         KeyDownEvent,
         LogicalKeyboardKey;
 import 'package:material_ui/material_ui.dart';
@@ -30,6 +32,7 @@ import '../widgets/rounded_sheet.dart';
 import '../widgets/spark_network_badge.dart';
 import '../widgets/stift_icon.dart';
 import 'customer_pos_display_screen.dart';
+import 'wallet_contacts_sheet.dart';
 import 'wallet_receipt_sheet.dart';
 
 enum BitcoinAmountSheetMode { send, receive, marketPay, profileZap, shopPos }
@@ -247,6 +250,11 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   String? _quoteErrorTraceId;
   int _quoteRequestEpoch = 0;
   bool _confirmedDustExitWarning = false;
+
+  // Sprint J (`R-05`, `R-13`): Non-blocking send state & hardware biometric PIN state
+  bool _isSendingPayment = false;
+  bool _biometricPinEnrolled = false;
+  bool _biometricPinInvalidated = false;
 
   AppLanguage get _lang => resolveAppLanguage(context, widget.language);
 
@@ -472,9 +480,17 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
     _memoController =
         TextEditingController(text: widget.itemTitle?.trim() ?? '');
     _rawInput = _initialInputFromSats(widget.initialAmountSats);
+    // R-01 (`DC-SJ-04`): Always-visible top "To:" bar on editable Send sheets.
+    _showRecipientEditor =
+        widget.mode == BitcoinAmountSheetMode.send && !widget.lockAmountToInvoice;
     if (widget.mode == BitcoinAmountSheetMode.send &&
         _recipientController.text.trim().isNotEmpty) {
       _reclassifySmartSendTarget(_recipientController.text);
+    }
+    _biometricPinInvalidated =
+        BiometricAuthBridge.shared.hasInvalidationNotice(widget.walletSlot);
+    if (!widget.facade.isWebSurface) {
+      _probeBiometricPinEnrollment().ignore();
     }
     if (_receiveTab == _ReceiveRailTab.onChain) {
       _ensureOnChainReceiveAddressLoaded();
@@ -482,6 +498,100 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
       _ensureSparkReceiveAddressLoaded();
     }
     _schedulePaymentQuoteIfEligible();
+  }
+
+  Future<void> _probeBiometricPinEnrollment() async {
+    final bool avail = await BiometricAuthBridge.shared
+        .isBiometricAvailable(isWebSurface: widget.facade.isWebSurface);
+    if (!avail || !mounted) return;
+    final bool enrolled = await BiometricAuthBridge.shared
+        .hasEnrolledBiometricPin(
+      slot: widget.walletSlot,
+      isWebSurface: widget.facade.isWebSurface,
+    );
+    if (!mounted) return;
+    setState(() {
+      _biometricPinEnrolled = enrolled;
+      _biometricPinInvalidated =
+          BiometricAuthBridge.shared.hasInvalidationNotice(widget.walletSlot);
+    });
+  }
+
+  Future<void> _pasteRecipientFromClipboard() async {
+    try {
+      final ClipboardData? data = await Clipboard.getData(Clipboard.kTextPlain);
+      final String pasted = (data?.text ?? '').trim();
+      if (!mounted || pasted.isEmpty) return;
+      setState(() {
+        _clearPendingPayoutConfirmation();
+        _recipientController.text = pasted;
+        _selectedContactPubkey = null;
+        _selectedContactPayoutUpdatedAtUnix = null;
+        _errorMessage = null;
+        _errorTraceId = null;
+        _reclassifySmartSendTarget(pasted);
+        _invalidateQuoteAndDustConfirmation();
+      });
+    } on Object {
+      // Clipboard unavailable in headless hosts.
+    }
+  }
+
+  Future<void> _scanPaymentQr() async {
+    final QrScanResult scan =
+        await QrScannerBridge.shared.scanQr(QrScanMode.payment);
+    if (!mounted) return;
+    if (scan.isCancelled) return;
+    if (!scan.isSuccess || scan.payload == null || scan.payload!.isEmpty) {
+      setState(() {
+        _errorMessage = friendlyWalletErrorMessage(
+          _lang,
+          scan.errorCode ?? 'QR_PAYLOAD_REJECTED',
+        );
+        _errorTraceId = null;
+      });
+      _recipientFocus.requestFocus();
+      return;
+    }
+    final String scanned = scan.payload!.trim();
+    setState(() {
+      _clearPendingPayoutConfirmation();
+      _recipientController.text = scanned;
+      _selectedContactPubkey = null;
+      _selectedContactPayoutUpdatedAtUnix = null;
+      _errorMessage = null;
+      _errorTraceId = null;
+      _reclassifySmartSendTarget(scanned);
+      _invalidateQuoteAndDustConfirmation();
+    });
+  }
+
+  Future<void> _openNeighborsPicker() async {
+    await showWalletContactsSheet(
+      context: context,
+      facade: widget.facade,
+      onPayContact: (WalletContactItem contact) {
+        if (!mounted) return;
+        final UserProfileModel? contactProfile = contact.pubkey != null
+            ? widget.facade.loadPublicProfile(contact.pubkey!)
+            : null;
+        setState(() {
+          _clearPendingPayoutConfirmation();
+          _recipientController.text = contact.lud16;
+          _reclassifySmartSendTarget(contact.lud16);
+          _selectedContactPubkey = contact.pubkey;
+          _selectedContactPayoutUpdatedAtUnix =
+              contactProfile?.payoutTargetUpdatedAtUnix;
+          _errorMessage = null;
+          _errorTraceId = null;
+          _invalidateQuoteAndDustConfirmation();
+        });
+      },
+      onOpenProfile: (_) {},
+      onContactsChanged: () {
+        if (mounted) setState(() {});
+      },
+    );
   }
 
   @override
@@ -874,7 +984,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   }
 
   bool get _canSubmit {
-    if (_isOutagePaused || _isLoadingQuote) return false;
+    if (_isSendingPayment || _isOutagePaused || _isLoadingQuote) return false;
     if (_currentAmountSats <= 0) return false;
     if (_isSendLike && _effectiveRecipientTarget.isEmpty) {
       return false;
@@ -913,6 +1023,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   }
 
   Future<void> _submitAction() async {
+    if (_isSendingPayment) return;
     // Capture and immediately consume any single-use target-bound confirmation digest
     // so it can NEVER linger across retries or recipient edits (`SEC-P4S6-SPEC-04`).
     final String? confirmedHash = _confirmedTargetSha256;
@@ -1051,39 +1162,54 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
           }
         }
 
-        if (widget.mode == BitcoinAmountSheetMode.profileZap &&
-            effectiveMerchantPubkey != null &&
-            effectiveMerchantPubkey.isNotEmpty) {
-          final String effectiveScope = widget.zapScope ?? 'LOCAL_COMMUNITY';
-          res = widget.facade.sendNip57Zap(
-            recipientPubkey: effectiveMerchantPubkey,
-            recipientLud16: target,
-            amountSats: sats,
-            scope: effectiveScope,
-            originScope: widget.zapOriginScope ?? effectiveScope,
-            targetEventId: widget.zapTargetEventId,
-            targetAddress: widget.zapTargetAddress,
-            channelScope: widget.zapChannelScope,
-            comment: memo,
-            isShopSlot: _isShopSlotActive,
-            relayPayoutTargetUpdatedAtUnix: effectiveRelayUpdatedAt,
-            confirmedTargetSha256: confirmedHash,
-            maxFeeSats: quote?.recommendedMaxFeeSats,
-          );
-        } else {
-          res = widget.facade.executeSendPayment(
-            target,
-            sats,
-            memo: memo,
-            merchantPubkey: effectiveMerchantPubkey,
-            relayPayoutTargetUpdatedAtUnix: effectiveRelayUpdatedAt,
-            confirmedTargetSha256: confirmedHash,
-            slot: widget.walletSlot,
-            confirmedShopWallet: _isShopSlotActive ? _confirmedShopWallet : false,
-            maxFeeSats: quote?.recommendedMaxFeeSats,
-            confirmedDustExitWarning: _confirmedDustExitWarning,
-          );
+        setState(() {
+          _isSendingPayment = true;
+          _errorMessage = null;
+          _errorTraceId = null;
+        });
+        try {
+          if (widget.mode == BitcoinAmountSheetMode.profileZap &&
+              effectiveMerchantPubkey != null &&
+              effectiveMerchantPubkey.isNotEmpty) {
+            final String effectiveScope = widget.zapScope ?? 'LOCAL_COMMUNITY';
+            res = await widget.facade.sendNip57ZapAsync(
+              recipientPubkey: effectiveMerchantPubkey,
+              recipientLud16: target,
+              amountSats: sats,
+              scope: effectiveScope,
+              originScope: widget.zapOriginScope ?? effectiveScope,
+              targetEventId: widget.zapTargetEventId,
+              targetAddress: widget.zapTargetAddress,
+              channelScope: widget.zapChannelScope,
+              comment: memo,
+              isShopSlot: _isShopSlotActive,
+              relayPayoutTargetUpdatedAtUnix: effectiveRelayUpdatedAt,
+              confirmedTargetSha256: confirmedHash,
+              maxFeeSats: quote?.recommendedMaxFeeSats,
+            );
+          } else {
+            res = await widget.facade.executeSendPaymentAsync(
+              target,
+              sats,
+              memo: memo,
+              merchantPubkey: effectiveMerchantPubkey,
+              relayPayoutTargetUpdatedAtUnix: effectiveRelayUpdatedAt,
+              confirmedTargetSha256: confirmedHash,
+              slot: widget.walletSlot,
+              confirmedShopWallet:
+                  _isShopSlotActive ? _confirmedShopWallet : false,
+              maxFeeSats: quote?.recommendedMaxFeeSats,
+              confirmedDustExitWarning: _confirmedDustExitWarning,
+            );
+          }
+        } finally {
+          if (mounted) {
+            setState(() => _isSendingPayment = false);
+          } else {
+            _isSendingPayment = false;
+          }
         }
+        if (!mounted) return;
         break;
       case BitcoinAmountSheetMode.receive:
         res = widget.facade.createReceiveInvoice(
@@ -1216,19 +1342,22 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
 
   Future<void> _submitSpendPin() async {
     final String enteredPin = _spendPinController.text.trim();
-    if (enteredPin.isEmpty) {
+    if (!isValidSpendPinFormat(enteredPin)) {
       setState(() {
-        _errorMessage = 'Enter your Spend PIN to unlock sending.';
+        _errorMessage = 'Enter your Spend PIN (4 to 12 digits).';
         _errorTraceId = null;
       });
       return;
     }
+    final Uint8List pinBytes = Uint8List.fromList(utf8.encode(enteredPin));
     late final WalletOperationResult unlockRes;
     try {
-      unlockRes = _isShopSlotActive
-          ? widget.facade.unlockShopSpendPin(enteredPin)
-          : widget.facade.unlockSpendPin(enteredPin);
+      unlockRes = widget.facade.unlockSpendPinBytes(
+        pinBytes,
+        slot: _isShopSlotActive ? ProfileSlot.shop : ProfileSlot.personal,
+      );
     } finally {
+      AppRuntimeFacade.zeroizeByteBuffer(pinBytes);
       _spendPinController.clear();
     }
     if (!unlockRes.success) {
@@ -1249,13 +1378,112 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
     }
   }
 
+  Future<void> _unlockSpendPinWithBiometrics() async {
+    final ProfileSlot slot =
+        _isShopSlotActive ? ProfileSlot.shop : ProfileSlot.personal;
+    final BiometricActionResult bio = await BiometricAuthBridge.shared
+        .unlockSlotWithBiometrics(
+      facade: widget.facade,
+      slot: slot,
+    );
+    if (!mounted) return;
+    if (bio.success) {
+      _spendPinController.clear();
+      setState(() {
+        _awaitingPin = false;
+        _errorMessage = null;
+        _errorTraceId = null;
+      });
+      await _submitAction();
+      if (mounted && !_awaitingPin) {
+        _releasePinSensitiveLock();
+      }
+      return;
+    }
+    setState(() {
+      if (bio.invalidated) {
+        _biometricPinEnrolled = false;
+        _biometricPinInvalidated = true;
+      } else if (!bio.cancelled) {
+        _errorMessage = friendlyWalletErrorMessage(_lang, bio.errorCode);
+      }
+    });
+  }
+
+  void _appendInlinePinDigit(int digit) {
+    final String current = _spendPinController.text;
+    if (current.length >= 12) return;
+    HapticFeedback.selectionClick().ignore();
+    setState(() {
+      _spendPinController.text = '$current$digit';
+      _errorMessage = null;
+      _errorTraceId = null;
+    });
+  }
+
+  void _backspaceInlinePinDigit() {
+    final String current = _spendPinController.text;
+    if (current.isEmpty) return;
+    HapticFeedback.selectionClick().ignore();
+    setState(() {
+      _spendPinController.text = current.substring(0, current.length - 1);
+      _errorMessage = null;
+      _errorTraceId = null;
+    });
+  }
+
+  Widget _buildInlinePinKey({
+    required Key key,
+    required String label,
+    required VoidCallback? onTap,
+    Widget? child,
+  }) {
+    return Expanded(
+      child: Padding(
+        padding: const EdgeInsets.all(3),
+        child: Semantics(
+          button: true,
+          label: label,
+          child: Material(
+            color: KijijiTokens.surfaceCardWhite,
+            borderRadius: BorderRadius.circular(14),
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              key: key,
+              onTap: onTap,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 48, minWidth: 48),
+                child: Center(
+                  child: child ??
+                      Text(
+                        label,
+                        style: const TextStyle(
+                          fontSize: 20,
+                          fontWeight: FontWeight.w800,
+                          color: KijijiTokens.inkPrimary,
+                          fontFeatures: KijijiTokens.tabularFigures,
+                        ),
+                      ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildSpendPinUnlockCard() {
+    final int pinLen = _spendPinController.text.length;
+    final int dotCount = pinLen <= 6 ? 6 : pinLen;
+    final bool canConfirmPin = pinLen >= 4 && pinLen <= 12;
+
     return Container(
       key: const Key('amount_sheet_spend_pin_card'),
-      padding: const EdgeInsets.all(12),
+      padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
         color: KijijiTokens.surfacePaper,
-        borderRadius: BorderRadius.circular(16),
+        borderRadius: BorderRadius.circular(18),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1270,11 +1498,14 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
               const SizedBox(width: 6),
               Expanded(
                 child: Text(
-                  _isShopSlotActive
-                      ? 'Enter Shop Spend PIN'
-                      : 'Enter Spend PIN',
+                  AppStrings.t(
+                    _lang,
+                    _isShopSlotActive
+                        ? 'pin_numpad_shop_title'
+                        : 'pin_numpad_title',
+                  ),
                   style: const TextStyle(
-                    fontSize: 13.5,
+                    fontSize: 14,
                     fontWeight: FontWeight.w800,
                     color: KijijiTokens.inkPrimary,
                   ),
@@ -1292,27 +1523,184 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
               color: KijijiTokens.inkSecondary,
             ),
           ),
-          const SizedBox(height: 8),
-          TextField(
-            key: const Key('amount_sheet_spend_pin_input'),
-            controller: _spendPinController,
-            focusNode: _spendPinFocus,
-            obscureText: true,
-            autocorrect: false,
-            enableSuggestions: false,
-            autofocus: true,
-            keyboardType: TextInputType.number,
-            textInputAction: TextInputAction.done,
-            onSubmitted: (_) => _submitSpendPin().ignore(),
-            decoration: InputDecoration(
-              hintText: 'Spend PIN',
-              isDense: true,
-              filled: true,
-              fillColor: KijijiTokens.surfaceCardWhite,
-              border: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(12),
-                borderSide: BorderSide.none,
+          if (_biometricPinInvalidated) ...<Widget>[
+            const SizedBox(height: 8),
+            Semantics(
+              liveRegion: true,
+              child: Container(
+                key: const Key('amount_sheet_biometric_invalidated_banner'),
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: KijijiTokens.statusCautionTint,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Text(
+                  AppStrings.t(_lang, 'biometric_invalidated_banner'),
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: KijijiTokens.inkPrimary,
+                  ),
+                ),
               ),
+            ),
+          ],
+          Directionality(
+            textDirection: TextDirection.ltr,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 10),
+              child: Wrap(
+                key: const Key('amount_sheet_pin_dots_row'),
+                alignment: WrapAlignment.center,
+                spacing: 8,
+                runSpacing: 6,
+                children: List<Widget>.generate(dotCount, (int i) {
+                  return Container(
+                    width: 13,
+                    height: 13,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: i < pinLen
+                          ? KijijiTokens.surfaceEspresso
+                          : KijijiTokens.surfaceCappuccino,
+                    ),
+                  );
+                }),
+              ),
+            ),
+          ),
+          SizedBox(
+            height: 40,
+            child: Directionality(
+              textDirection: TextDirection.ltr,
+              child: TextField(
+                key: const Key('amount_sheet_spend_pin_input'),
+                controller: _spendPinController,
+                focusNode: _spendPinFocus,
+                obscureText: true,
+                autocorrect: false,
+                enableSuggestions: false,
+                keyboardType: TextInputType.number,
+                textInputAction: TextInputAction.done,
+                maxLength: 12,
+                onChanged: (_) => setState(() {}),
+                onSubmitted: (_) => _submitSpendPin().ignore(),
+                decoration: InputDecoration(
+                  counterText: '',
+                  hintText: AppStrings.t(_lang, 'pin_numpad_hint'),
+                  isDense: true,
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 8,
+                  ),
+                  filled: true,
+                  fillColor: KijijiTokens.surfaceCardWhite,
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(12),
+                    borderSide: BorderSide.none,
+                  ),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 8),
+          Directionality(
+            textDirection: TextDirection.ltr,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Row(
+                  children: <Widget>[
+                    _buildInlinePinKey(
+                      key: const Key('pin_numpad_key_1'),
+                      label: '1',
+                      onTap: () => _appendInlinePinDigit(1),
+                    ),
+                    _buildInlinePinKey(
+                      key: const Key('pin_numpad_key_2'),
+                      label: '2',
+                      onTap: () => _appendInlinePinDigit(2),
+                    ),
+                    _buildInlinePinKey(
+                      key: const Key('pin_numpad_key_3'),
+                      label: '3',
+                      onTap: () => _appendInlinePinDigit(3),
+                    ),
+                  ],
+                ),
+                Row(
+                  children: <Widget>[
+                    _buildInlinePinKey(
+                      key: const Key('pin_numpad_key_4'),
+                      label: '4',
+                      onTap: () => _appendInlinePinDigit(4),
+                    ),
+                    _buildInlinePinKey(
+                      key: const Key('pin_numpad_key_5'),
+                      label: '5',
+                      onTap: () => _appendInlinePinDigit(5),
+                    ),
+                    _buildInlinePinKey(
+                      key: const Key('pin_numpad_key_6'),
+                      label: '6',
+                      onTap: () => _appendInlinePinDigit(6),
+                    ),
+                  ],
+                ),
+                Row(
+                  children: <Widget>[
+                    _buildInlinePinKey(
+                      key: const Key('pin_numpad_key_7'),
+                      label: '7',
+                      onTap: () => _appendInlinePinDigit(7),
+                    ),
+                    _buildInlinePinKey(
+                      key: const Key('pin_numpad_key_8'),
+                      label: '8',
+                      onTap: () => _appendInlinePinDigit(8),
+                    ),
+                    _buildInlinePinKey(
+                      key: const Key('pin_numpad_key_9'),
+                      label: '9',
+                      onTap: () => _appendInlinePinDigit(9),
+                    ),
+                  ],
+                ),
+                Row(
+                  children: <Widget>[
+                    if (_biometricPinEnrolled)
+                      _buildInlinePinKey(
+                        key: const Key('pin_numpad_biometric_btn'),
+                        label: AppStrings.t(_lang, 'pin_numpad_use_biometrics'),
+                        onTap: () => _unlockSpendPinWithBiometrics().ignore(),
+                        child: const KijijiStiftIcon(
+                          StiftIconId.fingerprint,
+                          size: 22,
+                          color: KijijiTokens.surfaceEspresso,
+                        ),
+                      )
+                    else
+                      const Expanded(child: SizedBox(height: 48)),
+                    _buildInlinePinKey(
+                      key: const Key('pin_numpad_key_0'),
+                      label: '0',
+                      onTap: () => _appendInlinePinDigit(0),
+                    ),
+                    _buildInlinePinKey(
+                      key: const Key('pin_numpad_backspace_btn'),
+                      label: AppStrings.t(_lang, 'pin_numpad_backspace'),
+                      onTap: pinLen == 0 ? null : _backspaceInlinePinDigit,
+                      child: KijijiStiftIcon(
+                        StiftIconId.backspace,
+                        size: 20,
+                        color: pinLen == 0
+                            ? KijijiTokens.inkMuted
+                            : KijijiTokens.inkPrimary,
+                      ),
+                    ),
+                  ],
+                ),
+              ],
             ),
           ),
           const SizedBox(height: 10),
@@ -1323,7 +1711,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                   key: const Key('amount_sheet_spend_pin_cancel_btn'),
                   onPressed: _cancelSpendPin,
                   style: OutlinedButton.styleFrom(
-                    minimumSize: const Size(44, 44),
+                    minimumSize: const Size(44, 48),
                     padding: const EdgeInsets.symmetric(horizontal: 10),
                   ),
                   child: const Text(
@@ -1337,11 +1725,16 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
               Expanded(
                 child: FilledButton(
                   key: const Key('amount_sheet_spend_pin_submit_btn'),
-                  onPressed: () => _submitSpendPin().ignore(),
+                  onPressed:
+                      _isSendingPayment ? null : () => _submitSpendPin().ignore(),
                   style: FilledButton.styleFrom(
-                    backgroundColor: KijijiTokens.accentBitcoin,
-                    foregroundColor: KijijiTokens.surfaceEspresso,
-                    minimumSize: const Size(44, 44),
+                    backgroundColor: canConfirmPin
+                        ? KijijiTokens.accentBitcoin
+                        : KijijiTokens.surfaceCappuccino,
+                    foregroundColor: canConfirmPin
+                        ? KijijiTokens.surfaceEspresso
+                        : KijijiTokens.inkMuted,
+                    minimumSize: const Size(44, 48),
                     padding: const EdgeInsets.symmetric(horizontal: 10),
                   ),
                   child: const Text(
@@ -1742,6 +2135,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   }
 
   Widget _buildPrimaryCtaFooter() {
+    final bool reducedMotion = MediaQuery.disableAnimationsOf(context);
     return SizedBox(
       height: 52,
       child: FilledButton(
@@ -1759,11 +2153,40 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
             fontFeatures: KijijiTokens.tabularFigures,
           ),
         ),
-        child: Text(
-          _primaryCtaLabel,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-        ),
+        child: _isSendingPayment
+            ? Semantics(
+                liveRegion: true,
+                child: Row(
+                  key: const Key('amount_sheet_sending_indicator'),
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    if (!reducedMotion) ...<Widget>[
+                      const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: KijijiTokens.surfaceEspresso,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                    ],
+                    Flexible(
+                      child: Text(
+                        AppStrings.t(_lang, 'sending_payment'),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ],
+                ),
+              )
+            : Text(
+                _primaryCtaLabel,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
       ),
     );
   }
@@ -2104,6 +2527,44 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
+        // A-P0-7: Clear destination banner above Receive QR when external LN address is active
+        if (hasLud16 && isExternalOverride) ...<Widget>[
+          Container(
+            key: const Key('receive_external_destination_banner'),
+            margin: const EdgeInsets.only(bottom: 10),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            decoration: BoxDecoration(
+              color: KijijiTokens.statusCautionTint,
+              borderRadius: BorderRadius.circular(14),
+            ),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                const Padding(
+                  padding: EdgeInsets.only(top: 1),
+                  child: KijijiStiftIcon(
+                    StiftIconId.warning,
+                    size: 16,
+                    color: KijijiTokens.statusCaution,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    AppStrings.t(_lang, 'external_receive_banner')
+                        .replaceAll('{external}', ownLud16),
+                    style: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      height: 1.35,
+                      color: KijijiTokens.inkPrimary,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
         Center(
           child: Container(
             key: const Key('receive_static_qr_card'),
@@ -2621,7 +3082,9 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
 
   Widget _buildKeypadInputFlow(BuildContext context) {
     final double screenH = MediaQuery.sizeOf(context).height;
-    final double keyHeight = screenH < 680 ? 44.0 : 48.0;
+    final bool compactSendLayout =
+        (_isShopSlotActive && _isSendLike) || _showRecipientEditor;
+    final double keyHeight = (screenH < 680 || compactSendLayout) ? 44.0 : 48.0;
 
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -2716,7 +3179,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
         if (_isShopSlotActive && _isSendLike) ...<Widget>[
           Container(
             key: const Key('send_shop_wallet_confirm_banner'),
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
             decoration: BoxDecoration(
               color: KijijiTokens.surfaceSunGold,
               borderRadius: BorderRadius.circular(14),
@@ -2818,8 +3281,9 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
         ],
 
         // Giant centered LTR tabular primary amount + live conversion + 1-tap swap
+        if (!_awaitingPin) ...<Widget>[
         Padding(
-          padding: const EdgeInsets.symmetric(vertical: 4),
+          padding: EdgeInsets.symmetric(vertical: compactSendLayout ? 1 : 4),
           child: Column(
             children: <Widget>[
               Directionality(
@@ -2830,8 +3294,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                     _primaryDisplayText,
                     key: const Key('amount_sheet_primary_display'),
                     maxLines: 1,
-                    style: const TextStyle(
-                      fontSize: 36,
+                    style: TextStyle(
+                      fontSize: compactSendLayout ? 28 : 36,
                       fontWeight: FontWeight.w800,
                       color: KijijiTokens.inkPrimary,
                       letterSpacing: -0.6,
@@ -2951,6 +3415,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
         // Recipient selector (editable only in unlocked `send` mode) + compact `+ Note` dialog chip
         const SizedBox(height: 6),
         _buildRecipientAndNoteRow(context),
+        ],
 
         // Target-bound single-use 72-hour payout change confirmation card (`SEC-P4S6-SPEC-04`)
         if (_pendingConfirmTargetSha256 != null) ...<Widget>[
@@ -3481,37 +3946,154 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
-        Wrap(
-          spacing: 8,
-          runSpacing: 6,
-          alignment: WrapAlignment.center,
-          children: <Widget>[
-            if (isEditableSend)
-              ActionChip(
-                key: const Key('amount_sheet_recipient_chip'),
-                backgroundColor: KijijiTokens.surfacePaper,
-                side: BorderSide.none,
-                avatar: const KijijiStiftIcon(
-                  StiftIconId.person,
-                  size: 16,
-                  color: KijijiTokens.surfaceEspresso,
-                ),
-                label: Text(
-                  recipientVal.isEmpty
-                      ? 'To: Choose contact or address'
-                      : 'To: $recipientVal',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w700,
-                    color: KijijiTokens.inkPrimary,
+        // R-01 (`DC-SJ-04`): Always-visible top "To:" bar on editable Send with Paste / Scan QR / Neighbors
+        if (isEditableSend) ...<Widget>[
+          Column(
+            key: const Key('send_top_recipient_bar'),
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Directionality(
+                textDirection: TextDirection.ltr,
+                child: TextField(
+                  key: const Key('amount_sheet_recipient_input'),
+                  controller: _recipientController,
+                  focusNode: _recipientFocus,
+                  autocorrect: false,
+                  onChanged: (String val) => setState(() {
+                    _clearPendingPayoutConfirmation();
+                    _selectedContactPubkey = null;
+                    _selectedContactPayoutUpdatedAtUnix = null;
+                    _reclassifySmartSendTarget(val);
+                    _invalidateQuoteAndDustConfirmation();
+                  }),
+                  decoration: InputDecoration(
+                    hintText: AppStrings.t(_lang, 'send_to_placeholder'),
+                    filled: true,
+                    fillColor: KijijiTokens.surfacePaper,
+                    isDense: true,
+                    contentPadding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 10,
+                    ),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(14),
+                      borderSide: BorderSide.none,
+                    ),
                   ),
                 ),
-                onPressed: () => setState(
-                  () => _showRecipientEditor = !_showRecipientEditor,
-                ),
               ),
+              const SizedBox(height: 6),
+              Row(
+                children: <Widget>[
+                  Expanded(
+                    child: OutlinedButton(
+                      key: const Key('send_paste_btn'),
+                      onPressed: () => _pasteRecipientFromClipboard().ignore(),
+                      style: OutlinedButton.styleFrom(
+                        minimumSize: const Size(44, 44),
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          const KijijiStiftIcon(StiftIconId.copy, size: 14),
+                          const SizedBox(width: 4),
+                          Flexible(
+                            child: Text(
+                              AppStrings.t(_lang, 'send_paste'),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: OutlinedButton(
+                      key: const Key('send_scan_qr_btn'),
+                      onPressed: () => _scanPaymentQr().ignore(),
+                      style: OutlinedButton.styleFrom(
+                        minimumSize: const Size(44, 44),
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          const KijijiStiftIcon(StiftIconId.qrScan, size: 14),
+                          const SizedBox(width: 4),
+                          Flexible(
+                            child: Text(
+                              AppStrings.t(_lang, 'qr_scan_button'),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: OutlinedButton(
+                      key: const Key('send_neighbors_btn'),
+                      onPressed: () => _openNeighborsPicker().ignore(),
+                      style: OutlinedButton.styleFrom(
+                        minimumSize: const Size(44, 44),
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          const KijijiStiftIcon(StiftIconId.people, size: 14),
+                          const SizedBox(width: 4),
+                          Flexible(
+                            child: Text(
+                              AppStrings.t(_lang, 'send_neighbors'),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+        ],
+        Wrap(
+          spacing: 8,
+          runSpacing: 4,
+          alignment: WrapAlignment.center,
+          children: <Widget>[
             ConstrainedBox(
               constraints: const BoxConstraints(
                 maxWidth: 210,
@@ -3542,35 +4124,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
             ),
           ],
         ),
-        if (isEditableSend && _showRecipientEditor) ...<Widget>[
-          const SizedBox(height: 8),
-          Directionality(
-            textDirection: TextDirection.ltr,
-            child: TextField(
-              key: const Key('amount_sheet_recipient_input'),
-              controller: _recipientController,
-              focusNode: _recipientFocus,
-              autocorrect: false,
-              onChanged: (String val) => setState(() {
-                _clearPendingPayoutConfirmation();
-                _selectedContactPubkey = null;
-                _selectedContactPayoutUpdatedAtUnix = null;
-                _reclassifySmartSendTarget(val);
-                _invalidateQuoteAndDustConfirmation();
-              }),
-              decoration: InputDecoration(
-                labelText: 'Lightning address, invoice, or Bitcoin address',
-                hintText: 'name@domain, lnbc…, or bc1…',
-                filled: true,
-                fillColor: KijijiTokens.surfacePaper,
-                isDense: true,
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(14),
-                  borderSide: BorderSide.none,
-                ),
-              ),
-            ),
-          ),
+        if (isEditableSend) ...<Widget>[
           if (_smartSendClassification != null) ...<Widget>[
             const SizedBox(height: 6),
             if (_smartSendClassification!.isValid &&
@@ -3626,7 +4180,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                 ),
               ),
           ],
-          if (contacts.isNotEmpty) ...<Widget>[
+          if (contacts.isNotEmpty && recipientVal.isEmpty) ...<Widget>[
             const SizedBox(height: 6),
             SingleChildScrollView(
               scrollDirection: Axis.horizontal,
