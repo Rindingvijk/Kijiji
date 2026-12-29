@@ -17,7 +17,6 @@ import 'package:flutter/services.dart'
     show
         Clipboard,
         ClipboardData,
-        HapticFeedback,
         KeyDownEvent,
         LogicalKeyboardKey;
 import 'package:material_ui/material_ui.dart';
@@ -27,6 +26,7 @@ import '../../application/screen_security_controller.dart';
 import '../../l10n/app_strings.dart';
 import '../theme.dart';
 import '../widgets/empty_state_sticker.dart' show BorderlessCard;
+import '../widgets/kijiji_pin_numpad.dart';
 import '../widgets/qr_code_view.dart';
 import '../widgets/rounded_sheet.dart';
 import '../widgets/spark_network_badge.dart';
@@ -1413,7 +1413,6 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   void _appendInlinePinDigit(int digit) {
     final String current = _spendPinController.text;
     if (current.length >= 12) return;
-    HapticFeedback.selectionClick().ignore();
     setState(() {
       _spendPinController.text = '$current$digit';
       _errorMessage = null;
@@ -1424,7 +1423,6 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   void _backspaceInlinePinDigit() {
     final String current = _spendPinController.text;
     if (current.isEmpty) return;
-    HapticFeedback.selectionClick().ignore();
     setState(() {
       _spendPinController.text = current.substring(0, current.length - 1);
       _errorMessage = null;
@@ -1432,50 +1430,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
     });
   }
 
-  Widget _buildInlinePinKey({
-    required Key key,
-    required String label,
-    required VoidCallback? onTap,
-    Widget? child,
-  }) {
-    return Expanded(
-      child: Padding(
-        padding: const EdgeInsets.all(3),
-        child: Semantics(
-          button: true,
-          label: label,
-          child: Material(
-            color: KijijiTokens.surfaceCardWhite,
-            borderRadius: BorderRadius.circular(14),
-            clipBehavior: Clip.antiAlias,
-            child: InkWell(
-              key: key,
-              onTap: onTap,
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(minHeight: 48, minWidth: 48),
-                child: Center(
-                  child: child ??
-                      Text(
-                        label,
-                        style: const TextStyle(
-                          fontSize: 20,
-                          fontWeight: FontWeight.w800,
-                          color: KijijiTokens.inkPrimary,
-                          fontFeatures: KijijiTokens.tabularFigures,
-                        ),
-                      ),
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
   Widget _buildSpendPinUnlockCard() {
     final int pinLen = _spendPinController.text.length;
-    final int dotCount = pinLen <= 6 ? 6 : pinLen;
     final bool canConfirmPin = pinLen >= 4 && pinLen <= 12;
 
     return Container(
@@ -1545,165 +1501,21 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
               ),
             ),
           ],
-          Directionality(
-            textDirection: TextDirection.ltr,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 10),
-              child: Wrap(
-                key: const Key('amount_sheet_pin_dots_row'),
-                alignment: WrapAlignment.center,
-                spacing: 8,
-                runSpacing: 6,
-                children: List<Widget>.generate(dotCount, (int i) {
-                  return Container(
-                    width: 13,
-                    height: 13,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: i < pinLen
-                          ? KijijiTokens.surfaceEspresso
-                          : KijijiTokens.surfaceCappuccino,
-                    ),
-                  );
-                }),
-              ),
-            ),
+          KijijiPinDotsRow(
+            pinLength: pinLen,
+            surface: KijijiNumpadSurface.onLightSheet,
+            dotsRowKey: const Key('amount_sheet_pin_dots_row'),
           ),
-          SizedBox(
-            height: 40,
-            child: Directionality(
-              textDirection: TextDirection.ltr,
-              child: TextField(
-                key: const Key('amount_sheet_spend_pin_input'),
-                controller: _spendPinController,
-                focusNode: _spendPinFocus,
-                readOnly: true,
-                showCursor: false,
-                obscureText: true,
-                autocorrect: false,
-                enableSuggestions: false,
-                keyboardType: TextInputType.none,
-                textInputAction: TextInputAction.done,
-                maxLength: 12,
-                onChanged: (_) => setState(() {}),
-                onSubmitted: (_) => _submitSpendPin().ignore(),
-                decoration: InputDecoration(
-                  counterText: '',
-                  hintText: AppStrings.t(_lang, 'pin_numpad_hint'),
-                  isDense: true,
-                  contentPadding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 8,
-                  ),
-                  filled: true,
-                  fillColor: KijijiTokens.surfaceCardWhite,
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(12),
-                    borderSide: BorderSide.none,
-                  ),
-                ),
-              ),
-            ),
-          ),
-          const SizedBox(height: 8),
-          Directionality(
-            textDirection: TextDirection.ltr,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                Row(
-                  children: <Widget>[
-                    _buildInlinePinKey(
-                      key: const Key('pin_numpad_key_1'),
-                      label: '1',
-                      onTap: () => _appendInlinePinDigit(1),
-                    ),
-                    _buildInlinePinKey(
-                      key: const Key('pin_numpad_key_2'),
-                      label: '2',
-                      onTap: () => _appendInlinePinDigit(2),
-                    ),
-                    _buildInlinePinKey(
-                      key: const Key('pin_numpad_key_3'),
-                      label: '3',
-                      onTap: () => _appendInlinePinDigit(3),
-                    ),
-                  ],
-                ),
-                Row(
-                  children: <Widget>[
-                    _buildInlinePinKey(
-                      key: const Key('pin_numpad_key_4'),
-                      label: '4',
-                      onTap: () => _appendInlinePinDigit(4),
-                    ),
-                    _buildInlinePinKey(
-                      key: const Key('pin_numpad_key_5'),
-                      label: '5',
-                      onTap: () => _appendInlinePinDigit(5),
-                    ),
-                    _buildInlinePinKey(
-                      key: const Key('pin_numpad_key_6'),
-                      label: '6',
-                      onTap: () => _appendInlinePinDigit(6),
-                    ),
-                  ],
-                ),
-                Row(
-                  children: <Widget>[
-                    _buildInlinePinKey(
-                      key: const Key('pin_numpad_key_7'),
-                      label: '7',
-                      onTap: () => _appendInlinePinDigit(7),
-                    ),
-                    _buildInlinePinKey(
-                      key: const Key('pin_numpad_key_8'),
-                      label: '8',
-                      onTap: () => _appendInlinePinDigit(8),
-                    ),
-                    _buildInlinePinKey(
-                      key: const Key('pin_numpad_key_9'),
-                      label: '9',
-                      onTap: () => _appendInlinePinDigit(9),
-                    ),
-                  ],
-                ),
-                Row(
-                  children: <Widget>[
-                    if (_biometricPinEnrolled)
-                      _buildInlinePinKey(
-                        key: const Key('pin_numpad_biometric_btn'),
-                        label: AppStrings.t(_lang, 'pin_numpad_use_biometrics'),
-                        onTap: () => _unlockSpendPinWithBiometrics().ignore(),
-                        child: const KijijiStiftIcon(
-                          StiftIconId.fingerprint,
-                          size: 22,
-                          color: KijijiTokens.surfaceEspresso,
-                        ),
-                      )
-                    else
-                      const Expanded(child: SizedBox(height: 48)),
-                    _buildInlinePinKey(
-                      key: const Key('pin_numpad_key_0'),
-                      label: '0',
-                      onTap: () => _appendInlinePinDigit(0),
-                    ),
-                    _buildInlinePinKey(
-                      key: const Key('pin_numpad_backspace_btn'),
-                      label: AppStrings.t(_lang, 'pin_numpad_backspace'),
-                      onTap: pinLen == 0 ? null : _backspaceInlinePinDigit,
-                      child: KijijiStiftIcon(
-                        StiftIconId.backspace,
-                        size: 20,
-                        color: pinLen == 0
-                            ? KijijiTokens.inkMuted
-                            : KijijiTokens.inkPrimary,
-                      ),
-                    ),
-                  ],
-                ),
-              ],
-            ),
+          const SizedBox(height: 4),
+          KijijiUnifiedPinNumpad(
+            language: _lang,
+            pinLength: pinLen,
+            surface: KijijiNumpadSurface.onLightSheet,
+            disabled: _isSendingPayment,
+            showBiometricKey: _biometricPinEnrolled,
+            onBiometricPressed: () => _unlockSpendPinWithBiometrics().ignore(),
+            onDigitPressed: _appendInlinePinDigit,
+            onBackspacePressed: _backspaceInlinePinDigit,
           ),
           const SizedBox(height: 10),
           Row(

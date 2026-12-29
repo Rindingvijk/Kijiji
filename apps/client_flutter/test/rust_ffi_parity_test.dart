@@ -5333,5 +5333,73 @@ void main() {
         }
       },
     );
+
+    test(
+      'Sprint K live cdylib FFI parity: last_active_at_unix SQLite persistence across cold restart & loadBitcoinRateHistory(timeframe: 1d)',
+      () async {
+        final String sandbox = _allocateM21TestSandboxDir('sprint_k_parity');
+        final String dbPath = '$sandbox${Platform.pathSeparator}vault.db';
+
+        // Session 1: persist last_active_at_unix & query 1d Bitcoin rate history
+        final RustFfiRuntimeFacade rt1 = RustFfiRuntimeFacade.openVirtualForTest(
+          initialUnix: 1700001000,
+        );
+        try {
+          expect(
+            rt1
+                .configureNativeStorage(
+                  storageRootDir: sandbox,
+                  dbPath: dbPath,
+                  masterStorageKeyBytes: _deterministicTestMsk(xorMask: 0x7A),
+                )
+                .success,
+            isTrue,
+          );
+          expect(rt1.provisionNativeAccount('246810')['status'], equals('ok'));
+
+          final SettingsPreferencesModel updated =
+              rt1.updateSettingsPreferences(
+            autoLockSeconds: 300,
+            lastActiveAtUnix: 1700001000,
+          );
+          expect(updated.lastActiveAtUnix, equals(1700001000));
+
+          expect(rt1.configureFiatPreferences('KES').success, isTrue);
+          final BitcoinRateHistoryResult hist1d =
+              await rt1.loadBitcoinRateHistory(
+            currency: 'KES',
+            timeframe: '1d',
+          );
+          expect(hist1d.success, isTrue, reason: hist1d.errorCode);
+          expect(hist1d.timeframe, equals('1d'));
+          expect(hist1d.currency, equals('KES'));
+        } finally {
+          await rt1.disposeAndDrain();
+        }
+
+        // Session 2: cold restart on same encrypted SQLite sandbox -> last_active_at_unix survives!
+        final RustFfiRuntimeFacade rt2 = RustFfiRuntimeFacade.openVirtualForTest(
+          initialUnix: 1700001400,
+        );
+        try {
+          expect(
+            rt2
+                .configureNativeStorage(
+                  storageRootDir: sandbox,
+                  dbPath: dbPath,
+                  masterStorageKeyBytes: _deterministicTestMsk(xorMask: 0x7A),
+                )
+                .success,
+            isTrue,
+          );
+          final SettingsPreferencesModel coldPrefs =
+              rt2.loadSettingsPreferences();
+          expect(coldPrefs.lastActiveAtUnix, equals(1700001000));
+          expect(coldPrefs.autoLockSeconds, equals(300));
+        } finally {
+          await rt2.disposeAndDrain();
+        }
+      },
+    );
   });
 }

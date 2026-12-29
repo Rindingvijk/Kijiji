@@ -2629,6 +2629,7 @@ abstract class AppRuntimeFacade {
     String? languageCode,
     bool? showDockLabels,
     List<String>? readNotificationIds,
+    int? lastActiveAtUnix,
   });
   SimpleActionResult changeSpendPin({
     required String currentPin,
@@ -13563,6 +13564,7 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
     String? languageCode,
     bool? showDockLabels,
     List<String>? readNotificationIds,
+    int? lastActiveAtUnix,
   }) {
     final int? validatedAutoLock = (autoLockSeconds == 60 ||
             autoLockSeconds == 300 ||
@@ -13584,6 +13586,10 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
       languageCode: languageCode,
       showDockLabels: showDockLabels,
       readNotificationIds: readNotificationIds,
+      lastActiveAtUnix:
+          lastActiveAtUnix != null && lastActiveAtUnix > 0
+              ? lastActiveAtUnix
+              : null,
     );
     return _settingsPreferences;
   }
@@ -15132,9 +15138,15 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
     final int stepSeconds = switch (cleanTf) {
       '1y' => 15 * 86400,
       '1m' => 2 * 86400,
+      '1d' => 3600,
       _ => 86400,
     };
-    final int count = cleanTf == '1y' ? 24 : (cleanTf == '1m' ? 15 : 7);
+    final int count = switch (cleanTf) {
+      '1y' => 24,
+      '1m' => 15,
+      '1d' => 24,
+      _ => 7,
+    };
     final int base = satsPerFiatMajorX100 > 0 ? satsPerFiatMajorX100 : 880;
     final List<RateHistoryPoint> points = List<RateHistoryPoint>.generate(
       count,
@@ -15151,6 +15163,7 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
     final int deltaBps = switch (cleanTf) {
       '1y' => 1840,
       '1m' => 420,
+      '1d' => 95,
       _ => 185,
     };
     return BitcoinRateHistoryResult(

@@ -163,7 +163,7 @@ void main() {
         expect(find.byKey(const Key('townsquare_intl_filter_all')), findsOneWidget);
         expect(find.byKey(const Key('townsquare_intl_filter_trending')), findsOneWidget);
         expect(find.text('Discover'), findsOneWidget);
-        expect(find.text('Trending 48h'), findsOneWidget);
+        expect(find.text('Trending'), findsOneWidget);
         // Discover displays all public international posts including ts_intl_1
         expect(find.byKey(const Key('townsquare_card_note_ts_intl_1')), findsOneWidget);
 

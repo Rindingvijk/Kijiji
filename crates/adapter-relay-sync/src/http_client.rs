@@ -134,10 +134,11 @@ const COINBASE_RATES_HOST: &str = "api.coinbase.com";
 #[cfg(feature = "live-relay-tls")]
 const COINBASE_RATES_PATH: &str = "/v2/exchange-rates?currency=BTC";
 const BLOCKCHAIN_INFO_CHARTS_HOST: &str = "api.blockchain.info";
-#[cfg(feature = "live-relay-tls")]
 const COINBASE_EXCHANGE_CANDLES_HOST: &str = "api.exchange.coinbase.com";
-#[cfg(feature = "live-relay-tls")]
-const COINBASE_EXCHANGE_CANDLES_PATH: &str = "/products/BTC-USD/candles?granularity=86400";
+#[cfg(any(feature = "live-relay-tls", test))]
+const COINBASE_EXCHANGE_CANDLES_1D_PATH: &str = "/products/BTC-USD/candles?granularity=3600";
+#[cfg(any(feature = "live-relay-tls", test))]
+const COINBASE_EXCHANGE_CANDLES_DAILY_PATH: &str = "/products/BTC-USD/candles?granularity=86400";
 const PUBLIC_FIAT_RATES_ALLOWLIST: &[&str] = &[
     "USD", "EUR", "KES", "TZS", "UGX", "ZAR", "NGN", "GHS", "XOF", "PKR", "GBP", "CAD", "BRL",
     "MXN",
@@ -2490,14 +2491,27 @@ pub struct HistoricalBtcUsdPoint {
     pub usd_cents_per_btc: u64,
 }
 
-/// Maps Sprint J timeframe key (`"1w" | "1m" | "1y"`) to `(blockchain_timespan, window_secs)`.
+/// Maps Sprint J/K timeframe key (`"1d" | "1w" | "1m" | "1y"`) to `(blockchain_timespan, window_secs)`.
 #[must_use]
 pub fn parse_btc_history_timeframe(timeframe: &str) -> Option<(&'static str, i64)> {
     match timeframe {
+        "1d" => Some(("1days", 86_400)),
         "1w" => Some(("7days", 7 * 86_400)),
         "1m" => Some(("30days", 30 * 86_400)),
         "1y" => Some(("1year", 365 * 86_400)),
         _ => None,
+    }
+}
+
+/// Returns the Coinbase Exchange candles path for a validated timeframe (`3600s` hourly candles
+/// for `"1d"` intraday resolution; `86400s` daily candles for `"1w" | "1m" | "1y"`).
+#[cfg(any(feature = "live-relay-tls", test))]
+#[must_use]
+fn coinbase_candles_path_for_timeframe(timeframe: &str) -> &'static str {
+    if timeframe == "1d" {
+        COINBASE_EXCHANGE_CANDLES_1D_PATH
+    } else {
+        COINBASE_EXCHANGE_CANDLES_DAILY_PATH
     }
 }
 
@@ -5503,7 +5517,10 @@ impl PinnedRelayHttpsClient {
 
     /// Fetches on-demand historical BTC/USD closing points (`1w` | `1m` | `1y`) via pure-Rust SSRF-pinned
     /// HTTPS (`max_redirects = 0`, `<= 64 KiB`, `6 s` shared deadline, zero auth/cookies — `SEC-SJ-08`):
-    /// Primary `api.blockchain.info/charts/market-price`, secondary fallback `api.exchange.coinbase.com/products/BTC-USD/candles`.
+    /// - `"1d"`: Primary `api.exchange.coinbase.com/products/BTC-USD/candles?granularity=3600` (hourly intraday),
+    ///   secondary fallback `api.blockchain.info/charts/market-price?timespan=1days`.
+    /// - `"1w" | "1m" | "1y"`: Primary `api.blockchain.info/charts/market-price`, secondary fallback
+    ///   `api.exchange.coinbase.com/products/BTC-USD/candles?granularity=86400`.
     pub async fn fetch_btc_usd_rate_history(
         &self,
         timeframe: &str,
@@ -5528,9 +5545,67 @@ impl PinnedRelayHttpsClient {
         #[cfg(feature = "live-relay-tls")]
         {
             let fut = async {
-                let primary_path = format!(
+                let bc_path = format!(
                     "/charts/market-price?timespan={bc_timespan}&sampled=true&format=json"
                 );
+                if timeframe == "1d" {
+                    // Sprint K Bug #4: Coinbase hourly candles primary for crisp 24h intraday curve!
+                    if let Ok(cb_ips) = resolve_host_ips(
+                        COINBASE_EXCHANGE_CANDLES_HOST,
+                        REQUIRED_HTTPS_PORT,
+                        trace_id,
+                    )
+                    .await
+                    {
+                        if let Ok(cb_pinned) = select_pinned_https_dial_addr(
+                            COINBASE_EXCHANGE_CANDLES_HOST,
+                            &cb_ips,
+                            ErrorCode::ExchangeRateUnavailable,
+                            trace_id,
+                        ) {
+                            if let Ok(pts) = self
+                                .fetch_coinbase_candles_history_pinned_addr(
+                                    cb_pinned,
+                                    COINBASE_EXCHANGE_CANDLES_HOST,
+                                    timeframe,
+                                    trace_id,
+                                )
+                                .await
+                            {
+                                return Ok(pts);
+                            }
+                        }
+                    }
+                    let bc_ips = resolve_host_ips(
+                        BLOCKCHAIN_INFO_CHARTS_HOST,
+                        REQUIRED_HTTPS_PORT,
+                        trace_id,
+                    )
+                    .await
+                    .map_err(|_| {
+                        DomainError::new(
+                            ErrorCode::ExchangeRateUnavailable,
+                            MODULE_BOUNDARY,
+                            trace_id,
+                        )
+                        .with_detail("DNS resolution failed for secondary 1d BTC rate history host")
+                    })?;
+                    let bc_pinned = select_pinned_https_dial_addr(
+                        BLOCKCHAIN_INFO_CHARTS_HOST,
+                        &bc_ips,
+                        ErrorCode::ExchangeRateUnavailable,
+                        trace_id,
+                    )?;
+                    return self
+                        .fetch_blockchain_info_history_pinned_addr(
+                            bc_pinned,
+                            BLOCKCHAIN_INFO_CHARTS_HOST,
+                            &bc_path,
+                            trace_id,
+                        )
+                        .await;
+                }
+
                 if let Ok(ips) =
                     resolve_host_ips(BLOCKCHAIN_INFO_CHARTS_HOST, REQUIRED_HTTPS_PORT, trace_id)
                         .await
@@ -5545,7 +5620,7 @@ impl PinnedRelayHttpsClient {
                             .fetch_blockchain_info_history_pinned_addr(
                                 pinned,
                                 BLOCKCHAIN_INFO_CHARTS_HOST,
-                                &primary_path,
+                                &bc_path,
                                 trace_id,
                             )
                             .await
@@ -5610,8 +5685,13 @@ impl PinnedRelayHttpsClient {
             )
             .with_detail("unsupported historical BTC rate timeframe"));
         };
+        let target_host = if timeframe == "1d" {
+            COINBASE_EXCHANGE_CANDLES_HOST
+        } else {
+            BLOCKCHAIN_INFO_CHARTS_HOST
+        };
         let pinned_addr = select_pinned_https_dial_addr(
-            BLOCKCHAIN_INFO_CHARTS_HOST,
+            target_host,
             resolved_ips,
             ErrorCode::WalletLnurlSsrfBlocked,
             trace_id,
@@ -5626,6 +5706,26 @@ impl PinnedRelayHttpsClient {
         }
         #[cfg(feature = "live-relay-tls")]
         {
+            if timeframe == "1d" {
+                return tokio::time::timeout(
+                    BTC_RATE_HISTORY_TIMEOUT,
+                    self.fetch_coinbase_candles_history_pinned_addr(
+                        pinned_addr,
+                        COINBASE_EXCHANGE_CANDLES_HOST,
+                        timeframe,
+                        trace_id,
+                    ),
+                )
+                .await
+                .map_err(|_| {
+                    DomainError::new(
+                        ErrorCode::ExchangeRateUnavailable,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail("historical 1d BTC/USD rate fetch exceeded 6s deadline")
+                })?;
+            }
             let primary_path = format!(
                 "/charts/market-price?timespan={bc_timespan}&sampled=true&format=json"
             );
@@ -7481,7 +7581,7 @@ impl PinnedRelayHttpsClient {
             &mut tls,
             "GET",
             host,
-            COINBASE_EXCHANGE_CANDLES_PATH,
+            coinbase_candles_path_for_timeframe(timeframe),
             &[("Accept", "application/json"), ("User-Agent", "Kijiji/1.0")],
             &[],
             BTC_RATE_HISTORY_MAX_BODY_BYTES,
@@ -13193,6 +13293,61 @@ mod tests {
         assert_eq!(
             client
                 .fetch_btc_usd_rate_history_with_resolved_ips("1w", &[priv_ip], "t-ssrf-hist")
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::WalletLnurlSsrfBlocked
+        );
+
+        // 5. Sprint K Bug #4: "1d" timeframe (Coinbase hourly primary + Blockchain.info secondary + SSRF pin)
+        assert_eq!(parse_btc_history_timeframe("1d"), Some(("1days", 86_400)));
+        assert_eq!(
+            coinbase_candles_path_for_timeframe("1d"),
+            "/products/BTC-USD/candles?granularity=3600"
+        );
+        assert_eq!(
+            coinbase_candles_path_for_timeframe("1w"),
+            "/products/BTC-USD/candles?granularity=86400"
+        );
+        // 36 hourly candles newest-first -> sorted ascending & windowed to last 24h (25 hourly points)
+        let base_ts = 1_767_000_000i64;
+        let hourly_rows: Vec<Value> = (0..36i64)
+            .rev()
+            .map(|h| {
+                let ts = base_ts + h * 3_600;
+                let close = 95_000.0 + (h as f64) * 25.5;
+                serde_json::json!([ts, close - 100.0, close + 100.0, close - 10.0, close, 12.5])
+            })
+            .collect();
+        let cb_1d_body = serde_json::to_string(&hourly_rows).unwrap();
+        let cb_1d_pts =
+            parse_coinbase_btc_usd_candles_json(cb_1d_body.as_bytes(), "1d", "t-cb-1d").unwrap();
+        assert_eq!(cb_1d_pts.len(), 25);
+        assert_eq!(cb_1d_pts[0].timestamp_unix, base_ts + 11 * 3_600);
+        assert_eq!(cb_1d_pts[24].timestamp_unix, base_ts + 35 * 3_600);
+        assert_eq!(cb_1d_pts[0].usd_cents_per_btc, 9_528_050);
+        assert_eq!(cb_1d_pts[24].usd_cents_per_btc, 9_589_250);
+
+        // Secondary Blockchain.info 1days intraday payload parses cleanly
+        let bc_1d_values: Vec<Value> = (0..12i64)
+            .map(|i| {
+                serde_json::json!({
+                    "x": base_ts + i * 7_200,
+                    "y": 95_000.0 + (i as f64) * 50.0
+                })
+            })
+            .collect();
+        let bc_1d_body = serde_json::json!({ "values": bc_1d_values }).to_string();
+        let bc_1d_pts =
+            parse_blockchain_info_market_price_json(bc_1d_body.as_bytes(), "t-bc-1d").unwrap();
+        assert_eq!(bc_1d_pts.len(), 12);
+        assert_eq!(bc_1d_pts[0].usd_cents_per_btc, 9_500_000);
+        assert_eq!(bc_1d_pts[11].usd_cents_per_btc, 9_555_000);
+
+        // SSRF DNS-rebind protection on "1d" Coinbase Exchange host
+        assert_eq!(
+            client
+                .fetch_btc_usd_rate_history_with_resolved_ips("1d", &[priv_ip], "t-ssrf-hist-1d")
                 .await
                 .unwrap_err()
                 .code,

@@ -22,6 +22,7 @@ import 'package:project_communty_app/presentation/screens/notifications_screen.d
 import 'package:project_communty_app/presentation/screens/workshop_drawers.dart';
 import 'package:project_communty_app/presentation/tabs/townsquare_tab.dart';
 import 'package:project_communty_app/presentation/theme.dart';
+import 'package:project_communty_app/presentation/widgets/master_chrome.dart';
 import 'package:project_communty_app/presentation/widgets/rounded_sheet.dart';
 
 class _RecordingScreenSecurityTransport implements ScreenSecurityTransport {
@@ -185,9 +186,16 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        expect(find.byKey(const Key('kijiji_sync_status_pill')), findsOneWidget);
-        expect(find.text('Offline'), findsOneWidget);
-        expect(find.text('Disconnected'), findsNothing);
+        // Sprint K Bug #5: Top header shows subtle offline dot strictly when offline (zero text pill!)
+        expect(find.byKey(const Key('kijiji_sync_status_pill')), findsNothing);
+        expect(find.byKey(const Key('header_offline_dot_btn')), findsOneWidget);
+        expect(
+          tester
+              .widget<EspressoMasterHeader>(find.byType(EspressoMasterHeader))
+              .syncStatus
+              ?.connectivity,
+          equals(SyncConnectivityState.offline),
+        );
 
         // 2. Joined device (`activeRelayUrl` non-empty) throwing RELAY_MEMBERSHIP_DENIED -> Disconnected!
         final FakeAppRuntimeFacade joinedDeniedFacade = FakeAppRuntimeFacade(
@@ -219,8 +227,14 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        expect(find.byKey(const Key('kijiji_sync_status_pill')), findsOneWidget);
-        expect(find.text('Disconnected'), findsOneWidget);
+        expect(find.byKey(const Key('kijiji_sync_status_pill')), findsNothing);
+        expect(
+          tester
+              .widget<EspressoMasterHeader>(find.byType(EspressoMasterHeader))
+              .syncStatus
+              ?.connectivity,
+          equals(SyncConnectivityState.disconnected),
+        );
 
         // 3. CR-S24-04: Unjoined device with public relays triggers post-publish sync on International note publish!
         final FakeAppRuntimeFacade unjoinedPublishFacade = FakeAppRuntimeFacade(

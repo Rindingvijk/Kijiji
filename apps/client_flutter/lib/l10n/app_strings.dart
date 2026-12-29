@@ -864,6 +864,85 @@ class AppStrings {
       AppLanguage.ur: 'آئی ڈی دیکھنے کے لیے ٹیپ کریں',
     },
     // ---- Sprint J Wave 1 (`ADR-0006` §19, `DC-SJ-01`..`DC-SJ-08`) ----
+    'unlock_your_kijiji': <AppLanguage, String>{
+      AppLanguage.en: 'Unlock your Kijiji',
+      AppLanguage.fr: 'Déverrouillez votre Kijiji',
+      AppLanguage.sw: 'Fungua Kijiji chako',
+      AppLanguage.ur: 'اپنا Kijiji ان لاک کریں',
+    },
+    'unlock_cta': <AppLanguage, String>{
+      AppLanguage.en: 'Unlock',
+      AppLanguage.fr: 'Déverrouiller',
+      AppLanguage.sw: 'Fungua',
+      AppLanguage.ur: 'ان لاک کریں',
+    },
+    'unlocking_cta': <AppLanguage, String>{
+      AppLanguage.en: 'Unlocking…',
+      AppLanguage.fr: 'Déverrouillage…',
+      AppLanguage.sw: 'Inafungua…',
+      AppLanguage.ur: 'ان لاک ہو رہا ہے…',
+    },
+    'unlock_enter_pin_error': <AppLanguage, String>{
+      AppLanguage.en: 'Enter your 4 to 12 digit Spend PIN to unlock.',
+      AppLanguage.fr:
+          'Saisissez votre code PIN de 4 à 12 chiffres pour déverrouiller.',
+      AppLanguage.sw:
+          'Weka PIN yako ya matumizi ya tarakimu 4 hadi 12 ili kufungua.',
+      AppLanguage.ur:
+          'ان لاک کرنے کے لیے اپنا 4 سے 12 ہندسوں کا خرچ پن درج کریں۔',
+    },
+    'unlock_storage_unavailable_error': <AppLanguage, String>{
+      AppLanguage.en:
+          'Secure device storage could not be unlocked. Please try again.',
+      AppLanguage.fr:
+          'Le stockage sécurisé de l’appareil n’a pas pu être déverrouillé. Veuillez réessayer.',
+      AppLanguage.sw:
+          'Hifadhi salama ya kifaa haikuweza kufunguliwa. Tafadhali jaribu tena.',
+      AppLanguage.ur:
+          'ڈیوائس کا محفوظ اسٹوریج ان لاک نہیں ہو سکا۔ براہ کرم دوبارہ کوشش کریں۔',
+    },
+    'pin_digits_entered': <AppLanguage, String>{
+      AppLanguage.en: '{n} digits entered',
+      AppLanguage.fr: '{n} chiffres saisis',
+      AppLanguage.sw: 'Tarakimu {n} zimeingizwa',
+      AppLanguage.ur: '{n} ہندسے درج کیے گئے',
+    },
+    'intl_filter_following': <AppLanguage, String>{
+      AppLanguage.en: 'Following',
+      AppLanguage.fr: 'Abonnements',
+      AppLanguage.sw: 'Unaowafuata',
+      AppLanguage.ur: 'فالو کر رہے ہیں',
+    },
+    'intl_filter_discover': <AppLanguage, String>{
+      AppLanguage.en: 'Discover',
+      AppLanguage.fr: 'Découvrir',
+      AppLanguage.sw: 'Gundua',
+      AppLanguage.ur: 'تلاش کریں',
+    },
+    'intl_filter_trending': <AppLanguage, String>{
+      AppLanguage.en: 'Trending',
+      AppLanguage.fr: 'Tendances',
+      AppLanguage.sw: 'Zinazovuma',
+      AppLanguage.ur: 'مقبول',
+    },
+    'header_offline_dot_label': <AppLanguage, String>{
+      AppLanguage.en: 'Offline — open Connections',
+      AppLanguage.fr: 'Hors ligne — ouvrir Connexions',
+      AppLanguage.sw: 'Nje ya mtandao — fungua Miunganisho',
+      AppLanguage.ur: 'آف لائن — کنکشنز کھولیں',
+    },
+    'connections_sync_status_title': <AppLanguage, String>{
+      AppLanguage.en: 'Sync & Outbox',
+      AppLanguage.fr: 'Synchronisation et file d’attente',
+      AppLanguage.sw: 'Usawazishaji na Foleni',
+      AppLanguage.ur: 'سنک اور آؤٹ باکس',
+    },
+    'connections_inspect_outbox_btn': <AppLanguage, String>{
+      AppLanguage.en: 'Inspect Pending Queue',
+      AppLanguage.fr: 'Voir la file en attente',
+      AppLanguage.sw: 'Angalia Foleni Inayosubiri',
+      AppLanguage.ur: 'زیر التواء قطار دیکھیں',
+    },
     'pin_numpad_title': <AppLanguage, String>{
       AppLanguage.en: 'Enter Spend PIN',
       AppLanguage.fr: 'Saisir le code PIN',
@@ -1421,6 +1500,12 @@ class AppStrings {
       AppLanguage.fr: 'Rechercher des publications ou #mot-clic…',
       AppLanguage.sw: 'Tafuta machapisho au #hashtag…',
       AppLanguage.ur: 'پوسٹس یا #ہیش ٹیگ تلاش کریں…',
+    },
+    'rate_timeframe_1d': <AppLanguage, String>{
+      AppLanguage.en: '1 day Bitcoin rate history',
+      AppLanguage.fr: 'Historique Bitcoin sur 1 jour',
+      AppLanguage.sw: 'Historia ya kiwango cha Bitcoin siku 1',
+      AppLanguage.ur: '1 دن کی بٹ کوائن شرح کی تاریخ',
     },
     'rate_timeframe_1w': <AppLanguage, String>{
       AppLanguage.en: '1 week Bitcoin rate history',

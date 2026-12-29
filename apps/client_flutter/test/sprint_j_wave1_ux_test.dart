@@ -1085,13 +1085,15 @@ void main() {
         expect(downloaded, isTrue);
         expect(dismissed, isTrue);
 
-        // Tap 1W historical chip -> loads rate history & updates chart
-        expect(
-          tester.getSize(find.byKey(const Key('home_rate_tf_1w'))).height,
-          greaterThanOrEqualTo(44),
-        );
-        await tester.tap(find.byKey(const Key('home_rate_tf_1w')));
+        // Sprint K Bug #4: Single sleek cycle pill (1D -> 1W -> 1M -> 1Y -> 1D) with >= 44x44dp tap target
+        final Finder cyclePill =
+            find.byKey(const Key('home_rate_timeframe_cycle_pill'));
+        expect(cyclePill, findsOneWidget);
+        expect(find.text('1D'), findsOneWidget);
+        expect(tester.getSize(cyclePill).height, greaterThanOrEqualTo(44));
+        await tester.tap(cyclePill);
         await tester.pumpAndSettle();
+        expect(find.text('1W'), findsOneWidget);
         expect(find.byKey(const Key('home_rate_sparkline')), findsOneWidget);
         expect(tester.takeException(), isNull);
       },
@@ -1655,27 +1657,36 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        for (final String tf in const <String>['1w', '1m', '1y']) {
-          final Size sz = tester.getSize(find.byKey(Key('home_rate_tf_$tf')));
-          expect(sz.width, greaterThanOrEqualTo(44));
-          expect(sz.height, greaterThanOrEqualTo(44));
-        }
-        await tester.tap(find.byKey(const Key('home_rate_tf_1m')));
+        // Sprint K Bug #4: Single >= 44x44dp cycle pill defaults to 1D and cycles 1D -> 1W -> 1M -> 1Y -> 1D!
+        final Finder cyclePill =
+            find.byKey(const Key('home_rate_timeframe_cycle_pill'));
+        expect(cyclePill, findsOneWidget);
+        final Size sz = tester.getSize(cyclePill);
+        expect(sz.width, greaterThanOrEqualTo(44));
+        expect(sz.height, greaterThanOrEqualTo(44));
+        expect(find.text('1D'), findsOneWidget);
+
+        await tester.tap(cyclePill); // 1D -> 1W
         await tester.pumpAndSettle();
+        expect(find.text('1W'), findsOneWidget);
+        expect(find.byKey(const Key('home_rate_cached_note')), findsOneWidget);
+
+        await tester.tap(cyclePill); // 1W -> 1M
+        await tester.pumpAndSettle();
+        expect(find.text('1M'), findsOneWidget);
         final Semantics sem1m = tester.widget<Semantics>(
           find
               .ancestor(
-                of: find.byKey(const Key('home_rate_tf_1m')),
+                of: cyclePill,
                 matching: find.byType(Semantics),
               )
               .first,
         );
         expect(sem1m.properties.button, isTrue);
-        expect(sem1m.properties.selected, isTrue);
-        expect(find.byKey(const Key('home_rate_cached_note')), findsOneWidget);
 
-        await tester.tap(find.byKey(const Key('home_rate_tf_1y')));
+        await tester.tap(cyclePill); // 1M -> 1Y
         await tester.pumpAndSettle();
+        expect(find.text('1Y'), findsOneWidget);
         expect(tester.takeException(), isNull);
 
         // 2. R-08 Clear filters & R-02 CAMERA_PERMISSION_DENIED + QR_KEY_IN_WRONG_MODE fallbacks

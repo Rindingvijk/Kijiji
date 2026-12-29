@@ -13324,6 +13324,9 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
           readNotificationIds: dto.containsKey('read_notification_ids')
               ? parsed.readNotificationIds
               : _cachedSettingsPreferences.readNotificationIds,
+          lastActiveAtUnix: dto.containsKey('last_active_at_unix')
+              ? parsed.lastActiveAtUnix
+              : _cachedSettingsPreferences.lastActiveAtUnix,
         );
         if (dto.containsKey('read_notification_ids')) {
           _readNotificationIds
@@ -13354,6 +13357,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     String? languageCode,
     bool? showDockLabels,
     List<String>? readNotificationIds,
+    int? lastActiveAtUnix,
   }) {
     _ensureOpen();
     final String? normalizedLang = languageCode != null
@@ -13364,6 +13368,10 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
             readNotificationIds,
           )
         : null;
+    final int? normalizedLastActive =
+        lastActiveAtUnix != null && lastActiveAtUnix > 0
+            ? lastActiveAtUnix
+            : null;
     final String traceId = 'dart-ffi-settings-upd-${_cmdCounter++}';
     final Map<String, dynamic> cmd = <String, dynamic>{
       'command': 'update_settings_preferences',
@@ -13385,6 +13393,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       if (showDockLabels != null) 'show_dock_labels': showDockLabels,
       if (normalizedReadIds != null)
         'read_notification_ids': normalizedReadIds,
+      if (normalizedLastActive != null)
+        'last_active_at_unix': normalizedLastActive,
     };
     final Map<String, dynamic> resp = _lib.dispatch(_handle, cmd, traceId);
     if (resp['status'] == 'ok') {
@@ -13403,22 +13413,29 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
               ? parsed.readNotificationIds
               : (normalizedReadIds ??
                   _cachedSettingsPreferences.readNotificationIds),
+          lastActiveAtUnix: dto.containsKey('last_active_at_unix')
+              ? parsed.lastActiveAtUnix
+              : (normalizedLastActive ??
+                  _cachedSettingsPreferences.lastActiveAtUnix),
         );
       }
     } else if (normalizedLang != null ||
         showDockLabels != null ||
-        normalizedReadIds != null) {
-      // Graceful compatibility when running against a pre-W2 DLL that rejects
+        normalizedReadIds != null ||
+        normalizedLastActive != null) {
+      // Graceful compatibility when running against an older DLL that rejects
       // new optional fields via serde(deny_unknown_fields).
       _cachedSettingsPreferences = _cachedSettingsPreferences.copyWith(
         languageCode: normalizedLang,
         showDockLabels: showDockLabels,
         readNotificationIds: normalizedReadIds,
+        lastActiveAtUnix: normalizedLastActive,
       );
       final Map<String, dynamic> legacyCmd = Map<String, dynamic>.of(cmd)
         ..remove('language_code')
         ..remove('show_dock_labels')
-        ..remove('read_notification_ids');
+        ..remove('read_notification_ids')
+        ..remove('last_active_at_unix');
       if (legacyCmd.length > 1) {
         final Map<String, dynamic> legacyResp = _lib.dispatch(
           _handle,
@@ -13435,6 +13452,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
               showDockLabels: _cachedSettingsPreferences.showDockLabels,
               readNotificationIds:
                   _cachedSettingsPreferences.readNotificationIds,
+              lastActiveAtUnix: _cachedSettingsPreferences.lastActiveAtUnix,
             );
           }
         }

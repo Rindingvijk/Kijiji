@@ -250,6 +250,7 @@ const APP_STATE_KEY_RATE_HISTORY_SERIES: &str = "rate_history_series_v1";
 const APP_UPDATE_CACHE_TTL_SECS: i64 = 86_400;
 const APP_UPDATE_FORCE_COOLDOWN_SECS: i64 = 300;
 const RATE_HISTORY_SERIES_MAX_CACHED: usize = 6;
+const RATE_HISTORY_1D_TTL_SECS: i64 = 300;
 const RATE_HISTORY_1W_TTL_SECS: i64 = 900;
 const RATE_HISTORY_LONG_TTL_SECS: i64 = 3_600;
 const RATE_HISTORY_REFRESH_COOLDOWN_SECS: i64 = 60;
@@ -1270,6 +1271,8 @@ pub enum RuntimeCommand {
         show_dock_labels: Option<bool>,
         #[serde(default)]
         read_notification_ids: Option<Vec<String>>,
+        #[serde(default)]
+        last_active_at_unix: Option<i64>,
     },
     ChangeSpendPin {
         current_pin: RedactedPin,
@@ -1519,8 +1522,8 @@ pub enum RuntimeCommand {
         #[serde(default)]
         quoted_event_ids: Vec<String>,
     },
-    /// Strictly on-demand historical BTC rate series (`1w` | `1m` | `1y`) with `0`-byte egress in `SATS_ONLY`
-    /// (`R-11`, `SEC-SJ-08`).
+    /// Strictly on-demand historical BTC rate series (`1d` | `1w` | `1m` | `1y`) with `0`-byte egress in `SATS_ONLY`
+    /// (`R-11`, `SEC-SJ-08`, Sprint K Bug #4).
     LoadBitcoinRateHistory {
         currency: String,
         timeframe: String,
@@ -9319,6 +9322,7 @@ impl AppRuntime {
                 language_code,
                 show_dock_labels,
                 read_notification_ids,
+                last_active_at_unix,
             } => self.update_settings_preferences_inner(
                 UpdateSettingsPreferencesParams {
                     notifications_enabled,
@@ -9335,6 +9339,7 @@ impl AppRuntime {
                     language_code,
                     show_dock_labels,
                     read_notification_ids,
+                    last_active_at_unix,
                 },
                 trace_id,
             ),
@@ -14097,11 +14102,11 @@ impl AppRuntime {
         Ok(encoded.as_str().to_string())
     }
 
-    /// Strictly on-demand historical BTC/fiat rate series (`1w` | `1m` | `1y`) (`R-11`, `SEC-SJ-08`):
+    /// Strictly on-demand historical BTC/fiat rate series (`1d` | `1w` | `1m` | `1y`) (`R-11`, `SEC-SJ-08`, Sprint K Bug #4):
     /// - Returns empty suppressed series with `0` bytes of network egress when `SATS_ONLY`.
     /// - Scales historical `BTC/USD` closes via checked `u128` fixed-point math across all 7 currencies,
     ///   safely falling back on missing/zero spot (zero divide-by-zero!).
-    /// - Caches `<= 6` series x `<= 48` points (`900 s` for `1w`, `3_600 s` for `1m`/`1y`, `60 s` cooldown).
+    /// - Caches `<= 6` series x `<= 48` points (`300 s` for `1d`, `900 s` for `1w`, `3_600 s` for `1m`/`1y`, `60 s` cooldown).
     fn load_bitcoin_rate_history_inner(
         &self,
         currency_raw: &str,
@@ -14116,7 +14121,7 @@ impl AppRuntime {
                 "app-runtime",
                 trace_id,
             )
-            .with_detail("timeframe must be one of 1w, 1m, or 1y"));
+            .with_detail("timeframe must be one of 1d, 1w, 1m, or 1y"));
         }
 
         let user_pref = self
@@ -14157,10 +14162,10 @@ impl AppRuntime {
         }
 
         let cache_key = format!("{ccy}:{tf}");
-        let ttl_secs = if tf == "1w" {
-            RATE_HISTORY_1W_TTL_SECS
-        } else {
-            RATE_HISTORY_LONG_TTL_SECS
+        let ttl_secs = match tf.as_str() {
+            "1d" => RATE_HISTORY_1D_TTL_SECS,
+            "1w" => RATE_HISTORY_1W_TTL_SECS,
+            _ => RATE_HISTORY_LONG_TTL_SECS,
         };
         let cached_opt = self
             .rate_history_series_cache
@@ -38716,5 +38721,256 @@ mod tests {
         assert!(found.image_refs.is_empty());
         assert!(found.image_ref.is_none());
         assert_eq!(found.title, "Woven Basket (No Photos)");
+    }
+
+    #[test]
+    fn sprint_k_bug4_load_bitcoin_rate_history_1d_ttl_sats_only_and_ring_buffer_fallback() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        struct SprintK1dTransport {
+            fetches: AtomicUsize,
+            fail_network: AtomicBool,
+            last_tf: Mutex<String>,
+        }
+        impl LiveNetworkTransport for SprintK1dTransport {
+            fn is_live_enabled(&self) -> bool {
+                true
+            }
+            fn fetch_nip11<'a>(
+                &'a self,
+                _: &'a str,
+                _: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<'a, adapter_relay_sync::http_client::Nip11FetchedDocument>
+            {
+                Box::pin(async move {
+                    Err(DomainError::new(ErrorCode::RelayUnreachable, "test", t))
+                })
+            }
+            fn redeem_admission_invite<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: &'a str,
+                _: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<'a, adapter_relay_sync::http_client::AdmissionRedeemWireResult>
+            {
+                Box::pin(async move {
+                    Err(DomainError::new(ErrorCode::RelayUnreachable, "test", t))
+                })
+            }
+            fn sync_community_relay<'a>(
+                &'a self,
+                _: &'a str,
+                _: Option<i64>,
+                _: network::Nip42SignerFn,
+                _: tokio::sync::watch::Receiver<u64>,
+                _: &'a str,
+            ) -> network::TransportFuture<'a, network::RelaySyncBatchResult> {
+                Box::pin(async move { Ok(network::RelaySyncBatchResult::default()) })
+            }
+            fn publish_community_event<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a NostrEventEnvelope,
+                _: network::Nip42SignerFn,
+                _: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<'a, network::RelayPublishResult> {
+                Box::pin(async move {
+                    Err(DomainError::new(ErrorCode::RelayUnreachable, "test", t))
+                })
+            }
+            fn sync_public_relay<'a>(
+                &'a self,
+                _: &'a str,
+                _: Option<i64>,
+                _: tokio::sync::watch::Receiver<u64>,
+                _: &'a str,
+            ) -> network::TransportFuture<'a, Vec<NostrEventEnvelope>> {
+                Box::pin(async move { Ok(Vec::new()) })
+            }
+            fn publish_public_event<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a NostrEventEnvelope,
+                _: &'a [String],
+                _: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<'a, (bool, String)> {
+                Box::pin(async move {
+                    Err(DomainError::new(ErrorCode::RelayUnreachable, "test", t))
+                })
+            }
+            fn upload_blossom<'a>(
+                &'a self,
+                _: &'a str,
+                _: MediaClass,
+                _: &'a str,
+                _: &'a [u8],
+                _: &'a str,
+                _: &'a str,
+                _: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<'a, adapter_relay_sync::http_client::BlossomUploadWireResult>
+            {
+                Box::pin(async move {
+                    Err(DomainError::new(ErrorCode::RelayUnreachable, "test", t))
+                })
+            }
+            fn fetch_blossom<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: MediaClass,
+                _: Option<&'a str>,
+                _: tokio::sync::watch::Receiver<u64>,
+                t: &'a str,
+            ) -> network::TransportFuture<'a, adapter_relay_sync::http_client::BlossomFetchWireResult>
+            {
+                Box::pin(async move {
+                    Err(DomainError::new(ErrorCode::RelayUnreachable, "test", t))
+                })
+            }
+            fn fetch_btc_usd_rate_history<'a>(
+                &'a self,
+                timeframe: &'a str,
+                _cancel_rx: tokio::sync::watch::Receiver<u64>,
+                trace_id: &'a str,
+            ) -> network::TransportFuture<
+                'a,
+                Vec<adapter_relay_sync::http_client::HistoricalBtcUsdPoint>,
+            > {
+                self.fetches.fetch_add(1, Ordering::SeqCst);
+                *self.last_tf.lock().unwrap() = timeframe.to_string();
+                let should_fail = self.fail_network.load(Ordering::SeqCst);
+                let tid = trace_id.to_string();
+                Box::pin(async move {
+                    if should_fail {
+                        return Err(DomainError::new(
+                            ErrorCode::ExchangeRateUnavailable,
+                            "test",
+                            &tid,
+                        ));
+                    }
+                    Ok(vec![
+                        adapter_relay_sync::http_client::HistoricalBtcUsdPoint {
+                            timestamp_unix: 1_767_100_000 - 86_400,
+                            usd_cents_per_btc: 10_000_000, // $100,000.00
+                        },
+                        adapter_relay_sync::http_client::HistoricalBtcUsdPoint {
+                            timestamp_unix: 1_767_100_000 - 43_200,
+                            usd_cents_per_btc: 10_250_000, // $102,500.00
+                        },
+                        adapter_relay_sync::http_client::HistoricalBtcUsdPoint {
+                            timestamp_unix: 1_767_100_000,
+                            usd_cents_per_btc: 10_500_000, // $105,000.00 (+500 bps)
+                        },
+                    ])
+                })
+            }
+        }
+
+        let now = 1_767_100_000i64;
+        let clock = Arc::new(VirtualClock::new(now));
+        let rng = Arc::new(SeededDeterministicRng::new(9824));
+        let net = Arc::new(SprintK1dTransport {
+            fetches: AtomicUsize::new(0),
+            fail_network: AtomicBool::new(true),
+            last_tf: Mutex::new(String::new()),
+        });
+        let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng)
+            .with_network_transport(net.clone());
+
+        // 1. "1d" in SATS_ONLY mode triggers 0 network fetches and returns suppressed_sats_only = true!
+        let sats_only: BitcoinRateHistoryResponseDto = match rt.execute_command(
+            RuntimeCommand::LoadBitcoinRateHistory {
+                currency: "SATS_ONLY".to_string(),
+                timeframe: "1d".to_string(),
+                force_refresh: false,
+            },
+            "t-k4-sats",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected Ok SATS_ONLY 1d, got {other:?}"),
+        };
+        assert_eq!(sats_only.timeframe, "1d");
+        assert!(sats_only.suppressed_sats_only);
+        assert!(sats_only.points.is_empty());
+        assert_eq!(net.fetches.load(Ordering::SeqCst), 0);
+
+        // 2. Offline fallback uses local `rate_history` ring buffer cleanly with checked bps delta!
+        rt.record_rate_history_point("USD", 100_000, now - 3_600); // $100,000/BTC
+        rt.record_rate_history_point("USD", 95_238, now - 60); // ~$105,000.10/BTC
+        let offline_1d: BitcoinRateHistoryResponseDto = match rt.execute_command(
+            RuntimeCommand::LoadBitcoinRateHistory {
+                currency: "USD".to_string(),
+                timeframe: "1d".to_string(),
+                force_refresh: false,
+            },
+            "t-k4-offline",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected Ok offline 1d ring fallback, got {other:?}"),
+        };
+        assert_eq!(offline_1d.timeframe, "1d");
+        assert!(offline_1d.is_offline_fallback);
+        assert!(!offline_1d.suppressed_sats_only);
+        assert_eq!(offline_1d.points.len(), 2);
+        assert!(offline_1d.delta_bps.is_some_and(|d| d > 0));
+        assert_eq!(net.fetches.load(Ordering::SeqCst), 1);
+
+        // 3. Live 1d fetch succeeds, computes exact +500 bps delta, caches for 300 s, refreshes at +301 s!
+        net.fail_network.store(false, Ordering::SeqCst);
+        let live_1d: BitcoinRateHistoryResponseDto = match rt.execute_command(
+            RuntimeCommand::LoadBitcoinRateHistory {
+                currency: "USD".to_string(),
+                timeframe: "1d".to_string(),
+                force_refresh: false,
+            },
+            "t-k4-live",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected Ok live 1d, got {other:?}"),
+        };
+        assert_eq!(*net.last_tf.lock().unwrap(), "1d");
+        assert!(!live_1d.is_offline_fallback);
+        assert!(!live_1d.suppressed_sats_only);
+        assert_eq!(live_1d.points.len(), 3);
+        assert_eq!(live_1d.delta_bps, Some(500));
+        let fetches_after_live = net.fetches.load(Ordering::SeqCst);
+
+        // Cache hit at +299s (< 300s 1d TTL) makes 0 network fetches!
+        clock.advance_seconds(299);
+        let cached_1d: BitcoinRateHistoryResponseDto = match rt.execute_command(
+            RuntimeCommand::LoadBitcoinRateHistory {
+                currency: "USD".to_string(),
+                timeframe: "1d".to_string(),
+                force_refresh: false,
+            },
+            "t-k4-cache-hit",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected Ok cached 1d, got {other:?}"),
+        };
+        assert_eq!(net.fetches.load(Ordering::SeqCst), fetches_after_live);
+        assert_eq!(cached_1d.points, live_1d.points);
+
+        // Cache expiry at +301s (>= 300s 1d TTL) triggers a fresh fetch!
+        clock.advance_seconds(2);
+        let refreshed_1d: BitcoinRateHistoryResponseDto = match rt.execute_command(
+            RuntimeCommand::LoadBitcoinRateHistory {
+                currency: "USD".to_string(),
+                timeframe: "1d".to_string(),
+                force_refresh: false,
+            },
+            "t-k4-cache-expire",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected Ok refreshed 1d, got {other:?}"),
+        };
+        assert_eq!(net.fetches.load(Ordering::SeqCst), fetches_after_live + 1);
+        assert_eq!(refreshed_1d.delta_bps, Some(500));
     }
 }

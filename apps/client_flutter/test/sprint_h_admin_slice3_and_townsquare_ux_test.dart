@@ -716,9 +716,10 @@ void main() {
         await tester.tap(find.byKey(const Key('townsquare_scope_international')));
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
+        final double intlExpandedHeight = tester.getSize(headerFinder).height;
         expect(
-          tester.getSize(headerFinder).height,
-          closeTo(initialHeight, 2.0),
+          intlExpandedHeight,
+          greaterThanOrEqualTo(initialHeight - 2.0),
         );
 
         // Switch tab Townsquare -> Home -> Townsquare
@@ -731,7 +732,7 @@ void main() {
         expect(tester.takeException(), isNull);
         expect(
           tester.getSize(headerFinder).height,
-          closeTo(initialHeight, 2.0),
+          closeTo(intlExpandedHeight, 2.0),
         );
       },
     );

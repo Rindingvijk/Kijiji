@@ -563,23 +563,18 @@ void main() {
       await tester.pumpWidget(SovereignCommunityApp(facade: facade));
       await tester.pumpAndSettle();
 
-      expect(find.byKey(const Key('kijiji_sync_status_pill')), findsOneWidget);
-      expect(find.text('Offline · 2'), findsOneWidget);
+      // Sprint K Bug #5: Top header shows ONLY subtle offline dot when offline (zero text pill!).
+      expect(find.byKey(const Key('kijiji_sync_status_pill')), findsNothing);
+      expect(find.byKey(const Key('header_offline_dot_btn')), findsOneWidget);
 
-      // Tap compact pill when pendingOutboxCount > 0 -> retries syncActiveCommunity & opens Outbox Queue Inspector (`P1-7`);
-      // when closed after sync succeeds with 0 queued, pill disappears completely (ZERO 'Online' badge!)
-      await tester.tap(find.byKey(const Key('kijiji_sync_status_pill')));
+      // Tapping offline dot triggers syncActiveCommunity & opens Settings -> Connections!
+      await tester.tap(find.byKey(const Key('header_offline_dot_btn')));
       await tester.pumpAndSettle();
       expect(facade.syncCallCount, equals(1));
-      expect(
-        find.byKey(const Key('outbox_queue_inspector_sheet')),
-        findsOneWidget,
-      );
-      await tester.tap(
-        find.byKey(const Key('outbox_queue_inspector_close_btn')),
-      );
+      expect(find.byKey(const Key('community_relays_page')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('communities_sheet_close_btn')));
       await tester.pumpAndSettle();
-      expect(find.byKey(const Key('kijiji_sync_status_pill')), findsNothing);
+      expect(find.byKey(const Key('header_offline_dot_btn')), findsNothing);
       expect(find.text('Online'), findsNothing);
 
       // Pull-to-Refresh on Home triggers syncActiveCommunity again

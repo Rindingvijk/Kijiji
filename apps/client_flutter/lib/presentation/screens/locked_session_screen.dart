@@ -1,39 +1,56 @@
-/// Tier-3 In-App Locked Session Re-Unlock Screen (`ARCH-M2S2-001` §3, `CR-M21-N4(b)`).
+/// Tier-3 Iconic Full-Screen SunGold In-App Locked Session Re-Unlock Screen
+/// (`ARCH-M2S2-001` §3, `CR-M21-N4(b)`, `Sprint K` Bugs #2, #3 & #7).
 ///
-/// Shown after the member taps Settings -> `Lock App` (`lockAndWipeWebSession()` ->
-/// `await disposeAndDrain()`). Re-unlock invokes native storage bootstrap + Spend PIN
-/// verification before restoring [SovereignCommunityApp].
+/// Shown after manual `Lock App`, foreground resume after `autoLockSeconds`,
+/// or cold-start reopen after `>= autoLockSeconds` since `lastActiveAtUnix`.
+/// Re-unlock invokes native storage bootstrap + Spend PIN or Hardware Biometric
+/// verification (`SEC-SJ-01`) before restoring [SovereignCommunityApp].
 ///
 /// Security & Layer Invariants:
 /// - Strictly Tier 3 (`DAG-03`): ZERO `dart:ffi`, `dart:io`, or `lib/core/security/**` imports.
-/// - Strictly Neutral (`NEG-19`): ZERO pilot strings; ZERO banned technical jargon.
-/// - Enforces Android `FLAG_SECURE` continuously via Tier-2 `ScreenSecurityController`.
-/// - Clears Spend PIN `TextEditingController` immediately on submit and on `dispose()`.
+/// - Enforces Android `FLAG_SECURE` silently & continuously via Tier-2 `ScreenSecurityController`.
+/// - Stores entered digits strictly as mutable ASCII codes wiped with zero on submit & `dispose()`.
+/// - Full-bleed SunGold (`#F9C53D`) with `SystemUiOverlayStyle.dark` (`16.3:1` AAA warm-white keys + `#1E1512` ink).
 
-import 'package:flutter/services.dart' show HapticFeedback, SystemUiOverlayStyle;
+import 'dart:typed_data';
+
+import 'package:flutter/services.dart' show SystemUiOverlayStyle;
 import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
 import '../../application/screen_security_controller.dart';
 import '../../l10n/app_strings.dart';
 import '../theme.dart';
+import '../widgets/kijiji_pin_numpad.dart';
 import '../widgets/rounded_sheet.dart';
 import '../widgets/stift_icon.dart';
 
-/// Callback invoked when the user submits their Spend PIN to unlock the wiped session.
+/// Callback invoked when the user submits their Spend PIN as a string.
 typedef SpendPinUnlockCallback = Future<WalletOperationResult> Function(
   String spendPin,
+);
+
+/// Callback invoked when the user unlocks via wipeable ASCII UTF-8 [pinBytes]
+/// (used by both Biometrics and zeroizable PIN numpad submission, `SEC-SJ-01`).
+typedef SpendPinBytesUnlockCallback = Future<WalletOperationResult> Function(
+  Uint8List pinBytes,
 );
 
 class KijijiLockedSessionScreen extends StatefulWidget {
   const KijijiLockedSessionScreen({
     super.key,
     required this.onUnlockWithPin,
+    this.onUnlockWithPinBytes,
     this.screenSecurity,
+    this.biometricBridge,
+    this.isWebSurface = false,
   });
 
   final SpendPinUnlockCallback onUnlockWithPin;
+  final SpendPinBytesUnlockCallback? onUnlockWithPinBytes;
   final ScreenSecurityController? screenSecurity;
+  final BiometricAuthBridge? biometricBridge;
+  final bool isWebSurface;
 
   @override
   State<KijijiLockedSessionScreen> createState() =>
@@ -41,10 +58,16 @@ class KijijiLockedSessionScreen extends StatefulWidget {
 }
 
 class _KijijiLockedSessionScreenState extends State<KijijiLockedSessionScreen> {
-  final TextEditingController _pinController = TextEditingController();
+  final List<int> _digitCodes = <int>[];
   ScreenSecurityController? _activeScreenSecurity;
   bool _unlocking = false;
+  bool _biometricEnrolled = false;
+  bool _biometricInvalidated = false;
+  bool _autoBiometricTriggered = false;
   String? _errorMessage;
+
+  BiometricAuthBridge get _biometrics =>
+      widget.biometricBridge ?? BiometricAuthBridge.shared;
 
   @override
   void initState() {
@@ -54,6 +77,11 @@ class _KijijiLockedSessionScreenState extends State<KijijiLockedSessionScreen> {
         ScreenSecurityScope.readOf(context) ??
         ScreenSecurityController.shared;
     _activeScreenSecurity!.acquireSensitiveLock().ignore();
+    _biometricInvalidated =
+        _biometrics.hasInvalidationNotice(ProfileSlot.personal);
+    if (!widget.isWebSurface) {
+      _probeAndAutoTriggerBiometrics().ignore();
+    }
   }
 
   @override
@@ -73,26 +101,105 @@ class _KijijiLockedSessionScreenState extends State<KijijiLockedSessionScreen> {
     }
   }
 
+  void _wipeLocalDigits() {
+    for (int i = 0; i < _digitCodes.length; i++) {
+      _digitCodes[i] = 0;
+    }
+    _digitCodes.clear();
+  }
+
   @override
   void dispose() {
     _activeScreenSecurity?.releaseSensitiveLock().ignore();
     _activeScreenSecurity = null;
-    _pinController.clear();
-    _pinController.dispose();
+    _wipeLocalDigits();
     super.dispose();
+  }
+
+  Future<void> _probeAndAutoTriggerBiometrics() async {
+    final bool available = await _biometrics.isBiometricAvailable(
+      isWebSurface: widget.isWebSurface,
+    );
+    if (!available || !mounted) return;
+    final bool enrolled = await _biometrics.hasEnrolledBiometricPin(
+      slot: ProfileSlot.personal,
+      isWebSurface: widget.isWebSurface,
+    );
+    if (!mounted) return;
+    setState(() {
+      _biometricEnrolled = enrolled;
+      _biometricInvalidated =
+          _biometrics.hasInvalidationNotice(ProfileSlot.personal);
+    });
+    if (enrolled &&
+        !_autoBiometricTriggered &&
+        !_unlocking &&
+        _digitCodes.isEmpty) {
+      _autoBiometricTriggered = true;
+      await _triggerBiometrics();
+    }
+  }
+
+  Future<void> _triggerBiometrics() async {
+    if (_unlocking || !_biometricEnrolled || widget.isWebSurface) return;
+    final AppLanguage lang = resolveAppLanguage(context);
+    setState(() {
+      _unlocking = true;
+      _errorMessage = null;
+    });
+    try {
+      final BiometricActionResult bio =
+          await _biometrics.unlockWithPinBytesCallback(
+        slot: ProfileSlot.personal,
+        isWebSurface: widget.isWebSurface,
+        onUnlockPinBytes: (Uint8List pinBytes) async {
+          if (widget.onUnlockWithPinBytes != null) {
+            return widget.onUnlockWithPinBytes!(pinBytes);
+          }
+          // Fallback strictly when a legacy test passes only onUnlockWithPin.
+          return widget.onUnlockWithPin(String.fromCharCodes(pinBytes));
+        },
+      );
+      if (!mounted) return;
+      if (bio.success) {
+        _wipeLocalDigits();
+        return;
+      }
+      setState(() {
+        _unlocking = false;
+        if (bio.invalidated) {
+          _biometricEnrolled = false;
+          _biometricInvalidated = true;
+          _errorMessage = null;
+        } else if (!bio.cancelled) {
+          _errorMessage = friendlyWalletErrorMessage(
+            lang,
+            bio.errorCode,
+            bio.message,
+          );
+        }
+      });
+    } on Object {
+      if (!mounted) return;
+      setState(() {
+        _unlocking = false;
+        _errorMessage = AppStrings.t(lang, 'err_pin_locked_cooldown');
+      });
+    }
   }
 
   Future<void> _submitUnlock() async {
     if (_unlocking) return;
-    final String enteredPin = _pinController.text.trim();
-    _pinController.clear();
-
-    if (!isValidSpendPinFormat(enteredPin)) {
+    final AppLanguage lang = resolveAppLanguage(context);
+    if (_digitCodes.length < 4 || _digitCodes.length > 12) {
       setState(() {
-        _errorMessage = 'Enter your 4 to 12 digit Spend PIN to unlock.';
+        _errorMessage = AppStrings.t(lang, 'unlock_enter_pin_error');
       });
       return;
     }
+
+    final Uint8List pinBytes = Uint8List.fromList(_digitCodes);
+    _wipeLocalDigits();
 
     setState(() {
       _unlocking = true;
@@ -100,380 +207,169 @@ class _KijijiLockedSessionScreenState extends State<KijijiLockedSessionScreen> {
     });
 
     try {
-      final WalletOperationResult res =
-          await widget.onUnlockWithPin(enteredPin);
+      final WalletOperationResult res;
+      if (widget.onUnlockWithPinBytes != null) {
+        res = await widget.onUnlockWithPinBytes!(pinBytes);
+      } else {
+        res = await widget.onUnlockWithPin(String.fromCharCodes(pinBytes));
+      }
       if (!mounted) return;
       if (!res.success) {
         setState(() {
           _unlocking = false;
-          _errorMessage = res.message.isNotEmpty
-              ? res.message
-              : 'Unable to unlock. Check your Spend PIN and try again.';
+          _errorMessage = friendlyWalletErrorMessage(
+            lang,
+            res.errorCode,
+            res.message,
+          );
         });
       }
     } on Object {
       if (!mounted) return;
       setState(() {
         _unlocking = false;
-        _errorMessage =
-            'Secure device storage could not be unlocked. Please try again.';
+        _errorMessage = AppStrings.t(lang, 'unlock_storage_unavailable_error');
       });
+    } finally {
+      AppRuntimeFacade.zeroizeByteBuffer(pinBytes);
     }
   }
 
   void _appendDigit(int digit) {
-    if (_unlocking || _pinController.text.length >= 12) return;
-    HapticFeedback.selectionClick().ignore();
+    if (_unlocking || _digitCodes.length >= 12) return;
     setState(() {
-      _pinController.text = '${_pinController.text}$digit';
+      _digitCodes.add(0x30 + digit);
       _errorMessage = null;
     });
   }
 
   void _backspaceDigit() {
-    if (_unlocking || _pinController.text.isEmpty) return;
-    HapticFeedback.selectionClick().ignore();
+    if (_unlocking || _digitCodes.isEmpty) return;
     setState(() {
-      _pinController.text =
-          _pinController.text.substring(0, _pinController.text.length - 1);
+      _digitCodes[_digitCodes.length - 1] = 0;
+      _digitCodes.removeLast();
       _errorMessage = null;
     });
-  }
-
-  Widget _buildPinKey({
-    required Key key,
-    required String label,
-    required VoidCallback? onTap,
-    Widget? child,
-  }) {
-    return Expanded(
-      child: Padding(
-        padding: const EdgeInsets.all(3),
-        child: Semantics(
-          button: true,
-          label: label,
-          child: Material(
-            color: KijijiTokens.surfacePaper,
-            borderRadius: BorderRadius.circular(14),
-            clipBehavior: Clip.antiAlias,
-            child: InkWell(
-              key: key,
-              onTap: onTap,
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(minHeight: 48, minWidth: 48),
-                child: Center(
-                  child: child ??
-                      Text(
-                        label,
-                        style: const TextStyle(
-                          fontSize: 20,
-                          fontWeight: FontWeight.w800,
-                          color: KijijiTokens.inkPrimary,
-                          fontFeatures: KijijiTokens.tabularFigures,
-                        ),
-                      ),
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
   }
 
   @override
   Widget build(BuildContext context) {
     final AppLanguage lang = resolveAppLanguage(context);
+    final bool disableAnim = MediaQuery.disableAnimationsOf(context);
     final double bottomSafe = effectiveBottomSafeInset(context);
-    final int pinLen = _pinController.text.length;
-    final int dotCount = pinLen <= 6 ? 6 : pinLen;
+    final int pinLen = _digitCodes.length;
+    final bool canSubmit = !_unlocking && pinLen >= 4;
+
     return AnnotatedRegion<SystemUiOverlayStyle>(
-      value: KijijiTokens.darkHeaderOverlayStyle,
+      key: const Key('kijiji_locked_overlay_style_region'),
+      value: SystemUiOverlayStyle.dark,
       child: Scaffold(
-      key: const Key('kijiji_locked_session_screen'),
-      backgroundColor: KijijiTokens.surfaceEspresso,
-      resizeToAvoidBottomInset: true,
-      body: Column(
-        children: <Widget>[
-          const SafeArea(
-            bottom: false,
-            child: Padding(
-              padding: EdgeInsets.fromLTRB(20, 14, 20, 16),
-              child: Align(
-                alignment: AlignmentDirectional.centerStart,
-                child: Text(
-                  'Kijiji',
-                  style: TextStyle(
-                    fontSize: 22,
-                    fontWeight: FontWeight.w800,
-                    color: Color(0xFFFFFFFF),
+        key: const Key('kijiji_locked_session_screen'),
+        backgroundColor: KijijiTokens.surfaceSunGold,
+        resizeToAvoidBottomInset: false,
+        body: SafeArea(
+          bottom: false,
+          child: LayoutBuilder(
+            builder: (BuildContext context, BoxConstraints constraints) {
+              return SingleChildScrollView(
+                padding: EdgeInsets.fromLTRB(24, 24, 24, 24 + bottomSafe),
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(
+                    minHeight: (constraints.maxHeight - 48 - bottomSafe)
+                        .clamp(0.0, double.infinity),
                   ),
-                ),
-              ),
-            ),
-          ),
-          Expanded(
-            child: ClipRRect(
-              borderRadius: const BorderRadius.vertical(
-                top: Radius.circular(KijijiTokens.sheetTopRadius),
-              ),
-              child: ColoredBox(
-                color: KijijiTokens.surfacePaper,
-                child: SingleChildScrollView(
-                  padding: EdgeInsets.fromLTRB(20, 24, 20, 32 + bottomSafe),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: <Widget>[
-                      Container(
-                        key: const Key('kijiji_locked_flag_secure_badge'),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 8,
-                        ),
-                        decoration: BoxDecoration(
-                          color: KijijiTokens.statusPositiveTint,
-                          borderRadius: BorderRadius.circular(14),
-                        ),
-                        child: const Row(
-                          children: <Widget>[
-                            KijijiStiftIcon(
-                              StiftIconId.shield,
-                              size: 18,
-                              color: KijijiTokens.statusPositive,
+                  child: Center(
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 400),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: <Widget>[
+                          Center(
+                            child: Container(
+                              key: const Key('kijiji_locked_k_emblem'),
+                              width: 72,
+                              height: 72,
+                              decoration: const BoxDecoration(
+                                color: Color(0x1A1E1512),
+                                shape: BoxShape.circle,
+                              ),
+                              alignment: Alignment.center,
+                              child: const KijijiStiftIcon(
+                                StiftIconId.kijijiK,
+                                size: 46,
+                                color: KijijiTokens.surfaceEspresso,
+                              ),
                             ),
-                            SizedBox(width: 8),
-                            Expanded(
-                              child: Text(
-                                'Screenshots paused for your privacy',
-                                style: TextStyle(
-                                  fontSize: 12.5,
-                                  fontWeight: FontWeight.w700,
-                                  color: KijijiTokens.inkPrimary,
+                          ),
+                          const SizedBox(height: 16),
+                          Text(
+                            AppStrings.t(lang, 'unlock_your_kijiji'),
+                            key: const Key('kijiji_locked_title'),
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(
+                              fontSize: 24,
+                              fontWeight: FontWeight.w800,
+                              letterSpacing: -0.3,
+                              color: KijijiTokens.surfaceEspresso,
+                            ),
+                          ),
+                          const SizedBox(height: 12),
+                          KijijiPinDotsRow(
+                            pinLength: pinLen,
+                            surface: KijijiNumpadSurface.onSunGold,
+                            dotsRowKey: const Key('kijiji_unlock_pin_dots_row'),
+                            language: lang,
+                          ),
+                          if (_biometricInvalidated) ...<Widget>[
+                            const SizedBox(height: 10),
+                            Semantics(
+                              liveRegion: true,
+                              child: Container(
+                                key: const Key(
+                                  'kijiji_unlock_biometric_invalidated_banner',
+                                ),
+                                padding: const EdgeInsets.all(12),
+                                decoration: BoxDecoration(
+                                  color: KijijiUnifiedPinNumpad.warmWhiteKeyColor,
+                                  borderRadius: BorderRadius.circular(14),
+                                ),
+                                child: Row(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: <Widget>[
+                                    const Padding(
+                                      padding: EdgeInsets.only(top: 1),
+                                      child: KijijiStiftIcon(
+                                        StiftIconId.warning,
+                                        size: 18,
+                                        color: KijijiTokens.statusCaution,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Expanded(
+                                      child: Text(
+                                        AppStrings.t(
+                                          lang,
+                                          'biometric_invalidated_banner',
+                                        ),
+                                        style: const TextStyle(
+                                          fontSize: 12.5,
+                                          fontWeight: FontWeight.w700,
+                                          height: 1.35,
+                                          color: KijijiTokens.surfaceEspresso,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
                                 ),
                               ),
                             ),
                           ],
-                        ),
-                      ),
-                      const SizedBox(height: 20),
-                      Center(
-                        child: Container(
-                          width: 60,
-                          height: 60,
-                          decoration: BoxDecoration(
-                            color: KijijiTokens.surfaceSunGold,
-                            borderRadius: BorderRadius.circular(20),
-                          ),
-                          child: const KijijiStiftIcon(
-                            StiftIconId.padlock,
-                            size: 28,
-                            color: KijijiTokens.inkPrimary,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(height: 16),
-                      const Text(
-                        'Kijiji is Locked',
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                          fontSize: 22,
-                          fontWeight: FontWeight.w800,
-                          color: KijijiTokens.inkPrimary,
-                        ),
-                      ),
-                      const SizedBox(height: 8),
-                      const Text(
-                        'Your temporary session was cleared. Enter your Spend PIN to reopen your account and wallet.',
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                          fontSize: 14,
-                          height: 1.45,
-                          color: KijijiTokens.inkSecondary,
-                        ),
-                      ),
-                      const SizedBox(height: 20),
-                      Container(
-                        padding: const EdgeInsets.all(16),
-                        decoration: BoxDecoration(
-                          color: KijijiTokens.surfaceCardWhite,
-                          borderRadius:
-                              BorderRadius.circular(KijijiTokens.cardRadius),
-                          boxShadow: KijijiTokens.cardShadow,
-                        ),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: <Widget>[
-                            // Unconditional LTR PIN dots (6 expanding up to 12, `DC-SJ-01`)
-                            Directionality(
-                              textDirection: TextDirection.ltr,
-                              child: Padding(
-                                padding: const EdgeInsets.only(bottom: 10),
-                                child: Wrap(
-                                  key: const Key('kijiji_unlock_pin_dots_row'),
-                                  alignment: WrapAlignment.center,
-                                  spacing: 8,
-                                  runSpacing: 6,
-                                  children:
-                                      List<Widget>.generate(dotCount, (int i) {
-                                    return Container(
-                                      width: 13,
-                                      height: 13,
-                                      decoration: BoxDecoration(
-                                        shape: BoxShape.circle,
-                                        color: i < pinLen
-                                            ? KijijiTokens.surfaceEspresso
-                                            : KijijiTokens.surfaceCappuccino,
-                                      ),
-                                    );
-                                  }),
-                                ),
-                              ),
-                            ),
-                            Directionality(
-                              textDirection: TextDirection.ltr,
-                              child: TextField(
-                                key: const Key('kijiji_unlock_pin_input'),
-                                controller: _pinController,
-                                readOnly: true,
-                                showCursor: false,
-                                obscureText: true,
-                                keyboardType: TextInputType.none,
-                                autocorrect: false,
-                                enableSuggestions: false,
-                                maxLength: 12,
-                                onChanged: (_) => setState(() {}),
-                                onSubmitted: (_) => _submitUnlock().ignore(),
-                                decoration: InputDecoration(
-                                  counterText: '',
-                                  hintText: AppStrings.t(lang, 'pin_numpad_hint'),
-                                  filled: true,
-                                  fillColor: KijijiTokens.surfaceEditorialTint,
-                                  border: OutlineInputBorder(
-                                    borderRadius: BorderRadius.circular(14),
-                                    borderSide: BorderSide.none,
-                                  ),
-                                ),
-                              ),
-                            ),
+                          if (_errorMessage != null) ...<Widget>[
                             const SizedBox(height: 10),
-                            // Full-width unconditional LTR `0–9` numpad (`DC-SJ-01`)
-                            Directionality(
-                              textDirection: TextDirection.ltr,
-                              child: Column(
-                                mainAxisSize: MainAxisSize.min,
-                                children: <Widget>[
-                                  Row(
-                                    children: <Widget>[
-                                      _buildPinKey(
-                                        key: const Key('pin_numpad_key_1'),
-                                        label: '1',
-                                        onTap: _unlocking
-                                            ? null
-                                            : () => _appendDigit(1),
-                                      ),
-                                      _buildPinKey(
-                                        key: const Key('pin_numpad_key_2'),
-                                        label: '2',
-                                        onTap: _unlocking
-                                            ? null
-                                            : () => _appendDigit(2),
-                                      ),
-                                      _buildPinKey(
-                                        key: const Key('pin_numpad_key_3'),
-                                        label: '3',
-                                        onTap: _unlocking
-                                            ? null
-                                            : () => _appendDigit(3),
-                                      ),
-                                    ],
-                                  ),
-                                  Row(
-                                    children: <Widget>[
-                                      _buildPinKey(
-                                        key: const Key('pin_numpad_key_4'),
-                                        label: '4',
-                                        onTap: _unlocking
-                                            ? null
-                                            : () => _appendDigit(4),
-                                      ),
-                                      _buildPinKey(
-                                        key: const Key('pin_numpad_key_5'),
-                                        label: '5',
-                                        onTap: _unlocking
-                                            ? null
-                                            : () => _appendDigit(5),
-                                      ),
-                                      _buildPinKey(
-                                        key: const Key('pin_numpad_key_6'),
-                                        label: '6',
-                                        onTap: _unlocking
-                                            ? null
-                                            : () => _appendDigit(6),
-                                      ),
-                                    ],
-                                  ),
-                                  Row(
-                                    children: <Widget>[
-                                      _buildPinKey(
-                                        key: const Key('pin_numpad_key_7'),
-                                        label: '7',
-                                        onTap: _unlocking
-                                            ? null
-                                            : () => _appendDigit(7),
-                                      ),
-                                      _buildPinKey(
-                                        key: const Key('pin_numpad_key_8'),
-                                        label: '8',
-                                        onTap: _unlocking
-                                            ? null
-                                            : () => _appendDigit(8),
-                                      ),
-                                      _buildPinKey(
-                                        key: const Key('pin_numpad_key_9'),
-                                        label: '9',
-                                        onTap: _unlocking
-                                            ? null
-                                            : () => _appendDigit(9),
-                                      ),
-                                    ],
-                                  ),
-                                  Row(
-                                    children: <Widget>[
-                                      const Expanded(child: SizedBox(height: 48)),
-                                      _buildPinKey(
-                                        key: const Key('pin_numpad_key_0'),
-                                        label: '0',
-                                        onTap: _unlocking
-                                            ? null
-                                            : () => _appendDigit(0),
-                                      ),
-                                      _buildPinKey(
-                                        key: const Key(
-                                          'pin_numpad_backspace_btn',
-                                        ),
-                                        label: AppStrings.t(
-                                          lang,
-                                          'pin_numpad_backspace',
-                                        ),
-                                        onTap: _unlocking || pinLen == 0
-                                            ? null
-                                            : _backspaceDigit,
-                                        child: KijijiStiftIcon(
-                                          StiftIconId.backspace,
-                                          size: 20,
-                                          color: pinLen == 0
-                                              ? KijijiTokens.inkMuted
-                                              : KijijiTokens.inkPrimary,
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ],
-                              ),
-                            ),
-                            if (_errorMessage != null) ...<Widget>[
-                              const SizedBox(height: 12),
-                              Container(
+                            Semantics(
+                              liveRegion: true,
+                              child: Container(
                                 key: const Key('kijiji_unlock_error_banner'),
                                 padding: const EdgeInsets.all(12),
                                 decoration: BoxDecoration(
@@ -501,41 +397,71 @@ class _KijijiLockedSessionScreenState extends State<KijijiLockedSessionScreen> {
                                   ],
                                 ),
                               ),
-                            ],
-                            const SizedBox(height: 16),
-                            FilledButton(
-                              key: const Key('kijiji_unlock_submit_btn'),
-                              style: FilledButton.styleFrom(
-                                backgroundColor: KijijiTokens.accentBitcoin,
-                                foregroundColor: KijijiTokens.inkPrimary,
-                                minimumSize: const Size(double.infinity, 52),
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(999),
-                                ),
-                              ),
-                              onPressed: (_unlocking || pinLen < 4)
-                                  ? null
-                                  : () => _submitUnlock().ignore(),
-                              child: Text(
-                                _unlocking ? 'Unlocking...' : 'Unlock Kijiji',
-                                style: const TextStyle(
-                                  fontSize: 15,
-                                  fontWeight: FontWeight.w800,
-                                ),
-                              ),
                             ),
                           ],
-                        ),
+                          const SizedBox(height: 16),
+                          KijijiUnifiedPinNumpad(
+                            language: lang,
+                            pinLength: pinLen,
+                            surface: KijijiNumpadSurface.onSunGold,
+                            disabled: _unlocking,
+                            showBiometricKey: _biometricEnrolled,
+                            onBiometricPressed: () =>
+                                _triggerBiometrics().ignore(),
+                            onDigitPressed: _appendDigit,
+                            onBackspacePressed: _backspaceDigit,
+                          ),
+                          const SizedBox(height: 20),
+                          FilledButton(
+                            key: const Key('kijiji_unlock_submit_btn'),
+                            style: FilledButton.styleFrom(
+                              backgroundColor: KijijiTokens.surfaceEspresso,
+                              foregroundColor: const Color(0xFFFFFFFF),
+                              disabledBackgroundColor: const Color(0x261E1512),
+                              disabledForegroundColor: const Color(0xB31E1512),
+                              minimumSize: const Size(double.infinity, 54),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(999),
+                              ),
+                            ),
+                            onPressed: canSubmit
+                                ? () => _submitUnlock().ignore()
+                                : null,
+                            child: _unlocking
+                                ? (disableAnim
+                                    ? Text(
+                                        AppStrings.t(lang, 'unlocking_cta'),
+                                        style: const TextStyle(
+                                          fontSize: 16,
+                                          fontWeight: FontWeight.w800,
+                                        ),
+                                      )
+                                    : const SizedBox(
+                                        width: 20,
+                                        height: 20,
+                                        child: CircularProgressIndicator(
+                                          strokeWidth: 2.2,
+                                          color: Color(0xFFFFFFFF),
+                                        ),
+                                      ))
+                                : Text(
+                                    AppStrings.t(lang, 'unlock_cta'),
+                                    style: const TextStyle(
+                                      fontSize: 16,
+                                      fontWeight: FontWeight.w800,
+                                    ),
+                                  ),
+                          ),
+                        ],
                       ),
-                    ],
+                    ),
                   ),
                 ),
-              ),
-            ),
+              );
+            },
           ),
-        ],
+        ),
       ),
-    ),
     );
   }
 }

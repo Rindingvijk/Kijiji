@@ -197,17 +197,19 @@ class BiometricAuthBridge {
   }
 
   /// Authenticates with `BIOMETRIC_STRONG`, unwraps the slot PIN strictly as
-  /// wipeable [Uint8List] bytes, verifies it directly against Rust `dispatchUtf8Bytes`,
-  /// and wipes the buffer unconditionally in `finally` (`SEC-SJ-01`).
+  /// wipeable [Uint8List] bytes, passes it directly to [onUnlockPinBytes]
+  /// (which verifies via Rust `dispatchUtf8Bytes`), and wipes the buffer
+  /// unconditionally in `finally` (`SEC-SJ-01`).
   ///
-  /// On `BIOMETRIC_INVALIDATED` OR any Rust PIN rejection, immediately wipes the
-  /// stored biometric blob for [slot] and records an invalidation notice so the UI
-  /// prompts calm PIN fallback & re-enrollment.
-  Future<BiometricActionResult> unlockSlotWithBiometrics({
-    required AppRuntimeFacade facade,
+  /// Used by both in-app Spend PIN unlock ([unlockSlotWithBiometrics]) and the
+  /// cold-start / auto-lock Lock Screen (`KijijiLockedSessionScreen`).
+  Future<BiometricActionResult> unlockWithPinBytesCallback({
     required ProfileSlot slot,
+    required Future<WalletOperationResult> Function(Uint8List pinBytes)
+        onUnlockPinBytes,
+    bool isWebSurface = false,
   }) async {
-    if (facade.isWebSurface) {
+    if (isWebSurface) {
       return const BiometricActionResult(
         success: false,
         errorCode: 'BIOMETRIC_UNAVAILABLE',
@@ -248,20 +250,27 @@ class BiometricAuthBridge {
         );
       }
 
-      final WalletOperationResult rustUnlock = facade.unlockSpendPinBytes(
-        pinBytes,
-        slot: slot,
-      );
+      final WalletOperationResult rustUnlock = await onUnlockPinBytes(pinBytes);
       if (!rustUnlock.success) {
+        final String code =
+            (rustUnlock.errorCode ?? '').trim().toUpperCase();
         // Immediate fail-closed wipe on Rust PIN rejection (`SEC-SJ-01`).
-        await _activeTransport.wipeBiometricPin(slot: slot.wireName);
-        _invalidatedNoticeSlots.add(slot);
+        // Do not wipe biometric enrollment if storage itself transiently failed to open.
+        if (code != 'KEYSTORE_UNAVAILABLE') {
+          await _activeTransport.wipeBiometricPin(slot: slot.wireName);
+          _invalidatedNoticeSlots.add(slot);
+          return BiometricActionResult(
+            success: false,
+            invalidated: true,
+            errorCode: rustUnlock.errorCode ?? 'PIN_LOCKED_COOLDOWN',
+            message:
+                'Your Spend PIN changed or could not be verified. Please enter your Spend PIN.',
+          );
+        }
         return BiometricActionResult(
           success: false,
-          invalidated: true,
-          errorCode: rustUnlock.errorCode ?? 'PIN_LOCKED_COOLDOWN',
-          message:
-              'Your Spend PIN changed or could not be verified. Please enter your Spend PIN.',
+          errorCode: rustUnlock.errorCode ?? 'KEYSTORE_UNAVAILABLE',
+          message: rustUnlock.message,
         );
       }
 
@@ -273,6 +282,25 @@ class BiometricAuthBridge {
     } finally {
       unwrapped.wipePinBytes();
     }
+  }
+
+  /// Authenticates with `BIOMETRIC_STRONG`, unwraps the slot PIN strictly as
+  /// wipeable [Uint8List] bytes, verifies it directly against Rust `dispatchUtf8Bytes`,
+  /// and wipes the buffer unconditionally in `finally` (`SEC-SJ-01`).
+  ///
+  /// On `BIOMETRIC_INVALIDATED` OR any Rust PIN rejection, immediately wipes the
+  /// stored biometric blob for [slot] and records an invalidation notice so the UI
+  /// prompts calm PIN fallback & re-enrollment.
+  Future<BiometricActionResult> unlockSlotWithBiometrics({
+    required AppRuntimeFacade facade,
+    required ProfileSlot slot,
+  }) {
+    return unlockWithPinBytesCallback(
+      slot: slot,
+      isWebSurface: facade.isWebSurface,
+      onUnlockPinBytes: (Uint8List pinBytes) async =>
+          facade.unlockSpendPinBytes(pinBytes, slot: slot),
+    );
   }
 
   /// Wipes enrolled biometric PIN blob + Keystore alias for [slot] (called on

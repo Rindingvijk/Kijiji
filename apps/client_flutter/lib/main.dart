@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'package:flutter/foundation.dart' show FlutterErrorDetails, kIsWeb;
 import 'package:flutter/services.dart' show SystemChrome, SystemUiOverlayStyle;
 import 'package:material_ui/material_ui.dart';
@@ -207,6 +209,8 @@ Widget buildRootAppForUri(
   Future<void> Function()? onResetToOnboarding,
   bool isSessionLocked = false,
   SpendPinUnlockCallback? onUnlockWithPin,
+  SpendPinBytesUnlockCallback? onUnlockWithPinBytes,
+  BiometricAuthBridge? biometricBridge,
   bool forceOnboardingComplete = false,
   String? initialCommunityInviteUri,
 }) {
@@ -238,12 +242,12 @@ Widget buildRootAppForUri(
       title: 'Kijiji',
       debugShowCheckedModeBanner: false,
       theme: buildKijijiTheme(),
-      home: AnnotatedRegion<SystemUiOverlayStyle>(
-        value: KijijiTokens.darkHeaderOverlayStyle,
-        child: KijijiLockedSessionScreen(
-          onUnlockWithPin: onUnlockWithPin,
-          screenSecurity: screenSecurityController,
-        ),
+      home: KijijiLockedSessionScreen(
+        onUnlockWithPin: onUnlockWithPin,
+        onUnlockWithPinBytes: onUnlockWithPinBytes,
+        screenSecurity: screenSecurityController,
+        biometricBridge: biometricBridge,
+        isWebSurface: isWeb,
       ),
     );
   } else if (bootstrapResult != null) {
@@ -310,6 +314,7 @@ class KijijiRootBootstrapHost extends StatefulWidget {
     this.bootstrapLoader,
     this.nowProvider,
     this.appDeepLinkBridge,
+    this.biometricBridge,
   });
 
   final Uri baseUri;
@@ -319,6 +324,7 @@ class KijijiRootBootstrapHost extends StatefulWidget {
   final Future<RuntimeBootstrapResult> Function()? bootstrapLoader;
   final DateTime Function()? nowProvider;
   final AppDeepLinkBridge? appDeepLinkBridge;
+  final BiometricAuthBridge? biometricBridge;
 
   @override
   State<KijijiRootBootstrapHost> createState() =>
@@ -430,12 +436,71 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost>
     });
   }
 
+  bool _shouldColdStartAutoLock(RuntimeBootstrapResult res) {
+    if (widget.isWeb ||
+        !res.isReady ||
+        res.facade == null ||
+        !res.isNativeAndroidRuntime ||
+        !res.hasPersonalVault) {
+      return false;
+    }
+    try {
+      final SettingsPreferencesModel prefs =
+          res.facade!.loadSettingsPreferences();
+      final int? lastActive = prefs.lastActiveAtUnix;
+      if (lastActive == 1) {
+        // SEC-SK-01: Explicit manual Lock App expired sentinel (`lastActiveAtUnix == 1`)
+        // always fails closed on cold reopen, even if autoLockSeconds == 0.
+        return true;
+      }
+      if (prefs.autoLockSeconds <= 0 || lastActive == null || lastActive <= 0) {
+        return false;
+      }
+      final int nowUnix = _now().millisecondsSinceEpoch ~/ 1000;
+      return (nowUnix - lastActive) >= prefs.autoLockSeconds ||
+          (lastActive - nowUnix) > 60;
+    } on Object {
+      return false;
+    }
+  }
+
+  void _stampLastActiveUnix(AppRuntimeFacade? facade) {
+    if (widget.isWeb || facade == null) return;
+    try {
+      final int nowUnix = _now().millisecondsSinceEpoch ~/ 1000;
+      if (nowUnix > 0) {
+        facade.updateSettingsPreferences(lastActiveAtUnix: nowUnix);
+      }
+    } on Object {
+      // Never crash lifecycle hooks if storage is transiently unavailable.
+    }
+  }
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     final RuntimeBootstrapResult? initial = widget.initialResult;
     if (initial != null) {
+      if (_shouldColdStartAutoLock(initial)) {
+        _acquireBootOrTeardownLockSync();
+        _hasCompletedOnboarding = true;
+        _isSessionLocked = true;
+        _booting = false;
+        _result = const RuntimeBootstrapResult.failure(
+          errorCode: 'PIN_LOCKED_COOLDOWN',
+          safeMessage: 'Session locked.',
+        );
+        try {
+          initial.facade?.lockAndWipeWebSession();
+        } on Object {
+          // Proceed to drain even if partially wiped.
+        }
+        initial.facade?.disposeAndDrain().ignore();
+        _syncDeepLinkSessionGuard();
+        _appDeepLinkBridge.clearPendingUri().ignore();
+        return;
+      }
       _result = initial;
       _booting = false;
       _hasCompletedOnboarding =
@@ -485,6 +550,28 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost>
       res.facade?.disposeAndDrain().ignore();
       return;
     }
+    if (_shouldColdStartAutoLock(res)) {
+      await _acquireBootOrTeardownLock();
+      try {
+        res.facade?.lockAndWipeWebSession();
+      } on Object {
+        // Proceed to drain even if partially wiped.
+      }
+      await res.facade?.disposeAndDrain();
+      if (!mounted) return;
+      setState(() {
+        _isSessionLocked = true;
+        _hasCompletedOnboarding = true;
+        _booting = false;
+        _result = const RuntimeBootstrapResult.failure(
+          errorCode: 'PIN_LOCKED_COOLDOWN',
+          safeMessage: 'Session locked.',
+        );
+      });
+      _syncDeepLinkSessionGuard();
+      _appDeepLinkBridge.clearPendingUri().ignore();
+      return;
+    }
     setState(() {
       _result = res;
       _booting = false;
@@ -519,6 +606,32 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost>
       return;
     }
     final AppRuntimeFacade? previousFacade = _result?.facade;
+    if (_shouldColdStartAutoLock(next)) {
+      await _acquireBootOrTeardownLock();
+      try {
+        next.facade?.lockAndWipeWebSession();
+      } on Object {
+        // Proceed to drain even if partially wiped.
+      }
+      await next.facade?.disposeAndDrain();
+      if (previousFacade != null && !identical(previousFacade, next.facade)) {
+        await previousFacade.disposeAndDrain();
+      }
+      if (!mounted) return;
+      setState(() {
+        _isSessionLocked = true;
+        _hasCompletedOnboarding = true;
+        _booting = false;
+        _retrying = false;
+        _result = const RuntimeBootstrapResult.failure(
+          errorCode: 'PIN_LOCKED_COOLDOWN',
+          safeMessage: 'Session locked.',
+        );
+      });
+      _syncDeepLinkSessionGuard();
+      _appDeepLinkBridge.clearPendingUri().ignore();
+      return;
+    }
     setState(() {
       _result = next;
       _booting = false;
@@ -548,6 +661,15 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost>
         widget.screenSecurityController.acquireSensitiveLock().ignore();
       }
       _backgroundedAt ??= _now();
+      // Sprint K Bug #2: Persist lastActiveAtUnix on background/pause so cold close
+      // + reopen enforces autoLockSeconds across full OS process death!
+      final RuntimeBootstrapResult? current = _result;
+      if (_isUnlockedNormalShellReady() &&
+          current != null &&
+          current.isNativeAndroidRuntime &&
+          current.facade != null) {
+        _stampLastActiveUnix(current.facade);
+      }
       return;
     }
 
@@ -599,6 +721,13 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost>
       _appDeepLinkBridge.clearPendingUri().ignore();
       final AppRuntimeFacade? current = _result?.facade;
       if (current != null) {
+        // SEC-SK-01: Persist an expired sentinel strictly BEFORE lockAndWipeWebSession()
+        // so force-closing & immediately reopening after tapping Lock App stays locked!
+        try {
+          current.updateSettingsPreferences(lastActiveAtUnix: 1);
+        } on Object {
+          // Proceed to wipe & lock even if preferences write fails.
+        }
         try {
           current.lockAndWipeWebSession();
         } on Object {
@@ -710,6 +839,7 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost>
       await reopened.disposeAndDrain();
       return pinRes;
     }
+    _stampLastActiveUnix(reopened);
     if (!mounted) {
       await reopened.disposeAndDrain();
       return pinRes;
@@ -722,6 +852,58 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost>
     _syncDeepLinkSessionGuard();
     _scheduleReleaseBootLockIfUnlocked();
     return pinRes;
+  }
+
+  /// Zeroizable byte-buffer Spend PIN unlock (`SEC-SJ-01`, `Sprint K` Bug #2).
+  /// Used by both Biometric Lock Screen auto-unlock and unified PIN numpad unlock.
+  Future<WalletOperationResult> _handleUnlockWithPinBytes(
+    Uint8List pinBytes,
+  ) async {
+    try {
+      RuntimeBootstrapResult next;
+      try {
+        next = await _loadBootstrap();
+      } on Object {
+        next = const RuntimeBootstrapResult.failure(
+          errorCode: 'KEYSTORE_UNAVAILABLE',
+          safeMessage:
+              'Secure device storage could not be unlocked. Please try again.',
+        );
+      }
+      if (!next.isReady || next.facade == null) {
+        next.facade?.disposeAndDrain().ignore();
+        return WalletOperationResult(
+          success: false,
+          errorCode: next.errorCode ?? 'KEYSTORE_UNAVAILABLE',
+          message: next.safeMessage ??
+              'Secure device storage could not be unlocked. Please try again.',
+        );
+      }
+      final AppRuntimeFacade reopened = next.facade!;
+      final WalletOperationResult pinRes = reopened.unlockSpendPinBytes(
+        pinBytes,
+        slot: ProfileSlot.personal,
+      );
+      if (!pinRes.success) {
+        await reopened.disposeAndDrain();
+        return pinRes;
+      }
+      _stampLastActiveUnix(reopened);
+      if (!mounted) {
+        await reopened.disposeAndDrain();
+        return pinRes;
+      }
+      setState(() {
+        _result = next;
+        _hasCompletedOnboarding = true;
+        _isSessionLocked = false;
+      });
+      _syncDeepLinkSessionGuard();
+      _scheduleReleaseBootLockIfUnlocked();
+      return pinRes;
+    } finally {
+      AppRuntimeFacade.zeroizeByteBuffer(pinBytes);
+    }
   }
 
   @override
@@ -756,6 +938,7 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost>
       screenSecurityController: widget.screenSecurityController,
       onRetryBootstrap: _retrying ? null : () => _retryBootstrap().ignore(),
       onOnboardingComplete: () {
+        _stampLastActiveUnix(_result?.facade);
         setState(() {
           _hasCompletedOnboarding = true;
           _pendingOnboardingInviteUri = null;
@@ -776,6 +959,8 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost>
           : null,
       isSessionLocked: _isSessionLocked,
       onUnlockWithPin: _handleUnlockWithPin,
+      onUnlockWithPinBytes: _handleUnlockWithPinBytes,
+      biometricBridge: widget.biometricBridge,
       forceOnboardingComplete: _hasCompletedOnboarding,
       initialCommunityInviteUri: _pendingOnboardingInviteUri,
     );

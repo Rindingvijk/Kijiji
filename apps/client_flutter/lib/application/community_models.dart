@@ -4461,6 +4461,7 @@ class SettingsPreferencesModel {
     this.languageCode = 'en',
     this.showDockLabels = false,
     this.readNotificationIds = const <String>[],
+    this.lastActiveAtUnix,
   });
 
   static const SettingsPreferencesModel defaults = SettingsPreferencesModel();
@@ -4505,6 +4506,7 @@ class SettingsPreferencesModel {
     final int rawEnd = (json['quiet_end_hour'] as num?)?.toInt() ?? 7;
     final int rawAutoLock = (json['auto_lock_seconds'] as num?)?.toInt() ?? 300;
     final Object? rawReadIds = json['read_notification_ids'];
+    final int? rawLastActive = (json['last_active_at_unix'] as num?)?.toInt();
     return SettingsPreferencesModel(
       notificationsEnabled: (json['notifications_enabled'] as bool?) ?? true,
       notifyChats: (json['notify_chats'] as bool?) ?? true,
@@ -4525,6 +4527,8 @@ class SettingsPreferencesModel {
       readNotificationIds: rawReadIds is List<dynamic>
           ? normalizeReadNotificationIds(rawReadIds)
           : const <String>[],
+      lastActiveAtUnix:
+          rawLastActive != null && rawLastActive > 0 ? rawLastActive : null,
     );
   }
 
@@ -4542,6 +4546,7 @@ class SettingsPreferencesModel {
   final String languageCode;
   final bool showDockLabels;
   final List<String> readNotificationIds;
+  final int? lastActiveAtUnix;
 
   SettingsPreferencesModel copyWith({
     bool? notificationsEnabled,
@@ -4558,6 +4563,8 @@ class SettingsPreferencesModel {
     String? languageCode,
     bool? showDockLabels,
     List<String>? readNotificationIds,
+    int? lastActiveAtUnix,
+    bool clearLastActiveAtUnix = false,
   }) {
     return SettingsPreferencesModel(
       notificationsEnabled: notificationsEnabled ?? this.notificationsEnabled,
@@ -4579,6 +4586,9 @@ class SettingsPreferencesModel {
       readNotificationIds: readNotificationIds != null
           ? normalizeReadNotificationIds(readNotificationIds)
           : this.readNotificationIds,
+      lastActiveAtUnix: clearLastActiveAtUnix
+          ? null
+          : (lastActiveAtUnix ?? this.lastActiveAtUnix),
     );
   }
 }

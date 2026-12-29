@@ -98,6 +98,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
 
   final DraggableScrollableController _sheetController =
       DraggableScrollableController();
+  final ScrollController _messagesScrollController = ScrollController();
   final TextEditingController _messageController = TextEditingController();
   final TextEditingController _contactSearchController =
       TextEditingController();
@@ -191,6 +192,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
   void dispose() {
     _sheetController.removeListener(_onSheetExtentChanged);
     _sheetController.dispose();
+    _messagesScrollController.dispose();
     _activeScreenSecurity?.releaseSensitiveLock().ignore();
     _activeScreenSecurity = null;
     _messageController.dispose();
@@ -380,6 +382,11 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
     if (res.success) {
       widget.facade.markChatThreadRead(peer);
       widget.onMessageSent();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _messagesScrollController.hasClients) {
+          _messagesScrollController.jumpTo(0.0);
+        }
+      });
     }
   }
 
@@ -886,124 +893,145 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
       key: const Key('dm_active_chat_view'),
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
-        _buildDragHandle(topSafePadding),
-
-        // Clean single compact peer header row (NO "Private Messages", NO encryption subtitle!)
-        Padding(
-          padding: EdgeInsetsDirectional.fromSTEB(_openedViaPicker ? 4 : 14, 2, 8, 8),
-          child: Row(
+        // Sprint K Bug #6: Bind DraggableScrollableSheet's outer scrollController ONLY to the
+        // draggable top handle + header so dragging handle expands/collapses the sheet smoothly
+        // without inverting the dedicated reverse:true message timeline below!
+        SingleChildScrollView(
+          key: const Key('dm_draggable_header_scroll'),
+          controller: scrollController,
+          physics: const ClampingScrollPhysics(),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: <Widget>[
-              if (_openedViaPicker)
-                SizedBox(
-                  width: 44,
-                  height: 44,
-                  child: IconButton(
-                    key: const Key('dm_header_back_btn'),
-                    tooltip: 'Back to contacts',
-                    onPressed: () {
-                      setState(() {
-                        _selectedPeerPubkey = null;
-                        _errorMessage = null;
-                        _errorTraceId = null;
-                      });
-                    },
-                    icon: const KijijiStiftIcon(
-                      StiftIconId.arrowLeft,
-                      size: 20,
-                      color: KijijiTokens.inkPrimary,
-                    ),
-                  ),
+              _buildDragHandle(topSafePadding),
+
+              // Clean single compact peer header row (NO "Private Messages", NO encryption subtitle!)
+              Padding(
+                padding: EdgeInsetsDirectional.fromSTEB(
+                  _openedViaPicker ? 4 : 14,
+                  2,
+                  8,
+                  8,
                 ),
-              Expanded(
-                child: Material(
-                  color: Colors.transparent,
-                  borderRadius: BorderRadius.circular(14),
-                  child: InkWell(
-                    key: const Key('dm_header_peer_tap'),
-                    borderRadius: BorderRadius.circular(14),
-                    onTap: widget.onOpenPeerProfile == null
-                        ? null
-                        : () => _handleOpenPeerProfile(selectedPeer.pubkey),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 4,
-                        vertical: 4,
-                      ),
-                      child: Row(
-                        children: <Widget>[
-                          _buildPeerAvatar(
-                            displayName: selectedPeer.displayName,
-                            pictureBytes: selectedPeer.pictureBytes,
-                            pictureUrl: selectedPeer.pictureUrl,
-                            size: 38,
+                child: Row(
+                  children: <Widget>[
+                    if (_openedViaPicker)
+                      SizedBox(
+                        width: 44,
+                        height: 44,
+                        child: IconButton(
+                          key: const Key('dm_header_back_btn'),
+                          tooltip: 'Back to contacts',
+                          onPressed: () {
+                            setState(() {
+                              _selectedPeerPubkey = null;
+                              _errorMessage = null;
+                              _errorTraceId = null;
+                            });
+                          },
+                          icon: const KijijiStiftIcon(
+                            StiftIconId.arrowLeft,
+                            size: 20,
+                            color: KijijiTokens.inkPrimary,
                           ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              mainAxisSize: MainAxisSize.min,
+                        ),
+                      ),
+                    Expanded(
+                      child: Material(
+                        color: Colors.transparent,
+                        borderRadius: BorderRadius.circular(14),
+                        child: InkWell(
+                          key: const Key('dm_header_peer_tap'),
+                          borderRadius: BorderRadius.circular(14),
+                          onTap: widget.onOpenPeerProfile == null
+                              ? null
+                              : () =>
+                                  _handleOpenPeerProfile(selectedPeer.pubkey),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 4,
+                              vertical: 4,
+                            ),
+                            child: Row(
                               children: <Widget>[
-                                Text(
-                                  selectedPeer.displayName,
-                                  key: const Key('dm_header_peer_name'),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    fontSize: 15.5,
-                                    fontWeight: FontWeight.w800,
-                                    color: KijijiTokens.inkPrimary,
+                                _buildPeerAvatar(
+                                  displayName: selectedPeer.displayName,
+                                  pictureBytes: selectedPeer.pictureBytes,
+                                  pictureUrl: selectedPeer.pictureUrl,
+                                  size: 38,
+                                ),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: <Widget>[
+                                      Text(
+                                        selectedPeer.displayName,
+                                        key: const Key('dm_header_peer_name'),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          fontSize: 15.5,
+                                          fontWeight: FontWeight.w800,
+                                          color: KijijiTokens.inkPrimary,
+                                        ),
+                                      ),
+                                      if (roleSubtitle != null) ...<Widget>[
+                                        const SizedBox(height: 1),
+                                        Text(
+                                          roleSubtitle,
+                                          key: const Key('dm_header_peer_role'),
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                            fontSize: 11.5,
+                                            fontWeight: FontWeight.w600,
+                                            color: KijijiTokens.inkSecondary,
+                                          ),
+                                        ),
+                                      ],
+                                    ],
                                   ),
                                 ),
-                                if (roleSubtitle != null) ...<Widget>[
-                                  const SizedBox(height: 1),
-                                  Text(
-                                    roleSubtitle,
-                                    key: const Key('dm_header_peer_role'),
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                      fontSize: 11.5,
-                                      fontWeight: FontWeight.w600,
-                                      color: KijijiTokens.inkSecondary,
-                                    ),
-                                  ),
-                                ],
                               ],
                             ),
                           ),
-                        ],
+                        ),
                       ),
                     ),
-                  ),
+                    SizedBox(
+                      width: 44,
+                      height: 44,
+                      child: IconButton(
+                        key: const Key('private_dms_close_btn'),
+                        tooltip: 'Close',
+                        onPressed: _handleClose,
+                        icon: const KijijiStiftIcon(
+                          StiftIconId.close,
+                          size: 20,
+                          color: KijijiTokens.inkPrimary,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
-              SizedBox(
-                width: 44,
-                height: 44,
-                child: IconButton(
-                  key: const Key('private_dms_close_btn'),
-                  tooltip: 'Close',
-                  onPressed: _handleClose,
-                  icon: const KijijiStiftIcon(
-                    StiftIconId.close,
-                    size: 20,
-                    color: KijijiTokens.inkPrimary,
-                  ),
-                ),
-              ),
+              const Divider(height: 1, color: KijijiTokens.surfacePaper),
             ],
           ),
         ),
-        const Divider(height: 1, color: KijijiTokens.surfacePaper),
 
         if (widget.initialProductContext != null)
           _buildProductContextCard(widget.initialProductContext!, snapshot),
 
-        // Scrollable Message History (`A-P0-3`: `reverse: true` anchored to newest!)
+        // Scrollable Message History (`A-P0-3` + `Sprint K` Bug #6: dedicated controller + `reverse: true`!)
         Expanded(
           child: visibleMessages.isEmpty
               ? ListView(
-                  controller: scrollController,
+                  controller: _messagesScrollController,
                   padding: const EdgeInsetsDirectional.fromSTEB(16, 28, 16, 24),
                   children: <Widget>[
                     EmptyStateStickerView(
@@ -1017,7 +1045,7 @@ class _PrivateDmsSheetState extends State<PrivateDmsSheet> {
                 )
               : ListView(
                   key: const Key('dm_messages_list_view'),
-                  controller: scrollController,
+                  controller: _messagesScrollController,
                   reverse: true,
                   padding: const EdgeInsetsDirectional.fromSTEB(14, 12, 14, 12),
                   children: threadChildren.reversed.toList(growable: false),

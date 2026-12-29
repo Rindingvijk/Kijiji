@@ -13,13 +13,13 @@
 
 import 'dart:typed_data';
 
-import 'package:flutter/services.dart' show HapticFeedback;
 import 'package:material_ui/material_ui.dart';
 
 import '../../application/app_runtime_facade.dart';
 import '../../application/screen_security_controller.dart';
 import '../../l10n/app_strings.dart';
 import '../theme.dart';
+import 'kijiji_pin_numpad.dart';
 import 'rounded_sheet.dart' show RoundedSheetFrame, effectiveBottomSafeInset;
 import 'stift_icon.dart';
 
@@ -163,7 +163,6 @@ class _SpendPinNumpadSheetState extends State<SpendPinNumpadSheet> {
 
   void _appendDigit(int digit) {
     if (_submitting || _digitCodes.length >= 12) return;
-    HapticFeedback.selectionClick().ignore();
     setState(() {
       _digitCodes.add(0x30 + digit);
       _errorText = null;
@@ -172,7 +171,6 @@ class _SpendPinNumpadSheetState extends State<SpendPinNumpadSheet> {
 
   void _backspace() {
     if (_submitting || _digitCodes.isEmpty) return;
-    HapticFeedback.selectionClick().ignore();
     setState(() {
       _digitCodes[_digitCodes.length - 1] = 0;
       _digitCodes.removeLast();
@@ -274,50 +272,10 @@ class _SpendPinNumpadSheetState extends State<SpendPinNumpadSheet> {
     });
   }
 
-  Widget _buildKeyButton({
-    required Key key,
-    required String label,
-    required VoidCallback? onTap,
-    Widget? child,
-  }) {
-    return Expanded(
-      child: Padding(
-        padding: const EdgeInsets.all(4),
-        child: Semantics(
-          button: true,
-          label: label,
-          child: Material(
-            color: KijijiTokens.surfaceCardWhite,
-            borderRadius: BorderRadius.circular(16),
-            clipBehavior: Clip.antiAlias,
-            child: InkWell(
-              key: key,
-              onTap: onTap,
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(minHeight: 52, minWidth: 48),
-                child: Center(
-                  child: child ??
-                      Text(
-                        label,
-                        style: const TextStyle(
-                          fontSize: 22,
-                          fontWeight: FontWeight.w800,
-                          color: KijijiTokens.inkPrimary,
-                          fontFeatures: KijijiTokens.tabularFigures,
-                        ),
-                      ),
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
     final AppLanguage lang = resolveAppLanguage(context);
+    final bool disableAnim = MediaQuery.disableAnimationsOf(context);
     final String resolvedTitle = widget.title ??
         AppStrings.t(
           lang,
@@ -327,7 +285,6 @@ class _SpendPinNumpadSheetState extends State<SpendPinNumpadSheet> {
         );
     final String resolvedConfirm = widget.confirmLabel ??
         AppStrings.t(lang, 'pin_numpad_confirm');
-    final int dotCount = _digitCodes.length <= 6 ? 6 : _digitCodes.length;
     final bool canConfirm = !_submitting && _digitCodes.length >= 4;
     final double bottomSafe = effectiveBottomSafeInset(context);
 
@@ -395,37 +352,12 @@ class _SpendPinNumpadSheetState extends State<SpendPinNumpadSheet> {
                 ),
               ),
             ],
-            // Unconditional LTR PIN indicator strip (6 dots expanding smoothly to 12)
-            Semantics(
-              label: '${_digitCodes.length} digits entered',
-              child: Directionality(
-                textDirection: TextDirection.ltr,
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 12),
-                  child: Wrap(
-                    key: const Key('pin_numpad_dots_row'),
-                    alignment: WrapAlignment.center,
-                    spacing: 10,
-                    runSpacing: 8,
-                    children: List<Widget>.generate(dotCount, (int i) {
-                      final bool filled = i < _digitCodes.length;
-                      return AnimatedContainer(
-                        duration: MediaQuery.disableAnimationsOf(context)
-                            ? Duration.zero
-                            : const Duration(milliseconds: 120),
-                        width: 14,
-                        height: 14,
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          color: filled
-                              ? KijijiTokens.surfaceEspresso
-                              : KijijiTokens.surfaceCappuccino,
-                        ),
-                      );
-                    }),
-                  ),
-                ),
-              ),
+            // Unified LTR PIN indicator strip (`Sprint K` Bugs #3 & #7)
+            KijijiPinDotsRow(
+              pinLength: _digitCodes.length,
+              surface: KijijiNumpadSurface.onLightSheet,
+              dotsRowKey: const Key('pin_numpad_dots_row'),
+              language: lang,
             ),
             Text(
               AppStrings.t(lang, 'pin_numpad_hint'),
@@ -463,110 +395,16 @@ class _SpendPinNumpadSheetState extends State<SpendPinNumpadSheet> {
               ),
             ],
             const SizedBox(height: 14),
-            // Unconditional LTR `0–9` numpad grid (`DC-SJ-01`)
-            Directionality(
-              textDirection: TextDirection.ltr,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  Row(
-                    children: <Widget>[
-                      _buildKeyButton(
-                        key: const Key('pin_numpad_key_1'),
-                        label: '1',
-                        onTap: _submitting ? null : () => _appendDigit(1),
-                      ),
-                      _buildKeyButton(
-                        key: const Key('pin_numpad_key_2'),
-                        label: '2',
-                        onTap: _submitting ? null : () => _appendDigit(2),
-                      ),
-                      _buildKeyButton(
-                        key: const Key('pin_numpad_key_3'),
-                        label: '3',
-                        onTap: _submitting ? null : () => _appendDigit(3),
-                      ),
-                    ],
-                  ),
-                  Row(
-                    children: <Widget>[
-                      _buildKeyButton(
-                        key: const Key('pin_numpad_key_4'),
-                        label: '4',
-                        onTap: _submitting ? null : () => _appendDigit(4),
-                      ),
-                      _buildKeyButton(
-                        key: const Key('pin_numpad_key_5'),
-                        label: '5',
-                        onTap: _submitting ? null : () => _appendDigit(5),
-                      ),
-                      _buildKeyButton(
-                        key: const Key('pin_numpad_key_6'),
-                        label: '6',
-                        onTap: _submitting ? null : () => _appendDigit(6),
-                      ),
-                    ],
-                  ),
-                  Row(
-                    children: <Widget>[
-                      _buildKeyButton(
-                        key: const Key('pin_numpad_key_7'),
-                        label: '7',
-                        onTap: _submitting ? null : () => _appendDigit(7),
-                      ),
-                      _buildKeyButton(
-                        key: const Key('pin_numpad_key_8'),
-                        label: '8',
-                        onTap: _submitting ? null : () => _appendDigit(8),
-                      ),
-                      _buildKeyButton(
-                        key: const Key('pin_numpad_key_9'),
-                        label: '9',
-                        onTap: _submitting ? null : () => _appendDigit(9),
-                      ),
-                    ],
-                  ),
-                  Row(
-                    children: <Widget>[
-                      if (_biometricEnrolled)
-                        _buildKeyButton(
-                          key: const Key('pin_numpad_biometric_btn'),
-                          label: AppStrings.t(
-                            lang,
-                            'pin_numpad_use_biometrics',
-                          ),
-                          onTap: _submitting ? null : _triggerBiometrics,
-                          child: const KijijiStiftIcon(
-                            StiftIconId.fingerprint,
-                            size: 24,
-                            color: KijijiTokens.surfaceEspresso,
-                          ),
-                        )
-                      else
-                        const Expanded(child: SizedBox(height: 52)),
-                      _buildKeyButton(
-                        key: const Key('pin_numpad_key_0'),
-                        label: '0',
-                        onTap: _submitting ? null : () => _appendDigit(0),
-                      ),
-                      _buildKeyButton(
-                        key: const Key('pin_numpad_backspace_btn'),
-                        label: AppStrings.t(lang, 'pin_numpad_backspace'),
-                        onTap: _submitting || _digitCodes.isEmpty
-                            ? null
-                            : _backspace,
-                        child: KijijiStiftIcon(
-                          StiftIconId.backspace,
-                          size: 22,
-                          color: _digitCodes.isEmpty
-                              ? KijijiTokens.inkMuted
-                              : KijijiTokens.inkPrimary,
-                        ),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
+            // Unified Big Kijiji SunGold `0–9` numpad grid (`Sprint K` Bugs #3 & #7)
+            KijijiUnifiedPinNumpad(
+              language: lang,
+              pinLength: _digitCodes.length,
+              surface: KijijiNumpadSurface.onLightSheet,
+              disabled: _submitting,
+              showBiometricKey: _biometricEnrolled,
+              onBiometricPressed: _triggerBiometrics,
+              onDigitPressed: _appendDigit,
+              onBackspacePressed: _backspace,
             ),
             const SizedBox(height: 16),
             // Explicit `>= 48dp` Confirm / Unlock CTA enabled at `>= 4` digits (NO 6-digit auto-submit!)
@@ -582,14 +420,22 @@ class _SpendPinNumpadSheetState extends State<SpendPinNumpadSheet> {
               ),
               onPressed: canConfirm ? _submitPin : null,
               child: _submitting
-                  ? const SizedBox(
-                      width: 20,
-                      height: 20,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2.2,
-                        color: Colors.white,
-                      ),
-                    )
+                  ? (disableAnim
+                      ? Text(
+                          AppStrings.t(lang, 'unlocking_cta'),
+                          style: const TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        )
+                      : const SizedBox(
+                          width: 20,
+                          height: 20,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2.2,
+                            color: Colors.white,
+                          ),
+                        ))
                   : Text(
                       resolvedConfirm,
                       style: const TextStyle(

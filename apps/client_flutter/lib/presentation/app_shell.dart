@@ -99,8 +99,6 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
   String _marketQuery = '';
   bool _hideBalance = false;
   bool _showDockLabels = false;
-  bool _userToggledDockLabels = false;
-  bool _effectiveShowDockLabels = false;
   WalletOperationResult? _lastWalletOperation;
   SyncStatusDto? _syncStatus;
   bool _isSyncing = false;
@@ -805,9 +803,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
 
   void _persistDockLabels(bool value) {
     setState(() {
-      _userToggledDockLabels = true;
       _showDockLabels = value;
-      _effectiveShowDockLabels = value;
     });
     try {
       widget.facade.updateSettingsPreferences(showDockLabels: value);
@@ -1095,11 +1091,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
                     _marketSection == MarketSection.products) ||
                 (_activeTab == AppTab.townsquare &&
                     !hideTownsquareFabForTourist));
-        // P1-6: Default showDockLabels to true when screen width >= 360dp unless user toggled it off.
-        final bool effectiveShowDockLabels = _userToggledDockLabels
-            ? _showDockLabels
-            : (_showDockLabels || constraints.maxWidth >= 360.0);
-        _effectiveShowDockLabels = effectiveShowDockLabels;
+        // Sprint K Bug #1: Dock labels default OFF (`false`) and strictly obey persisted SQLite preference.
+        final bool effectiveShowDockLabels = _showDockLabels;
 
         final bool isShopWalletHeader = _activeTab == AppTab.wallet &&
             snapshot.hasShopVault &&
@@ -1219,16 +1212,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
                         : null,
                     onTapSyncStatus: () {
                       _handleSyncRefresh().ignore();
-                      if (effectiveSync != null &&
-                          effectiveSync.pendingOutboxCount > 0) {
-                        showOutboxQueueInspectorSheet(
-                          context: context,
-                          facade: widget.facade,
-                          onChanged: () => _loadInitialSyncStatus().ignore(),
-                        ).ignore();
-                      } else {
-                        _openCommunitiesRelaysSheet(context);
-                      }
+                      _openCommunitiesRelaysSheet(context);
                     },
                     onNotificationsPressed: () =>
                         _openNotificationsScreen(context, snapshot),
@@ -1951,59 +1935,54 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
             ],
           )
         else if (_townsquareScope == TownsquareScope.international)
-          Row(
+          Wrap(
+            key: const Key('townsquare_international_filters'),
+            spacing: 6,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: <Widget>[
-              Expanded(
-                child: SingleChildScrollView(
-                  key: const Key('townsquare_international_filters'),
-                  scrollDirection: Axis.horizontal,
-                  child: Row(
-                    children: <Widget>[
-                      _buildTownsquareFilterChip(
-                        key: const Key('townsquare_intl_filter_following'),
-                        label: 'Following',
-                        compact: true,
-                        selected: _internationalFilter ==
-                            InternationalFilter.following,
-                        onTap: () => setState(
-                          () => _internationalFilter =
-                              InternationalFilter.following,
-                        ),
-                      ),
-                      _buildTownsquareFilterChip(
-                        key: const Key('townsquare_intl_filter_all'),
-                        label: 'Discover',
-                        compact: true,
-                        selected:
-                            _internationalFilter == InternationalFilter.all,
-                        onTap: () => setState(
-                          () => _internationalFilter = InternationalFilter.all,
-                        ),
-                      ),
-                      _buildTownsquareFilterChip(
-                        key: const Key('townsquare_intl_filter_trending'),
-                        label: 'Trending 48h',
-                        compact: true,
-                        selected: _internationalFilter ==
-                            InternationalFilter.trending,
-                        onTap: () {
-                          setState(
-                            () => _internationalFilter =
-                                InternationalFilter.trending,
-                          );
-                          _loadInternationalTrending48h().ignore();
-                        },
-                      ),
-                      _buildTownsquareFilterSheetTrigger(
-                        context,
-                        key: const Key('townsquare_intl_filter_sheet_btn'),
-                        isInternational: true,
-                      ),
-                    ],
-                  ),
+              _buildTownsquareFilterChip(
+                key: const Key('townsquare_intl_filter_following'),
+                label: AppStrings.t(_language, 'intl_filter_following'),
+                compact: true,
+                includeTrailingGap: false,
+                selected:
+                    _internationalFilter == InternationalFilter.following,
+                onTap: () => setState(
+                  () => _internationalFilter = InternationalFilter.following,
                 ),
               ),
-              const SizedBox(width: 6),
+              _buildTownsquareFilterChip(
+                key: const Key('townsquare_intl_filter_all'),
+                label: AppStrings.t(_language, 'intl_filter_discover'),
+                compact: true,
+                includeTrailingGap: false,
+                selected: _internationalFilter == InternationalFilter.all,
+                onTap: () => setState(
+                  () => _internationalFilter = InternationalFilter.all,
+                ),
+              ),
+              _buildTownsquareFilterChip(
+                key: const Key('townsquare_intl_filter_trending'),
+                label: AppStrings.t(_language, 'intl_filter_trending'),
+                compact: true,
+                includeTrailingGap: false,
+                selected:
+                    _internationalFilter == InternationalFilter.trending,
+                onTap: () {
+                  setState(
+                    () =>
+                        _internationalFilter = InternationalFilter.trending,
+                  );
+                  _loadInternationalTrending48h().ignore();
+                },
+              ),
+              _buildTownsquareFilterSheetTrigger(
+                context,
+                key: const Key('townsquare_intl_filter_sheet_btn'),
+                isInternational: true,
+                includeTrailingGap: false,
+              ),
               Material(
                 color: KijijiTokens.surfaceEspressoElevated,
                 borderRadius: BorderRadius.circular(999),
@@ -2018,19 +1997,21 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
                         minWidth: 44,
                         minHeight: 44,
                       ),
-                      child: const Center(
-                        child: KijijiStiftIcon(
-                          StiftIconId.personPlus,
-                          size: 18,
-                          color: KijijiTokens.inkOnEspresso,
+                      child: const SizedBox(
+                        width: 44,
+                        height: 44,
+                        child: Center(
+                          child: KijijiStiftIcon(
+                            StiftIconId.personPlus,
+                            size: 18,
+                            color: KijijiTokens.inkOnEspresso,
+                          ),
                         ),
                       ),
                     ),
                   ),
                 ),
               ),
-              const SizedBox(width: 6),
-              _buildTownsquareSearchToggleButton(),
             ],
           ),
         if (_townsquareScope != TownsquareScope.dms &&
@@ -2143,6 +2124,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
     BuildContext context, {
     required Key key,
     required bool isInternational,
+    bool includeTrailingGap = true,
   }) {
     final bool hasFilterActive = isInternational
         ? (_internationalFilter == InternationalFilter.last24h ||
@@ -2167,7 +2149,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
         '${AppStrings.t(_language, 'filter_button')}$activeSuffix';
 
     return Padding(
-      padding: const EdgeInsetsDirectional.only(end: 6),
+      padding: EdgeInsetsDirectional.only(end: includeTrailingGap ? 6 : 0),
       child: Material(
         color: hasFilterActive
             ? KijijiTokens.accentBitcoin
@@ -2430,9 +2412,12 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
     required bool selected,
     required VoidCallback onTap,
     bool compact = false,
+    bool includeTrailingGap = true,
   }) {
     return Padding(
-      padding: EdgeInsetsDirectional.only(end: compact ? 6 : 8),
+      padding: EdgeInsetsDirectional.only(
+        end: includeTrailingGap ? (compact ? 6 : 8) : 0,
+      ),
       child: Material(
         color: selected
             ? KijijiTokens.accentBitcoin
@@ -2450,6 +2435,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
                 vertical: 10,
               ),
               child: Center(
+                widthFactor: 1.0,
+                heightFactor: 1.0,
                 child: Text(
                   label,
                   maxLines: 1,
@@ -3582,7 +3569,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
       case AppTab.settings:
         return SettingsTabBody(
           snapshot: snapshot,
-          showDockLabels: _effectiveShowDockLabels,
+          showDockLabels: _showDockLabels,
           showDemoUnlock: widget.facade.supportsDemoBackupUnlock,
           language: _language,
           facade: widget.facade,

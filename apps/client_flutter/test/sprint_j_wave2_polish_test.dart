@@ -365,10 +365,31 @@ void main() {
           walletBackupState: WalletBackupState.active,
         );
 
-        // Verify 7-tab dock labels default ON at 360dp across ALL 4 locales with 0px overflow & bottom scrim!
+        // Sprint K Bug #1: Dock labels default OFF (`false`) at 360dp; when explicitly enabled,
+        // all 7 tab labels render across ALL 4 locales with 0px overflow & bottom scrim!
+        await tester.pumpWidget(SovereignCommunityApp(facade: facade));
+        await tester.pumpAndSettle();
+        expect(
+          tester
+              .widget<FloatingCappuccinoDock>(
+                find.byType(FloatingCappuccinoDock),
+              )
+              .showLabels,
+          isFalse,
+          reason: 'Sprint K Bug #1: showDockLabels MUST default OFF at 360dp',
+        );
+        facade.updateSettingsPreferences(showDockLabels: true);
         for (final AppLanguage lang in AppLanguage.values) {
-          facade.updateSettingsPreferences(languageCode: lang.code);
-          await tester.pumpWidget(SovereignCommunityApp(facade: facade));
+          facade.updateSettingsPreferences(
+            languageCode: lang.code,
+            showDockLabels: true,
+          );
+          await tester.pumpWidget(
+            SovereignCommunityApp(
+              key: ValueKey<String>('dock_labels_${lang.code}'),
+              facade: facade,
+            ),
+          );
           await tester.pumpAndSettle();
           expect(
             find.byKey(const Key('floating_dock_bottom_scrim')),
@@ -377,7 +398,7 @@ void main() {
           final FloatingCappuccinoDock dock = tester.widget<FloatingCappuccinoDock>(
             find.byType(FloatingCappuccinoDock),
           );
-          expect(dock.showLabels, isTrue, reason: 'Default ON at 360dp for ${lang.code}');
+          expect(dock.showLabels, isTrue, reason: 'Enabled in prefs at 360dp for ${lang.code}');
           for (final AppTab tab in AppTab.values) {
             final Size sz = tester.getSize(find.byKey(Key('dock_tab_${tab.name}')));
             expect(sz.width, greaterThanOrEqualTo(44.0));
@@ -454,15 +475,28 @@ void main() {
         await tester.pumpWidget(SovereignCommunityApp(facade: facade));
         await tester.pumpAndSettle();
 
-        expect(find.byKey(const Key('kijiji_sync_status_pill')), findsOneWidget);
-        expect(find.text('Public · 2'), findsOneWidget);
-        final Size pillSize = tester.getSize(
-          find.byKey(const Key('kijiji_sync_status_pill')),
-        );
-        expect(pillSize.width, greaterThanOrEqualTo(44.0));
-        expect(pillSize.height, greaterThanOrEqualTo(44.0));
+        // Sprint K Bug #5: Online header stays 100% clean (ZERO "Public · 2" pill in top header!)
+        expect(find.byKey(const Key('kijiji_sync_status_pill')), findsNothing);
+        expect(find.byKey(const Key('header_offline_dot_btn')), findsNothing);
+        expect(find.text('Public · 2'), findsNothing);
 
-        await tester.tap(find.byKey(const Key('kijiji_sync_status_pill')));
+        // Open Settings -> Connections to inspect Sync & Outbox Status and clear stuck items!
+        await tester.tap(find.byKey(const Key('dock_tab_settings')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('settings_communities_relays_tile')));
+        await tester.pumpAndSettle();
+        await tester.scrollUntilVisible(
+          find.byKey(const Key('connections_inspect_outbox_btn')),
+          220,
+          scrollable: find.byType(Scrollable).last,
+        );
+        expect(find.byKey(const Key('connections_sync_outbox_card')), findsOneWidget);
+        expect(find.text('2 public queued'), findsOneWidget);
+        final Finder inspectBtn =
+            find.byKey(const Key('connections_inspect_outbox_btn'));
+        expect(tester.getSize(inspectBtn).height, greaterThanOrEqualTo(44.0));
+
+        await tester.tap(inspectBtn);
         await tester.pumpAndSettle();
         expect(
           find.byKey(const Key('outbox_queue_inspector_sheet')),
@@ -1098,7 +1132,8 @@ void main() {
         addTearDown(tester.view.resetPhysicalSize);
         addTearDown(tester.view.resetDevicePixelRatio);
 
-        // 1. KijijiLockedSessionScreen PIN input readOnly + TextInputType.none + disabled < 4 digits
+        // 1. Sprint K Bugs #3 & #7: Iconic SunGold KijijiLockedSessionScreen uses unified numpad
+        //    with ZERO TextField (OS keyboard can NEVER pop up) & disables Submit < 4 digits!
         await tester.pumpWidget(
           MaterialApp(
             theme: buildKijijiTheme(),
@@ -1111,11 +1146,8 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
-        final TextField lockPinField = tester.widget<TextField>(
-          find.byKey(const Key('kijiji_unlock_pin_input')),
-        );
-        expect(lockPinField.readOnly, isTrue);
-        expect(lockPinField.keyboardType, equals(TextInputType.none));
+        expect(find.byType(TextField), findsNothing);
+        expect(find.byKey(const Key('kijiji_unified_pin_numpad')), findsOneWidget);
         expect(
           tester
               .widget<FilledButton>(

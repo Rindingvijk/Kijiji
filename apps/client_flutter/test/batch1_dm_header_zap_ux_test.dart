@@ -539,18 +539,25 @@ void main() {
           await tester.pumpWidget(SovereignCommunityApp(facade: stateFacade));
           await tester.pumpAndSettle();
 
-          final Finder pill = find.byKey(const Key('kijiji_sync_status_pill'));
+          final Finder offlineDot =
+              find.byKey(const Key('header_offline_dot_btn'));
           final Finder bell = find.byKey(const Key('header_notifications_btn'));
-          expect(pill, findsOneWidget);
-          expect(find.text(entry.expectedLabel), findsOneWidget);
-          // Pill sits on the SAME top row immediately to the left of notification bell!
-          final Offset pillRight = tester.getTopRight(pill);
-          final Offset bellLeft = tester.getTopLeft(bell);
-          expect(pillRight.dx, lessThanOrEqualTo(bellLeft.dx + 4.0));
-          expect(
-            (tester.getCenter(pill).dy - tester.getCenter(bell).dy).abs(),
-            lessThan(16.0),
-          );
+          // Sprint K Bug #5: Top header NEVER shows text sync pills (no "Public · N" / "Syncing · N");
+          // strictly shows subtle offline indicator dot when connectivity == offline!
+          expect(find.byKey(const Key('kijiji_sync_status_pill')), findsNothing);
+          if (entry.status.connectivity == SyncConnectivityState.offline) {
+            expect(offlineDot, findsOneWidget);
+            final Offset dotRight = tester.getTopRight(offlineDot);
+            final Offset bellLeft = tester.getTopLeft(bell);
+            expect(dotRight.dx, lessThanOrEqualTo(bellLeft.dx + 4.0));
+            expect(
+              (tester.getCenter(offlineDot).dy - tester.getCenter(bell).dy)
+                  .abs(),
+              lessThan(16.0),
+            );
+          } else {
+            expect(offlineDot, findsNothing);
+          }
           expect(tester.takeException(), isNull);
         }
       },
@@ -1106,11 +1113,15 @@ void main() {
           find.byKey(const Key('amount_sheet_spend_pin_card')),
           findsOneWidget,
         );
-        final TextField spendPinField = tester.widget<TextField>(
-          find.byKey(const Key('amount_sheet_spend_pin_input')),
+        // Sprint K Bugs #3 & #7: Unified big Kijiji numpad replaces redundant TextField box!
+        expect(
+          find.byKey(const Key('kijiji_unified_pin_numpad')),
+          findsOneWidget,
         );
-        expect(spendPinField.autocorrect, isFalse);
-        expect(spendPinField.enableSuggestions, isFalse);
+        expect(
+          find.byKey(const Key('amount_sheet_spend_pin_input')),
+          findsNothing,
+        );
         // HIGH-01: BitcoinAmountSheet holds a sheet-level FLAG_SECURE lock (1)
         // plus the nested Spend PIN sub-flow lock (2), releasing cleanly to 1 on
         // Paid receipt and 0 on sheet dismissal.

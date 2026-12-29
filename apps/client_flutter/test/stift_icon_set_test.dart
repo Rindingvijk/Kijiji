@@ -201,8 +201,8 @@ void main() {
         expect(activeIcon.icon, tabStiftIconFor(tab));
         expect(activeIcon.color, KijijiTokens.surfaceEspresso);
         expect(activeIcon.color, isNot(Colors.white));
-        // P1-6: On >=360dp, showDockLabels defaults true (22.0 active medallion icon; 26.0 when icon-only)
-        expect(activeIcon.size, 22.0);
+        // Sprint K Bug #1: showDockLabels defaults OFF (`false`), rendering 26.0 active medallion icon!
+        expect(activeIcon.size, 26.0);
       }
 
       // Header bell uses canonical StiftIconId.bell

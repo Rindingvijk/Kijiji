@@ -23,6 +23,7 @@ import 'package:project_communty_app/presentation/screens/market_product_detail_
 import 'package:project_communty_app/presentation/screens/onboarding_flow_screen.dart';
 import 'package:project_communty_app/presentation/screens/profiles_settings_sheet.dart';
 import 'package:project_communty_app/presentation/screens/public_profile_sheet.dart';
+import 'package:project_communty_app/presentation/widgets/master_chrome.dart';
 import 'package:project_communty_app/presentation/screens/settings_sheets.dart';
 import 'package:project_communty_app/presentation/screens/townsquare_thread_sheet.dart';
 import 'package:project_communty_app/presentation/tabs/settings_tab.dart';
@@ -1683,9 +1684,15 @@ void main() {
 
         await tester.pumpWidget(SovereignCommunityApp(facade: aclFacade));
         await tester.pumpAndSettle();
-        expect(find.byKey(const Key('kijiji_sync_status_pill')), findsOneWidget);
-        expect(find.text('Disconnected'), findsNothing);
-        expect(find.text('Offline'), findsOneWidget);
+        expect(find.byKey(const Key('kijiji_sync_status_pill')), findsNothing);
+        expect(find.byKey(const Key('header_offline_dot_btn')), findsOneWidget);
+        expect(
+          tester
+              .widget<EspressoMasterHeader>(find.byType(EspressoMasterHeader))
+              .syncStatus
+              ?.connectivity,
+          equals(SyncConnectivityState.offline),
+        );
 
         // 2. CR-SD-DELTA-B01: WS CLOSED revocation returning RELAY_CHANNEL_ACL_DENIED while
         //    authoritative querySyncStatus() latches revokedOrClosed=true -> Disconnected (`NEG-13`)!
@@ -1725,8 +1732,14 @@ void main() {
 
         await tester.pumpWidget(SovereignCommunityApp(facade: wsClosedFacade));
         await tester.pumpAndSettle();
-        expect(find.byKey(const Key('kijiji_sync_status_pill')), findsOneWidget);
-        expect(find.text('Disconnected'), findsOneWidget);
+        expect(find.byKey(const Key('kijiji_sync_status_pill')), findsNothing);
+        expect(
+          tester
+              .widget<EspressoMasterHeader>(find.byType(EspressoMasterHeader))
+              .syncStatus
+              ?.connectivity,
+          equals(SyncConnectivityState.disconnected),
+        );
 
         // 3. Joined device throwing RELAY_MEMBERSHIP_DENIED -> Disconnected (full revocation!)
         final FakeAppRuntimeFacade revokedFacade = FakeAppRuntimeFacade(
@@ -1755,7 +1768,13 @@ void main() {
 
         await tester.pumpWidget(SovereignCommunityApp(facade: revokedFacade));
         await tester.pumpAndSettle();
-        expect(find.text('Disconnected'), findsOneWidget);
+        expect(
+          tester
+              .widget<EspressoMasterHeader>(find.byType(EspressoMasterHeader))
+              .syncStatus
+              ?.connectivity,
+          equals(SyncConnectivityState.disconnected),
+        );
         expect(tester.takeException(), isNull);
       },
     );

@@ -2181,7 +2181,7 @@ Future<void> showSettingsAppAboutSheet({
   required AppLanguage language,
   required ValueChanged<AppLanguage> onSelectLanguage,
   required bool isWebSurface,
-  bool showDockLabels = true,
+  bool showDockLabels = false,
   ValueChanged<bool>? onToggleDockLabels,
 }) {
   return showExpandableCommunitySheet<void>(
@@ -2204,7 +2204,7 @@ class SettingsAppAboutSheet extends StatefulWidget {
     required this.initialLanguage,
     required this.onSelectLanguage,
     required this.isWebSurface,
-    this.initialShowDockLabels = true,
+    this.initialShowDockLabels = false,
     this.onToggleDockLabels,
   });
 

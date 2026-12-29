@@ -20,6 +20,7 @@ import '../theme.dart';
 import '../widgets/empty_state_sticker.dart';
 import '../widgets/rounded_sheet.dart' show effectiveBottomSafeInset;
 import '../widgets/stift_icon.dart';
+import 'settings_sheets.dart' show showOutboxQueueInspectorSheet;
 
 /// Opens the full-screen [CommunityRelaysPage] via `Navigator.push`.
 Future<void> openCommunityRelaysPage({
@@ -118,8 +119,25 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
   String? _relayTraceId;
   bool _relayIsError = false;
   bool _syncingNow = false;
+  SyncStatusDto? _syncStatus;
 
   bool get _isCommunityBusy => _isPreviewingLive || _isJoiningLive;
+
+  @override
+  void initState() {
+    super.initState();
+    _refreshSyncStatus().ignore();
+  }
+
+  Future<void> _refreshSyncStatus() async {
+    try {
+      final SyncStatusDto status = await widget.facade.querySyncStatus();
+      if (!mounted) return;
+      setState(() => _syncStatus = status);
+    } on Object {
+      // Fail-closed: leave sync status null if unavailable.
+    }
+  }
 
   @override
   void dispose() {
@@ -349,6 +367,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
       if (!mounted) return;
       setState(() {
         _syncingNow = false;
+        _syncStatus = res.status;
         _relayBanner =
             'Synced (${res.pulledCommunityEvents} community, ${res.pulledPublicEvents} international, ${res.flushedOutboxCount} queued sent).';
         _relayTraceId = null;
@@ -363,6 +382,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
         _relayTraceId = err.traceId;
         _relayIsError = true;
       });
+      _refreshSyncStatus().ignore();
     } on Object {
       if (!mounted) return;
       setState(() {
@@ -371,6 +391,7 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
         _relayTraceId = null;
         _relayIsError = true;
       });
+      _refreshSyncStatus().ignore();
     }
   }
 
@@ -1298,6 +1319,141 @@ class _CommunityRelaysPageState extends State<CommunityRelaysPage> {
             ),
           ),
           const SizedBox(height: 12),
+
+          // Sprint K Bug #5: Sync & Outbox Status panel inside Connections (moved cleanly out of top header)
+          Builder(
+            builder: (BuildContext ctx) {
+              final AppLanguage lang = resolveAppLanguage(ctx);
+              final SyncStatusDto? sync = _syncStatus;
+              final int localQ = sync?.pendingLocalOutboxCount ?? 0;
+              final int publicQ = sync?.pendingPublicOutboxCount ?? 0;
+              final int totalQ = sync?.pendingOutboxCount ?? 0;
+              final bool isOffline =
+                  sync?.connectivity == SyncConnectivityState.offline;
+              final bool isDisconnected =
+                  sync?.connectivity == SyncConnectivityState.disconnected;
+              final String statusSummary;
+              if (isOffline) {
+                statusSummary = totalQ > 0
+                    ? 'Offline · $totalQ queued'
+                    : 'Offline';
+              } else if (isDisconnected) {
+                statusSummary = 'Disconnected';
+              } else if (totalQ > 0) {
+                final List<String> parts = <String>[
+                  if (localQ > 0) '$localQ community queued',
+                  if (publicQ > 0) '$publicQ public queued',
+                ];
+                statusSummary = parts.isNotEmpty
+                    ? parts.join(' · ')
+                    : '$totalQ queued';
+              } else {
+                statusSummary = 'Synced';
+              }
+              return Container(
+                key: const Key('connections_sync_outbox_card'),
+                width: double.infinity,
+                margin: const EdgeInsets.only(bottom: 12),
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: KijijiTokens.surfacePaper,
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Row(
+                      children: <Widget>[
+                        KijijiStiftIcon(
+                          isOffline
+                              ? StiftIconId.wifiOff
+                              : (isDisconnected
+                                  ? StiftIconId.cloudOff
+                                  : StiftIconId.sync),
+                          size: 18,
+                          color: isOffline || isDisconnected
+                              ? KijijiTokens.statusCaution
+                              : (totalQ > 0
+                                  ? KijijiTokens.accentBitcoinInk
+                                  : KijijiTokens.statusPositiveInk),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: <Widget>[
+                              Text(
+                                AppStrings.t(
+                                  lang,
+                                  'connections_sync_status_title',
+                                ),
+                                style: const TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w800,
+                                  color: KijijiTokens.inkPrimary,
+                                ),
+                              ),
+                              Text(
+                                statusSummary,
+                                key: const Key('connections_sync_status_text'),
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w700,
+                                  color: KijijiTokens.inkSecondary,
+                                  fontFeatures: KijijiTokens.tabularFigures,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    SizedBox(
+                      width: double.infinity,
+                      child: OutlinedButton.icon(
+                        key: const Key('connections_inspect_outbox_btn'),
+                        style: OutlinedButton.styleFrom(
+                          minimumSize: const Size(44, 44),
+                          backgroundColor: KijijiTokens.surfaceCardWhite,
+                          foregroundColor: KijijiTokens.inkPrimary,
+                          side: BorderSide.none,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                        ),
+                        onPressed: () {
+                          showOutboxQueueInspectorSheet(
+                            context: ctx,
+                            facade: widget.facade,
+                            onChanged: () {
+                              _refreshSyncStatus().ignore();
+                              widget.onCommunityChanged();
+                            },
+                          ).ignore();
+                        },
+                        icon: const KijijiStiftIcon(
+                          StiftIconId.sync,
+                          size: 16,
+                          color: KijijiTokens.inkPrimary,
+                        ),
+                        label: Text(
+                          AppStrings.t(
+                            lang,
+                            'connections_inspect_outbox_btn',
+                          ),
+                          style: const TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            },
+          ),
 
           // Locked Private Community Server Row
           Container(

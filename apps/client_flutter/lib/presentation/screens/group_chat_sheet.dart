@@ -86,6 +86,7 @@ class _GroupChatSheetState extends State<GroupChatSheet> {
 
   final DraggableScrollableController _sheetController =
       DraggableScrollableController();
+  final ScrollController _messagesScrollController = ScrollController();
   final TextEditingController _messageController = TextEditingController();
 
   double _sheetExtent = _kInitialExtent;
@@ -148,6 +149,7 @@ class _GroupChatSheetState extends State<GroupChatSheet> {
   void dispose() {
     _sheetController.removeListener(_onExtentChanged);
     _sheetController.dispose();
+    _messagesScrollController.dispose();
     if (_securityLockHeld) {
       _securityLockHeld = false;
       _activeScreenSecurity?.releaseSensitiveLock().ignore();
@@ -291,6 +293,11 @@ class _GroupChatSheetState extends State<GroupChatSheet> {
         AppRuntimeFacade.zeroizeByteBuffer(pendingPhoto.bytes);
       }
       widget.onStateChanged();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _messagesScrollController.hasClients) {
+          _messagesScrollController.jumpTo(0.0);
+        }
+      });
     } else {
       setState(() {
         _sending = false;
@@ -451,132 +458,154 @@ class _GroupChatSheetState extends State<GroupChatSheet> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
-                Padding(
-                  padding: EdgeInsets.only(top: effectiveTopSafe + 8, bottom: 4),
-                  child: Center(
-                    child: Container(
-                      width: 40,
-                      height: 4,
-                      decoration: BoxDecoration(
-                        color: KijijiTokens.surfaceCappuccino,
-                        borderRadius: BorderRadius.circular(999),
-                      ),
-                    ),
-                  ),
-                ),
-                Padding(
-                  padding: const EdgeInsetsDirectional.fromSTEB(16, 2, 8, 8),
-                  child: Row(
+                // Sprint K Bug #6: Bind DraggableScrollableSheet's outer scrollController ONLY to the
+                // draggable top handle + header so dragging handle expands/collapses smoothly
+                // without inverting the dedicated reverse:true message timeline below!
+                SingleChildScrollView(
+                  key: const Key('group_draggable_header_scroll'),
+                  controller: scrollController,
+                  physics: const ClampingScrollPhysics(),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: <Widget>[
-                      Container(
-                        width: 38,
-                        height: 38,
-                        decoration: BoxDecoration(
-                          color: isPrivateE2ee
-                              ? KijijiTokens.surfaceEspresso
-                              : (isRoleChannel
-                                  ? KijijiTokens.surfaceSunGold
-                                  : KijijiTokens.surfacePaper),
-                          shape: BoxShape.circle,
+                      Padding(
+                        padding: EdgeInsets.only(
+                          top: effectiveTopSafe + 8,
+                          bottom: 4,
                         ),
-                        child: KijijiStiftIcon(
-                          isPrivateE2ee
-                              ? StiftIconId.padlock
-                              : (isRoleChannel
-                                  ? StiftIconId.userShield
-                                  : StiftIconId.people),
-                          size: 18,
-                          color: isPrivateE2ee
-                              ? KijijiTokens.accentBitcoin
-                              : KijijiTokens.surfaceEspresso,
+                        child: Center(
+                          child: Container(
+                            width: 40,
+                            height: 4,
+                            decoration: BoxDecoration(
+                              color: KijijiTokens.surfaceCappuccino,
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                          ),
                         ),
                       ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
+                      Padding(
+                        padding: const EdgeInsetsDirectional.fromSTEB(
+                          16,
+                          2,
+                          8,
+                          8,
+                        ),
+                        child: Row(
                           children: <Widget>[
-                            Text(
-                              group.name,
-                              key: const Key('group_chat_title'),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                fontSize: 16,
-                                fontWeight: FontWeight.w800,
-                                color: KijijiTokens.inkPrimary,
+                            Container(
+                              width: 38,
+                              height: 38,
+                              decoration: BoxDecoration(
+                                color: isPrivateE2ee
+                                    ? KijijiTokens.surfaceEspresso
+                                    : (isRoleChannel
+                                        ? KijijiTokens.surfaceSunGold
+                                        : KijijiTokens.surfacePaper),
+                                shape: BoxShape.circle,
+                              ),
+                              child: KijijiStiftIcon(
+                                isPrivateE2ee
+                                    ? StiftIconId.padlock
+                                    : (isRoleChannel
+                                        ? StiftIconId.userShield
+                                        : StiftIconId.people),
+                                size: 18,
+                                color: isPrivateE2ee
+                                    ? KijijiTokens.accentBitcoin
+                                    : KijijiTokens.surfaceEspresso,
                               ),
                             ),
-                            Text(
-                              privacyBadgeText,
-                              key: const Key('group_chat_privacy_badge'),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                fontSize: 11.5,
-                                fontWeight: FontWeight.w700,
-                                color: KijijiTokens.inkSecondary,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      if (showLeave || showArchive)
-                        PopupMenuButton<_GroupChatMenuAction>(
-                          key: const Key('group_chat_more_btn'),
-                          tooltip: 'Group options',
-                          onSelected: (_GroupChatMenuAction act) =>
-                              _handleMenuAction(context, group, act),
-                          itemBuilder: (_) =>
-                              <PopupMenuEntry<_GroupChatMenuAction>>[
-                            if (showLeave)
-                              const PopupMenuItem<_GroupChatMenuAction>(
-                                key: Key('group_chat_leave_item'),
-                                value: _GroupChatMenuAction.leave,
-                                child: Text('Leave Group'),
-                              ),
-                            if (showArchive)
-                              const PopupMenuItem<_GroupChatMenuAction>(
-                                key: Key('group_chat_archive_item'),
-                                value: _GroupChatMenuAction.archive,
-                                child: Text(
-                                  'Archive Group',
-                                  style: TextStyle(
-                                    color: KijijiTokens.statusDanger,
-                                    fontWeight: FontWeight.w700,
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: <Widget>[
+                                  Text(
+                                    group.name,
+                                    key: const Key('group_chat_title'),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 16,
+                                      fontWeight: FontWeight.w800,
+                                      color: KijijiTokens.inkPrimary,
+                                    ),
                                   ),
+                                  Text(
+                                    privacyBadgeText,
+                                    key: const Key('group_chat_privacy_badge'),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w700,
+                                      color: KijijiTokens.inkSecondary,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            if (showLeave || showArchive)
+                              PopupMenuButton<_GroupChatMenuAction>(
+                                key: const Key('group_chat_more_btn'),
+                                tooltip: 'Group options',
+                                onSelected: (_GroupChatMenuAction act) =>
+                                    _handleMenuAction(context, group, act),
+                                itemBuilder: (_) =>
+                                    <PopupMenuEntry<_GroupChatMenuAction>>[
+                                  if (showLeave)
+                                    const PopupMenuItem<_GroupChatMenuAction>(
+                                      key: Key('group_chat_leave_item'),
+                                      value: _GroupChatMenuAction.leave,
+                                      child: Text('Leave Group'),
+                                    ),
+                                  if (showArchive)
+                                    const PopupMenuItem<_GroupChatMenuAction>(
+                                      key: Key('group_chat_archive_item'),
+                                      value: _GroupChatMenuAction.archive,
+                                      child: Text(
+                                        'Archive Group',
+                                        style: TextStyle(
+                                          color: KijijiTokens.statusDanger,
+                                          fontWeight: FontWeight.w700,
+                                        ),
+                                      ),
+                                    ),
+                                ],
+                                icon: const KijijiStiftIcon(
+                                  StiftIconId.more,
+                                  size: 20,
+                                  color: KijijiTokens.inkPrimary,
                                 ),
                               ),
+                            SizedBox(
+                              width: 44,
+                              height: 44,
+                              child: IconButton(
+                                key: const Key('group_chat_close_btn'),
+                                tooltip: 'Close',
+                                onPressed: () => Navigator.of(context).pop(),
+                                icon: const KijijiStiftIcon(
+                                  StiftIconId.close,
+                                  size: 20,
+                                  color: KijijiTokens.inkPrimary,
+                                ),
+                              ),
+                            ),
                           ],
-                          icon: const KijijiStiftIcon(
-                            StiftIconId.more,
-                            size: 20,
-                            color: KijijiTokens.inkPrimary,
-                          ),
-                        ),
-                      SizedBox(
-                        width: 44,
-                        height: 44,
-                        child: IconButton(
-                          key: const Key('group_chat_close_btn'),
-                          tooltip: 'Close',
-                          onPressed: () => Navigator.of(context).pop(),
-                          icon: const KijijiStiftIcon(
-                            StiftIconId.close,
-                            size: 20,
-                            color: KijijiTokens.inkPrimary,
-                          ),
                         ),
                       ),
+                      const Divider(height: 1, color: KijijiTokens.surfacePaper),
                     ],
                   ),
                 ),
-                const Divider(height: 1, color: KijijiTokens.surfacePaper),
 
                 Expanded(
                   child: messages.isEmpty
                       ? ListView(
-                          controller: scrollController,
+                          controller: _messagesScrollController,
                           padding: const EdgeInsets.all(24),
                           children: <Widget>[
                             Text(
@@ -593,7 +622,7 @@ class _GroupChatSheetState extends State<GroupChatSheet> {
                         )
                       : ListView.builder(
                           key: const Key('group_messages_list_view'),
-                          controller: scrollController,
+                          controller: _messagesScrollController,
                           reverse: true,
                           padding:
                               const EdgeInsetsDirectional.fromSTEB(12, 12, 12, 14),

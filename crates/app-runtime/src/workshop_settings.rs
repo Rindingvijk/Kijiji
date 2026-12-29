@@ -406,6 +406,9 @@ pub struct SettingsPreferencesDto {
     pub show_dock_labels: bool,
     #[serde(default)]
     pub read_notification_ids: Vec<String>,
+    /// Last active Unix timestamp persisted for cold close/reopen auto-lock enforcement (Sprint K Bug #2).
+    #[serde(default)]
+    pub last_active_at_unix: Option<i64>,
 }
 
 const fn default_true() -> bool {
@@ -493,6 +496,7 @@ impl Default for SettingsPreferencesDto {
             language_code: default_language_code(),
             show_dock_labels: default_show_dock_labels(),
             read_notification_ids: Vec::new(),
+            last_active_at_unix: None,
         }
     }
 }
@@ -514,6 +518,7 @@ pub(crate) struct UpdateSettingsPreferencesParams {
     pub language_code: Option<String>,
     pub show_dock_labels: Option<bool>,
     pub read_notification_ids: Option<Vec<String>>,
+    pub last_active_at_unix: Option<i64>,
 }
 
 // =========================================================================
@@ -852,6 +857,9 @@ impl AppRuntime {
         }
         persisted.read_notification_ids =
             sanitize_read_notification_ids(persisted.read_notification_ids);
+        if persisted.last_active_at_unix.is_some_and(|ts| ts <= 0) {
+            persisted.last_active_at_unix = None;
+        }
         let auto_lock = persisted.auto_lock_seconds;
         {
             let mut guard = self.settings_prefs.lock().map_err(|_| {
@@ -2967,6 +2975,20 @@ impl AppRuntime {
             None
         };
 
+        let validated_last_active = if let Some(ts) = params.last_active_at_unix {
+            if ts <= 0 {
+                return Err(DomainError::new(
+                    ErrorCode::WalletInvoiceMalformed,
+                    "app-runtime",
+                    trace_id,
+                )
+                .with_detail("last_active_at_unix must be a positive Unix timestamp"));
+            }
+            Some(ts)
+        } else {
+            None
+        };
+
         let updated = {
             let mut prefs = self.settings_prefs.lock().map_err(|_| {
                 DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
@@ -3012,6 +3034,9 @@ impl AppRuntime {
             }
             if let Some(raw_ids) = params.read_notification_ids {
                 prefs.read_notification_ids = sanitize_read_notification_ids(raw_ids);
+            }
+            if let Some(ts) = validated_last_active {
+                prefs.last_active_at_unix = Some(ts);
             }
             prefs.clone()
         };
@@ -7251,6 +7276,165 @@ mod tests {
                 serde_json::json!({ "command": "load_settings_preferences" }),
             ));
             assert_eq!(after_reopen["read_notification_ids"], serde_json::json!([]));
+        }
+
+        let _ = std::fs::remove_dir_all(&root_dir);
+    }
+
+    #[test]
+    fn sprint_k_bug2_last_active_at_unix_persists_validates_preserves_and_wipes_on_reset() {
+        let clock = Arc::new(VirtualClock::new(1_767_100_000));
+        let rng = Arc::new(SeededDeterministicRng::new(9822));
+        let root_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("target")
+            .join("pca-test-sandboxes")
+            .join(format!("sprint-k-bug2-last-active-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root_dir);
+        std::fs::create_dir_all(&root_dir).unwrap();
+        let db_path = root_dir.join("kijiji.db");
+        let msk_hex = "d".repeat(64);
+
+        let setup_rt = || {
+            let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+                .with_network_transport(Arc::new(crate::network::DisabledLiveNetworkTransport));
+            assert!(matches!(
+                rt.execute_command(
+                    RuntimeCommand::ConfigureNativeStorage {
+                        storage_root_dir: root_dir.to_string_lossy().to_string(),
+                        db_path: db_path.to_string_lossy().to_string(),
+                        master_storage_key_hex: RedactedMskHex::from(msk_hex.as_str()),
+                    },
+                    "t-k2-cfg",
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            rt
+        };
+
+        {
+            let rt = setup_rt();
+            let _pk = rt
+                .provision_native_account(rng.as_ref(), "123456", "t-k2-prov")
+                .unwrap();
+
+            // 1. Default is None (null)
+            let initial = expect_ok_json(dispatch_json(
+                &rt,
+                serde_json::json!({ "command": "load_settings_preferences" }),
+            ));
+            assert_eq!(initial["last_active_at_unix"], serde_json::Value::Null);
+
+            // 2. Non-positive timestamps (0, -42) fail closed without mutating persisted state!
+            for bad_ts in [0i64, -42i64] {
+                expect_err_code(
+                    dispatch_json(
+                        &rt,
+                        serde_json::json!({
+                            "command": "update_settings_preferences",
+                            "last_active_at_unix": bad_ts,
+                        }),
+                    ),
+                    ErrorCode::WalletInvoiceMalformed,
+                );
+            }
+            let after_bad = expect_ok_json(dispatch_json(
+                &rt,
+                serde_json::json!({ "command": "load_settings_preferences" }),
+            ));
+            assert_eq!(after_bad["last_active_at_unix"], serde_json::Value::Null);
+
+            // 3. Valid positive timestamp persists cleanly
+            let ts_saved = 1_767_100_123i64;
+            let updated = expect_ok_json(dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "update_settings_preferences",
+                    "last_active_at_unix": ts_saved,
+                }),
+            ));
+            assert_eq!(updated["last_active_at_unix"], ts_saved);
+
+            // 4. Subsequent partial update omitting last_active_at_unix (`None`) preserves existing value!
+            let partial = expect_ok_json(dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "update_settings_preferences",
+                    "notify_chats": false,
+                }),
+            ));
+            assert_eq!(partial["notify_chats"], false);
+            assert_eq!(partial["last_active_at_unix"], ts_saved);
+
+            // 5. hydrate_settings_prefs sanitizes invalid <= 0 persisted timestamps to None
+            let corrupt_dto = SettingsPreferencesDto {
+                last_active_at_unix: Some(-5),
+                ..Default::default()
+            };
+            rt.hydrate_settings_prefs(corrupt_dto, "t-k2-san").unwrap();
+            let after_san = expect_ok_json(dispatch_json(
+                &rt,
+                serde_json::json!({ "command": "load_settings_preferences" }),
+            ));
+            assert_eq!(after_san["last_active_at_unix"], serde_json::Value::Null);
+
+            // Re-save valid timestamp, then verify LockAndWipeSession clears RAM while preserving SQLite!
+            let _ = expect_ok_json(dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "update_settings_preferences",
+                    "last_active_at_unix": ts_saved,
+                }),
+            ));
+            assert!(matches!(
+                rt.execute_command(RuntimeCommand::LockAndWipeSession, "t-k2-lock"),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            let after_lock = expect_ok_json(dispatch_json(
+                &rt,
+                serde_json::json!({ "command": "load_settings_preferences" }),
+            ));
+            assert_eq!(after_lock["last_active_at_unix"], serde_json::Value::Null);
+            rt.wal_checkpoint_full_if_configured("t-k2-ckpt").unwrap();
+        }
+
+        // 6. Cold close/reopen hydrates last_active_at_unix from encrypted SQLite!
+        {
+            let rt2 = setup_rt();
+            let hydrated = expect_ok_json(dispatch_json(
+                &rt2,
+                serde_json::json!({ "command": "load_settings_preferences" }),
+            ));
+            assert_eq!(hydrated["last_active_at_unix"], 1_767_100_123i64);
+
+            // 7. ResetDeviceToOnboarding wipes last_active_at_unix from BOTH RAM and encrypted disk!
+            let _reset = expect_ok_json(dispatch_json(
+                &rt2,
+                serde_json::json!({
+                    "command": "reset_device_to_onboarding",
+                    "confirm_backup_acknowledged": true,
+                    "confirm_wipe_phrase": "RESET",
+                    "spend_pin": "123456",
+                }),
+            ));
+            let after_reset = expect_ok_json(dispatch_json(
+                &rt2,
+                serde_json::json!({ "command": "load_settings_preferences" }),
+            ));
+            assert_eq!(after_reset["last_active_at_unix"], serde_json::Value::Null);
+        }
+
+        // 8. Subsequent reopen confirms encrypted disk wipe persisted!
+        {
+            let rt3 = setup_rt();
+            let after_reopen = expect_ok_json(dispatch_json(
+                &rt3,
+                serde_json::json!({ "command": "load_settings_preferences" }),
+            ));
+            assert_eq!(after_reopen["last_active_at_unix"], serde_json::Value::Null);
         }
 
         let _ = std::fs::remove_dir_all(&root_dir);

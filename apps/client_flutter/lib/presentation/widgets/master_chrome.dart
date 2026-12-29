@@ -257,7 +257,7 @@ Widget buildTabOutlinedIcon({
 /// Top row strictly contains ONLY the uniform header elements:
 /// 1. Left: Fixed-width `InteractiveHeaderWeatherSlot` (icon <-> 5s `°C` reveal)
 /// 2. Middle: `Expanded` Community/Tab title
-/// 3. Right: Optional compact `KijijiSyncStatusPill` (ONLY when Offline/Syncing/Disconnected/Queued; hidden when Online!) + Outlined white Notification bell
+/// 3. Right: Optional subtle offline indicator dot (ONLY when truly Offline; hidden when Online, with Sync & Outbox inspector in Settings -> Connections) + Outlined Notification bell
 class EspressoMasterHeader extends StatelessWidget {
   const EspressoMasterHeader({
     super.key,
@@ -365,10 +365,45 @@ class EspressoMasterHeader extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 4),
-              if (syncStatus != null)
-                KijijiSyncStatusPill(
-                  status: syncStatus!,
-                  onTap: effectiveSyncTap,
+              // Sprint K Bug #5: Top header stays 100% clean when online (even if public/community
+              // outbox items are queued). Strictly when truly offline, show a subtle amber dot!
+              if (syncStatus != null &&
+                  syncStatus!.connectivity == SyncConnectivityState.offline)
+                Tooltip(
+                  message: AppStrings.t(language, 'header_offline_dot_label'),
+                  child: Semantics(
+                    button: effectiveSyncTap != null,
+                    label: AppStrings.t(language, 'header_offline_dot_label'),
+                    child: SizedBox(
+                      width: 44,
+                      height: 44,
+                      child: Material(
+                        color: Colors.transparent,
+                        child: InkWell(
+                          key: const Key('header_offline_dot_btn'),
+                          onTap: effectiveSyncTap,
+                          borderRadius: BorderRadius.circular(999),
+                          child: Center(
+                            child: Container(
+                              key: const Key('header_offline_dot_indicator'),
+                              width: 9,
+                              height: 9,
+                              decoration: BoxDecoration(
+                                color: isShopWalletTheme
+                                    ? KijijiTokens.statusDanger
+                                    : KijijiTokens.surfaceSunGold,
+                                shape: BoxShape.circle,
+                                border: Border.all(
+                                  color: baseHeaderBg,
+                                  width: 1.5,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
                 ),
               SizedBox(
                 width: 44,

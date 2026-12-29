@@ -573,10 +573,8 @@ void main() {
         await tester.tap(find.byKey(const Key('lang_chip_ur')));
         await tester.pumpAndSettle();
         expect(facade.loadSettingsPreferences().languageCode, 'ur');
-        // Toggle Show Dock Labels OFF then ON to verify explicit persistence (`P1-6`)
+        // Sprint K Bug #1: Show Dock Labels defaults OFF (`false`); toggling ON persists cleanly!
         await tester.ensureVisible(find.byKey(const Key('toggle_dock_labels')));
-        await tester.tap(find.byKey(const Key('toggle_dock_labels')));
-        await tester.pumpAndSettle();
         expect(facade.loadSettingsPreferences().showDockLabels, isFalse);
         await tester.tap(find.byKey(const Key('toggle_dock_labels')));
         await tester.pumpAndSettle();
