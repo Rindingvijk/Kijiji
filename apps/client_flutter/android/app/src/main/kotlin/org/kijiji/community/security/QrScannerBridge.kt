@@ -99,14 +99,6 @@ class QrScannerBridge(activity: Activity) : MethodChannel.MethodCallHandler {
             }
         }
 
-        internal sealed class ValidationOutcome {
-            data class AcceptedString(val sanitized: String) : ValidationOutcome()
-            data class AcceptedRecoveryKey(val keyBytes: ByteArray) : ValidationOutcome() {
-                override fun toString(): String = "AcceptedRecoveryKey(<REDACTED>)"
-            }
-            data class Rejected(val errorCode: String) : ValidationOutcome()
-        }
-
         internal fun isValidMode(mode: String?): Boolean = mode != null && VALID_MODES.contains(mode)
 
         private fun isBech32BodyChar(ch: Char): Boolean {
@@ -340,6 +332,14 @@ class QrScannerBridge(activity: Activity) : MethodChannel.MethodCallHandler {
                 else -> ValidationOutcome.Rejected(ERROR_QR_PAYLOAD_REJECTED)
             }
         }
+    }
+
+    internal sealed class ValidationOutcome {
+        data class AcceptedString(val sanitized: String) : ValidationOutcome()
+        data class AcceptedRecoveryKey(val keyBytes: ByteArray) : ValidationOutcome() {
+            override fun toString(): String = "AcceptedRecoveryKey(<REDACTED>)"
+        }
+        data class Rejected(val errorCode: String) : ValidationOutcome()
     }
 
     private data class PendingScanRequest(
