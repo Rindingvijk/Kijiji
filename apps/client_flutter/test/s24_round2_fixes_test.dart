@@ -257,12 +257,25 @@ void main() {
           equals(WalletBackupState.lockedUnbacked),
         );
 
-        // Now on Join Community -> continuing shows Step 3 (12-word backup offer)
+        // Now on Join Community -> mandatory gate (NO skip button); preview & join shows Step 3 (12-word backup offer)
         expect(
           find.byKey(const Key('kijiji_onboard_skip_join_btn')),
-          findsOneWidget,
+          findsNothing,
         );
-        await _scrollAndTap(tester, const Key('kijiji_onboard_skip_join_btn'));
+        await _scrollAndTap(tester, const Key('kijiji_onboard_enter_code_btn'));
+        await _scrollAndEnterText(
+          tester,
+          const Key('kijiji_onboard_community_address_input'),
+          'community.example',
+        );
+        await _scrollAndTap(
+          tester,
+          const Key('kijiji_onboard_check_community_btn'),
+        );
+        await _scrollAndTap(
+          tester,
+          const Key('kijiji_onboard_join_confirm_btn'),
+        );
         expect(
           find.byKey(const Key('kijiji_backup_words_grid')),
           findsOneWidget,
@@ -356,7 +369,24 @@ void main() {
         );
 
         // Join Community -> because wallet was ALREADY restored, completes onboarding directly into Kijiji!
-        await _scrollAndTap(tester, const Key('kijiji_onboard_skip_join_btn'));
+        expect(
+          find.byKey(const Key('kijiji_onboard_skip_join_btn')),
+          findsNothing,
+        );
+        await _scrollAndTap(tester, const Key('kijiji_onboard_enter_code_btn'));
+        await _scrollAndEnterText(
+          tester,
+          const Key('kijiji_onboard_community_address_input'),
+          'community.example',
+        );
+        await _scrollAndTap(
+          tester,
+          const Key('kijiji_onboard_check_community_btn'),
+        );
+        await _scrollAndTap(
+          tester,
+          const Key('kijiji_onboard_join_confirm_btn'),
+        );
         expect(completed, isTrue);
         expect(find.byKey(const Key('kijiji_backup_words_grid')), findsNothing);
         expect(tester.takeException(), isNull);

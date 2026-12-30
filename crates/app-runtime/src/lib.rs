@@ -246,6 +246,7 @@ const APP_STATE_KEY_CLASSROOM_STATE: &str = "classroom_state_v1";
 const APP_STATE_KEY_MAP_MERCHANTS: &str = "map_merchants_v1";
 const APP_STATE_KEY_APP_UPDATE_CACHE: &str = "app_update_cache_v1";
 const APP_STATE_KEY_RATE_HISTORY_SERIES: &str = "rate_history_series_v1";
+pub(crate) const APP_STATE_KEY_WALLET_BALANCE_CACHE: &str = "wallet_balance_cache_v1";
 
 const APP_UPDATE_CACHE_TTL_SECS: i64 = 86_400;
 const APP_UPDATE_FORCE_COOLDOWN_SECS: i64 = 300;
@@ -387,6 +388,17 @@ pub struct InspectOutboxQueueResponseDto {
     pub pending_public_outbox_count: u32,
     pub local_outbox_pending_count: u32,
     pub public_outbox_pending_count: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedWalletBalanceCache {
+    #[serde(default)]
+    personal_balance_sats: u64,
+    #[serde(default)]
+    shop_balance_sats: u64,
+    #[serde(default)]
+    updated_at_unix: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3492,6 +3504,9 @@ pub struct AppRuntime {
     live_shop_spark: RwLock<Option<Arc<LiveSparkWalletAdapter>>>,
     /// Per-slot Spark connectivity, last sync error, pinned `lnurl_domain`, and live balance cache (`SEC-FC-09`).
     live_spark_slot_state: Mutex<BTreeMap<ProfileSlot, LiveSparkSlotRuntimeState>>,
+    /// Encrypted cold-start read-only display balance cache (`NS_APP_STATE / wallet_balance_cache_v1`, Sprint L2).
+    /// Zeroized on `LockAndWipeSession`, preserved across lock/reopen in encrypted SQLite, wiped on `ResetDeviceToOnboarding`.
+    wallet_balance_cache: Mutex<Option<PersistedWalletBalanceCache>>,
     /// Per-slot crash-safe payment idempotency store hydrated from `NS_APP_STATE / payment_idempotency_{personal,shop}_v1`
     /// for offline R3/default builds (live Spark adapters own their own SQLite-persisted store — `SEC-FC-02`).
     offline_payment_idempotency: Mutex<BTreeMap<ProfileSlot, PaymentIdempotencyStore>>,
@@ -3665,6 +3680,7 @@ impl AppRuntime {
             #[cfg(feature = "live-spark-sdk")]
             live_shop_spark: RwLock::new(None),
             live_spark_slot_state: Mutex::new(BTreeMap::new()),
+            wallet_balance_cache: Mutex::new(None),
             offline_payment_idempotency: Mutex::new(BTreeMap::new()),
             pinned_platform_lnurl_nostr_pubkey: RwLock::new(None),
             runtime_spark_api_key: Mutex::new(None),
@@ -6057,6 +6073,13 @@ impl AppRuntime {
             .flatten()
             .and_then(|bytes| serde_json::from_slice::<PersistedRateHistorySeries>(&bytes).ok());
 
+        let hydrated_wallet_balance_cache = store
+            .get(NS_APP_STATE, APP_STATE_KEY_WALLET_BALANCE_CACHE)
+            .ok()
+            .flatten()
+            .and_then(|bytes| serde_json::from_slice::<PersistedWalletBalanceCache>(&bytes).ok())
+            .filter(|c| c.updated_at_unix >= 0);
+
         let canon_root = std::fs::canonicalize(storage_root_dir).map_err(|_| {
             DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
                 .with_detail("failed to canonicalize storage root directory")
@@ -6649,6 +6672,11 @@ impl AppRuntime {
                 *g = hist_series;
             }
         }
+        if let Some(bal_cache) = hydrated_wallet_balance_cache {
+            if let Ok(mut g) = self.wallet_balance_cache.lock() {
+                *g = Some(bal_cache);
+            }
+        }
 
         // SEC-FC-02: Hydrate per-slot crash-safe payment idempotency records from encrypted SQLite
         // (`NS_APP_STATE / payment_idempotency_{personal,shop}_v1`) strictly BEFORE opening commands.
@@ -6730,6 +6758,20 @@ impl AppRuntime {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             slot_state.clear();
+        }
+        {
+            // Sprint L2: Zeroize RAM balance cache on lock/wipe while preserving encrypted SQLite
+            // `NS_APP_STATE / wallet_balance_cache_v1` across lock/cold reopen!
+            let mut bal_cache = self
+                .wallet_balance_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(ref mut c) = *bal_cache {
+                c.personal_balance_sats = 0;
+                c.shop_balance_sats = 0;
+                c.updated_at_unix = 0;
+            }
+            *bal_cache = None;
         }
         {
             // SEC-FC-02 / SEC-FC-04: Zeroize RAM idempotency mirrors on lock/wipe while preserving
@@ -8252,15 +8294,79 @@ impl AppRuntime {
                     }
                 }
             }
-            self.wallet_for_slot(slot)
+            let receipt = self
+                .wallet_for_slot(slot)
                 .credit_incoming_payment(
                     idempotency_key,
                     label,
                     amount_sats,
                     self.security.now_unix(),
                 )
-                .map_err(|err| stamp_trace(err, trace_id))
+                .map_err(|err| stamp_trace(err, trace_id))?;
+            self.update_and_persist_wallet_balance_cache(
+                slot,
+                self.wallet_for_slot(slot).balance_sats(),
+                trace_id,
+            );
+            Ok(receipt)
         }
+    }
+
+    /// Reads the hydrated encrypted cold-start display balance for `slot` (`wallet_balance_cache_v1`)
+    /// strictly when `slot`'s vault is loaded (`0 ms` startup display without unlocking spend).
+    fn cached_persisted_balance_sats_for_slot(&self, slot: ProfileSlot) -> Option<u64> {
+        let slot_loaded = match slot {
+            ProfileSlot::Personal => self.security.has_loaded_vault(),
+            ProfileSlot::Shop => self.security.has_loaded_shop_vault(),
+        };
+        if !slot_loaded {
+            return None;
+        }
+        self.wallet_balance_cache.lock().ok().and_then(|g| {
+            g.as_ref().map(|c| match slot {
+                ProfileSlot::Personal => c.personal_balance_sats,
+                ProfileSlot::Shop => c.shop_balance_sats,
+            })
+        })
+    }
+
+    fn persist_wallet_balance_cache_if_configured(&self, trace_id: &str) -> Result<(), DomainError> {
+        if !self.is_native_storage_configured() {
+            return Ok(());
+        }
+        let snapshot = self
+            .wallet_balance_cache
+            .lock()
+            .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))?
+            .clone();
+        if let Some(cache) = snapshot {
+            let bytes = serde_json::to_vec(&cache).map_err(|_| {
+                DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
+                    .with_detail("failed to encode wallet_balance_cache_v1")
+            })?;
+            self.persistence_port()
+                .put(NS_APP_STATE, APP_STATE_KEY_WALLET_BALANCE_CACHE, bytes)
+                .map_err(|err| stamp_trace(err, trace_id))?;
+        }
+        Ok(())
+    }
+
+    fn update_and_persist_wallet_balance_cache(
+        &self,
+        slot: ProfileSlot,
+        balance_sats: u64,
+        trace_id: &str,
+    ) {
+        let now_unix = self.security.now_unix().max(0);
+        if let Ok(mut guard) = self.wallet_balance_cache.lock() {
+            let entry = guard.get_or_insert_with(PersistedWalletBalanceCache::default);
+            match slot {
+                ProfileSlot::Personal => entry.personal_balance_sats = balance_sats,
+                ProfileSlot::Shop => entry.shop_balance_sats = balance_sats,
+            }
+            entry.updated_at_unix = now_unix;
+        }
+        let _ = self.persist_wallet_balance_cache_if_configured(trace_id);
     }
 
     /// Configures or clears the pinned authoritative `nostrPubkey` for the neutral platform domain
@@ -8436,17 +8542,28 @@ impl AppRuntime {
             .and_then(|g| g.get(&slot).cloned())
             .unwrap_or_default();
 
+        let pending_reserved = self.persisted_pending_reserved_sats(slot);
         let (balance_sats, available_balance_sats, activities, live_spark_connected) = {
             #[cfg(feature = "live-spark-sdk")]
             {
                 // SEC-FC-01 Site #8 & SEC-FC-09: Project STRICTLY from per-slot live RAM snapshot
                 // cache (never reading fake mock `self.wallet` / `self.shop_wallet`, and never
                 // blocking read-only snapshot projection on network I/O!).
+                // Sprint L2 (`CR-SL-NB1` / `LOW-SL-01`): Before live Spark finishes connecting on
+                // cold start, serve the encrypted read-only `wallet_balance_cache_v1` balance while
+                // subtracting any hydrated `PendingVerification` reservations from `available_balance_sats`.
                 if let Some(ref snap) = slot_state.cached_snapshot {
                     (
                         snap.balance_sats,
                         snap.available_balance_sats,
                         snap.activities.clone(),
+                        slot_state.connected,
+                    )
+                } else if let Some(cached_bal) = self.cached_persisted_balance_sats_for_slot(slot) {
+                    (
+                        cached_bal,
+                        cached_bal.saturating_sub(pending_reserved),
+                        Vec::new(),
                         slot_state.connected,
                     )
                 } else {
@@ -8457,12 +8574,23 @@ impl AppRuntime {
             {
                 let wallet = self.wallet_for_slot(slot);
                 let extra_reserved = self.offline_extra_pending_reserved_sats(slot);
-                (
-                    wallet.balance_sats(),
-                    wallet.available_balance_sats().saturating_sub(extra_reserved),
-                    wallet.activities(),
-                    false,
-                )
+                let mock_bal = wallet.balance_sats();
+                let mock_avail = wallet.available_balance_sats().saturating_sub(extra_reserved);
+                let mock_acts = wallet.activities();
+                if mock_bal == 0 && mock_acts.is_empty() {
+                    if let Some(cached_bal) = self.cached_persisted_balance_sats_for_slot(slot) {
+                        (
+                            cached_bal,
+                            cached_bal.saturating_sub(pending_reserved),
+                            Vec::new(),
+                            false,
+                        )
+                    } else {
+                        (mock_bal, mock_avail, mock_acts, false)
+                    }
+                } else {
+                    (mock_bal, mock_avail, mock_acts, false)
+                }
             }
         };
 
@@ -16627,19 +16755,24 @@ impl AppRuntime {
         encode_receipt(&receipt, trace_id)
     }
 
+    /// Total sats reserved by hydrated `PendingVerification` records in encrypted
+    /// `NS_APP_STATE / payment_idempotency_{personal,shop}_v1` for `slot` (`CR-SL-NB1` / `LOW-SL-01`).
+    fn persisted_pending_reserved_sats(&self, slot: ProfileSlot) -> u64 {
+        self.offline_payment_idempotency
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&slot).map(PaymentIdempotencyStore::pending_reserved_sats))
+            .unwrap_or(0)
+    }
+
     #[cfg(not(feature = "live-spark-sdk"))]
     fn offline_extra_pending_reserved_sats(&self, slot: ProfileSlot) -> u64 {
         let wallet = self.wallet_for_slot(slot);
         let in_mem_pending = wallet
             .balance_sats()
             .saturating_sub(wallet.available_balance_sats());
-        let persisted_pending = self
-            .offline_payment_idempotency
-            .lock()
-            .ok()
-            .and_then(|g| g.get(&slot).map(PaymentIdempotencyStore::pending_reserved_sats))
-            .unwrap_or(0);
-        persisted_pending.saturating_sub(in_mem_pending)
+        self.persisted_pending_reserved_sats(slot)
+            .saturating_sub(in_mem_pending)
     }
 
     #[cfg(not(feature = "live-spark-sdk"))]
@@ -16779,6 +16912,11 @@ impl AppRuntime {
                         trace_id,
                     );
                 }
+                self.update_and_persist_wallet_balance_cache(
+                    slot,
+                    self.wallet_for_slot(slot).balance_sats(),
+                    trace_id,
+                );
                 Ok(receipt)
             }
             Err(err) => {
@@ -16947,6 +17085,7 @@ impl AppRuntime {
                     live.lnurl_domain().map(str::to_string),
                     Some(snap.clone()),
                 );
+                self.update_and_persist_wallet_balance_cache(slot, snap.balance_sats, trace_id);
                 Ok(snap)
             }
             Err(err) => {
@@ -17782,6 +17921,14 @@ impl AppRuntime {
             let _ = self.refresh_cached_live_spark_snapshot_best_effort(slot, &live, trace_id)?;
             // CR-FC-B5: Idempotently reconcile any offline-promoted ActiveSparkBound Lightning Address.
             self.ensure_spark_lightning_addresses_registered_for_slot(slot, &live, trace_id);
+        }
+        #[cfg(not(feature = "live-spark-sdk"))]
+        {
+            self.update_and_persist_wallet_balance_cache(
+                slot,
+                self.wallet_for_slot(slot).balance_sats(),
+                trace_id,
+            );
         }
 
         // SEC-FC-05: Best-effort post-sync drain of received `kind:9735` zap receipts.
@@ -38972,5 +39119,170 @@ mod tests {
         };
         assert_eq!(net.fetches.load(Ordering::SeqCst), fetches_after_live + 1);
         assert_eq!(refreshed_1d.delta_bps, Some(500));
+    }
+
+    #[test]
+    fn sprint_l2_wallet_balance_cache_hydrates_personal_and_shop_on_cold_start_and_wipes_on_reset() {
+        let clock = Arc::new(VirtualClock::new(1_767_200_000));
+        let rng = Arc::new(SeededDeterministicRng::new(9831));
+        let root_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("target")
+            .join("pca-test-sandboxes")
+            .join(format!("sprint-l2-bal-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root_dir);
+        std::fs::create_dir_all(&root_dir).unwrap();
+        let db_path = root_dir.join("kijiji.db");
+        let msk_hex = "e".repeat(64);
+
+        let setup_rt = || {
+            let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone())
+                .with_network_transport(Arc::new(DisabledLiveNetworkTransport));
+            assert!(matches!(
+                rt.execute_command(
+                    RuntimeCommand::ConfigureNativeStorage {
+                        storage_root_dir: root_dir.to_string_lossy().to_string(),
+                        db_path: db_path.to_string_lossy().to_string(),
+                        master_storage_key_hex: RedactedMskHex::from(msk_hex.as_str()),
+                    },
+                    "t-l2-cfg",
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            rt
+        };
+
+        // 1. Provision Personal + Shop vaults, record encrypted wallet_balance_cache_v1, then lock + drop!
+        {
+            let rt = setup_rt();
+            let _pk = rt
+                .provision_native_account(rng.as_ref(), "123456", "t-l2-prov")
+                .unwrap();
+            let words = rt
+                .security()
+                .wallet_words_for_backup("t-l2-words")
+                .unwrap()
+                .words()
+                .to_vec();
+            rt.complete_backup_quiz([0, 1, 2], [&words[0], &words[1], &words[2]], "t-l2-quiz")
+                .unwrap();
+
+            let _shop_pk = rt
+                .provision_shop_account(rng.as_ref(), "654321", "t-l2-shop-prov")
+                .unwrap();
+            let shop_words = rt
+                .security()
+                .shop_wallet_words_for_backup("t-l2-shop-words")
+                .unwrap()
+                .words()
+                .to_vec();
+            rt.complete_shop_backup_quiz(
+                [0, 1, 2],
+                [&shop_words[0], &shop_words[1], &shop_words[2]],
+                "t-l2-shop-quiz",
+            )
+            .unwrap();
+
+            rt.update_and_persist_wallet_balance_cache(ProfileSlot::Personal, 42_500, "t-l2-p");
+            rt.update_and_persist_wallet_balance_cache(ProfileSlot::Shop, 18_750, "t-l2-s");
+
+            // CR-SL-NB1 / LOW-SL-01: Stage a 2,500-sat PendingVerification reservation in encrypted
+            // SQLite idempotency store and verify cold-start `available_balance_sats` subtracts it!
+            let pending_store = {
+                let mut idem = rt.offline_payment_idempotency.lock().unwrap();
+                let store = idem
+                    .entry(ProfileSlot::Personal)
+                    .or_insert_with(|| PaymentIdempotencyStore::new(ProfileSlot::Personal));
+                let _ = store
+                    .stage_pending(
+                        "idem-l2-pending-2500",
+                        "a".repeat(64).as_str(),
+                        2_500,
+                        0,
+                        clock.now_unix(),
+                        "t-l2-pend",
+                    )
+                    .unwrap();
+                store.clone()
+            };
+            pending_store
+                .save_to_persistence(rt.persistence_port().as_ref(), NS_APP_STATE, "t-l2-pend-save")
+                .unwrap();
+
+            // LockAndWipeSession wipes RAM mirror immediately while preserving encrypted SQLite!
+            assert!(matches!(
+                rt.execute_command(RuntimeCommand::LockAndWipeSession, "t-l2-lock"),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            assert_eq!(rt.query_wallet_snapshot().balance_sats, 0);
+            assert_eq!(
+                rt.query_wallet_snapshot_for_slot(ProfileSlot::Shop)
+                    .balance_sats,
+                0
+            );
+            assert!(rt.wallet_balance_cache.lock().unwrap().is_none());
+
+            rt.wal_checkpoint_full_if_configured("t-l2-ckpt").unwrap();
+        }
+
+        // 2. Cold restart: immediately after ConfigureNativeStorage (0 ms, before any live Spark sync!),
+        //    both Personal & Shop snapshots AND Home projection reflect persisted balances with 0 fake activities!
+        {
+            let rt2 = setup_rt();
+            let personal_snap = rt2.query_wallet_snapshot();
+            assert_eq!(personal_snap.balance_sats, 42_500);
+            assert_eq!(personal_snap.available_balance_sats, 40_000);
+            assert!(personal_snap.activities.is_empty());
+            assert!(!personal_snap.live_spark_connected);
+
+            let shop_snap = rt2.query_wallet_snapshot_for_slot(ProfileSlot::Shop);
+            assert_eq!(shop_snap.balance_sats, 18_750);
+            assert_eq!(shop_snap.available_balance_sats, 18_750);
+            assert!(shop_snap.activities.is_empty());
+            assert!(!shop_snap.live_spark_connected);
+
+            let home_snap = rt2
+                .query_home_snapshot(
+                    &personal_snap.community_name,
+                    personal_snap.balance_sats,
+                    &personal_snap.fiat_currency,
+                    personal_snap.sats_per_fiat_major_x100,
+                    personal_snap.rate_fetched_at_unix,
+                    true,
+                    "Community Market",
+                    "",
+                    "",
+                    "t-l2-home",
+                )
+                .unwrap();
+            assert_eq!(home_snap.balance_sats, 42_500);
+
+            // 3. ResetDeviceToOnboarding wipes wallet_balance_cache_v1 from BOTH RAM and encrypted SQLite!
+            assert!(matches!(
+                rt2.execute_command(
+                    RuntimeCommand::ResetDeviceToOnboarding {
+                        confirm_backup_acknowledged: true,
+                        confirm_wipe_phrase: "RESET".to_string(),
+                        spend_pin: Some(RedactedPin::from("123456")),
+                    },
+                    "t-l2-reset",
+                ),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            assert!(rt2.wallet_balance_cache.lock().unwrap().is_none());
+            assert_eq!(rt2.query_wallet_snapshot().balance_sats, 0);
+        }
+
+        // 4. Subsequent reopen confirms wallet_balance_cache_v1 is permanently wiped from disk!
+        {
+            let rt3 = setup_rt();
+            assert!(rt3.wallet_balance_cache.lock().unwrap().is_none());
+            assert_eq!(rt3.query_wallet_snapshot().balance_sats, 0);
+        }
+
+        let _ = std::fs::remove_dir_all(&root_dir);
     }
 }

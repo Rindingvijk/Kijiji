@@ -22,6 +22,8 @@ import '../../application/app_runtime_facade.dart';
 import '../../application/screen_security_controller.dart';
 import '../../l10n/app_strings.dart';
 import '../theme.dart';
+import '../widgets/blossom_image.dart';
+import '../widgets/recovery_mnemonic_reveal_sheet.dart';
 import '../widgets/rounded_sheet.dart' show effectiveBottomSafeInset;
 import '../widgets/stift_icon.dart';
 
@@ -36,6 +38,8 @@ class KijijiOnboardingFlow extends StatefulWidget {
     this.screenSecurity,
     this.onScanQrUri,
     this.initialCommunityInviteUri,
+    this.requireCommunityOnly = false,
+    this.enableNativeQrScanner = false,
   });
 
   final AppRuntimeFacade facade;
@@ -44,20 +48,65 @@ class KijijiOnboardingFlow extends StatefulWidget {
   final OnboardingQrScanner? onScanQrUri;
   final String? initialCommunityInviteUri;
 
+  /// When `true` (Sprint L Punt 2 Mandatory Community Gate), opens directly on
+  /// Step 2 (Join a Community) for an existing personal vault, exposes the
+  /// Spend-PIN-gated 12-word recovery escape hatch, and enters Kijiji right
+  /// after joining a community without repeating PIN/Backup/Profile setup.
+  final bool requireCommunityOnly;
+
+  /// Enables the live FOSS CameraX QR scanner button even when [onScanQrUri]
+  /// is not explicitly overridden (used on native Android).
+  final bool enableNativeQrScanner;
+
   @override
   State<KijijiOnboardingFlow> createState() => _KijijiOnboardingFlowState();
 }
 
 class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
   // 0 = Welcome, 1 = Create & Confirm Spend PIN, 2 = Join Community & 7-Field Preview,
-  // 3 = 12-Word Backup Offer / Quiz, 4 = Optional 10-second Display Name (`A-P0-6`),
+  // 3 = 12-Word Backup Offer / Quiz, 4 = Rich Onboarding Profile & Merchant Claim (`Sprint L`),
   // 10 = Import Existing Account (Full Account Restore OR Bitcoin Wallet Only 12 Words)
   static const int _stepDisplayName = 4;
   static const int _stepImportAccount = 10;
-  int _step = 0;
+  static const List<({String id, String l10nKey, String canonicalCategory})>
+      _shopCategories =
+      <({String id, String l10nKey, String canonicalCategory})>[
+    (
+      id: 'food',
+      l10nKey: 'onboarding_shop_cat_food',
+      canonicalCategory: 'Food & Market',
+    ),
+    (
+      id: 'services',
+      l10nKey: 'onboarding_shop_cat_services',
+      canonicalCategory: 'Services',
+    ),
+    (
+      id: 'crafts',
+      l10nKey: 'onboarding_shop_cat_crafts',
+      canonicalCategory: 'Crafts & Goods',
+    ),
+    (
+      id: 'cafe',
+      l10nKey: 'onboarding_shop_cat_cafe',
+      canonicalCategory: 'Cafe & Dining',
+    ),
+    (
+      id: 'health',
+      l10nKey: 'onboarding_shop_cat_health',
+      canonicalCategory: 'Health',
+    ),
+    (
+      id: 'other',
+      l10nKey: 'onboarding_shop_cat_other',
+      canonicalCategory: 'Other',
+    ),
+  ];
+  late int _step = widget.requireCommunityOnly ? 2 : 0;
   bool _isImportFlow = false;
   bool _walletOnlyRestoreMode = false;
   bool _importedWalletAlreadyBackedUp = false;
+  late bool _hasProvisionedPersonalVault = widget.requireCommunityOnly;
 
   final TextEditingController _pinController = TextEditingController();
   final TextEditingController _pinConfirmController = TextEditingController();
@@ -70,7 +119,14 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
       TextEditingController();
   final TextEditingController _inviteCodeController = TextEditingController();
   final TextEditingController _displayNameController = TextEditingController();
+  final TextEditingController _shopNameController = TextEditingController();
+  final TextEditingController _shopLandmarkController = TextEditingController();
   String? _displayNameError;
+  bool _isUploadingPhoto = false;
+  String? _photoUploadError;
+  bool _wantsLocalShop = false;
+  String? _selectedShopCategory;
+  String? _merchantClaimError;
   final List<TextEditingController> _quizControllers = <TextEditingController>[
     TextEditingController(),
     TextEditingController(),
@@ -135,6 +191,24 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
         previous?.releaseSensitiveLock().ignore();
       }
     }
+    if (widget.requireCommunityOnly && !oldWidget.requireCommunityOnly) {
+      _hasProvisionedPersonalVault = true;
+      _step = 2;
+    }
+    if (widget.initialCommunityInviteUri !=
+        oldWidget.initialCommunityInviteUri) {
+      final String? nextInvite = widget.initialCommunityInviteUri?.trim();
+      if (nextInvite != null && nextInvite.isNotEmpty) {
+        final ParsedCommunityInviteUri? parsed =
+            parseCommunityInviteUri(nextInvite);
+        if (parsed != null) {
+          _wipePendingQrInvite();
+          _communityAddressController.text = parsed.canonicalWssUrl;
+          _pendingQrInviteUtf8 = parsed.inviteCodeUtf8;
+          _showManualJoinFields = true;
+        }
+      }
+    }
   }
 
   @override
@@ -156,6 +230,10 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
     _inviteCodeController.dispose();
     _displayNameController.clear();
     _displayNameController.dispose();
+    _shopNameController.clear();
+    _shopNameController.dispose();
+    _shopLandmarkController.clear();
+    _shopLandmarkController.dispose();
     for (final TextEditingController ctrl in _quizControllers) {
       ctrl.clear();
       ctrl.dispose();
@@ -393,6 +471,7 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
             _isBusy = false;
             _pinError = null;
             _hydrationNotice = null;
+            _hasProvisionedPersonalVault = true;
             _importedWalletAlreadyBackedUp = _isImportFlow && alreadyUnlocked;
             _step = 2;
           });
@@ -597,10 +676,22 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
         expectedBlossomUrl: preview.blossomUrl,
       );
       if (!mounted) return;
+      if (widget.requireCommunityOnly) {
+        _wipePendingQrInvite();
+        _inviteCodeController.clear();
+        setState(() {
+          _isBusy = false;
+          _joinError = null;
+        });
+        widget.onOnboardingComplete();
+        return;
+      }
       if (_needsDisplayNameStep()) {
         setState(() {
           _isBusy = false;
           _displayNameError = null;
+          _photoUploadError = null;
+          _merchantClaimError = null;
           _step = _stepDisplayName;
         });
       } else {
@@ -653,26 +744,143 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
     }
   }
 
+  bool _canClaimLocalShop() {
+    try {
+      if (widget.facade.isActiveMemberTourist) return false;
+      final Set<String> roles = widget.facade
+          .loadActiveMemberRoles()
+          .map((String r) => r.trim().toLowerCase())
+          .where((String r) => r.isNotEmpty)
+          .toSet();
+      if (roles.isEmpty || roles.every((String r) => r == 'tourist')) {
+        return false;
+      }
+      if (roles.any(
+        (String r) =>
+            r == 'shop_manager' ||
+            r == 'cashier_pos' ||
+            r == 'verified_merchant' ||
+            r == 'merchant_owner',
+      )) {
+        return false;
+      }
+      return true;
+    } on Object {
+      return false;
+    }
+  }
+
+  bool _isSafePlainText(String value, {required int maxLen}) {
+    if (value.isEmpty || value.length > maxLen) return false;
+    if (value.contains('<') || value.contains('>')) return false;
+    return !RegExp(r'[\u0000-\u001F\u007F\u202A-\u202E\u2066-\u2069]')
+        .hasMatch(value);
+  }
+
+  Future<void> _pickAndUploadOnboardingPhoto() async {
+    if (_isUploadingPhoto || _isBusy) return;
+    final AppLanguage lang = resolveAppLanguage(context);
+    setState(() {
+      _isUploadingPhoto = true;
+      _photoUploadError = null;
+    });
+    PickedProfileImage? picked;
+    try {
+      picked = await ProfileImagePicker.pickImage();
+      if (!mounted) return;
+      if (picked == null) {
+        setState(() => _isUploadingPhoto = false);
+        return;
+      }
+      final UserProfileModel own = widget.facade.loadOwnProfile(isShop: false);
+      final String typedName = _displayNameController.text.trim();
+      final String effectiveName =
+          typedName.isNotEmpty ? typedName : own.displayName;
+      final ProfileOperationResult res =
+          await widget.facade.uploadAndSaveOwnProfilePhoto(
+        isShop: false,
+        image: picked,
+        isBanner: false,
+        displayName: effectiveName.isNotEmpty ? effectiveName : 'Neighbor',
+        about: own.about,
+        website: own.website,
+        neighborhoodLabel: own.neighborhoodLabel,
+      );
+      if (!mounted) return;
+      setState(() {
+        _isUploadingPhoto = false;
+        _photoUploadError = res.success
+            ? null
+            : AppStrings.t(lang, 'onboarding_photo_upload_failed');
+      });
+    } on ImagePickerException {
+      if (!mounted) return;
+      setState(() {
+        _isUploadingPhoto = false;
+        _photoUploadError = AppStrings.t(lang, 'onboarding_photo_upload_failed');
+      });
+    } on ImageValidationException catch (err) {
+      if (!mounted) return;
+      setState(() {
+        _isUploadingPhoto = false;
+        _photoUploadError = err.message;
+      });
+    } on Object {
+      if (!mounted) return;
+      setState(() {
+        _isUploadingPhoto = false;
+        _photoUploadError = AppStrings.t(lang, 'onboarding_photo_upload_failed');
+      });
+    } finally {
+      AppRuntimeFacade.zeroizeByteBuffer(picked?.bytes);
+      if (mounted && _isUploadingPhoto) {
+        setState(() => _isUploadingPhoto = false);
+      }
+    }
+  }
+
   Future<void> _submitDisplayNameStep({required bool skip}) async {
-    if (_isBusy) return;
+    if (_isBusy || _isUploadingPhoto) return;
+    final AppLanguage lang = resolveAppLanguage(context);
     if (!skip) {
       final String clean = _displayNameController.text.trim();
-      if (clean.isNotEmpty) {
-        if (clean.length > 64 ||
-            clean.contains('<') ||
-            clean.contains('>') ||
-            RegExp(r'[\u0000-\u001F\u007F\u202A-\u202E\u2066-\u2069]')
-                .hasMatch(clean)) {
+      if (clean.isNotEmpty && !_isSafePlainText(clean, maxLen: 64)) {
+        setState(() {
+          _displayNameError =
+              'Enter a simple display name (1 to 64 characters).';
+        });
+        return;
+      }
+
+      final bool submitClaim = _wantsLocalShop && _canClaimLocalShop();
+      final String cleanShopName = _shopNameController.text.trim();
+      final String cleanLandmark = _shopLandmarkController.text.trim();
+      if (submitClaim) {
+        if (!_isSafePlainText(cleanShopName, maxLen: 64)) {
           setState(() {
-            _displayNameError =
-                'Enter a simple display name (1 to 64 characters).';
+            _displayNameError = null;
+            _merchantClaimError =
+                AppStrings.t(lang, 'onboarding_shop_name_required');
           });
           return;
         }
-        setState(() {
-          _isBusy = true;
-          _displayNameError = null;
-        });
+        if (!_isSafePlainText(cleanLandmark, maxLen: 96)) {
+          setState(() {
+            _displayNameError = null;
+            _merchantClaimError =
+                AppStrings.t(lang, 'onboarding_shop_landmark_required');
+          });
+          return;
+        }
+      }
+
+      setState(() {
+        _isBusy = true;
+        _displayNameError = null;
+        _merchantClaimError = null;
+      });
+
+      if (clean.isNotEmpty) {
         try {
           final UserProfileModel own =
               widget.facade.loadOwnProfile(isShop: false);
@@ -680,9 +888,39 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
             isShop: false,
             displayName: clean,
             about: own.about,
+            website: own.website,
+            neighborhoodLabel: own.neighborhoodLabel,
           );
         } on Object {
           // Best-effort profile broadcast; proceed cleanly.
+        }
+      }
+
+      if (submitClaim) {
+        try {
+          final MerchantClaimSubmitResult claimRes =
+              await widget.facade.submitMerchantClaim(
+            shopName: cleanShopName,
+            landmarkLabel: cleanLandmark,
+            shopCategory: _selectedShopCategory,
+          );
+          if (!mounted) return;
+          if (!claimRes.success) {
+            setState(() {
+              _isBusy = false;
+              _merchantClaimError =
+                  AppStrings.t(lang, 'onboarding_merchant_claim_failed');
+            });
+            return;
+          }
+        } on Object {
+          if (!mounted) return;
+          setState(() {
+            _isBusy = false;
+            _merchantClaimError =
+                AppStrings.t(lang, 'onboarding_merchant_claim_failed');
+          });
+          return;
         }
       }
     }
@@ -692,7 +930,35 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
 
   Widget _buildStepDisplayName() {
     final AppLanguage lang = resolveAppLanguage(context);
+    final bool disableAnimations = MediaQuery.disableAnimationsOf(context);
     final double bottomSafe = effectiveBottomSafeInset(context);
+    final bool showMerchantToggle = _canClaimLocalShop();
+
+    UserProfileModel? ownProfile;
+    String? resolvedAvatarUrl;
+    try {
+      ownProfile = widget.facade.loadOwnProfile(isShop: false);
+      final CommunitySummaryModel activeComm =
+          widget.facade.loadActiveCommunity();
+      final String? allowedBlossom =
+          (activeComm.blossomUrl ?? '').trim().isNotEmpty
+              ? activeComm.blossomUrl!.trim()
+              : null;
+      resolvedAvatarUrl = AppRuntimeFacade.resolveDisplayImageUrl(
+        ownProfile.pictureUrl,
+        isInternational: false,
+        showInternationalImages: false,
+        allowedBlossomOriginUrl: allowedBlossom,
+        privateCommunityHosts: widget.facade.privateCommunityHosts,
+        allowPublicHttps: ownProfile.syncProfileToPublicNostr,
+      );
+    } on Object {
+      ownProfile = null;
+    }
+    final bool hasAvatarBytes = ownProfile?.pictureBytes != null;
+    final bool hasAvatarUrl = !hasAvatarBytes && resolvedAvatarUrl != null;
+    final bool hasAnyAvatar = hasAvatarBytes || hasAvatarUrl;
+
     return Padding(
       key: const Key('kijiji_onboard_name_step'),
       padding: EdgeInsets.only(bottom: bottomSafe),
@@ -700,7 +966,7 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
           Text(
-            AppStrings.t(lang, 'onboarding_name_title'),
+            AppStrings.t(lang, 'onboarding_profile_title'),
             style: const TextStyle(
               fontSize: 22,
               fontWeight: FontWeight.w800,
@@ -727,6 +993,134 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
+                // Optional circular avatar preview (72dp) + Add/Change Photo CTA
+                Row(
+                  children: <Widget>[
+                    ClipOval(
+                      key: const Key('kijiji_onboard_avatar_preview'),
+                      child: Container(
+                        width: 72,
+                        height: 72,
+                        color: KijijiTokens.surfaceSunGold,
+                        alignment: Alignment.center,
+                        child: hasAvatarBytes
+                            ? Image.memory(
+                                ownProfile!.pictureBytes!,
+                                key: const Key(
+                                  'kijiji_onboard_avatar_memory_image',
+                                ),
+                                width: 72,
+                                height: 72,
+                                fit: BoxFit.cover,
+                                gaplessPlayback: true,
+                              )
+                            : (hasAvatarUrl
+                                ? KijijiBlossomImage(
+                                    key: const Key(
+                                      'kijiji_onboard_avatar_network_image',
+                                    ),
+                                    facade: widget.facade,
+                                    imageUrl: resolvedAvatarUrl,
+                                    allowPublicHttps:
+                                        ownProfile?.syncProfileToPublicNostr ??
+                                            false,
+                                    width: 72,
+                                    height: 72,
+                                    fit: BoxFit.cover,
+                                    fallbackBuilder: (_) =>
+                                        const KijijiStiftIcon(
+                                      StiftIconId.person,
+                                      size: 32,
+                                      color: KijijiTokens.surfaceEspresso,
+                                    ),
+                                  )
+                                : const KijijiStiftIcon(
+                                    StiftIconId.person,
+                                    size: 32,
+                                    color: KijijiTokens.surfaceEspresso,
+                                  )),
+                      ),
+                    ),
+                    const SizedBox(width: 14),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          FilledButton.tonalIcon(
+                            key: const Key('kijiji_onboard_photo_btn'),
+                            style: FilledButton.styleFrom(
+                              backgroundColor: KijijiTokens.surfacePaper,
+                              foregroundColor: KijijiTokens.inkPrimary,
+                              minimumSize: const Size(44, 44),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                                vertical: 10,
+                              ),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(999),
+                              ),
+                            ),
+                            onPressed: (_isUploadingPhoto || _isBusy)
+                                ? null
+                                : () =>
+                                    _pickAndUploadOnboardingPhoto().ignore(),
+                            icon: _isUploadingPhoto
+                                ? (disableAnimations
+                                    ? const KijijiStiftIcon(
+                                        StiftIconId.image,
+                                        size: 16,
+                                      )
+                                    : const SizedBox(
+                                        width: 16,
+                                        height: 16,
+                                        child: CircularProgressIndicator(
+                                          strokeWidth: 2,
+                                          color: KijijiTokens.surfaceEspresso,
+                                        ),
+                                      ))
+                                : const KijijiStiftIcon(
+                                    StiftIconId.image,
+                                    size: 16,
+                                  ),
+                            label: Text(
+                              _isUploadingPhoto
+                                  ? AppStrings.t(
+                                      lang,
+                                      'onboarding_photo_uploading',
+                                    )
+                                  : AppStrings.t(
+                                      lang,
+                                      hasAnyAvatar
+                                          ? 'onboarding_photo_change'
+                                          : 'onboarding_photo_add',
+                                    ),
+                              style: const TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                          ),
+                          if (_photoUploadError != null) ...<Widget>[
+                            const SizedBox(height: 6),
+                            Semantics(
+                              liveRegion: true,
+                              child: Text(
+                                _photoUploadError!,
+                                key: const Key('kijiji_onboard_photo_error'),
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w700,
+                                  color: KijijiTokens.statusDanger,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 16),
                 // Fixed 12px top label (`DC-SJ-07`)
                 Text(
                   AppStrings.t(lang, 'onboarding_name_label'),
@@ -742,9 +1136,19 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
                   key: const Key('kijiji_onboard_name_input'),
                   controller: _displayNameController,
                   maxLength: 64,
-                  textInputAction: TextInputAction.done,
-                  onSubmitted: (_) =>
-                      _submitDisplayNameStep(skip: false).ignore(),
+                  textInputAction: _wantsLocalShop
+                      ? TextInputAction.next
+                      : TextInputAction.done,
+                  onChanged: (_) {
+                    if (_displayNameError != null) {
+                      setState(() => _displayNameError = null);
+                    }
+                  },
+                  onSubmitted: (_) {
+                    if (!_wantsLocalShop) {
+                      _submitDisplayNameStep(skip: false).ignore();
+                    }
+                  },
                   decoration: InputDecoration(
                     counterText: '',
                     hintText: AppStrings.t(lang, 'onboarding_name_hint'),
@@ -758,13 +1162,242 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
                 ),
                 if (_displayNameError != null) ...<Widget>[
                   const SizedBox(height: 8),
-                  Text(
-                    _displayNameError!,
-                    style: const TextStyle(
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w700,
-                      color: KijijiTokens.statusDanger,
+                  Semantics(
+                    liveRegion: true,
+                    child: Text(
+                      _displayNameError!,
+                      style: const TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w700,
+                        color: KijijiTokens.statusDanger,
+                      ),
                     ),
+                  ),
+                ],
+                if (showMerchantToggle) ...<Widget>[
+                  const SizedBox(height: 16),
+                  const Divider(
+                    height: 1,
+                    color: KijijiTokens.surfaceCappuccino,
+                  ),
+                  const SizedBox(height: 6),
+                  Material(
+                    type: MaterialType.transparency,
+                    child: SwitchListTile(
+                      key: const Key('kijiji_onboard_merchant_toggle'),
+                      contentPadding: EdgeInsets.zero,
+                      activeThumbColor: KijijiTokens.surfaceEspresso,
+                      activeTrackColor: KijijiTokens.surfaceSunGold,
+                      title: Text(
+                        AppStrings.t(lang, 'onboarding_merchant_toggle_title'),
+                        style: const TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w800,
+                          color: KijijiTokens.inkPrimary,
+                        ),
+                      ),
+                      subtitle: Text(
+                        AppStrings.t(
+                          lang,
+                          'onboarding_merchant_toggle_subtitle',
+                        ),
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: KijijiTokens.inkSecondary,
+                        ),
+                      ),
+                      value: _wantsLocalShop,
+                      onChanged: _isBusy
+                          ? null
+                          : (bool next) => setState(() {
+                                _wantsLocalShop = next;
+                                _merchantClaimError = null;
+                              }),
+                    ),
+                  ),
+                  AnimatedSize(
+                    duration: disableAnimations
+                        ? Duration.zero
+                        : const Duration(milliseconds: 180),
+                    curve: Curves.easeOutCubic,
+                    child: _wantsLocalShop
+                        ? Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: <Widget>[
+                              const SizedBox(height: 8),
+                              Text(
+                                AppStrings.t(
+                                  lang,
+                                  'onboarding_shop_name_label',
+                                ),
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w700,
+                                  color: KijijiTokens.inkSecondary,
+                                ),
+                              ),
+                              const SizedBox(height: 6),
+                              TextField(
+                                key: const Key(
+                                  'kijiji_onboard_shop_name_input',
+                                ),
+                                controller: _shopNameController,
+                                maxLength: 64,
+                                textInputAction: TextInputAction.next,
+                                onChanged: (_) {
+                                  if (_merchantClaimError != null) {
+                                    setState(() => _merchantClaimError = null);
+                                  }
+                                },
+                                decoration: InputDecoration(
+                                  counterText: '',
+                                  hintText: AppStrings.t(
+                                    lang,
+                                    'onboarding_shop_name_hint',
+                                  ),
+                                  filled: true,
+                                  fillColor: KijijiTokens.surfaceEditorialTint,
+                                  border: OutlineInputBorder(
+                                    borderRadius: BorderRadius.circular(14),
+                                    borderSide: BorderSide.none,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(height: 12),
+                              Text(
+                                AppStrings.t(
+                                  lang,
+                                  'onboarding_shop_landmark_label',
+                                ),
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w700,
+                                  color: KijijiTokens.inkSecondary,
+                                ),
+                              ),
+                              const SizedBox(height: 6),
+                              TextField(
+                                key: const Key(
+                                  'kijiji_onboard_shop_landmark_input',
+                                ),
+                                controller: _shopLandmarkController,
+                                maxLength: 96,
+                                textInputAction: TextInputAction.done,
+                                onChanged: (_) {
+                                  if (_merchantClaimError != null) {
+                                    setState(() => _merchantClaimError = null);
+                                  }
+                                },
+                                decoration: InputDecoration(
+                                  counterText: '',
+                                  hintText: AppStrings.t(
+                                    lang,
+                                    'onboarding_shop_landmark_hint',
+                                  ),
+                                  filled: true,
+                                  fillColor: KijijiTokens.surfaceEditorialTint,
+                                  border: OutlineInputBorder(
+                                    borderRadius: BorderRadius.circular(14),
+                                    borderSide: BorderSide.none,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(height: 12),
+                              Text(
+                                AppStrings.t(
+                                  lang,
+                                  'onboarding_shop_category_label',
+                                ),
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w700,
+                                  color: KijijiTokens.inkSecondary,
+                                ),
+                              ),
+                              const SizedBox(height: 8),
+                              Wrap(
+                                spacing: 6,
+                                runSpacing: 6,
+                                children: _shopCategories.map((
+                                  ({
+                                    String id,
+                                    String l10nKey,
+                                    String canonicalCategory,
+                                  }) cat,
+                                ) {
+                                  final bool selected =
+                                      _selectedShopCategory ==
+                                          cat.canonicalCategory;
+                                  return ChoiceChip(
+                                    key: Key('kijiji_onboard_shop_cat_${cat.id}'),
+                                    label: Text(
+                                      AppStrings.t(lang, cat.l10nKey),
+                                      style: const TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w700,
+                                        color: KijijiTokens.surfaceEspresso,
+                                      ),
+                                    ),
+                                    selected: selected,
+                                    selectedColor: KijijiTokens.surfaceSunGold,
+                                    backgroundColor: KijijiTokens.surfacePaper,
+                                    side: BorderSide.none,
+                                    materialTapTargetSize:
+                                        MaterialTapTargetSize.padded,
+                                    onSelected: _isBusy
+                                        ? null
+                                        : (bool on) => setState(() {
+                                              _selectedShopCategory = on
+                                                  ? cat.canonicalCategory
+                                                  : null;
+                                            }),
+                                  );
+                                }).toList(growable: false),
+                              ),
+                              if (_merchantClaimError != null) ...<Widget>[
+                                const SizedBox(height: 10),
+                                Semantics(
+                                  liveRegion: true,
+                                  child: Container(
+                                    key: const Key(
+                                      'kijiji_onboard_merchant_error_banner',
+                                    ),
+                                    padding: const EdgeInsets.all(12),
+                                    decoration: BoxDecoration(
+                                      color: KijijiTokens.statusDangerTint,
+                                      borderRadius: BorderRadius.circular(14),
+                                    ),
+                                    child: Row(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: <Widget>[
+                                        const Padding(
+                                          padding: EdgeInsets.only(top: 1),
+                                          child: KijijiStiftIcon(
+                                            StiftIconId.alertCircle,
+                                            size: 18,
+                                            color: KijijiTokens.statusDanger,
+                                          ),
+                                        ),
+                                        const SizedBox(width: 8),
+                                        Expanded(
+                                          child: Text(
+                                            _merchantClaimError!,
+                                            style: const TextStyle(
+                                              fontSize: 12.5,
+                                              fontWeight: FontWeight.w700,
+                                              color: KijijiTokens.inkPrimary,
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ],
+                          )
+                        : const SizedBox.shrink(),
                   ),
                 ],
                 const SizedBox(height: 16),
@@ -778,16 +1411,33 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
                       borderRadius: BorderRadius.circular(999),
                     ),
                   ),
-                  onPressed: _isBusy
+                  onPressed: (_isBusy || _isUploadingPhoto)
                       ? null
                       : () => _submitDisplayNameStep(skip: false).ignore(),
-                  child: Text(
-                    AppStrings.t(lang, 'onboarding_name_continue'),
-                    style: const TextStyle(
-                      fontSize: 15,
-                      fontWeight: FontWeight.w800,
-                    ),
-                  ),
+                  child: _isBusy
+                      ? (disableAnimations
+                          ? Text(
+                              AppStrings.t(lang, 'onboarding_submitting_cta'),
+                              style: const TextStyle(
+                                fontSize: 15,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            )
+                          : const SizedBox(
+                              width: 20,
+                              height: 20,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2.2,
+                                color: KijijiTokens.surfaceEspresso,
+                              ),
+                            ))
+                      : Text(
+                          AppStrings.t(lang, 'onboarding_name_continue'),
+                          style: const TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
                 ),
                 const SizedBox(height: 8),
                 TextButton(
@@ -796,7 +1446,7 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
                     minimumSize: const Size(double.infinity, 44),
                     foregroundColor: KijijiTokens.inkSecondary,
                   ),
-                  onPressed: _isBusy
+                  onPressed: (_isBusy || _isUploadingPhoto)
                       ? null
                       : () => _submitDisplayNameStep(skip: true).ignore(),
                   child: Text(
@@ -817,6 +1467,11 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
     _inviteCodeController.clear();
     if (_importedWalletAlreadyBackedUp ||
         (_isImportFlow && widget.facade.loadHomeSnapshot().isWalletUnlocked)) {
+      if (mounted && _isBusy) {
+        setState(() => _isBusy = false);
+      } else {
+        _isBusy = false;
+      }
       _backupWords = null;
       widget.onOnboardingComplete();
       return;
@@ -909,11 +1564,20 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
   }
 
   Widget _buildStepIndicator() {
+    if (widget.requireCommunityOnly) {
+      return const SizedBox.shrink();
+    }
     final int totalSteps =
-        _isImportFlow ? (_restoreWalletMnemonic ? 4 : 5) : 4;
+        _isImportFlow ? (_restoreWalletMnemonic ? 4 : 5) : 5;
     final int visualIndex;
     if (!_isImportFlow) {
-      visualIndex = _step.clamp(0, 3);
+      visualIndex = switch (_step) {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        _stepDisplayName => 3,
+        _ => 4,
+      };
     } else {
       visualIndex = switch (_step) {
         0 => 0,
@@ -1752,14 +2416,26 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
   }
 
   Widget _buildStepJoinCommunity() {
+    final AppLanguage lang = resolveAppLanguage(context);
     final Nip11CommunityPreviewDto? preview = _preview;
+    final bool showQrButton = widget.onScanQrUri != null ||
+        widget.enableNativeQrScanner ||
+        widget.requireCommunityOnly;
+    final bool showRecoveryEscapeHatch =
+        (widget.requireCommunityOnly || _hasProvisionedPersonalVault) &&
+            !widget.facade.isWebSurface;
 
     return Column(
+      key: widget.requireCommunityOnly
+          ? const Key('kijiji_community_gate_step')
+          : null,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
-        const Text(
-          'Join Your Local Community',
-          style: TextStyle(
+        Text(
+          widget.requireCommunityOnly
+              ? AppStrings.t(lang, 'community_gate_title')
+              : 'Join Your Local Community',
+          style: const TextStyle(
             fontSize: 20,
             fontWeight: FontWeight.w800,
             color: KijijiTokens.inkPrimary,
@@ -1767,9 +2443,11 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
         ),
         const SizedBox(height: 8),
         Text(
-          widget.onScanQrUri != null
-              ? 'Scan an in-person community QR code or enter your community address and invite code.'
-              : 'Enter your community address and invite code to preview and join.',
+          widget.requireCommunityOnly
+              ? AppStrings.t(lang, 'community_gate_subtitle')
+              : (showQrButton
+                  ? 'Scan an in-person community QR code or enter your community address and invite code.'
+                  : 'Enter your community address and invite code to preview and join.'),
           style: const TextStyle(
             fontSize: 13.5,
             height: 1.45,
@@ -1808,7 +2486,7 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
           ),
         ],
         const SizedBox(height: 16),
-        if (widget.onScanQrUri != null) ...<Widget>[
+        if (showQrButton) ...<Widget>[
           FilledButton.icon(
             key: const Key('kijiji_onboard_scan_qr_btn'),
             style: FilledButton.styleFrom(
@@ -1957,16 +2635,39 @@ class _KijijiOnboardingFlowState extends State<KijijiOnboardingFlow> {
           const SizedBox(height: 16),
           _buildCommunityPreviewCard(preview),
         ],
-        const SizedBox(height: 16),
-        TextButton(
-          key: const Key('kijiji_onboard_skip_join_btn'),
-          style: TextButton.styleFrom(
-            foregroundColor: KijijiTokens.inkSecondary,
-            minimumSize: const Size(double.infinity, 48),
+        if (showRecoveryEscapeHatch) ...<Widget>[
+          const SizedBox(height: 18),
+          // Self-Custody Sovereignty Escape Hatch (`ADR-0001` / `ADR-0003`):
+          // Spend-PIN-gated access to 12 recovery words so no member can ever
+          // be locked out of their Bitcoin when leaving or switching communities.
+          TextButton.icon(
+            key: const Key('kijiji_community_gate_recovery_btn'),
+            style: TextButton.styleFrom(
+              foregroundColor: KijijiTokens.inkSecondary,
+              minimumSize: const Size(double.infinity, 48),
+            ),
+            onPressed: _isBusy
+                ? null
+                : () => showRecoveryMnemonicRevealSheet(
+                      context: context,
+                      facade: widget.facade,
+                      slot: ProfileSlot.personal,
+                      screenSecurity: _activeScreenSecurity,
+                    ).ignore(),
+            icon: const KijijiStiftIcon(
+              StiftIconId.key,
+              size: 16,
+              color: KijijiTokens.inkSecondary,
+            ),
+            label: Text(
+              AppStrings.t(lang, 'community_gate_recovery_btn'),
+              style: const TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
           ),
-          onPressed: _isBusy ? null : _enterBackupStep,
-          child: const Text('Skip for now — join later'),
-        ),
+        ],
       ],
     );
   }

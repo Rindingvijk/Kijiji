@@ -1416,7 +1416,7 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(find.byKey(const Key('kijiji_onboard_scan_qr_btn')), findsNothing);
-        expect(find.text('Skip for now — join later'), findsOneWidget);
+        expect(find.byKey(const Key('kijiji_onboard_skip_join_btn')), findsNothing);
         await tester.tap(find.byKey(const Key('kijiji_onboard_enter_code_btn')));
         await tester.pumpAndSettle();
         await tester.enterText(
@@ -1432,12 +1432,12 @@ void main() {
           findsOneWidget,
         );
 
-        // CR-A-C2: Unconditionally navigate Step 2 (Skip) -> Step 3 (Backup Words) ->
-        // Quiz substep -> Back to 12 Words (ZERO dead conditional branches)!
+        // CR-A-C2 + Sprint L Mandatory Gate: Join previewed community -> Step 3 (Backup Words) ->
+        // Quiz substep -> Back to 12 Words (ZERO skip button & ZERO dead conditional branches)!
         await tester.ensureVisible(
-          find.byKey(const Key('kijiji_onboard_skip_join_btn')),
+          find.byKey(const Key('kijiji_onboard_join_confirm_btn')),
         );
-        await tester.tap(find.byKey(const Key('kijiji_onboard_skip_join_btn')));
+        await tester.tap(find.byKey(const Key('kijiji_onboard_join_confirm_btn')));
         await tester.pumpAndSettle();
         expect(
           find.byKey(const Key('kijiji_onboard_start_quiz_btn')),

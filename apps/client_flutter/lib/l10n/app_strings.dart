@@ -925,6 +925,180 @@ class AppStrings {
       AppLanguage.sw: 'Zinazovuma',
       AppLanguage.ur: 'مقبول',
     },
+    // ---- Sprint L (`Mandatory Community Gate`, `Rich Onboarding Profile & Merchant Claim`) ----
+    'community_gate_title': <AppLanguage, String>{
+      AppLanguage.en: 'Join a Community',
+      AppLanguage.fr: 'Rejoindre une communauté',
+      AppLanguage.sw: 'Jiunge na Jamii',
+      AppLanguage.ur: 'کسی کمیونٹی میں شامل ہوں',
+    },
+    'community_gate_subtitle': <AppLanguage, String>{
+      AppLanguage.en:
+          'Your Bitcoin wallet and profile remain safe on this device. Join a local community to enter Kijiji.',
+      AppLanguage.fr:
+          'Votre portefeuille Bitcoin et votre profil restent en sécurité sur cet appareil. Rejoignez une communauté locale pour entrer dans Kijiji.',
+      AppLanguage.sw:
+          'Pochi yako ya Bitcoin na wasifu wako vinabaki salama kwenye kifaa hiki. Jiunge na jamii ya karibu ili kuingia Kijiji.',
+      AppLanguage.ur:
+          'آپ کا بٹ کوائن والٹ اور پروفائل اس ڈیوائس پر محفوظ ہیں۔ Kijiji میں داخل ہونے کے لیے کسی مقامی کمیونٹی میں شامل ہوں۔',
+    },
+    'community_gate_recovery_btn': <AppLanguage, String>{
+      AppLanguage.en: 'Access 12 Recovery Words',
+      AppLanguage.fr: 'Accéder aux 12 mots de récupération',
+      AppLanguage.sw: 'Fungua Maneno 12 ya Urejeshaji',
+      AppLanguage.ur: '12 ریکوری الفاظ دیکھیں',
+    },
+    'onboarding_profile_title': <AppLanguage, String>{
+      AppLanguage.en: 'Set up your profile',
+      AppLanguage.fr: 'Configurez votre profil',
+      AppLanguage.sw: 'Weka wasifu wako',
+      AppLanguage.ur: 'اپنا پروفائل سیٹ کریں',
+    },
+    'onboarding_photo_add': <AppLanguage, String>{
+      AppLanguage.en: 'Add Photo',
+      AppLanguage.fr: 'Ajouter une photo',
+      AppLanguage.sw: 'Ongeza Picha',
+      AppLanguage.ur: 'تصویر شامل کریں',
+    },
+    'onboarding_photo_change': <AppLanguage, String>{
+      AppLanguage.en: 'Change Photo',
+      AppLanguage.fr: 'Changer la photo',
+      AppLanguage.sw: 'Badilisha Picha',
+      AppLanguage.ur: 'تصویر تبدیل کریں',
+    },
+    'onboarding_photo_uploading': <AppLanguage, String>{
+      AppLanguage.en: 'Uploading photo…',
+      AppLanguage.fr: 'Envoi de la photo…',
+      AppLanguage.sw: 'Inapakia picha…',
+      AppLanguage.ur: 'تصویر اپ لوڈ ہو رہی ہے…',
+    },
+    'onboarding_photo_upload_failed': <AppLanguage, String>{
+      AppLanguage.en:
+          'Could not upload photo right now. You can add one later in Profile.',
+      AppLanguage.fr:
+          'Impossible d’envoyer la photo maintenant. Vous pourrez l’ajouter plus tard dans le profil.',
+      AppLanguage.sw:
+          'Imeshindwa kupakia picha sasa hivi. Unaweza kuiongeza baadaye kwenye Wasifu.',
+      AppLanguage.ur:
+          'اس وقت تصویر اپ لوڈ نہیں ہو سکی۔ آپ اسے بعد میں پروفائل میں شامل کر سکتے ہیں۔',
+    },
+    'onboarding_merchant_toggle_title': <AppLanguage, String>{
+      AppLanguage.en: 'Do you run a local shop?',
+      AppLanguage.fr: 'Tenez-vous un commerce local ?',
+      AppLanguage.sw: 'Je, unaendesha duka la karibu?',
+      AppLanguage.ur: 'کیا آپ مقامی دکان چلاتے ہیں؟',
+    },
+    'onboarding_merchant_toggle_subtitle': <AppLanguage, String>{
+      AppLanguage.en: 'Request a verified shop listing in your community.',
+      AppLanguage.fr:
+          'Demandez une fiche de commerce vérifiée dans votre communauté.',
+      AppLanguage.sw:
+          'Omba orodha ya duka lililothibitishwa katika jamii yako.',
+      AppLanguage.ur:
+          'اپنی کمیونٹی میں تصدیق شدہ دکان کی فہرست کی درخواست کریں۔',
+    },
+    'onboarding_shop_name_label': <AppLanguage, String>{
+      AppLanguage.en: 'Shop Name',
+      AppLanguage.fr: 'Nom de la boutique',
+      AppLanguage.sw: 'Jina la Duka',
+      AppLanguage.ur: 'دکان کا نام',
+    },
+    'onboarding_shop_name_hint': <AppLanguage, String>{
+      AppLanguage.en: 'e.g. Amina Fresh Bakery',
+      AppLanguage.fr: 'ex. Boulangerie Amina',
+      AppLanguage.sw: 'mf. Duka la Amina',
+      AppLanguage.ur: 'مثلاً امینہ فریش بیکری',
+    },
+    'onboarding_shop_landmark_label': <AppLanguage, String>{
+      AppLanguage.en: 'Where is your shop? (Landmark)',
+      AppLanguage.fr: 'Où se trouve votre boutique ? (Point de repère)',
+      AppLanguage.sw: 'Duka lako liko wapi? (Alama ya mahali)',
+      AppLanguage.ur: 'آپ کی دکان کہاں ہے؟ (قریبی نشانی)',
+    },
+    'onboarding_shop_landmark_hint': <AppLanguage, String>{
+      AppLanguage.en: 'e.g. Near the main market square',
+      AppLanguage.fr: 'ex. Près de la place du marché central',
+      AppLanguage.sw: 'mf. Karibu na uwanja wa soko kuu',
+      AppLanguage.ur: 'مثلاً مین مارکیٹ چوک کے قریب',
+    },
+    'onboarding_shop_category_label': <AppLanguage, String>{
+      AppLanguage.en: 'Category (optional)',
+      AppLanguage.fr: 'Catégorie (facultatif)',
+      AppLanguage.sw: 'Kategoria (si lazima)',
+      AppLanguage.ur: 'زمرہ (اختیاری)',
+    },
+    'onboarding_shop_cat_food': <AppLanguage, String>{
+      AppLanguage.en: 'Food & Market',
+      AppLanguage.fr: 'Alimentation et marché',
+      AppLanguage.sw: 'Chakula na Soko',
+      AppLanguage.ur: 'خوراک اور مارکیٹ',
+    },
+    'onboarding_shop_cat_services': <AppLanguage, String>{
+      AppLanguage.en: 'Services',
+      AppLanguage.fr: 'Services',
+      AppLanguage.sw: 'Huduma',
+      AppLanguage.ur: 'خدمات',
+    },
+    'onboarding_shop_cat_crafts': <AppLanguage, String>{
+      AppLanguage.en: 'Crafts & Goods',
+      AppLanguage.fr: 'Artisanat et biens',
+      AppLanguage.sw: 'Sanaa na Bidhaa',
+      AppLanguage.ur: 'دستکاری اور سامان',
+    },
+    'onboarding_shop_cat_cafe': <AppLanguage, String>{
+      AppLanguage.en: 'Cafe & Dining',
+      AppLanguage.fr: 'Café et restauration',
+      AppLanguage.sw: 'Kahawa na Chakula',
+      AppLanguage.ur: 'کیفے اور کھانا',
+    },
+    'onboarding_shop_cat_health': <AppLanguage, String>{
+      AppLanguage.en: 'Health',
+      AppLanguage.fr: 'Santé',
+      AppLanguage.sw: 'Afya',
+      AppLanguage.ur: 'صحت',
+    },
+    'onboarding_shop_cat_other': <AppLanguage, String>{
+      AppLanguage.en: 'Other',
+      AppLanguage.fr: 'Autre',
+      AppLanguage.sw: 'Nyingine',
+      AppLanguage.ur: 'دیگر',
+    },
+    'onboarding_shop_name_required': <AppLanguage, String>{
+      AppLanguage.en:
+          'Enter your shop name (1 to 64 characters) or switch off the shop toggle.',
+      AppLanguage.fr:
+          'Saisissez le nom de votre boutique (1 à 64 caractères) ou désactivez l’option.',
+      AppLanguage.sw:
+          'Weka jina la duka lako (herufi 1 hadi 64) au zima chaguo la duka.',
+      AppLanguage.ur:
+          'اپنی دکان کا نام (1 سے 64 حروف) درج کریں یا دکان کا آپشن بند کریں۔',
+    },
+    'onboarding_shop_landmark_required': <AppLanguage, String>{
+      AppLanguage.en:
+          'Add a nearby landmark so community stewards can verify your shop.',
+      AppLanguage.fr:
+          'Ajoutez un point de repère proche pour que les responsables puissent vérifier votre boutique.',
+      AppLanguage.sw:
+          'Ongeza alama ya karibu ili wasimamizi wa jamii waweze kuthibitisha duka lako.',
+      AppLanguage.ur:
+          'قریبی نشانی شامل کریں تاکہ کمیونٹی منتظمین آپ کی دکان کی تصدیق کر سکیں۔',
+    },
+    'onboarding_merchant_claim_failed': <AppLanguage, String>{
+      AppLanguage.en:
+          'Could not submit your shop request right now. Please try again or switch it off to continue.',
+      AppLanguage.fr:
+          'Impossible d’envoyer votre demande de boutique pour le moment. Réessayez ou désactivez l’option pour continuer.',
+      AppLanguage.sw:
+          'Imeshindwa kutuma ombi la duka lako sasa hivi. Jaribu tena au zima chaguo ili kuendelea.',
+      AppLanguage.ur:
+          'اس وقت آپ کی دکان کی درخواست جمع نہیں ہو سکی۔ براہ کرم دوبارہ کوشش کریں یا آگے بڑھنے کے لیے اسے بند کر دیں۔',
+    },
+    'onboarding_submitting_cta': <AppLanguage, String>{
+      AppLanguage.en: 'Saving…',
+      AppLanguage.fr: 'Enregistrement…',
+      AppLanguage.sw: 'Inahifadhi…',
+      AppLanguage.ur: 'محفوظ ہو رہا ہے…',
+    },
     'header_offline_dot_label': <AppLanguage, String>{
       AppLanguage.en: 'Offline — open Connections',
       AppLanguage.fr: 'Hors ligne — ouvrir Connexions',

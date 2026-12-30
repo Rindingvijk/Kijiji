@@ -15,7 +15,7 @@
 
 use super::{
     security::NS_APP_STATE, stamp_trace, AppRuntime, CommunityRegistryState, SyncRuntimeTracker,
-    APP_STATE_KEY_SETTINGS_PREFS,
+    APP_STATE_KEY_SETTINGS_PREFS, APP_STATE_KEY_WALLET_BALANCE_CACHE,
 };
 use adapter_relay_sync::http_client::{
     build_admin_qr_approve_request_body, build_admin_qr_resolve_request_body,
@@ -3213,6 +3213,9 @@ impl AppRuntime {
 
         // 1. Wipe all volatile RAM state (vaults, wallets, feeds, DMs, profiles, outbox, workshop, settings, B-1/staging)
         self.wipe_all_volatile_state();
+        let _ = self
+            .persistence_port()
+            .delete(NS_APP_STATE, APP_STATE_KEY_WALLET_BALANCE_CACHE);
         {
             let mut c_guard = self
                 .communities

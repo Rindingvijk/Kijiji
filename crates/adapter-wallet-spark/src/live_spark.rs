@@ -1759,6 +1759,8 @@ mod sdk_bridge {
 
         let mut config = breez_sdk_spark::default_config(sdk_network);
         config.api_key = cfg.api_key.as_deref().map(ToOwned::to_owned);
+        // Sprint L1: Prefer zero-fee instant Spark transfers when paying Spark-capable BOLT11 invoices.
+        config.prefer_spark_over_lightning = true;
         // Validated custom lnurl_domain (banning breez.tips/.example/.test/.invalid) + 6 unconditional locks:
         config.lnurl_domain =
             validate_optional_spark_lnurl_domain(cfg.lnurl_domain.as_deref(), trace_id)?;
@@ -1801,7 +1803,13 @@ mod sdk_bridge {
                 Ok((PaymentQuoteRail::Spark, fee_u64, false))
             }
             breez_sdk_spark::SendPaymentMethod::Bolt11Invoice {
-                lightning_fee_sats, ..
+                spark_transfer_fee_sats: Some(spark_fee),
+                ..
+            } => Ok((PaymentQuoteRail::Spark, *spark_fee, false)),
+            breez_sdk_spark::SendPaymentMethod::Bolt11Invoice {
+                spark_transfer_fee_sats: None,
+                lightning_fee_sats,
+                ..
             } => Ok((PaymentQuoteRail::Lightning, *lightning_fee_sats, true)),
             breez_sdk_spark::SendPaymentMethod::BitcoinAddress { fee_quote, .. } => {
                 let fee_sats = fee_quote
@@ -2752,7 +2760,7 @@ mod sdk_bridge {
                 }
                 breez_sdk_spark::SendPaymentMethod::Bolt11Invoice { .. } => {
                     Some(breez_sdk_spark::SendPaymentOptions::Bolt11Invoice {
-                        prefer_spark: false,
+                        prefer_spark: true,
                         completion_timeout_secs: Some(15),
                     })
                 }
@@ -4406,6 +4414,7 @@ mod tests {
             assert!(sdk_cfg.external_input_parsers.is_none());
             assert!(sdk_cfg.real_time_sync_server_url.is_none());
             assert!(sdk_cfg.exit_chain_auto_fetch_enabled);
+            assert!(sdk_cfg.prefer_spark_over_lightning);
         }
 
         #[test]
@@ -4598,6 +4607,52 @@ mod tests {
             assert!(!sdk_cfg.use_default_external_input_parsers);
             assert!(sdk_cfg.external_input_parsers.is_none());
             assert!(sdk_cfg.real_time_sync_server_url.is_none());
+            assert!(sdk_cfg.prefer_spark_over_lightning);
+        }
+
+        #[test]
+        fn extract_prepare_fee_and_rail_prefers_spark_transfer_fee_on_bolt11_when_present() {
+            let make_bolt11_prepare = |spark_fee: Option<u64>, ln_fee: u64| {
+                breez_sdk_spark::PrepareSendPaymentResponse {
+                    payment_method: breez_sdk_spark::SendPaymentMethod::Bolt11Invoice {
+                        invoice_details: breez_sdk_spark::Bolt11InvoiceDetails {
+                            amount_msat: Some(1_000_000),
+                            description: None,
+                            description_hash: None,
+                            expiry: 3_600,
+                            invoice: breez_sdk_spark::Bolt11Invoice {
+                                bolt11: "lnbcrt10000n1test".to_string(),
+                                source: breez_sdk_spark::PaymentRequestSource::default(),
+                            },
+                            min_final_cltv_expiry_delta: 40,
+                            network: breez_sdk_spark::BitcoinNetwork::Regtest,
+                            payee_pubkey: "02".repeat(33),
+                            payment_hash: "aa".repeat(32),
+                            payment_secret: "bb".repeat(32),
+                            routing_hints: Vec::new(),
+                            timestamp: 1_700_000_000,
+                        },
+                        spark_transfer_fee_sats: spark_fee,
+                        lightning_fee_sats: ln_fee,
+                    },
+                    amount: 1_000,
+                    token_identifier: None,
+                    conversion_estimate: None,
+                    fee_policy: breez_sdk_spark::FeePolicy::FeesExcluded,
+                }
+            };
+
+            let spark_routed = make_bolt11_prepare(Some(0), 15);
+            assert_eq!(
+                extract_prepare_fee_and_rail(&spark_routed, "t-bolt11-spark").unwrap(),
+                (PaymentQuoteRail::Spark, 0, false)
+            );
+
+            let ln_routed = make_bolt11_prepare(None, 15);
+            assert_eq!(
+                extract_prepare_fee_and_rail(&ln_routed, "t-bolt11-ln").unwrap(),
+                (PaymentQuoteRail::Lightning, 15, true)
+            );
         }
 
         #[test]

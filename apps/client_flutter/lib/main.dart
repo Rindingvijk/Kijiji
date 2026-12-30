@@ -187,6 +187,18 @@ class KijijiRuntimeErrorApp extends StatelessWidget {
   }
 }
 
+/// Returns `true` strictly when [res] is ready and has a joined active community.
+bool _hasJoinedActiveCommunity(RuntimeBootstrapResult? res) {
+  if (res == null || !res.isReady || res.facade == null) {
+    return false;
+  }
+  try {
+    return res.facade!.loadActiveCommunity().isJoined;
+  } on Object {
+    return false;
+  }
+}
+
 /// Builds either the strictly read-only 2nd-screen Customer POS Display (when
 /// launched on Web with `?pos_display=pos_<32hex>`), the fail-closed
 /// [KijijiRuntimeErrorApp] (when native Android runtime bootstrap fails), or
@@ -269,6 +281,30 @@ Widget buildRootAppForUri(
           value: KijijiTokens.darkHeaderOverlayStyle,
           child: KijijiOnboardingFlow(
             facade: bootstrapResult.facade!,
+            onOnboardingComplete: onOnboardingComplete ?? () {},
+            screenSecurity: screenSecurityController,
+            initialCommunityInviteUri: initialCommunityInviteUri,
+            enableNativeQrScanner: !isWeb,
+          ),
+        ),
+      );
+    } else if (bootstrapResult.isNativeAndroidRuntime &&
+        !_hasJoinedActiveCommunity(bootstrapResult)) {
+      // Sprint L Punt 2: Mandatory Community Gate! Even when a personal vault
+      // already exists (cold start, PIN unlock, _retryBootstrap, or after
+      // Leave Community), native Android MUST join a community before entering
+      // SovereignCommunityApp.
+      rootWidget = MaterialApp(
+        title: 'Kijiji',
+        debugShowCheckedModeBanner: false,
+        theme: buildKijijiTheme(),
+        home: AnnotatedRegion<SystemUiOverlayStyle>(
+          value: KijijiTokens.darkHeaderOverlayStyle,
+          child: KijijiOnboardingFlow(
+            key: const ValueKey<String>('kijiji_mandatory_community_gate'),
+            facade: bootstrapResult.facade!,
+            requireCommunityOnly: true,
+            enableNativeQrScanner: !isWeb,
             onOnboardingComplete: onOnboardingComplete ?? () {},
             screenSecurity: screenSecurityController,
             initialCommunityInviteUri: initialCommunityInviteUri,
@@ -360,20 +396,24 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost>
   }
 
   Future<void> _maybeConsumeOnboardingInviteDeepLink() async {
-    if (widget.isWeb || _isUnlockedNormalShellReady()) return;
+    if (widget.isWeb || _isSessionLocked || _isUnlockedNormalShellReady()) {
+      return;
+    }
     final RuntimeBootstrapResult? res = _result;
-    if (res == null ||
-        !res.isReady ||
-        !res.isNativeAndroidRuntime ||
-        res.hasPersonalVault ||
-        _hasCompletedOnboarding) {
+    if (res == null || !res.isReady || !res.isNativeAndroidRuntime) {
+      return;
+    }
+    final bool needsFullOnboarding =
+        !res.hasPersonalVault && !_hasCompletedOnboarding;
+    final bool needsCommunityGate = !_hasJoinedActiveCommunity(res);
+    if (!needsFullOnboarding && !needsCommunityGate) {
       return;
     }
     try {
       final ParsedAppDeepLink? link =
           await _appDeepLinkBridge.consumePendingUri(
         isSessionUnlocked: false,
-        isDeviceProvisioned: false,
+        isDeviceProvisioned: res.hasPersonalVault || _hasCompletedOnboarding,
       );
       if (!mounted || link == null || !link.isCommunityInvite) return;
       setState(() => _pendingOnboardingInviteUri = link.rawUri);
@@ -395,6 +435,9 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost>
     if (res.isNativeAndroidRuntime &&
         !res.hasPersonalVault &&
         !_hasCompletedOnboarding) {
+      return false;
+    }
+    if (res.isNativeAndroidRuntime && !_hasJoinedActiveCommunity(res)) {
       return false;
     }
     return true;
@@ -850,7 +893,11 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost>
       _isSessionLocked = false;
     });
     _syncDeepLinkSessionGuard();
-    _scheduleReleaseBootLockIfUnlocked();
+    if (_isUnlockedNormalShellReady()) {
+      _scheduleReleaseBootLockIfUnlocked();
+    } else {
+      _maybeConsumeOnboardingInviteDeepLink().ignore();
+    }
     return pinRes;
   }
 
@@ -899,7 +946,11 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost>
         _isSessionLocked = false;
       });
       _syncDeepLinkSessionGuard();
-      _scheduleReleaseBootLockIfUnlocked();
+      if (_isUnlockedNormalShellReady()) {
+        _scheduleReleaseBootLockIfUnlocked();
+      } else {
+        _maybeConsumeOnboardingInviteDeepLink().ignore();
+      }
       return pinRes;
     } finally {
       AppRuntimeFacade.zeroizeByteBuffer(pinBytes);
@@ -950,8 +1001,14 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost>
           ? _handleLockRequested
           : null,
       onCommunityLeft: () {
-        if (mounted) {
-          setState(() {});
+        if (!mounted) return;
+        if (!_isUnlockedNormalShellReady()) {
+          _acquireBootOrTeardownLockSync();
+        }
+        setState(() {});
+        _syncDeepLinkSessionGuard();
+        if (!_isUnlockedNormalShellReady()) {
+          _maybeConsumeOnboardingInviteDeepLink().ignore();
         }
       },
       onResetToOnboarding: resolved.isNativeAndroidRuntime

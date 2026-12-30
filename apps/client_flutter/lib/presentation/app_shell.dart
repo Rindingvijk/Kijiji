@@ -69,6 +69,7 @@ class SovereignCommunityApp extends StatefulWidget {
     this.textPolishService = TextPolishService.disabled,
     this.adminLoginDeepLinkBridge,
     this.appDeepLinkBridge,
+    this.nowProvider,
   });
 
   final AppRuntimeFacade facade;
@@ -81,13 +82,14 @@ class SovereignCommunityApp extends StatefulWidget {
   final TextPolishService textPolishService;
   final AdminLoginDeepLinkBridge? adminLoginDeepLinkBridge;
   final AppDeepLinkBridge? appDeepLinkBridge;
+  final DateTime Function()? nowProvider;
 
   @override
   State<SovereignCommunityApp> createState() => _SovereignCommunityAppState();
 }
 
 class _SovereignCommunityAppState extends State<SovereignCommunityApp>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   late AppLanguage _language = widget.initialLanguage;
   AppTab _activeTab = AppTab.home;
   TownsquareScope _townsquareScope = TownsquareScope.community;
@@ -134,6 +136,11 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
   bool _hydratingEngagement = false;
   final Set<String> _seenIncomingActivityIds = <String>{};
   bool _celebrationDialogOpen = false;
+  bool _syncingWalletBalance = false;
+  DateTime? _lastWalletSyncAt;
+  static const Duration _walletAutoSyncCooldown = Duration(seconds: 15);
+
+  DateTime _now() => (widget.nowProvider ?? DateTime.now)();
 
   AdminLoginDeepLinkBridge get _deepLinkBridge =>
       widget.adminLoginDeepLinkBridge ?? AdminLoginDeepLinkBridge.shared;
@@ -821,9 +828,60 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
     }
   }
 
+  Future<void> _syncWalletBalanceSilently({bool force = false}) async {
+    if (!mounted || _syncingWalletBalance) return;
+    if (!force) {
+      if (!widget.facade.isLiveNetworkEnabled ||
+          widget.facade.isWebSurface ||
+          widget.initialConnectivity == ConnectivityState.offline ||
+          _syncStatus?.connectivity == SyncConnectivityState.offline) {
+        return;
+      }
+      final DateTime? last = _lastWalletSyncAt;
+      if (last != null &&
+          _now().difference(last) < _walletAutoSyncCooldown) {
+        return;
+      }
+    }
+    _syncingWalletBalance = true;
+    try {
+      final HomeSnapshot current = widget.facade.loadHomeSnapshot();
+      if (!force && !current.isWalletUnlocked) {
+        _lastWalletSyncAt = _now();
+        return;
+      }
+      final HomeSnapshot synced = await widget.facade.syncWalletBalance(
+        slot: current.activeWalletSlot,
+      );
+      _lastWalletSyncAt = _now();
+      if (!mounted) return;
+      if (synced.sparkSyncError == 'WALLET_BACKUP_REQUIRED') {
+        return;
+      }
+      setState(() {});
+      _checkAndCelebrateNewIncomingPayments(context);
+    } on RuntimeCommandException catch (err) {
+      if (err.errorCode == 'WALLET_BACKUP_REQUIRED') {
+        _lastWalletSyncAt = _now();
+      }
+    } on Object {
+      // Fail silently on transient wallet/network errors; UI stays calm.
+    } finally {
+      _syncingWalletBalance = false;
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _syncWalletBalanceSilently().ignore();
+    }
+  }
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _hydratePreferencesFromFacade(allowInitialLanguageOverride: true);
     _seedIncomingWalletActivityBaseline();
     _syncSensitiveTabSecurityLock();
@@ -832,6 +890,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
     _loadInitialSyncStatus().ignore();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
+        _syncWalletBalanceSilently().ignore();
         _refreshFiatRatesSilently(onlyIfStale: true).ignore();
         _consumePendingAdminLoginDeepLink().ignore();
         _consumePendingAppDeepLink().ignore();
@@ -858,12 +917,14 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
     if (!identical(oldWidget.facade, widget.facade)) {
       _hydratePreferencesFromFacade(allowInitialLanguageOverride: true);
       _seedIncomingWalletActivityBaseline();
+      _lastWalletSyncAt = null;
       _lastHydratedFeedSig = '';
       _hydratedEngagement.clear();
       _hydratedQuotedNotes.clear();
       _loadInitialSyncStatus().ignore();
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) {
+          _syncWalletBalanceSilently().ignore();
           _refreshFiatRatesSilently(onlyIfStale: true).ignore();
           _checkForAppUpdateSilently().ignore();
         }
@@ -1029,6 +1090,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _adminLoginDeepLinkSub?.cancel();
     _adminLoginDeepLinkSub = null;
     _appDeepLinkSub?.cancel();
@@ -3523,15 +3585,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
           onDismissFallbackNotice: () => setState(() {
             widget.facade.clearFallbackNotice();
           }),
-          onRefreshWalletBalance: () async {
-            await widget.facade.syncWalletBalance(
-              slot: snapshot.activeWalletSlot,
-            );
-            if (mounted) {
-              setState(() {});
-              _checkAndCelebrateNewIncomingPayments(context);
-            }
-          },
+          onRefreshWalletBalance: () =>
+              _syncWalletBalanceSilently(force: true),
           onCopyLud16: (_) =>
               _showWalletConfirmationToast(context, 'Address copied'),
           onSelectActivity: (WalletActivityItem tx) {
@@ -3616,7 +3671,10 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
               _internationalTrendingPosts = null;
             });
             widget.onCommunityLeft?.call();
-            _openCommunitiesRelaysSheet(context);
+            if (widget.facade.loadActiveCommunity().isJoined ||
+                widget.onCommunityLeft == null) {
+              _openCommunitiesRelaysSheet(context);
+            }
           },
           onResetToOnboarding: () async {
             _resetTownsquareHeader(animate: false);
