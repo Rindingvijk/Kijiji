@@ -248,6 +248,16 @@ const APP_STATE_KEY_APP_UPDATE_CACHE: &str = "app_update_cache_v1";
 const APP_STATE_KEY_RATE_HISTORY_SERIES: &str = "rate_history_series_v1";
 pub(crate) const APP_STATE_KEY_WALLET_BALANCE_CACHE: &str = "wallet_balance_cache_v1";
 
+/// Maximum byte length of a runtime-injected Breez Spark API key (Base64 X.509 certificate, `~500`+ bytes).
+const MAX_SPARK_API_KEY_BYTES: usize = 4_096;
+
+/// Compile-time network tag for `wallet_balance_cache_v1` preventing Regtest sats from ever
+/// flashing on a Mainnet APK upgrade (and vice versa).
+#[cfg(feature = "live-spark-mainnet")]
+const ACTIVE_BALANCE_CACHE_NETWORK: &str = "mainnet";
+#[cfg(not(feature = "live-spark-mainnet"))]
+const ACTIVE_BALANCE_CACHE_NETWORK: &str = "regtest";
+
 const APP_UPDATE_CACHE_TTL_SECS: i64 = 86_400;
 const APP_UPDATE_FORCE_COOLDOWN_SECS: i64 = 300;
 const RATE_HISTORY_SERIES_MAX_CACHED: usize = 6;
@@ -399,6 +409,8 @@ struct PersistedWalletBalanceCache {
     shop_balance_sats: u64,
     #[serde(default)]
     updated_at_unix: i64,
+    #[serde(default)]
+    network: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -6078,7 +6090,10 @@ impl AppRuntime {
             .ok()
             .flatten()
             .and_then(|bytes| serde_json::from_slice::<PersistedWalletBalanceCache>(&bytes).ok())
-            .filter(|c| c.updated_at_unix >= 0);
+            .filter(|c| {
+                c.updated_at_unix >= 0
+                    && c.network.as_deref() == Some(ACTIVE_BALANCE_CACHE_NETWORK)
+            });
 
         let canon_root = std::fs::canonicalize(storage_root_dir).map_err(|_| {
             DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
@@ -6770,6 +6785,10 @@ impl AppRuntime {
                 c.personal_balance_sats = 0;
                 c.shop_balance_sats = 0;
                 c.updated_at_unix = 0;
+                if let Some(ref mut net) = c.network {
+                    net.zeroize();
+                }
+                c.network = None;
             }
             *bal_cache = None;
         }
@@ -6926,13 +6945,17 @@ impl AppRuntime {
             self.wipe_runtime_spark_api_key();
             false
         } else {
-            if trimmed.len() > 256 || !trimmed.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+            if trimmed.len() > MAX_SPARK_API_KEY_BYTES
+                || !trimmed.bytes().all(|b| (0x21..=0x7E).contains(&b))
+            {
                 return Err(DomainError::new(
                     ErrorCode::KeystoreUnavailable,
                     "app-runtime",
                     trace_id,
                 )
-                .with_detail("Spark API key must be 1..=256 printable non-whitespace ASCII bytes"));
+                .with_detail(
+                    "Spark API key must be 1..=4096 printable non-whitespace ASCII bytes",
+                ));
             }
             let mut guard = self.runtime_spark_api_key.lock().map_err(|_| {
                 DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id)
@@ -8323,9 +8346,14 @@ impl AppRuntime {
             return None;
         }
         self.wallet_balance_cache.lock().ok().and_then(|g| {
-            g.as_ref().map(|c| match slot {
-                ProfileSlot::Personal => c.personal_balance_sats,
-                ProfileSlot::Shop => c.shop_balance_sats,
+            g.as_ref().and_then(|c| {
+                if c.network.as_deref() != Some(ACTIVE_BALANCE_CACHE_NETWORK) {
+                    return None;
+                }
+                Some(match slot {
+                    ProfileSlot::Personal => c.personal_balance_sats,
+                    ProfileSlot::Shop => c.shop_balance_sats,
+                })
             })
         })
     }
@@ -8359,12 +8387,19 @@ impl AppRuntime {
     ) {
         let now_unix = self.security.now_unix().max(0);
         if let Ok(mut guard) = self.wallet_balance_cache.lock() {
+            if guard
+                .as_ref()
+                .is_some_and(|c| c.network.as_deref() != Some(ACTIVE_BALANCE_CACHE_NETWORK))
+            {
+                *guard = None;
+            }
             let entry = guard.get_or_insert_with(PersistedWalletBalanceCache::default);
             match slot {
                 ProfileSlot::Personal => entry.personal_balance_sats = balance_sats,
                 ProfileSlot::Shop => entry.shop_balance_sats = balance_sats,
             }
             entry.updated_at_unix = now_unix;
+            entry.network = Some(ACTIVE_BALANCE_CACHE_NETWORK.to_string());
         }
         let _ = self.persist_wallet_balance_cache_if_configured(trace_id);
     }
@@ -30084,6 +30119,56 @@ mod tests {
             RuntimeCommandResponse::Err { error } if error.code == ErrorCode::KeystoreUnavailable
         ));
 
+        // Reject oversized (> 4096 bytes) API key fail-closed
+        let oversized_key = "A".repeat(MAX_SPARK_API_KEY_BYTES + 1);
+        assert!(matches!(
+            rt_off.execute_command(
+                RuntimeCommand::ConfigureSparkApiKey {
+                    api_key: RedactedSecretString::new(oversized_key),
+                },
+                "t-c1-key-too-long"
+            ),
+            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::KeystoreUnavailable
+        ));
+
+        // Realistic 500-char Base64 X.509 Breez SDK certificate key succeeds, is RAM-only, and never echoed!
+        let x509_synth_key = format!("{}==", "A".repeat(498));
+        assert_eq!(x509_synth_key.len(), 500);
+        let ok_500_msg = match rt_off.execute_command(
+            RuntimeCommand::ConfigureSparkApiKey {
+                api_key: RedactedSecretString::new(x509_synth_key.clone()),
+            },
+            "t-c1-key-500-ok",
+        ) {
+            RuntimeCommandResponse::Ok { message } => message,
+            other => panic!("expected Ok ConfigureSparkApiKey for 500-byte X.509 key, got {other:?}"),
+        };
+        assert!(!ok_500_msg.contains(&x509_synth_key));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&ok_500_msg).unwrap()["configured"],
+            serde_json::Value::Bool(true)
+        );
+        assert_eq!(
+            rt_off
+                .runtime_spark_api_key
+                .lock()
+                .unwrap()
+                .as_deref()
+                .map(String::as_str),
+            Some(x509_synth_key.as_str())
+        );
+        for k in rt_off.persistence_port().list_keys(NS_APP_STATE).unwrap() {
+            let bytes = rt_off
+                .persistence_port()
+                .get(NS_APP_STATE, &k)
+                .unwrap()
+                .unwrap_or_default();
+            assert!(
+                !String::from_utf8_lossy(&bytes).contains(&x509_synth_key),
+                "500-byte Spark API key MUST NEVER be persisted to SQLite key {k}"
+            );
+        }
+
         // Valid key stored in RAM ONLY; response NEVER echoes the secret!
         let ok_msg = match rt_off.execute_command(
             RuntimeCommand::ConfigureSparkApiKey {
@@ -39281,6 +39366,118 @@ mod tests {
             let rt3 = setup_rt();
             assert!(rt3.wallet_balance_cache.lock().unwrap().is_none());
             assert_eq!(rt3.query_wallet_snapshot().balance_sats, 0);
+
+            // 5. CR-MP-B1 / QA-HF-01: Mismatched-network or untagged balance cache is ignored on
+            //    read, discarded on update (preventing stale Shop sats carryover!), AND dropped on
+            //    SQLite cold-restart hydration!
+            let _pk3 = rt3
+                .provision_native_account(rng.as_ref(), "123456", "t-l2-prov-net")
+                .unwrap();
+            let _shop_pk3 = rt3
+                .provision_shop_account(rng.as_ref(), "654321", "t-l2-shop-net")
+                .unwrap();
+            let foreign_net = if ACTIVE_BALANCE_CACHE_NETWORK == "mainnet" {
+                "regtest"
+            } else {
+                "mainnet"
+            };
+
+            // (a) Foreign-network RAM entry ignored on read AND reset before Personal update (shop == 0!)
+            {
+                let mut guard = rt3.wallet_balance_cache.lock().unwrap();
+                *guard = Some(PersistedWalletBalanceCache {
+                    personal_balance_sats: 999_999,
+                    shop_balance_sats: 888_888,
+                    updated_at_unix: clock.now_unix(),
+                    network: Some(foreign_net.to_string()),
+                });
+            }
+            assert_eq!(rt3.query_wallet_snapshot().balance_sats, 0);
+            assert_eq!(
+                rt3.query_wallet_snapshot_for_slot(ProfileSlot::Shop)
+                    .balance_sats,
+                0
+            );
+            rt3.update_and_persist_wallet_balance_cache(ProfileSlot::Personal, 100, "t-l2-upd-for");
+            assert_eq!(rt3.query_wallet_snapshot().balance_sats, 100);
+            assert_eq!(
+                rt3.query_wallet_snapshot_for_slot(ProfileSlot::Shop)
+                    .balance_sats,
+                0,
+                "foreign-network shop_balance_sats MUST NEVER carry over after Personal update"
+            );
+
+            // (b) Untagged (network: None) RAM entry ignored on read AND reset before Personal update (shop == 0!)
+            {
+                let mut guard = rt3.wallet_balance_cache.lock().unwrap();
+                *guard = Some(PersistedWalletBalanceCache {
+                    personal_balance_sats: 777_777,
+                    shop_balance_sats: 888_888,
+                    updated_at_unix: clock.now_unix(),
+                    network: None,
+                });
+            }
+            assert_eq!(rt3.query_wallet_snapshot().balance_sats, 0);
+            rt3.update_and_persist_wallet_balance_cache(ProfileSlot::Personal, 100, "t-l2-upd-none");
+            assert_eq!(rt3.query_wallet_snapshot().balance_sats, 100);
+            assert_eq!(
+                rt3.query_wallet_snapshot_for_slot(ProfileSlot::Shop)
+                    .balance_sats,
+                0,
+                "untagged shop_balance_sats MUST NEVER carry over after Personal update"
+            );
+
+            // (c) Persisted foreign-network cache in encrypted SQLite is dropped during cold-restart hydration!
+            let foreign_bytes = serde_json::to_vec(&PersistedWalletBalanceCache {
+                personal_balance_sats: 999_999,
+                shop_balance_sats: 888_888,
+                updated_at_unix: clock.now_unix(),
+                network: Some(foreign_net.to_string()),
+            })
+            .unwrap();
+            rt3.persistence_port()
+                .put(NS_APP_STATE, APP_STATE_KEY_WALLET_BALANCE_CACHE, foreign_bytes)
+                .unwrap();
+            rt3.wal_checkpoint_full_if_configured("t-l2-ckpt-for").unwrap();
+        }
+        {
+            let rt4 = setup_rt();
+            assert!(
+                rt4.wallet_balance_cache.lock().unwrap().is_none(),
+                "foreign-network SQLite wallet_balance_cache_v1 MUST be dropped on hydration"
+            );
+            assert_eq!(rt4.query_wallet_snapshot().balance_sats, 0);
+            assert_eq!(
+                rt4.query_wallet_snapshot_for_slot(ProfileSlot::Shop)
+                    .balance_sats,
+                0
+            );
+
+            // (d) Persisted legacy untagged (network: None) cache in SQLite is ALSO dropped on hydration!
+            let untagged_bytes = serde_json::to_vec(&PersistedWalletBalanceCache {
+                personal_balance_sats: 777_777,
+                shop_balance_sats: 888_888,
+                updated_at_unix: clock.now_unix(),
+                network: None,
+            })
+            .unwrap();
+            rt4.persistence_port()
+                .put(NS_APP_STATE, APP_STATE_KEY_WALLET_BALANCE_CACHE, untagged_bytes)
+                .unwrap();
+            rt4.wal_checkpoint_full_if_configured("t-l2-ckpt-none").unwrap();
+        }
+        {
+            let rt5 = setup_rt();
+            assert!(
+                rt5.wallet_balance_cache.lock().unwrap().is_none(),
+                "untagged SQLite wallet_balance_cache_v1 MUST be dropped on hydration"
+            );
+            assert_eq!(rt5.query_wallet_snapshot().balance_sats, 0);
+            assert_eq!(
+                rt5.query_wallet_snapshot_for_slot(ProfileSlot::Shop)
+                    .balance_sats,
+                0
+            );
         }
 
         let _ = std::fs::remove_dir_all(&root_dir);
