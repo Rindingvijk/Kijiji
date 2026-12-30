@@ -275,6 +275,89 @@ impl SparkWalletAdapter {
             .and_then(|g| g.bound_addresses.get(&slot).cloned())
     }
 
+    /// Hydrates a persisted or live-reconciled [`BoundLightningAddressRecord`] into `slot` (Sprint M1):
+    /// strictly validates canonical `lud16` format, `handle`/`domain` consistency, optional
+    /// `permanent_lud16` / `community_alias_lud16` format, and zeroizes any replaced record.
+    pub fn hydrate_bound_address(
+        &self,
+        mut record: BoundLightningAddressRecord,
+    ) -> Result<(), DomainError> {
+        let trace_id = "hydrate-bound-address";
+        let canonical_lud16 = validate_lud16_format(&record.lud16, trace_id)?;
+        let (expected_handle, expected_domain) =
+            canonical_lud16.split_once('@').ok_or_else(|| {
+                DomainError::new(
+                    ErrorCode::ProfileMetadataInvalid,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("bound Lightning address missing @ separator")
+            })?;
+        if !record.handle.trim().eq_ignore_ascii_case(expected_handle)
+            || !record.domain.trim().eq_ignore_ascii_case(expected_domain)
+        {
+            return Err(DomainError::new(
+                ErrorCode::ProfileMetadataInvalid,
+                MODULE_BOUNDARY,
+                trace_id,
+            )
+            .with_detail("bound Lightning address handle/domain inconsistent with lud16"));
+        }
+        record.handle = expected_handle.to_string();
+        record.domain = expected_domain.to_string();
+        record.lud16 = canonical_lud16;
+
+        if let Some(ref raw_perm) = record.permanent_lud16 {
+            record.permanent_lud16 = Some(validate_lud16_format(raw_perm, trace_id)?);
+        }
+        if let Some(ref raw_alias) = record.community_alias_lud16 {
+            let clean_alias = validate_lud16_format(raw_alias, trace_id)?;
+            let alias_domain = clean_alias
+                .split_once('@')
+                .map(|(_, d)| d.to_string())
+                .ok_or_else(|| {
+                    DomainError::new(
+                        ErrorCode::ProfileMetadataInvalid,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                })?;
+            if let Some(ref raw_dom) = record.community_alias_domain {
+                if !raw_dom.trim().eq_ignore_ascii_case(&alias_domain) {
+                    return Err(DomainError::new(
+                        ErrorCode::ProfileMetadataInvalid,
+                        MODULE_BOUNDARY,
+                        trace_id,
+                    )
+                    .with_detail(
+                        "community_alias_domain inconsistent with community_alias_lud16",
+                    ));
+                }
+            }
+            record.community_alias_lud16 = Some(clean_alias);
+            record.community_alias_domain = Some(alias_domain);
+        } else if let Some(ref raw_dom) = record.community_alias_domain {
+            let dom_lower = raw_dom.trim().to_ascii_lowercase();
+            if !is_valid_public_fqdn(&dom_lower) {
+                return Err(DomainError::new(
+                    ErrorCode::ProfileMetadataInvalid,
+                    MODULE_BOUNDARY,
+                    trace_id,
+                )
+                .with_detail("community_alias_domain must be a valid public FQDN"));
+            }
+            record.community_alias_domain = Some(dom_lower);
+        }
+
+        let mut guard = self.state.lock().map_err(|_| {
+            DomainError::new(ErrorCode::KeystoreUnavailable, MODULE_BOUNDARY, trace_id)
+        })?;
+        if let Some(mut replaced) = guard.bound_addresses.insert(record.slot, record) {
+            zeroize_bound_address(&mut replaced);
+        }
+        Ok(())
+    }
+
     /// Reserves or activates a wallet-bound Lightning Handle for `slot` (`Personal` or `Shop`).
     /// Strictly respects Decision A2 (`NEG-09`): while `LockedUnbacked`, stores
     /// `ReservedPendingBackup` with `DEFAULT_HANDLE_RESERVATION_TTL_SECONDS` (7d) instead of activating;
@@ -1192,6 +1275,9 @@ impl SparkWalletAdapter {
             amount_sats,
             status: PaymentStatus::Settled,
             timestamp_unix: now_unix,
+            counterparty_address: None,
+            counterparty_pubkey: None,
+            memo: None,
         });
 
         Ok(PaymentReceipt {
@@ -1333,6 +1419,9 @@ impl SparkWalletAdapter {
             amount_sats,
             status,
             timestamp_unix: now_unix,
+            counterparty_address: None,
+            counterparty_pubkey: None,
+            memo: None,
         });
 
         Ok(PaymentReceipt {
@@ -1370,6 +1459,18 @@ impl SparkWalletAdapter {
             act.label.zeroize();
             act.amount_sats = 0;
             act.timestamp_unix = 0;
+            if let Some(ref mut v) = act.counterparty_address {
+                v.zeroize();
+            }
+            act.counterparty_address = None;
+            if let Some(ref mut v) = act.counterparty_pubkey {
+                v.zeroize();
+            }
+            act.counterparty_pubkey = None;
+            if let Some(ref mut v) = act.memo {
+                v.zeroize();
+            }
+            act.memo = None;
         }
         guard.activities.clear();
         for (_, mut addr) in std::mem::take(&mut guard.bound_addresses) {

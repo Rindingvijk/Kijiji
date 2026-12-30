@@ -909,6 +909,20 @@ abstract class AppRuntimeFacade {
     ProfileSlot slot = ProfileSlot.personal,
   });
 
+  /// Returns durable persisted incoming payment IDs already acknowledged for the
+  /// one-time yellow `"Received!"` celebration overlay (`Sprint M` M2).
+  Set<String> loadAcknowledgedIncomingPaymentIds() => const <String>{};
+
+  /// Returns durable persisted incoming payment celebration watermark (Unix seconds, `Sprint M` M2).
+  int loadAcknowledgedIncomingWatermarkUnix() => 0;
+
+  /// Persists acknowledged incoming payment IDs and watermark so the yellow celebration
+  /// overlay never replays across app restarts or historical wallet syncs (`Sprint M` M2).
+  void acknowledgeIncomingPayments({
+    required List<String> paymentIds,
+    required int watermarkUnix,
+  }) {}
+
   /// Opt-in neutral platform `@<platformLnurlDomain>` NIP-05 sync (`ADR-0006` §18.3 #1).
   Future<PlatformNip05SyncResult> syncPlatformNip05({
     required ProfileSlot slot,
@@ -2990,6 +3004,8 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
     List<TownsquarePostItem>? initialInternationalTrendingPosts,
     Set<int>? alreadyClaimedOsmNodeIds,
     Set<String>? initialPublicFollowedPubkeys,
+    Set<String>? initialAcknowledgedIncomingPaymentIds,
+    int initialAcknowledgedIncomingWatermarkUnix = 0,
   })  : _isLiveCommunityMode = isLiveCommunityMode,
         _platformLnurlDomain = platformLnurlDomain,
         _hasShopVault = hasShopVault ?? isMerchantOrStaff,
@@ -3038,6 +3054,15 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
               .map((String pk) => pk.trim().toLowerCase())
               .where((String pk) => pk.isNotEmpty),
         ),
+        _acknowledgedIncomingPaymentIds = Set<String>.of(
+          (initialAcknowledgedIncomingPaymentIds ?? const <String>{})
+              .map((String id) => id.trim())
+              .where((String id) => id.isNotEmpty),
+        ),
+        _acknowledgedIncomingWatermarkUnix =
+            initialAcknowledgedIncomingWatermarkUnix > 0
+                ? initialAcknowledgedIncomingWatermarkUnix
+                : 0,
         _claimedOsmNodeIds = Set<int>.of(
           alreadyClaimedOsmNodeIds ?? const <int>{},
         ),
@@ -3415,6 +3440,9 @@ class FakeAppRuntimeFacade implements AppRuntimeFacade {
   bool failTownsquareReportSignalForTest = false;
   final Set<String> _readNotificationIds = <String>{};
   final Set<String> _publicFollowedPubkeys;
+  final Set<String> _acknowledgedIncomingPaymentIds;
+  int _acknowledgedIncomingWatermarkUnix;
+  int acknowledgeIncomingPaymentsCallCount = 0;
   int? _trendingCacheFetchedAtUnix;
   List<TownsquarePostItem>? _trendingCacheItems;
   int _merchantClaimCounter = 1;
@@ -5405,6 +5433,7 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
       timestampUnix: nowUnix,
       walletSlot: slot,
       paymentMethodLabel: 'Lightning',
+      memo: memo.trim().isEmpty ? null : memo.trim(),
     );
     if (slot == ProfileSlot.shop) {
       shopBalanceSats += amountSats;
@@ -5555,6 +5584,31 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
       return syncWalletBalanceOverride!(slot: slot);
     }
     return loadHomeSnapshot();
+  }
+
+  @override
+  Set<String> loadAcknowledgedIncomingPaymentIds() =>
+      Set<String>.unmodifiable(_acknowledgedIncomingPaymentIds);
+
+  @override
+  int loadAcknowledgedIncomingWatermarkUnix() =>
+      _acknowledgedIncomingWatermarkUnix;
+
+  @override
+  void acknowledgeIncomingPayments({
+    required List<String> paymentIds,
+    required int watermarkUnix,
+  }) {
+    acknowledgeIncomingPaymentsCallCount++;
+    for (final String raw in paymentIds) {
+      final String clean = raw.trim();
+      if (clean.isNotEmpty) {
+        _acknowledgedIncomingPaymentIds.add(clean);
+      }
+    }
+    if (watermarkUnix > _acknowledgedIncomingWatermarkUnix) {
+      _acknowledgedIncomingWatermarkUnix = watermarkUnix;
+    }
   }
 
   @override
@@ -5911,6 +5965,9 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
       timestampUnix: nowUnix,
       walletSlot: slot,
       paymentMethodLabel: smartClass.targetKind?.displayLabel ?? 'Lightning',
+      counterpartyAddress: cleanTarget.isNotEmpty ? cleanTarget : null,
+      counterpartyPubkey: cleanMerchantPk,
+      memo: memo.trim().isEmpty ? null : memo.trim(),
     );
     if (slot == ProfileSlot.shop) {
       _shopActivities.insert(0, txItem);
@@ -6235,6 +6292,13 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
           amountSats: amountSats,
           timestampLabel: 'Just now',
           isIncoming: false,
+          timestampUnix: nowUnix,
+          counterpartyAddress:
+              (cleanAddress != null && cleanAddress.isNotEmpty)
+                  ? cleanAddress
+                  : null,
+          counterpartyPubkey: cleanRecipientPk,
+          memo: effectiveComment.isNotEmpty ? effectiveComment : null,
         ),
       );
     }
@@ -13782,6 +13846,8 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
     _shopSpendPinUnlocked = false;
     _activities.clear();
     _shopActivities.clear();
+    _acknowledgedIncomingPaymentIds.clear();
+    _acknowledgedIncomingWatermarkUnix = 0;
     _communities.clear();
     _activeCommunityId = '';
     _communityFeed.clear();

@@ -78,6 +78,10 @@ pub struct PersistedWalletPrefsDto {
     pub quick_zap_default_sats: u64,
     #[serde(default)]
     pub active_wallet_slot: ProfileSlot,
+    #[serde(default)]
+    pub acknowledged_incoming_payment_ids: Vec<String>,
+    #[serde(default)]
+    pub acknowledged_incoming_watermark_unix: i64,
 }
 
 impl Default for PersistedWalletPrefsDto {
@@ -86,6 +90,8 @@ impl Default for PersistedWalletPrefsDto {
             preferred_currency: None,
             quick_zap_default_sats: DEFAULT_QUICK_ZAP_SATS,
             active_wallet_slot: ProfileSlot::Personal,
+            acknowledged_incoming_payment_ids: Vec::new(),
+            acknowledged_incoming_watermark_unix: 0,
         }
     }
 }
@@ -179,6 +185,10 @@ pub struct WalletSnapshotDto {
     pub spark_sync_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spark_lnurl_domain: Option<String>,
+    #[serde(default)]
+    pub acknowledged_incoming_payment_ids: Vec<String>,
+    #[serde(default)]
+    pub acknowledged_incoming_watermark_unix: i64,
 }
 
 /// Pre-broadcast Bitcoin-only payment fee quote DTO returned by `RuntimeCommand::PreparePaymentQuote`
@@ -239,6 +249,8 @@ pub fn build_wallet_snapshot(
         live_lnurl_enabled: cfg!(feature = "live-network"),
         spark_sync_error: None,
         spark_lnurl_domain: None,
+        acknowledged_incoming_payment_ids: Vec::new(),
+        acknowledged_incoming_watermark_unix: 0,
     }
 }
 

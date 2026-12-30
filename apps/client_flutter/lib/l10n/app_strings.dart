@@ -1293,6 +1293,42 @@ class AppStrings {
       AppLanguage.sw: 'Imekamilika',
       AppLanguage.ur: 'مکمل',
     },
+    'payment_received_from': <AppLanguage, String>{
+      AppLanguage.en: 'From {sender}',
+      AppLanguage.fr: 'De {sender}',
+      AppLanguage.sw: 'Kutoka kwa {sender}',
+      AppLanguage.ur: '{sender} کی طرف سے',
+    },
+    'wallet_receipt_view_profile': <AppLanguage, String>{
+      AppLanguage.en: 'View Profile',
+      AppLanguage.fr: 'Voir le profil',
+      AppLanguage.sw: 'Tazama Wasifu',
+      AppLanguage.ur: 'پروفائل دیکھیں',
+    },
+    'wallet_receipt_address': <AppLanguage, String>{
+      AppLanguage.en: 'Address',
+      AppLanguage.fr: 'Adresse',
+      AppLanguage.sw: 'Anwani',
+      AppLanguage.ur: 'پتہ',
+    },
+    'wallet_receipt_note': <AppLanguage, String>{
+      AppLanguage.en: 'Note',
+      AppLanguage.fr: 'Note',
+      AppLanguage.sw: 'Ujumbe',
+      AppLanguage.ur: 'نوٹ',
+    },
+    'wallet_receipt_copy_address': <AppLanguage, String>{
+      AppLanguage.en: 'Copy address',
+      AppLanguage.fr: 'Copier l’adresse',
+      AppLanguage.sw: 'Nakili anwani',
+      AppLanguage.ur: 'پتہ کاپی کریں',
+    },
+    'wallet_receipt_address_copied': <AppLanguage, String>{
+      AppLanguage.en: 'Address copied',
+      AppLanguage.fr: 'Adresse copiée',
+      AppLanguage.sw: 'Anwani imenakiliwa',
+      AppLanguage.ur: 'پتہ کاپی ہو گیا',
+    },
     'pay_any_amount': <AppLanguage, String>{
       AppLanguage.en: 'Any amount',
       AppLanguage.fr: 'Montant libre',

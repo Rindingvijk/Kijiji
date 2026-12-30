@@ -5401,5 +5401,169 @@ void main() {
         }
       },
     );
+
+    test(
+      'Sprint M live cdylib FFI parity (QA-SM-01): M1 ActiveSparkBound lud16 survives cold restart, M2 acknowledgeIncomingPayments (>64 chunked batch) persists across cold restart, & M4 activity counterparty/memo fields round-trip',
+      () async {
+        final String sandbox = _allocateM21TestSandboxDir('sprint_m_parity');
+        final String dbPath = '$sandbox${Platform.pathSeparator}vault.db';
+
+        // Session 1: provision account, complete backup quiz, claim permanent Lightning handle,
+        // execute a send with target+memo (M4), and acknowledge >64 incoming IDs (M2 + CR-SM-NB1).
+        final RustFfiRuntimeFacade rt1 = RustFfiRuntimeFacade.openVirtualForTest(
+          initialUnix: 1700005000,
+        );
+        try {
+          expect(
+            rt1
+                .configureNativeStorage(
+                  storageRootDir: sandbox,
+                  dbPath: dbPath,
+                  masterStorageKeyBytes: _deterministicTestMsk(xorMask: 0x8B),
+                )
+                .success,
+            isTrue,
+          );
+          expect(rt1.provisionNativeAccount('246810')['status'], equals('ok'));
+
+          // Complete 3-word backup quiz so wallet unlocks & Lightning address binds to ActiveSparkBound
+          final BackupWordsResult wordsRes = rt1.fetchBackupWords();
+          expect(wordsRes.success, isTrue);
+          final List<int> quizIdx = rt1.generateBackupQuizIndices();
+          expect(
+            rt1
+                .submitBackupQuiz(quizIdx, <String>[
+                  wordsRes.words[quizIdx[0]],
+                  wordsRes.words[quizIdx[1]],
+                  wordsRes.words[quizIdx[2]],
+                ])
+                .success,
+            isTrue,
+          );
+
+          // M1: Claim personal Lightning Address -> ActiveSparkBound
+          final ProfileOperationResult handleRes = rt1.reserveLightningHandle(
+            isShop: false,
+            handle: 'naomi',
+          );
+          expect(handleRes.success, isTrue, reason: handleRes.message);
+          final UserProfileModel ownBeforeRestart =
+              rt1.loadOwnProfile(isShop: false);
+          expect(ownBeforeRestart.lud16, equals('naomi@getkijiji.com'));
+          expect(
+            ownBeforeRestart.lud16State,
+            equals(Lud16States.activeSparkBound),
+          );
+
+          // M2 + CR-SM-NB1: Persist 70 incoming payment IDs (>64 single-call chunk limit) + watermark
+          final List<String> ackBatch = List<String>.generate(
+            70,
+            (int i) => 'spark_rx_m2_${i.toString().padLeft(3, '0')}',
+          );
+          rt1.acknowledgeIncomingPayments(
+            paymentIds: ackBatch,
+            watermarkUnix: 1700005123,
+          );
+          expect(
+            rt1.loadAcknowledgedIncomingPaymentIds(),
+            containsAll(<String>['spark_rx_m2_000', 'spark_rx_m2_069']),
+          );
+          expect(
+            rt1.loadAcknowledgedIncomingWatermarkUnix(),
+            equals(1700005123),
+          );
+
+          // M4: Credit & send to an external Lightning address with peer pubkey + BiDi-tainted memo ->
+          // verify WalletActivityItem.{counterpartyAddress, counterpartyPubkey, memo} sanitize & deserialize cleanly
+          const String peerPk =
+              '1111111111111111111111111111111111111111111111111111111111111111';
+          final Map<String, dynamic> credit = rt1.creditSettledReceiveForTest(
+            idempotencyKey: 'sprint-m-fund-1',
+            label: 'Initial funding',
+            amountSats: 10000,
+          );
+          expect(credit['status'], equals('ok'));
+          expect(rt1.unlockSpendPin('246810').success, isTrue);
+          final WalletOperationResult sendRes = rt1.executeSendPayment(
+            'alice@blink.sv',
+            1500,
+            memo: 'Fresh \u{202E}mangoes',
+            merchantPubkey: peerPk,
+            idempotencyKey: 'sprint-m-send-m4',
+          );
+          expect(sendRes.success, isTrue, reason: sendRes.message);
+          final List<WalletActivityItem> acts1 = rt1.loadWalletActivities();
+          final WalletActivityItem sentItem = acts1.firstWhere(
+            (WalletActivityItem a) => a.id == 'sprint-m-send-m4',
+          );
+          expect(sentItem.counterpartyAddress, equals('alice@blink.sv'));
+          expect(sentItem.counterpartyPubkey, equals(peerPk));
+          expect(sentItem.memo, equals('Fresh mangoes'));
+
+          // Lock session cleanly before cold restart -> RAM acks wiped, SQLite preserved
+          rt1.lockAndWipeWebSession();
+          expect(rt1.loadAcknowledgedIncomingPaymentIds(), isEmpty);
+          expect(rt1.loadAcknowledgedIncomingWatermarkUnix(), equals(0));
+        } finally {
+          await rt1.disposeAndDrain();
+        }
+
+        // Session 2: Cold restart on same encrypted SQLite sandbox ->
+        // M1 ActiveSparkBound lud16, M2 acknowledged IDs + watermark, & M4 counterparty metadata survive!
+        final RustFfiRuntimeFacade rt2 = RustFfiRuntimeFacade.openVirtualForTest(
+          initialUnix: 1700005500,
+        );
+        try {
+          expect(
+            rt2
+                .configureNativeStorage(
+                  storageRootDir: sandbox,
+                  dbPath: dbPath,
+                  masterStorageKeyBytes: _deterministicTestMsk(xorMask: 0x8B),
+                )
+                .success,
+            isTrue,
+          );
+          final UserProfileModel ownAfterRestart =
+              rt2.loadOwnProfile(isShop: false);
+          expect(ownAfterRestart.lud16, equals('naomi@getkijiji.com'));
+          expect(
+            ownAfterRestart.lud16State,
+            equals(Lud16States.activeSparkBound),
+          );
+
+          final Set<String> coldAckIds =
+              rt2.loadAcknowledgedIncomingPaymentIds();
+          expect(coldAckIds.length, greaterThanOrEqualTo(70));
+          expect(coldAckIds, contains('spark_rx_m2_000'));
+          expect(coldAckIds, contains('spark_rx_m2_069'));
+          expect(
+            rt2.loadAcknowledgedIncomingWatermarkUnix(),
+            equals(1700005123),
+          );
+
+          // Probe cold-restarted SQLite payment_counterparty_meta enrichment over live FFI:
+          // virtual wallet activities are RAM-only across restart, whereas Spark re-syncs
+          // payment IDs from SDK and Rust enriches them from persisted payment_counterparty_meta.
+          const String peerPk =
+              '1111111111111111111111111111111111111111111111111111111111111111';
+          final Map<String, dynamic> coldProbe = rt2.creditSettledReceiveForTest(
+            idempotencyKey: 'sprint-m-send-m4',
+            label: 'Spark Transfer',
+            amountSats: 1500,
+          );
+          expect(coldProbe['status'], equals('ok'));
+          final List<WalletActivityItem> acts2 = rt2.loadWalletActivities();
+          final WalletActivityItem coldEnriched = acts2.firstWhere(
+            (WalletActivityItem a) => a.id == 'sprint-m-send-m4',
+          );
+          expect(coldEnriched.counterpartyAddress, equals('alice@blink.sv'));
+          expect(coldEnriched.counterpartyPubkey, equals(peerPk));
+          expect(coldEnriched.memo, equals('Fresh mangoes'));
+        } finally {
+          await rt2.disposeAndDrain();
+        }
+      },
+    );
   });
 }

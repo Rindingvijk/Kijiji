@@ -1141,6 +1141,9 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   int _cachedQuickZapDefaultSats = defaultQuickZapSats;
   List<RateHistoryPoint> _cachedRateHistory = const <RateHistoryPoint>[];
   int? _cachedRateDeltaBps;
+  final Set<String> _cachedAcknowledgedIncomingPaymentIds = <String>{};
+  int _cachedAcknowledgedIncomingWatermarkUnix = 0;
+  bool _acknowledgedIncomingHydrated = false;
   String? _cachedFallbackNotice;
 
   @override
@@ -1605,6 +1608,9 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     _cachedQuickZapDefaultSats = defaultQuickZapSats;
     _cachedRateHistory = const <RateHistoryPoint>[];
     _cachedRateDeltaBps = null;
+    _cachedAcknowledgedIncomingPaymentIds.clear();
+    _cachedAcknowledgedIncomingWatermarkUnix = 0;
+    _acknowledgedIncomingHydrated = false;
     _cachedFallbackNotice = null;
     _cachedSyncedProfiles.clear();
     _cachedInternationalProfiles.clear();
@@ -2378,6 +2384,24 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
           ? (w['rate_delta_bps'] as num?)?.toInt()
           : null;
     }
+    if (w['acknowledged_incoming_payment_ids'] is List<dynamic>) {
+      for (final dynamic raw
+          in w['acknowledged_incoming_payment_ids'] as List<dynamic>) {
+        final String? clean = _nonEmptyString(raw);
+        if (clean != null) {
+          _cachedAcknowledgedIncomingPaymentIds.add(clean);
+        }
+      }
+      _acknowledgedIncomingHydrated = true;
+    }
+    if (w['acknowledged_incoming_watermark_unix'] is num) {
+      final int wm =
+          (w['acknowledged_incoming_watermark_unix'] as num).toInt();
+      if (wm > _cachedAcknowledgedIncomingWatermarkUnix) {
+        _cachedAcknowledgedIncomingWatermarkUnix = wm;
+      }
+      _acknowledgedIncomingHydrated = true;
+    }
   }
 
   Map<String, dynamic> _queryRawWalletSnapshot() {
@@ -2675,6 +2699,11 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
           ? (isIncoming ? 'Received Bitcoin' : 'Sent Bitcoin')
           : m['label'] as String;
       final int tsUnix = (m['timestamp_unix'] as num?)?.toInt() ?? 0;
+      final String? counterpartyAddress =
+          _nonEmptyString(m['counterparty_address']);
+      final String? counterpartyPubkey =
+          _nonEmptyString(m['counterparty_pubkey'])?.toLowerCase();
+      final String? memo = _nonEmptyString(m['memo']);
       return WalletActivityItem(
         id: m['idempotency_key'] as String,
         title: label,
@@ -2685,6 +2714,9 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         status: m['status'] as String,
         timestampUnix: tsUnix > 0 ? tsUnix : null,
         walletSlot: slot,
+        counterpartyAddress: counterpartyAddress,
+        counterpartyPubkey: counterpartyPubkey,
+        memo: memo,
       );
     }).toList(growable: false);
   }
@@ -2849,6 +2881,91 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       }
     }
     return loadHomeSnapshot();
+  }
+
+  @override
+  Set<String> loadAcknowledgedIncomingPaymentIds() {
+    if (!_acknowledgedIncomingHydrated && !_disposed && !_disposing) {
+      try {
+        _queryRawWalletSnapshot();
+      } on Object {
+        // Ignore if runtime is uninitialized or locked.
+      }
+    }
+    return Set<String>.unmodifiable(_cachedAcknowledgedIncomingPaymentIds);
+  }
+
+  @override
+  int loadAcknowledgedIncomingWatermarkUnix() {
+    if (!_acknowledgedIncomingHydrated && !_disposed && !_disposing) {
+      try {
+        _queryRawWalletSnapshot();
+      } on Object {
+        // Ignore if runtime is uninitialized or locked.
+      }
+    }
+    return _cachedAcknowledgedIncomingWatermarkUnix;
+  }
+
+  @override
+  void acknowledgeIncomingPayments({
+    required List<String> paymentIds,
+    required int watermarkUnix,
+  }) {
+    final List<String> cleanIds = paymentIds
+        .map((String id) => id.trim())
+        .where((String id) => id.isNotEmpty)
+        .toSet()
+        .toList(growable: false);
+    final int safeWatermark = watermarkUnix > 0 ? watermarkUnix : 0;
+    if (cleanIds.isEmpty && safeWatermark <= _cachedAcknowledgedIncomingWatermarkUnix) {
+      return;
+    }
+    _cachedAcknowledgedIncomingPaymentIds.addAll(cleanIds);
+    if (safeWatermark > _cachedAcknowledgedIncomingWatermarkUnix) {
+      _cachedAcknowledgedIncomingWatermarkUnix = safeWatermark;
+    }
+    _acknowledgedIncomingHydrated = true;
+    if (_disposed || _disposing) return;
+    try {
+      for (final String id in cleanIds) {
+        _guardNoNul(id, 'payment_id');
+      }
+      // CR-SM-NB1 / QA-SM-02: Chunk payment_ids at <= 64 entries per FFI call
+      // so large historical batches never exceed MAX_ACK_INCOMING_IDS_PER_CALL.
+      const int maxChunkSize = 64;
+      if (cleanIds.isEmpty) {
+        final String traceId = 'dart-ffi-ack-incoming-${_cmdCounter++}';
+        _lib.dispatch(
+          _handle,
+          <String, dynamic>{
+            'command': 'acknowledge_incoming_payments',
+            'payment_ids': const <String>[],
+            'watermark_unix': safeWatermark,
+          },
+          traceId,
+        );
+      } else {
+        for (int start = 0; start < cleanIds.length; start += maxChunkSize) {
+          final int end = (start + maxChunkSize < cleanIds.length)
+              ? start + maxChunkSize
+              : cleanIds.length;
+          final List<String> chunk = cleanIds.sublist(start, end);
+          final String traceId = 'dart-ffi-ack-incoming-${_cmdCounter++}';
+          _lib.dispatch(
+            _handle,
+            <String, dynamic>{
+              'command': 'acknowledge_incoming_payments',
+              'payment_ids': chunk,
+              'watermark_unix': safeWatermark,
+            },
+            traceId,
+          );
+        }
+      }
+    } on Object {
+      // Fail silently if locked/disposed; RAM cache still prevents same-session replay.
+    }
   }
 
   @override

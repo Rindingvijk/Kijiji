@@ -190,6 +190,9 @@ class WalletActivityItem {
     this.walletSlot = ProfileSlot.personal,
     this.paymentMethodLabel = 'Lightning',
     this.receiptRefShort,
+    this.counterpartyAddress,
+    this.counterpartyPubkey,
+    this.memo,
   });
 
   final String id;
@@ -203,6 +206,15 @@ class WalletActivityItem {
   final ProfileSlot walletSlot;
   final String paymentMethodLabel;
   final String? receiptRefShort;
+
+  /// Optional counterparty address (`naomi@getkijiji.com`, `spark1...`, `bc1...`) when known (`Sprint M` M4).
+  final String? counterpartyAddress;
+
+  /// Optional canonical 64-char hex Nostr pubkey of sender/recipient when known (`Sprint M` M4).
+  final String? counterpartyPubkey;
+
+  /// Optional sanitized sender comment / zap note (`<= 140` chars, `Sprint M` M4).
+  final String? memo;
 
   /// Short non-secret receipt reference derived from [receiptRefShort] or [id].
   String get safeReceiptRefShort {

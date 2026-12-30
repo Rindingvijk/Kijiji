@@ -26,6 +26,12 @@ class SparkNetworkBadge extends StatelessWidget {
   final AppLanguage language;
   final bool compact;
 
+  /// Returns `true` strictly for non-mainnet modes (`live_spark_regtest` and
+  /// `offline_pilot_preview`), keeping Mainnet UI uncluttered while preserving
+  /// unmistakable regtest/offline safety warnings (`Sprint M` M3 / `A-P0-7`).
+  static bool shouldDisplay(String walletBackendMode) =>
+      walletBackendMode.trim().toLowerCase() != 'live_spark_mainnet';
+
   static ({
     StiftIconId icon,
     Color background,

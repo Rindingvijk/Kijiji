@@ -17,6 +17,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../application/app_runtime_facade.dart';
 import '../../application/receipt_printer/receipt_printer_service.dart';
 import '../../application/screen_security_controller.dart';
+import '../../l10n/app_strings.dart';
 import '../theme.dart';
 import '../widgets/rounded_sheet.dart';
 import '../widgets/stift_icon.dart';
@@ -78,6 +79,11 @@ Future<void> showWalletReceiptSheet({
   required AppRuntimeFacade facade,
   ReceiptPrinterService? printerService,
   ScreenSecurityController? screenSecurity,
+  UserProfileModel? matchedProfile,
+  String? counterpartyDisplayName,
+  String? counterpartyAddress,
+  String? memo,
+  VoidCallback? onViewProfile,
 }) {
   return showRoundedCommunitySheet<void>(
     context: context,
@@ -87,6 +93,19 @@ Future<void> showWalletReceiptSheet({
         facade: facade,
         printerService: printerService,
         screenSecurity: screenSecurity,
+        matchedProfile: matchedProfile,
+        counterpartyDisplayName: counterpartyDisplayName,
+        counterpartyAddress: counterpartyAddress,
+        memo: memo,
+        onViewProfile: onViewProfile == null
+            ? null
+            : () {
+                final NavigatorState nav = Navigator.of(sheetContext);
+                if (nav.canPop()) {
+                  nav.pop();
+                }
+                onViewProfile();
+              },
       );
     },
   );
@@ -104,12 +123,22 @@ class WalletReceiptSheet extends StatefulWidget {
     required this.facade,
     this.printerService,
     this.screenSecurity,
+    this.matchedProfile,
+    this.counterpartyDisplayName,
+    this.counterpartyAddress,
+    this.memo,
+    this.onViewProfile,
   });
 
   final ReceiptDocumentModel receipt;
   final AppRuntimeFacade facade;
   final ReceiptPrinterService? printerService;
   final ScreenSecurityController? screenSecurity;
+  final UserProfileModel? matchedProfile;
+  final String? counterpartyDisplayName;
+  final String? counterpartyAddress;
+  final String? memo;
+  final VoidCallback? onViewProfile;
 
   @override
   State<WalletReceiptSheet> createState() => _WalletReceiptSheetState();
@@ -190,6 +219,11 @@ class _WalletReceiptSheetState extends State<WalletReceiptSheet> {
             receipt: widget.receipt,
             facade: widget.facade,
             printerService: widget.printerService,
+            matchedProfile: widget.matchedProfile,
+            counterpartyDisplayName: widget.counterpartyDisplayName,
+            counterpartyAddress: widget.counterpartyAddress,
+            memo: widget.memo,
+            onViewProfile: widget.onViewProfile,
           ),
           const SizedBox(height: 16),
           FilledButton(
@@ -215,12 +249,22 @@ class WalletReceiptCard extends StatefulWidget {
     required this.facade,
     this.printerService,
     this.showSignPrefix = true,
+    this.matchedProfile,
+    this.counterpartyDisplayName,
+    this.counterpartyAddress,
+    this.memo,
+    this.onViewProfile,
   });
 
   final ReceiptDocumentModel receipt;
   final AppRuntimeFacade facade;
   final ReceiptPrinterService? printerService;
   final bool showSignPrefix;
+  final UserProfileModel? matchedProfile;
+  final String? counterpartyDisplayName;
+  final String? counterpartyAddress;
+  final String? memo;
+  final VoidCallback? onViewProfile;
 
   @override
   State<WalletReceiptCard> createState() => _WalletReceiptCardState();
@@ -230,6 +274,7 @@ class _WalletReceiptCardState extends State<WalletReceiptCard> {
   static const Color _warmReceiptPaper = Color(0xFFFBF9F5);
 
   bool _copiedRef = false;
+  bool _copiedAddress = false;
   bool _printing = false;
   ReceiptPrintOutcome? _printOutcome;
 
@@ -389,11 +434,179 @@ class _WalletReceiptCardState extends State<WalletReceiptCard> {
                   ),
                 ),
 
-                if (doc.counterpartyLabel.isNotEmpty)
-                  _buildDetailRow(
-                    label: doc.isIncoming ? 'From' : 'To',
-                    value: doc.counterpartyLabel,
-                  ),
+                Builder(
+                  builder: (BuildContext ctx) {
+                    final AppLanguage lang = resolveAppLanguage(ctx);
+                    final String displayCounterparty =
+                        (widget.counterpartyDisplayName ?? '').trim().isNotEmpty
+                            ? widget.counterpartyDisplayName!.trim()
+                            : (widget.matchedProfile != null &&
+                                    widget.matchedProfile!.displayName
+                                        .trim()
+                                        .isNotEmpty
+                                ? widget.matchedProfile!.displayName.trim()
+                                : doc.counterpartyLabel);
+                    final String? cleanAddr =
+                        (widget.counterpartyAddress ?? '').trim().isNotEmpty
+                            ? widget.counterpartyAddress!.trim()
+                            : null;
+                    final String? cleanMemo =
+                        (widget.memo ?? '').trim().isNotEmpty
+                            ? widget.memo!.trim()
+                            : null;
+
+                    return Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: <Widget>[
+                        if (displayCounterparty.isNotEmpty)
+                          _buildDetailRow(
+                            label: doc.isIncoming ? 'From' : 'To',
+                            value: displayCounterparty,
+                          ),
+                        if (widget.matchedProfile != null &&
+                            widget.onViewProfile != null) ...<Widget>[
+                          const SizedBox(height: 6),
+                          Align(
+                            alignment: AlignmentDirectional.centerEnd,
+                            child: FilledButton.tonalIcon(
+                              key: const Key('wallet_receipt_view_profile_btn'),
+                              onPressed: widget.onViewProfile,
+                              style: FilledButton.styleFrom(
+                                backgroundColor: KijijiTokens.surfacePaper,
+                                foregroundColor: KijijiTokens.surfaceEspresso,
+                                minimumSize: const Size(44, 44),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 14,
+                                  vertical: 8,
+                                ),
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(999),
+                                ),
+                              ),
+                              icon: const KijijiStiftIcon(
+                                StiftIconId.person,
+                                size: 15,
+                                color: KijijiTokens.surfaceEspresso,
+                              ),
+                              label: Text(
+                                AppStrings.t(
+                                  lang,
+                                  'wallet_receipt_view_profile',
+                                ),
+                                style: const TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w800,
+                                ),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                        ],
+                        if (cleanAddr != null)
+                          Row(
+                            crossAxisAlignment: CrossAxisAlignment.center,
+                            children: <Widget>[
+                              Text(
+                                AppStrings.t(lang, 'wallet_receipt_address'),
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                  color: KijijiTokens.inkMuted,
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Directionality(
+                                  textDirection: TextDirection.ltr,
+                                  child: Text(
+                                    cleanAddr,
+                                    key: const Key(
+                                      'wallet_receipt_counterparty_address',
+                                    ),
+                                    textAlign: TextAlign.end,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 12,
+                                      fontFamily: 'monospace',
+                                      fontWeight: FontWeight.w700,
+                                      color: KijijiTokens.inkPrimary,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 4),
+                              IconButton(
+                                key: const Key(
+                                  'wallet_receipt_copy_address_btn',
+                                ),
+                                tooltip: AppStrings.t(
+                                  lang,
+                                  _copiedAddress
+                                      ? 'wallet_receipt_address_copied'
+                                      : 'wallet_receipt_copy_address',
+                                ),
+                                constraints: const BoxConstraints(
+                                  minWidth: 44,
+                                  minHeight: 44,
+                                ),
+                                padding: EdgeInsets.zero,
+                                icon: KijijiStiftIcon(
+                                  _copiedAddress
+                                      ? StiftIconId.check
+                                      : StiftIconId.copy,
+                                  size: 16,
+                                  color: _copiedAddress
+                                      ? KijijiTokens.statusPositiveInk
+                                      : KijijiTokens.inkSecondary,
+                                ),
+                                onPressed: () {
+                                  Clipboard.setData(
+                                    ClipboardData(text: cleanAddr),
+                                  ).ignore();
+                                  setState(() => _copiedAddress = true);
+                                },
+                              ),
+                            ],
+                          ),
+                        if (cleanMemo != null)
+                          Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 4),
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: <Widget>[
+                                Text(
+                                  AppStrings.t(lang, 'wallet_receipt_note'),
+                                  style: const TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w600,
+                                    color: KijijiTokens.inkMuted,
+                                  ),
+                                ),
+                                const SizedBox(width: 12),
+                                Expanded(
+                                  child: Text(
+                                    cleanMemo,
+                                    key: const Key('wallet_receipt_memo_text'),
+                                    textAlign: TextAlign.end,
+                                    maxLines: 3,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 12.5,
+                                      fontStyle: FontStyle.italic,
+                                      fontWeight: FontWeight.w600,
+                                      color: KijijiTokens.inkPrimary,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                      ],
+                    );
+                  },
+                ),
                 _buildDetailRow(
                   label: 'Method',
                   value: doc.paymentMethodLabel,

@@ -55,6 +55,7 @@ import 'widgets/payment_received_celebration_overlay.dart';
 import 'widgets/rounded_sheet.dart';
 import 'widgets/stift_icon.dart';
 import 'widgets/tab_views.dart';
+import 'widgets/wallet_counterparty_resolver.dart';
 
 class SovereignCommunityApp extends StatefulWidget {
   const SovereignCommunityApp({
@@ -135,6 +136,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
   String _lastHydratedFeedSig = '';
   bool _hydratingEngagement = false;
   final Set<String> _seenIncomingActivityIds = <String>{};
+  int _acknowledgedIncomingWatermarkUnix = 0;
+  late final int _sessionStartedAtUnix = _now().millisecondsSinceEpoch ~/ 1000;
   bool _celebrationDialogOpen = false;
   bool _syncingWalletBalance = false;
   DateTime? _lastWalletSyncAt;
@@ -250,12 +253,26 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
     }
   }
 
+  static bool _isSettledWalletStatus(String raw) {
+    final String norm = raw.trim().toUpperCase();
+    return norm == 'SETTLED' || norm == 'CONFIRMED';
+  }
+
   void _seedIncomingWalletActivityBaseline() {
     _seenIncomingActivityIds.clear();
     try {
-      for (final WalletActivityItem item in widget.facade.loadWalletActivities()) {
-        if (item.isIncoming && item.id.trim().isNotEmpty) {
-          _seenIncomingActivityIds.add(item.id);
+      _seenIncomingActivityIds.addAll(
+        widget.facade.loadAcknowledgedIncomingPaymentIds(),
+      );
+      _acknowledgedIncomingWatermarkUnix =
+          widget.facade.loadAcknowledgedIncomingWatermarkUnix();
+      for (final WalletActivityItem item
+          in widget.facade.loadWalletActivities()) {
+        final String cleanId = item.id.trim();
+        if (item.isIncoming &&
+            cleanId.isNotEmpty &&
+            _isSettledWalletStatus(item.status)) {
+          _seenIncomingActivityIds.add(cleanId);
         }
       }
     } on Object {
@@ -266,32 +283,105 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
   void _checkAndCelebrateNewIncomingPayments(BuildContext context) {
     if (!mounted || _celebrationDialogOpen) return;
     List<WalletActivityItem> activities;
+    Set<String> persistedAckIds;
+    int persistedWatermark;
     try {
+      persistedAckIds = widget.facade.loadAcknowledgedIncomingPaymentIds();
+      persistedWatermark =
+          widget.facade.loadAcknowledgedIncomingWatermarkUnix();
+      _seenIncomingActivityIds.addAll(persistedAckIds);
+      if (persistedWatermark > _acknowledgedIncomingWatermarkUnix) {
+        _acknowledgedIncomingWatermarkUnix = persistedWatermark;
+      }
       activities = widget.facade.loadWalletActivities();
     } on Object {
       return;
     }
+
+    final List<String> allNewlySeenIds = <String>[];
+    int maxSeenTimestampUnix = _acknowledgedIncomingWatermarkUnix;
     WalletActivityItem? newlyArrived;
+
     for (final WalletActivityItem item in activities) {
-      if (!item.isIncoming || item.id.trim().isEmpty) continue;
-      if (!_seenIncomingActivityIds.contains(item.id)) {
-        _seenIncomingActivityIds.add(item.id);
-        if (newlyArrived == null && item.amountSats > 0) {
-          newlyArrived = item;
-        }
+      final String cleanId = item.id.trim();
+      if (!item.isIncoming ||
+          cleanId.isEmpty ||
+          !_isSettledWalletStatus(item.status)) {
+        continue;
+      }
+      if (_seenIncomingActivityIds.contains(cleanId)) continue;
+
+      _seenIncomingActivityIds.add(cleanId);
+      allNewlySeenIds.add(cleanId);
+
+      final int ts = item.timestampUnix ?? 0;
+      if (ts > maxSeenTimestampUnix) {
+        maxSeenTimestampUnix = ts;
+      }
+
+      // First-upgrade / historical-sync guard (`Sprint M` M2):
+      // Never celebrate historical payments already <= durable watermark OR
+      // pre-existing historical payments (> 120s before session start) on initial
+      // un-watermarked upgrade / wallet recovery sync!
+      final bool isHistoricalByWatermark = ts > 0 &&
+          _acknowledgedIncomingWatermarkUnix > 0 &&
+          ts <= _acknowledgedIncomingWatermarkUnix;
+      final bool isHistoricalPreSessionBaseline = ts > 0 &&
+          _acknowledgedIncomingWatermarkUnix == 0 &&
+          persistedAckIds.isEmpty &&
+          ts < (_sessionStartedAtUnix - 120);
+
+      if (!isHistoricalByWatermark &&
+          !isHistoricalPreSessionBaseline &&
+          newlyArrived == null &&
+          item.amountSats > 0) {
+        newlyArrived = item;
       }
     }
+
+    // Persist acknowledgments + watermark durably BEFORE displaying the overlay
+    // (and silently for historical baselines) so force-kill/restarts NEVER replay!
+    if (allNewlySeenIds.isNotEmpty) {
+      _acknowledgedIncomingWatermarkUnix = maxSeenTimestampUnix;
+      try {
+        widget.facade.acknowledgeIncomingPayments(
+          paymentIds: allNewlySeenIds,
+          watermarkUnix: maxSeenTimestampUnix,
+        );
+      } on Object {
+        // Best-effort durable persistence; RAM set still blocks same-session replay.
+      }
+    }
+
     if (newlyArrived == null) return;
     final BuildContext? navContext =
         _navigatorKey.currentState?.overlay?.context ??
             (context.mounted ? context : _navigatorKey.currentContext);
     if (navContext == null || !navContext.mounted) return;
+
+    List<UserProfileModel> knownProfiles = const <UserProfileModel>[];
+    List<WalletContactItem> walletContacts = const <WalletContactItem>[];
+    try {
+      knownProfiles = widget.facade.loadKnownProfiles();
+      walletContacts = widget.facade.loadWalletContacts();
+    } on Object {
+      // Fall back cleanly if unavailable.
+    }
+    final ResolvedWalletCounterparty resolved = resolveWalletCounterparty(
+      newlyArrived,
+      knownProfiles: knownProfiles,
+      walletContacts: walletContacts,
+    );
+
     _celebrationDialogOpen = true;
     showPaymentReceivedCelebration(
       context: navContext,
       amountSats: newlyArrived.amountSats,
       snapshot: widget.facade.loadHomeSnapshot(),
-      senderLabel: newlyArrived.counterparty,
+      senderLabel: resolved.hasRealCounterparty ? resolved.displayName : null,
+      senderMemo: resolved.memo,
+      screenSecurity:
+          ScreenSecurityScope.readOf(context) ?? ScreenSecurityController.shared,
     ).whenComplete(() {
       _celebrationDialogOpen = false;
     });
@@ -3574,13 +3664,20 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
             : widget.facade.tryRequestReceiveInvoice(1000);
         final UserProfileModel slotProfile =
             widget.facade.loadOwnProfile(isShop: isShopSlot);
+        final List<UserProfileModel> knownProfiles =
+            widget.facade.loadKnownProfiles();
+        final List<WalletContactItem> walletContacts =
+            widget.facade.loadWalletContacts();
         return WalletTabBody(
           snapshot: snapshot,
           language: _language,
           lockCode: lockCode,
+          facade: widget.facade,
           activities: widget.facade.loadWalletActivities(),
           lastOperation: _lastWalletOperation,
           personalProfile: slotProfile,
+          knownProfiles: knownProfiles,
+          walletContacts: walletContacts,
           fallbackNotice: widget.facade.fallbackNotice,
           onDismissFallbackNotice: () => setState(() {
             widget.facade.clearFallbackNotice();
@@ -3595,10 +3692,27 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
               snapshot: snapshot,
               publicMerchantQrText: isShopSlot ? slotProfile.lud16 : null,
             );
+            final ResolvedWalletCounterparty resolved =
+                resolveWalletCounterparty(
+              tx,
+              knownProfiles: knownProfiles,
+              walletContacts: walletContacts,
+            );
             showWalletReceiptSheet(
               context: context,
               receipt: doc,
               facade: widget.facade,
+              matchedProfile: resolved.matchedProfile,
+              counterpartyDisplayName:
+                  resolved.hasRealCounterparty ? resolved.displayName : null,
+              counterpartyAddress: resolved.rawAddress,
+              memo: resolved.memo,
+              onViewProfile: resolved.matchedProfile == null
+                  ? null
+                  : () => _openPublicProfileSheet(
+                        context,
+                        resolved.matchedProfile!.pubkey,
+                      ),
             ).ignore();
           },
           onGoToBackupKit: () => _openSovereignBackupSheet(context, snapshot),
@@ -3640,6 +3754,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
                   _resetTownsquareHeader(animate: false);
                   setState(() {
                     widget.facade.lockAndWipeWebSession();
+                    _seenIncomingActivityIds.clear();
+                    _acknowledgedIncomingWatermarkUnix = 0;
                     _lastWalletOperation = null;
                     _marketQuery = '';
                     _marketSearchController.clear();

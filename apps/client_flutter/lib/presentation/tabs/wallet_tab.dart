@@ -17,9 +17,11 @@ import 'package:material_ui/material_ui.dart';
 import '../../application/app_runtime_facade.dart';
 import '../../l10n/app_strings.dart';
 import '../theme.dart';
+import '../widgets/blossom_image.dart';
 import '../widgets/empty_state_sticker.dart';
 import '../widgets/spark_network_badge.dart';
 import '../widgets/stift_icon.dart';
+import '../widgets/wallet_counterparty_resolver.dart';
 
 class WalletTabBody extends StatelessWidget {
   const WalletTabBody({
@@ -32,7 +34,10 @@ class WalletTabBody extends StatelessWidget {
     this.lastOperation,
     required this.onGoToBackupKit,
     required this.onOpenReceive,
+    this.facade,
     this.personalProfile,
+    this.knownProfiles = const <UserProfileModel>[],
+    this.walletContacts = const <WalletContactItem>[],
     this.onOpenContacts,
     this.onOpenProfiles,
     this.onOpenShopPos,
@@ -57,7 +62,10 @@ class WalletTabBody extends StatelessWidget {
   final WalletOperationResult? lastOperation;
   final VoidCallback onGoToBackupKit;
   final VoidCallback onOpenReceive;
+  final AppRuntimeFacade? facade;
   final UserProfileModel? personalProfile;
+  final List<UserProfileModel> knownProfiles;
+  final List<WalletContactItem> walletContacts;
   final VoidCallback? onOpenContacts;
   final VoidCallback? onOpenProfiles;
   final VoidCallback? onOpenShopPos;
@@ -144,16 +152,20 @@ class WalletTabBody extends StatelessWidget {
         physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsetsDirectional.fromSTEB(16, 10, 16, 116),
         children: <Widget>[
-          // 3 Unmistakable Non-Color-Dependent Wallet Network Badges (`DC-FC3-01`)
-          Align(
-            alignment: AlignmentDirectional.centerStart,
-            child: SparkNetworkBadge(
-              key: const Key('wallet_backend_mode_pill'),
-              walletBackendMode: snapshot.walletBackendMode,
-              language: language,
+          // Non-Color-Dependent Wallet Network Badge strictly on non-mainnet modes (`Sprint M` M3 / `A-P0-7`)
+          if (SparkNetworkBadge.shouldDisplay(
+            snapshot.walletBackendMode,
+          )) ...<Widget>[
+            Align(
+              alignment: AlignmentDirectional.centerStart,
+              child: SparkNetworkBadge(
+                key: const Key('wallet_backend_mode_pill'),
+                walletBackendMode: snapshot.walletBackendMode,
+                language: language,
+              ),
             ),
-          ),
-          const SizedBox(height: 6),
+            const SizedBox(height: 6),
+          ],
 
           // Honest Amber SSP Outage Banner (`DC-FC3-02` — strictly gated on unlocked live Spark!)
           if (showOutageBanner) ...<Widget>[
@@ -592,6 +604,14 @@ class WalletTabBody extends StatelessWidget {
               bool isFailed,
             }) badge = _activityStatusBadge(tx.status);
 
+            final ResolvedWalletCounterparty resolved =
+                resolveWalletCounterparty(
+              tx,
+              knownProfiles: knownProfiles,
+              walletContacts: walletContacts,
+            );
+            final UserProfileModel? matchedProfile = resolved.matchedProfile;
+
             final Color leadingBg = !badge.isSettled
                 ? badge.bg
                 : (tx.isIncoming
@@ -613,6 +633,126 @@ class WalletTabBody extends StatelessWidget {
                     ? KijijiTokens.statusPositiveInk
                     : KijijiTokens.inkPrimary);
 
+            final String rowTitle = (matchedProfile != null ||
+                    resolved.matchedContact != null)
+                ? resolved.displayName
+                : tx.title;
+            final String subtitlePrimary = (matchedProfile != null ||
+                    resolved.matchedContact != null)
+                ? (resolved.formattedAddress ?? tx.paymentMethodLabel)
+                : (resolved.formattedAddress ?? tx.counterparty);
+
+            Widget leadingWidget;
+            if (matchedProfile != null) {
+              final String initial = matchedProfile.displayName.trim().isNotEmpty
+                  ? matchedProfile.displayName.trim().substring(0, 1).toUpperCase()
+                  : '?';
+              final Widget initialFallback = Center(
+                child: Text(
+                  initial,
+                  style: const TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w800,
+                    color: KijijiTokens.surfaceEspresso,
+                  ),
+                ),
+              );
+              final bool allowPublicAvatar =
+                  matchedProfile.syncProfileToPublicNostr ||
+                      (facade?.showInternationalImages ?? false);
+              final String rawAvatarUrl =
+                  (matchedProfile.pictureUrl ?? '').trim();
+              final Widget avatarCore = matchedProfile.pictureBytes != null
+                  ? Image.memory(
+                      matchedProfile.pictureBytes!,
+                      width: 38,
+                      height: 38,
+                      fit: BoxFit.cover,
+                      gaplessPlayback: true,
+                    )
+                  : (matchedProfile.pictureAssetPath != null &&
+                          matchedProfile.pictureAssetPath!.trim().isNotEmpty)
+                      ? Image.asset(
+                          matchedProfile.pictureAssetPath!,
+                          width: 38,
+                          height: 38,
+                          fit: BoxFit.cover,
+                          errorBuilder: (_, __, ___) => initialFallback,
+                        )
+                      : (facade != null && rawAvatarUrl.isNotEmpty
+                          ? KijijiBlossomImage(
+                              key: Key('wallet_activity_network_avatar_${tx.id}'),
+                              facade: facade!,
+                              imageUrl: rawAvatarUrl,
+                              allowPublicHttps: allowPublicAvatar,
+                              allowedBlossomOriginUrl:
+                                  facade!.activeBlossomOriginUrl,
+                              privateCommunityHosts:
+                                  facade!.privateCommunityHosts,
+                              width: 38,
+                              height: 38,
+                              fit: BoxFit.cover,
+                              fallbackBuilder: (_) => initialFallback,
+                            )
+                          : initialFallback);
+
+              leadingWidget = SizedBox(
+                key: Key('wallet_activity_avatar_${tx.id}'),
+                width: 40,
+                height: 40,
+                child: Stack(
+                  clipBehavior: Clip.none,
+                  children: <Widget>[
+                    ClipOval(
+                      child: Container(
+                        width: 38,
+                        height: 38,
+                        color: KijijiTokens.surfaceSunGold,
+                        child: avatarCore,
+                      ),
+                    ),
+                    PositionedDirectional(
+                      end: -1,
+                      bottom: -1,
+                      child: Container(
+                        width: 16,
+                        height: 16,
+                        decoration: BoxDecoration(
+                          color: leadingBg,
+                          shape: BoxShape.circle,
+                          border: Border.all(
+                            color: KijijiTokens.surfaceCardWhite,
+                            width: 1.5,
+                          ),
+                        ),
+                        child: Center(
+                          child: KijijiStiftIcon(
+                            leadingIcon,
+                            size: 10,
+                            color: leadingFg,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            } else {
+              leadingWidget = Container(
+                width: 38,
+                height: 38,
+                decoration: BoxDecoration(
+                  color: leadingBg,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: KijijiStiftIcon(
+                  leadingIcon,
+                  size: 18,
+                  color: leadingFg,
+                ),
+              );
+            }
+
             return Padding(
               padding: const EdgeInsets.only(bottom: 10),
               child: BorderlessCard(
@@ -630,26 +770,14 @@ class WalletTabBody extends StatelessWidget {
                     ),
                     child: Row(
                       children: <Widget>[
-                        Container(
-                          width: 38,
-                          height: 38,
-                          decoration: BoxDecoration(
-                            color: leadingBg,
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                          child: KijijiStiftIcon(
-                            leadingIcon,
-                            size: 18,
-                            color: leadingFg,
-                          ),
-                        ),
+                        leadingWidget,
                         const SizedBox(width: 12),
                         Expanded(
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: <Widget>[
                               Text(
-                                tx.title,
+                                rowTitle,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: const TextStyle(
@@ -659,7 +787,7 @@ class WalletTabBody extends StatelessWidget {
                                 ),
                               ),
                               Text(
-                                '${tx.counterparty} · ${tx.timestampLabel}',
+                                '$subtitlePrimary · ${tx.timestampLabel}',
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: const TextStyle(
@@ -667,6 +795,20 @@ class WalletTabBody extends StatelessWidget {
                                   color: KijijiTokens.inkSecondary,
                                 ),
                               ),
+                              if (resolved.memo != null) ...<Widget>[
+                                const SizedBox(height: 2),
+                                Text(
+                                  '“${resolved.memo!}”',
+                                  key: Key('wallet_activity_memo_${tx.id}'),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 11.5,
+                                    fontStyle: FontStyle.italic,
+                                    color: KijijiTokens.inkMuted,
+                                  ),
+                                ),
+                              ],
                               // Minimal Activity Badges (`ARCH-M2S3-001` §4.2):
                               // Omit noisy `Settled` pill; render crisp badges ONLY for Pending Verification & Failed!
                               if (!badge.isSettled) ...<Widget>[

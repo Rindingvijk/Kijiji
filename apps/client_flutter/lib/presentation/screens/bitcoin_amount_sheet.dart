@@ -2107,16 +2107,20 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
-        // Non-Color-Dependent Wallet Network Badge on ALL Send/Receive/Zap sheets (`DC-FC3-01`)
-        Align(
-          alignment: AlignmentDirectional.centerStart,
-          child: SparkNetworkBadge(
-            key: const Key('amount_sheet_network_badge'),
-            walletBackendMode: widget.snapshot.walletBackendMode,
-            language: _lang,
+        // Non-Color-Dependent Wallet Network Badge strictly for non-mainnet modes (`Sprint M` M3 / `A-P0-7`)
+        if (SparkNetworkBadge.shouldDisplay(
+          widget.snapshot.walletBackendMode,
+        )) ...<Widget>[
+          Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: SparkNetworkBadge(
+              key: const Key('amount_sheet_network_badge'),
+              walletBackendMode: widget.snapshot.walletBackendMode,
+              language: _lang,
+            ),
           ),
-        ),
-        const SizedBox(height: 6),
+          const SizedBox(height: 6),
+        ],
         if (isReceive && !isDirectDmRequest) ...<Widget>[
           _buildReceiveModeToggle(),
           const SizedBox(height: 12),

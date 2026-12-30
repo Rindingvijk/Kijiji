@@ -151,6 +151,12 @@ pub struct WalletActivityRecord {
     pub amount_sats: u64,
     pub status: PaymentStatus,
     pub timestamp_unix: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counterparty_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counterparty_pubkey: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memo: Option<String>,
 }
 
 pub trait WalletPaymentPort: Send + Sync {

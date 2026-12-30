@@ -363,16 +363,20 @@ class _Nip57ZapSheetState extends State<Nip57ZapSheet> {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
-          // Non-Color-Dependent Wallet Network Badge (`DC-FC3-01`)
-          Align(
-            alignment: AlignmentDirectional.centerStart,
-            child: SparkNetworkBadge(
-              key: const Key('zap_sheet_network_badge'),
-              walletBackendMode: widget.snapshot.walletBackendMode,
-              language: lang,
+          // Non-Color-Dependent Wallet Network Badge strictly for non-mainnet modes (`Sprint M` M3 / `A-P0-7`)
+          if (SparkNetworkBadge.shouldDisplay(
+            widget.snapshot.walletBackendMode,
+          )) ...<Widget>[
+            Align(
+              alignment: AlignmentDirectional.centerStart,
+              child: SparkNetworkBadge(
+                key: const Key('zap_sheet_network_badge'),
+                walletBackendMode: widget.snapshot.walletBackendMode,
+                language: lang,
+              ),
             ),
-          ),
-          const SizedBox(height: 10),
+            const SizedBox(height: 10),
+          ],
 
           if (isOutagePaused) ...<Widget>[
             Semantics(

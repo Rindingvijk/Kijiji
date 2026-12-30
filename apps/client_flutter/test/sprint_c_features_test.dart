@@ -310,7 +310,7 @@ void main() {
           findsOneWidget,
         );
 
-        // 3. live_spark_mainnet -> visible Bitcoin Mainnet badge (`DC-FC3-01`)
+        // 3. live_spark_mainnet -> hides network pill on Mainnet for clean UX (`Sprint M` M3)
         final FakeAppRuntimeFacade mainnetFacade = FakeAppRuntimeFacade(
           walletBackupState: WalletBackupState.active,
           walletBackendMode: 'live_spark_mainnet',
@@ -327,9 +327,9 @@ void main() {
         await tester.pumpAndSettle();
         expect(
           find.byKey(const Key('wallet_backend_mode_pill')),
-          findsOneWidget,
+          findsNothing,
         );
-        expect(find.text('Bitcoin Mainnet'), findsOneWidget);
+        expect(find.text('Bitcoin Mainnet'), findsNothing);
         expect(tester.takeException(), isNull);
       },
     );

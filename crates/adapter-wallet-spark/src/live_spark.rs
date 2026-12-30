@@ -27,6 +27,7 @@ use core_protocol_engine::commerce::require_wallet_backup_active;
 use core_protocol_engine::{
     commerce::{is_dust_exit_warning, validate_l1_address_network, validate_lnurl_endpoint_https},
     handles_and_profiles::{has_forbidden_control_or_bidi, is_canonical_hex64},
+    nip57::parse_bolt11_for_nip57_for_network,
     ssrf::is_valid_public_fqdn,
 };
 #[cfg(feature = "live-spark-mainnet")]
@@ -34,8 +35,8 @@ use core_types::DEFAULT_PLATFORM_LNURL_DOMAIN;
 #[cfg(any(test, feature = "live-spark-sdk"))]
 use core_types::WalletBackupState;
 use core_types::{
-    BitcoinNetwork, DomainError, ErrorCode, PaymentStatus, ProfileSlot, L1_DUST_MIN_SATS,
-    L1_EXIT_FEE_RATIO_WARN_BPS, PAYMENT_DUPLICATE_WINDOW_SECONDS,
+    BitcoinNetwork, DomainError, ErrorCode, NostrEventEnvelope, PaymentStatus, ProfileSlot,
+    L1_DUST_MIN_SATS, L1_EXIT_FEE_RATIO_WARN_BPS, PAYMENT_DUPLICATE_WINDOW_SECONDS,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -65,6 +66,205 @@ pub const fn payment_idempotency_storage_key(slot: ProfileSlot) -> &'static str 
         ProfileSlot::Personal => PAYMENT_IDEMPOTENCY_PERSONAL_KEY,
         ProfileSlot::Shop => PAYMENT_IDEMPOTENCY_SHOP_KEY,
     }
+}
+
+/// Maximum displayed character count for a sanitized payment memo (`Sprint M4`).
+pub const MAX_PAYMENT_MEMO_CHARS: usize = 140;
+
+#[must_use]
+fn is_unicode_bidi_override(c: char) -> bool {
+    matches!(
+        c,
+        '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{061C}'
+    )
+}
+
+/// Sanitizes an untrusted payment memo / description / sender comment (`Sprint M4`, `LOW-SM-03`):
+/// - Strips control characters, Unicode BiDi override codepoints, and HTML angle brackets (`<`, `>`).
+/// - Collapses whitespace runs to single ASCII spaces and trims.
+/// - Rejects empty strings, raw JSON payloads (`{...}` / `[...]`), and generic boilerplate
+///   (`"Kijiji"`, `"Kijiji payment"`, `"Community Bitcoin Payment"`).
+/// - Caps output strictly at `140` Unicode scalar values.
+#[must_use]
+pub fn sanitize_payment_memo(raw: &str) -> Option<String> {
+    let mut collapsed = String::with_capacity(raw.len().min(MAX_PAYMENT_MEMO_CHARS));
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if is_unicode_bidi_override(ch) || matches!(ch, '<' | '>') {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_space {
+                collapsed.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        collapsed.push(ch);
+        prev_space = false;
+    }
+    let trimmed = collapsed.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('{')
+        || trimmed.starts_with('[')
+        || trimmed.eq_ignore_ascii_case("kijiji")
+        || trimmed.eq_ignore_ascii_case("kijiji payment")
+        || trimmed.eq_ignore_ascii_case("community bitcoin payment")
+    {
+        return None;
+    }
+    let capped: String = trimmed.chars().take(MAX_PAYMENT_MEMO_CHARS).collect();
+    let final_trimmed = capped.trim();
+    if final_trimmed.is_empty() {
+        None
+    } else {
+        Some(final_trimmed.to_string())
+    }
+}
+
+/// Cryptographically verifies a JSON-encoded `NIP-57` `kind: 9734` Zap Request and extracts
+/// `(sender_pubkey_hex64, sanitized_content_memo)` (`Sprint M4`, `SEC-SM-01`):
+/// 1. Parses `zap_request_json` strictly as [`NostrEventEnvelope`] and asserts `kind == 9734`
+///    and canonical lowercase 64-hex `pubkey`.
+/// 2. Enforces `verify_sig(&envelope)` (caller MUST verify canonical NIP-01 `id` + BIP-340
+///    Schnorr signature via `core_custody::verify_nostr_event_signature`).
+/// 3. Enforces `p`-tag recipient binding (`t.len() >= 2 && t[0] == "p" && t[1].eq_ignore_ascii_case(own_slot_pubkey_hex64)`),
+///    preventing cross-recipient replay of a third party's genuine public zap.
+/// 4. Parses `bolt11_invoice` strictly on `network` (`parse_bolt11_for_nip57_for_network` —
+///    full Bech32 checksum + network HRP + exact single-occurrence 32-byte `h` tag) and requires
+///    `sha256(zap_request_json.as_bytes()) == bolt11.description_hash`.
+///
+/// Fails closed to `(None, None)` on ANY mismatch or malformed input.
+#[must_use]
+pub fn extract_nip57_zap_sender_and_content<F>(
+    zap_request_json: &str,
+    own_slot_pubkey_hex64: &str,
+    bolt11_invoice: &str,
+    network: BitcoinNetwork,
+    verify_sig: &F,
+) -> (Option<String>, Option<String>)
+where
+    F: Fn(&NostrEventEnvelope) -> bool + ?Sized,
+{
+    if !is_canonical_hex64(own_slot_pubkey_hex64) {
+        return (None, None);
+    }
+    let trimmed_inv = bolt11_invoice.trim();
+    if trimmed_inv.is_empty() {
+        return (None, None);
+    }
+    let Ok(envelope) = serde_json::from_str::<NostrEventEnvelope>(zap_request_json) else {
+        return (None, None);
+    };
+    if envelope.kind != 9734 || !is_canonical_hex64(&envelope.pubkey) {
+        return (None, None);
+    }
+    if !verify_sig(&envelope) {
+        return (None, None);
+    }
+    let has_matching_recipient = envelope.tags.iter().any(|t| {
+        t.len() >= 2 && t[0] == "p" && t[1].eq_ignore_ascii_case(own_slot_pubkey_hex64)
+    });
+    if !has_matching_recipient {
+        return (None, None);
+    }
+    let Ok(parsed_inv) =
+        parse_bolt11_for_nip57_for_network(trimmed_inv, network, "sec-sm-01-bolt11")
+    else {
+        return (None, None);
+    };
+    let expected_h_hex = hex::encode(Sha256::digest(zap_request_json.as_bytes()));
+    if !parsed_inv
+        .description_hash_hex
+        .eq_ignore_ascii_case(&expected_h_hex)
+    {
+        return (None, None);
+    }
+    (
+        Some(envelope.pubkey),
+        sanitize_payment_memo(&envelope.content),
+    )
+}
+
+/// Cryptographically verifies a JSON-encoded `NIP-57` `kind: 9735` Zap Receipt's
+/// `["description", "<kind_9734_json>"]` tag into `(sender_pubkey_hex64, sanitized_content_memo)`
+/// (`Sprint M4`, `SEC-SM-01`):
+/// 1. Parses the outer receipt strictly as [`NostrEventEnvelope`], asserts `kind == 9735` and
+///    canonical lowercase 64-hex `pubkey`, and verifies `verify_sig(&outer)`.
+/// 2. If any `["bolt11", ...]` tag is present on the receipt, requires exact case-insensitive
+///    match with `bolt11_invoice`.
+/// 3. Requires exactly one `["description", "<json>"]` tag and delegates full inner `kind: 9734`
+///    + BIP-340 + `p`-tag + BOLT11 `h`-tag verification to [`extract_nip57_zap_sender_and_content`].
+#[must_use]
+pub fn extract_nip57_from_zap_receipt<F>(
+    zap_receipt_json: &str,
+    own_slot_pubkey_hex64: &str,
+    bolt11_invoice: &str,
+    network: BitcoinNetwork,
+    verify_sig: &F,
+) -> (Option<String>, Option<String>)
+where
+    F: Fn(&NostrEventEnvelope) -> bool + ?Sized,
+{
+    let trimmed_inv = bolt11_invoice.trim();
+    if trimmed_inv.is_empty() {
+        return (None, None);
+    }
+    let Ok(outer) = serde_json::from_str::<NostrEventEnvelope>(zap_receipt_json) else {
+        return (None, None);
+    };
+    if outer.kind != 9735 || !is_canonical_hex64(&outer.pubkey) {
+        return (None, None);
+    }
+    if !verify_sig(&outer) {
+        return (None, None);
+    }
+    for tag in &outer.tags {
+        if tag.len() >= 2
+            && tag[0] == "bolt11"
+            && !tag[1].trim().eq_ignore_ascii_case(trimmed_inv)
+        {
+            return (None, None);
+        }
+    }
+    let mut desc_iter = outer
+        .tags
+        .iter()
+        .filter(|t| t.len() >= 2 && t[0] == "description")
+        .map(|t| t[1].as_str());
+    let Some(inner_json) = desc_iter.next() else {
+        return (None, None);
+    };
+    if desc_iter.next().is_some() {
+        return (None, None);
+    }
+    extract_nip57_zap_sender_and_content(
+        inner_json,
+        own_slot_pubkey_hex64,
+        trimmed_inv,
+        network,
+        verify_sig,
+    )
+}
+
+/// Validates a printable non-whitespace ASCII on-chain/Spark address (`1..=128` bytes, `Sprint M4`).
+#[must_use]
+pub fn sanitize_counterparty_address(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || !trimmed.bytes().all(|b| (0x21..=0x7E).contains(&b))
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
 }
 
 /// Strictly validates a custom Spark `lnurl_domain` (`ADR-0003` §4.1 #2 Rev-2, `SEC-FC-08`):
@@ -192,6 +392,16 @@ impl TryFrom<BitcoinNetwork> for LiveSparkNetwork {
                 "spark-network",
             )
             .with_detail("unsupported Spark network; use Regtest in Staging")),
+        }
+    }
+}
+
+impl From<LiveSparkNetwork> for BitcoinNetwork {
+    fn from(net: LiveSparkNetwork) -> Self {
+        match net {
+            LiveSparkNetwork::Regtest => BitcoinNetwork::Regtest,
+            #[cfg(feature = "live-spark-mainnet")]
+            LiveSparkNetwork::Mainnet => BitcoinNetwork::Mainnet,
         }
     }
 }
@@ -1774,6 +1984,119 @@ mod sdk_bridge {
         Ok(config)
     }
 
+    /// Extracts `(counterparty_address, counterparty_pubkey, memo)` strictly from Bitcoin-only
+    /// `breez_sdk_spark::Payment` details (`Sprint M4`, `SEC-SM-01`), enforcing full cryptographic
+    /// verification (`kind: 9735`/`9734` BIP-340 sig + `p`-tag recipient binding + BOLT11 `h`
+    /// `description_hash` binding) on incoming NIP-57 Zaps and stripping BiDi/control/`<`/`>` chars.
+    pub fn extract_payment_counterparty_and_memo<F>(
+        payment: &breez_sdk_spark::Payment,
+        own_slot_pubkey_hex64: &str,
+        network: BitcoinNetwork,
+        verify_sig: &F,
+    ) -> (Option<String>, Option<String>, Option<String>)
+    where
+        F: Fn(&NostrEventEnvelope) -> bool + ?Sized,
+    {
+        match payment.details.as_ref() {
+            Some(breez_sdk_spark::PaymentDetails::Lightning {
+                description,
+                invoice,
+                lnurl_pay_info,
+                lnurl_receive_metadata,
+                ..
+            }) => {
+                let mut counterparty_address: Option<String> = None;
+                let mut counterparty_pubkey: Option<String> = None;
+                let mut memo: Option<String> = None;
+
+                if let Some(info) = lnurl_pay_info {
+                    counterparty_address = info
+                        .ln_address
+                        .as_deref()
+                        .and_then(|raw| validate_lud16_format(raw, "extract-meta").ok())
+                        .or_else(|| {
+                            info.domain.as_deref().and_then(|d| {
+                                let lower = d.trim().to_ascii_lowercase();
+                                is_valid_public_fqdn(&lower).then_some(lower)
+                            })
+                        });
+                    memo = info
+                        .comment
+                        .as_deref()
+                        .and_then(sanitize_payment_memo)
+                        .or_else(|| {
+                            info.extract_description()
+                                .as_deref()
+                                .and_then(sanitize_payment_memo)
+                        })
+                        .or_else(|| description.as_deref().and_then(sanitize_payment_memo));
+                }
+
+                if let Some(meta) = lnurl_receive_metadata {
+                    let verified_zap = meta
+                        .nostr_zap_request
+                        .as_deref()
+                        .map(|req| {
+                            extract_nip57_zap_sender_and_content(
+                                req,
+                                own_slot_pubkey_hex64,
+                                invoice,
+                                network,
+                                verify_sig,
+                            )
+                        })
+                        .filter(|(pk, _)| pk.is_some())
+                        .or_else(|| {
+                            meta.nostr_zap_receipt.as_deref().map(|rcpt| {
+                                extract_nip57_from_zap_receipt(
+                                    rcpt,
+                                    own_slot_pubkey_hex64,
+                                    invoice,
+                                    network,
+                                    verify_sig,
+                                )
+                            })
+                        })
+                        .unwrap_or((None, None));
+                    counterparty_pubkey = verified_zap.0;
+                    let zap_memo = verified_zap.1;
+                    if memo.is_none() {
+                        memo = meta
+                            .sender_comment
+                            .as_deref()
+                            .and_then(sanitize_payment_memo)
+                            .or(zap_memo)
+                            .or_else(|| description.as_deref().and_then(sanitize_payment_memo));
+                    }
+                }
+
+                if memo.is_none() && lnurl_pay_info.is_none() && lnurl_receive_metadata.is_none() {
+                    memo = description.as_deref().and_then(sanitize_payment_memo);
+                }
+
+                (counterparty_address, counterparty_pubkey, memo)
+            }
+            Some(breez_sdk_spark::PaymentDetails::Spark {
+                invoice_details, ..
+            }) => {
+                let memo = invoice_details
+                    .as_ref()
+                    .and_then(|d| d.description.as_deref())
+                    .and_then(sanitize_payment_memo);
+                (None, None, memo)
+            }
+            Some(breez_sdk_spark::PaymentDetails::Withdraw {
+                destination_address,
+                ..
+            }) => (
+                sanitize_counterparty_address(destination_address),
+                None,
+                None,
+            ),
+            _ => (None, None, None),
+        }
+    }
+
     /// Extracts `(rail, estimated_fee_sats, fee_is_upper_bound_estimate)` strictly from a
     /// Bitcoin-only `PrepareSendPaymentResponse` (`SEC-FC-06`; fails closed on `Token`/cross-chain).
     pub fn extract_prepare_fee_and_rail(
@@ -2397,10 +2720,15 @@ mod sdk_bridge {
         /// `CR-FC-B4`). Enforces Decision A2 `Active`, runs `sdk.sync_wallet()` FIRST (failing closed
         /// with `WalletSspUnreachable` on `last_sync_error`), and filters every payment through
         /// `reject_non_bitcoin_payment` so zero token/conversion entries cross `WalletPaymentPort`.
-        pub fn sync_balance_and_payments(
+        pub fn sync_balance_and_payments<F>(
             &self,
+            own_slot_pubkey_hex64: &str,
+            verify_zap_sig: F,
             trace_id: &str,
-        ) -> Result<LiveSparkBalanceSnapshot, DomainError> {
+        ) -> Result<LiveSparkBalanceSnapshot, DomainError>
+        where
+            F: Fn(&NostrEventEnvelope) -> bool,
+        {
             {
                 let guard = self.state.lock().map_err(|_| {
                     DomainError::new(ErrorCode::KeystoreUnavailable, MODULE_BOUNDARY, trace_id)
@@ -2478,6 +2806,14 @@ mod sdk_bridge {
                     _ => "Bitcoin Payment",
                 }
                 .to_string();
+                let bitcoin_network = BitcoinNetwork::from(self.config.network);
+                let (counterparty_address, counterparty_pubkey, memo) =
+                    extract_payment_counterparty_and_memo(
+                        &payment,
+                        own_slot_pubkey_hex64,
+                        bitcoin_network,
+                        &verify_zap_sig,
+                    );
                 activities.push(WalletActivityRecord {
                     idempotency_key: payment.id,
                     direction,
@@ -2485,6 +2821,9 @@ mod sdk_bridge {
                     amount_sats,
                     status,
                     timestamp_unix: i64::try_from(payment.timestamp).unwrap_or(0),
+                    counterparty_address,
+                    counterparty_pubkey,
+                    memo,
                 });
             }
 
@@ -3032,6 +3371,19 @@ mod sdk_bridge {
             }
         }
 
+        /// Returns the live SDK `payment.id` recorded for `idempotency_key` in the per-slot
+        /// idempotency store, if known (`Sprint M4` outgoing counterparty metadata indexing).
+        #[must_use]
+        pub fn recorded_payment_id_for_key(&self, idempotency_key: &str) -> Option<String> {
+            let key = idempotency_key.trim();
+            self.state.lock().ok().and_then(|g| {
+                g.idempotency_store
+                    .lookup(key)
+                    .map(|r| r.payment_uuid.clone())
+                    .filter(|id| !id.is_empty())
+            })
+        }
+
         /// Extracts newly received signed `NIP-57` `kind: 9735` Zap Receipts from completed
         /// incoming Spark Lightning payments with bounded RAM dedup (`ARCH-M2S3-001` §1.3 #6).
         pub fn drain_received_zap_receipts(
@@ -3353,9 +3705,10 @@ mod sdk_bridge {
 pub use core_ports::LiveSparkBalanceSnapshot;
 #[cfg(feature = "live-spark-sdk")]
 pub use sdk_bridge::{
-    build_bitcoin_only_spark_config, extract_prepare_fee_and_rail, map_sdk_payment_status,
-    reject_non_bitcoin_payment, reject_non_bitcoin_prepare_response,
-    verify_prepare_rail_and_amount, verify_settled_payment_integrity, LiveSparkWalletAdapter,
+    build_bitcoin_only_spark_config, extract_payment_counterparty_and_memo,
+    extract_prepare_fee_and_rail, map_sdk_payment_status, reject_non_bitcoin_payment,
+    reject_non_bitcoin_prepare_response, verify_prepare_rail_and_amount,
+    verify_settled_payment_integrity, LiveSparkWalletAdapter,
 };
 
 #[cfg(test)]
@@ -4955,5 +5308,606 @@ mod tests {
                     if err.code == ErrorCode::WalletSspUnreachable
             ));
         }
+
+        #[test]
+        fn sprint_m4_extract_payment_counterparty_and_memo_covers_lnurl_zap_spark_and_withdraw() {
+            use core_protocol_engine::nip57::encode_deterministic_bolt11_for_nip57_for_network;
+
+            let sender_pk = "a".repeat(64);
+            let own_pk = "b".repeat(64);
+            let other_pk = "c".repeat(64);
+            let lnurl_srv_pk = "d".repeat(64);
+            let valid_sig = "e".repeat(128);
+            let forged_sig = "f".repeat(128);
+
+            let make_test_envelope = |pubkey: &str,
+                                      kind: u16,
+                                      tags: Vec<Vec<String>>,
+                                      content: &str,
+                                      sig: &str| {
+                let created_at = 1_767_200_000i64;
+                let serialized =
+                    serde_json::json!([0, pubkey, created_at, kind, tags, content]).to_string();
+                let id = hex::encode(Sha256::digest(serialized.as_bytes()));
+                NostrEventEnvelope {
+                    id,
+                    pubkey: pubkey.to_string(),
+                    created_at,
+                    kind,
+                    tags,
+                    content: content.to_string(),
+                    sig: sig.to_string(),
+                }
+            };
+            // Deterministic verifier checking canonical NIP-01 id SHA-256 + expected signature token
+            // (real k256 BIP-340 Schnorr verification is tested end-to-end in `app-runtime`!).
+            let verify_test_sig = |ev: &NostrEventEnvelope| -> bool {
+                let serialized = serde_json::json!([
+                    0,
+                    ev.pubkey,
+                    ev.created_at,
+                    ev.kind,
+                    ev.tags,
+                    ev.content
+                ])
+                .to_string();
+                let expected_id = hex::encode(Sha256::digest(serialized.as_bytes()));
+                ev.id == expected_id && ev.sig == valid_sig
+            };
+
+            let make_bolt11_for_json = |json_str: &str| -> String {
+                let desc_hash: [u8; 32] = Sha256::digest(json_str.as_bytes()).into();
+                encode_deterministic_bolt11_for_nip57_for_network(
+                    BitcoinNetwork::Regtest,
+                    Some(2_100_000),
+                    1_767_200_000,
+                    3_600,
+                    &[0x11u8; 32],
+                    &desc_hash,
+                    &[0x22u8; 65],
+                )
+            };
+
+            let make_payment = |details: Option<breez_sdk_spark::PaymentDetails>| {
+                breez_sdk_spark::Payment {
+                    id: "pay-m4-1".to_string(),
+                    payment_type: breez_sdk_spark::PaymentType::Receive,
+                    status: breez_sdk_spark::PaymentStatus::Completed,
+                    amount: 2_100,
+                    fees: 0,
+                    timestamp: 1_767_200_000,
+                    method: breez_sdk_spark::PaymentMethod::Lightning,
+                    details,
+                    conversion_details: None,
+                }
+            };
+            let dummy_htlc = breez_sdk_spark::SparkHtlcDetails {
+                payment_hash: "11".repeat(32),
+                preimage: None,
+                expiry_time: 1_767_203_600,
+                status: breez_sdk_spark::SparkHtlcStatus::PreimageShared,
+            };
+
+            // 1. Outgoing LNURL Pay with ln_address + comment (with BiDi, control, `<`/`>` stripped!)
+            let lnurl_out = make_payment(Some(breez_sdk_spark::PaymentDetails::Lightning {
+                description: Some("Kijiji payment".to_string()),
+                invoice: "lnbcrt1test".to_string(),
+                destination_pubkey: "02".repeat(33),
+                htlc_details: dummy_htlc.clone(),
+                lnurl_pay_info: Some(breez_sdk_spark::LnurlPayInfo {
+                    ln_address: Some("Alice@GetKijiji.com".to_string()),
+                    comment: Some("Fresh \u{202E}<b>produce</b>\n  today!".to_string()),
+                    domain: Some("getkijiji.com".to_string()),
+                    metadata: None,
+                    processed_success_action: None,
+                    raw_success_action: None,
+                }),
+                lnurl_withdraw_info: None,
+                lnurl_receive_metadata: None,
+                conversion_info: None,
+            }));
+            assert_eq!(
+                extract_payment_counterparty_and_memo(
+                    &lnurl_out,
+                    &own_pk,
+                    BitcoinNetwork::Regtest,
+                    &verify_test_sig,
+                ),
+                (
+                    Some("alice@getkijiji.com".to_string()),
+                    None,
+                    Some("Fresh bproduce/b today!".to_string()),
+                )
+            );
+
+            // 2. Outgoing LNURL Pay falling back to domain + metadata text/plain
+            let lnurl_domain_fallback =
+                make_payment(Some(breez_sdk_spark::PaymentDetails::Lightning {
+                    description: Some("{\"raw\":\"json\"}".to_string()),
+                    invoice: "lnbcrt1test".to_string(),
+                    destination_pubkey: "02".repeat(33),
+                    htlc_details: dummy_htlc.clone(),
+                    lnurl_pay_info: Some(breez_sdk_spark::LnurlPayInfo {
+                        ln_address: None,
+                        comment: None,
+                        domain: Some("shop.coop-town.org".to_string()),
+                        metadata: Some(
+                            serde_json::json!([["text/plain", "Coffee & Pastry"]]).to_string(),
+                        ),
+                        processed_success_action: None,
+                        raw_success_action: None,
+                    }),
+                    lnurl_withdraw_info: None,
+                    lnurl_receive_metadata: None,
+                    conversion_info: None,
+                }));
+            assert_eq!(
+                extract_payment_counterparty_and_memo(
+                    &lnurl_domain_fallback,
+                    &own_pk,
+                    BitcoinNetwork::Regtest,
+                    &verify_test_sig,
+                ),
+                (
+                    Some("shop.coop-town.org".to_string()),
+                    None,
+                    Some("Coffee & Pastry".to_string()),
+                )
+            );
+
+            // 3. Valid Incoming NIP-57 Zap Request (verified kind:9734 + p-tag + BOLT11 h-tag)
+            let valid_zap_req = make_test_envelope(
+                &sender_pk,
+                9734,
+                vec![vec!["p".to_string(), own_pk.clone()]],
+                "Great community post!",
+                &valid_sig,
+            );
+            let zap_req_json = serde_json::to_string(&valid_zap_req).unwrap();
+            let valid_bolt11 = make_bolt11_for_json(&zap_req_json);
+            let zap_in = make_payment(Some(breez_sdk_spark::PaymentDetails::Lightning {
+                description: Some("{\"kind\":9734}".to_string()),
+                invoice: valid_bolt11.clone(),
+                destination_pubkey: "02".repeat(33),
+                htlc_details: dummy_htlc.clone(),
+                lnurl_pay_info: None,
+                lnurl_withdraw_info: None,
+                lnurl_receive_metadata: Some(breez_sdk_spark::LnurlReceiveMetadata {
+                    nostr_zap_request: Some(zap_req_json.clone()),
+                    nostr_zap_receipt: None,
+                    sender_comment: None,
+                    lightning_address: Some("member1@getkijiji.com".to_string()),
+                }),
+                conversion_info: None,
+            }));
+            assert_eq!(
+                extract_payment_counterparty_and_memo(
+                    &zap_in,
+                    &own_pk,
+                    BitcoinNetwork::Regtest,
+                    &verify_test_sig,
+                ),
+                (
+                    None,
+                    Some(sender_pk.clone()),
+                    Some("Great community post!".to_string()),
+                )
+            );
+
+            // 4. Valid Incoming Zap Receipt fallback (kind:9735 wrapping verified 9734) + sender_comment priority
+            let valid_zap_rcpt = make_test_envelope(
+                &lnurl_srv_pk,
+                9735,
+                vec![
+                    vec!["p".to_string(), own_pk.clone()],
+                    vec!["bolt11".to_string(), valid_bolt11.clone()],
+                    vec!["description".to_string(), zap_req_json.clone()],
+                ],
+                "",
+                &valid_sig,
+            );
+            let zap_rcpt_json = serde_json::to_string(&valid_zap_rcpt).unwrap();
+            let zap_rcpt_in = make_payment(Some(breez_sdk_spark::PaymentDetails::Lightning {
+                description: Some("Kijiji".to_string()),
+                invoice: valid_bolt11.clone(),
+                destination_pubkey: "02".repeat(33),
+                htlc_details: dummy_htlc.clone(),
+                lnurl_pay_info: None,
+                lnurl_withdraw_info: None,
+                lnurl_receive_metadata: Some(breez_sdk_spark::LnurlReceiveMetadata {
+                    nostr_zap_request: None,
+                    nostr_zap_receipt: Some(zap_rcpt_json),
+                    sender_comment: Some("From neighbor Alex".to_string()),
+                    lightning_address: None,
+                }),
+                conversion_info: None,
+            }));
+            assert_eq!(
+                extract_payment_counterparty_and_memo(
+                    &zap_rcpt_in,
+                    &own_pk,
+                    BitcoinNetwork::Regtest,
+                    &verify_test_sig,
+                ),
+                (
+                    None,
+                    Some(sender_pk.clone()),
+                    Some("From neighbor Alex".to_string()),
+                )
+            );
+
+            // 5. SEC-SM-01 fail-closed checks: forged sig / wrong p-tag / wrong BOLT11 h-tag ->
+            //    counterparty_pubkey == None & zap content stripped (while separate sender_comment stays unauthenticated)!
+            let forged_zap = make_test_envelope(
+                &sender_pk,
+                9734,
+                vec![vec!["p".to_string(), own_pk.clone()]],
+                "Spoofed admin message",
+                &forged_sig,
+            );
+            let forged_json = serde_json::to_string(&forged_zap).unwrap();
+            let forged_inv = make_bolt11_for_json(&forged_json);
+            let forged_in = make_payment(Some(breez_sdk_spark::PaymentDetails::Lightning {
+                description: Some("{\"kind\":9734}".to_string()),
+                invoice: forged_inv,
+                destination_pubkey: "02".repeat(33),
+                htlc_details: dummy_htlc.clone(),
+                lnurl_pay_info: None,
+                lnurl_withdraw_info: None,
+                lnurl_receive_metadata: Some(breez_sdk_spark::LnurlReceiveMetadata {
+                    nostr_zap_request: Some(forged_json),
+                    nostr_zap_receipt: None,
+                    sender_comment: Some("Plain LNURL note".to_string()),
+                    lightning_address: None,
+                }),
+                conversion_info: None,
+            }));
+            assert_eq!(
+                extract_payment_counterparty_and_memo(
+                    &forged_in,
+                    &own_pk,
+                    BitcoinNetwork::Regtest,
+                    &verify_test_sig,
+                ),
+                (None, None, Some("Plain LNURL note".to_string()))
+            );
+
+            // Cross-recipient replay (`p` != own_pk) rejected even with valid sig + matching h-tag!
+            let wrong_recipient_in = make_payment(Some(breez_sdk_spark::PaymentDetails::Lightning {
+                description: None,
+                invoice: valid_bolt11,
+                destination_pubkey: "02".repeat(33),
+                htlc_details: dummy_htlc.clone(),
+                lnurl_pay_info: None,
+                lnurl_withdraw_info: None,
+                lnurl_receive_metadata: Some(breez_sdk_spark::LnurlReceiveMetadata {
+                    nostr_zap_request: Some(zap_req_json.clone()),
+                    nostr_zap_receipt: None,
+                    sender_comment: None,
+                    lightning_address: None,
+                }),
+                conversion_info: None,
+            }));
+            assert_eq!(
+                extract_payment_counterparty_and_memo(
+                    &wrong_recipient_in,
+                    &other_pk,
+                    BitcoinNetwork::Regtest,
+                    &verify_test_sig,
+                ),
+                (None, None, None)
+            );
+
+            // BOLT11 lacking `h` tag rejected even with valid sig + matching `p` tag!
+            let no_h_inv = make_valid_regtest_bolt11("lnbcrt21u");
+            let no_h_in = make_payment(Some(breez_sdk_spark::PaymentDetails::Lightning {
+                description: None,
+                invoice: no_h_inv,
+                destination_pubkey: "02".repeat(33),
+                htlc_details: dummy_htlc,
+                lnurl_pay_info: None,
+                lnurl_withdraw_info: None,
+                lnurl_receive_metadata: Some(breez_sdk_spark::LnurlReceiveMetadata {
+                    nostr_zap_request: Some(zap_req_json),
+                    nostr_zap_receipt: None,
+                    sender_comment: None,
+                    lightning_address: None,
+                }),
+                conversion_info: None,
+            }));
+            assert_eq!(
+                extract_payment_counterparty_and_memo(
+                    &no_h_in,
+                    &own_pk,
+                    BitcoinNetwork::Regtest,
+                    &verify_test_sig,
+                ),
+                (None, None, None)
+            );
+
+            // 6. Spark invoice description memo
+            let spark_inv = make_payment(Some(breez_sdk_spark::PaymentDetails::Spark {
+                invoice_details: Some(breez_sdk_spark::SparkInvoicePaymentDetails {
+                    description: Some("  Table #4   lunch ".to_string()),
+                    invoice: "spark1test".to_string(),
+                }),
+                htlc_details: None,
+                conversion_info: None,
+            }));
+            assert_eq!(
+                extract_payment_counterparty_and_memo(
+                    &spark_inv,
+                    &own_pk,
+                    BitcoinNetwork::Regtest,
+                    &verify_test_sig,
+                ),
+                (None, None, Some("Table #4 lunch".to_string()))
+            );
+
+            // 7. On-chain Withdraw destination address
+            let l1_addr = make_valid_regtest_bech32_p2wpkh();
+            let withdraw = make_payment(Some(breez_sdk_spark::PaymentDetails::Withdraw {
+                tx_id: "cc".repeat(32),
+                vout: 0,
+                destination_address: l1_addr.clone(),
+            }));
+            assert_eq!(
+                extract_payment_counterparty_and_memo(
+                    &withdraw,
+                    &own_pk,
+                    BitcoinNetwork::Regtest,
+                    &verify_test_sig,
+                ),
+                (Some(l1_addr), None, None)
+            );
+        }
+    }
+
+    #[test]
+    fn sprint_m4_memo_sanitization_and_nip57_zap_extraction_handles_bidi_json_and_fallback() {
+        use core_protocol_engine::nip57::encode_deterministic_bolt11_for_nip57_for_network;
+
+        // BiDi, control chars, and `<`/`>` angle brackets stripped; whitespace collapsed; 140-char cap enforced
+        assert_eq!(
+            sanitize_payment_memo("  Hello\u{202E}\u{200F}\t\nWorld\u{0007}!  ").as_deref(),
+            Some("Hello World!")
+        );
+        let stripped_html = sanitize_payment_memo("<script>hi</script>").unwrap();
+        assert!(!stripped_html.contains('<') && !stripped_html.contains('>'));
+        assert!(sanitize_payment_memo("<<<>>>").is_none());
+        assert_eq!(
+            sanitize_payment_memo("One   two\tthree").as_deref(),
+            Some("One two three")
+        );
+        let long_in = "x".repeat(200);
+        assert_eq!(
+            sanitize_payment_memo(&long_in).unwrap().chars().count(),
+            MAX_PAYMENT_MEMO_CHARS
+        );
+        // Raw JSON & boilerplate rejected
+        assert!(sanitize_payment_memo("{\"kind\":9734}").is_none());
+        assert!(sanitize_payment_memo("[[\"text/plain\",\"hi\"]]").is_none());
+        assert!(sanitize_payment_memo("Kijiji").is_none());
+        assert!(sanitize_payment_memo("kijiji payment").is_none());
+        assert!(sanitize_payment_memo("   ").is_none());
+
+        // SEC-SM-01: Cryptographically bound NIP-57 kind:9734 + kind:9735 verification matrix
+        let sender_pk = "b".repeat(64);
+        let own_pk = "c".repeat(64);
+        let other_pk = "d".repeat(64);
+        let srv_pk = "a".repeat(64);
+        let good_sig = "1".repeat(128);
+        let bad_sig = "2".repeat(128);
+        let make_ev = |pk: &str, kind: u16, tags: Vec<Vec<String>>, content: &str, sig: &str| {
+            let created_at = 1_767_200_000i64;
+            let ser = serde_json::json!([0, pk, created_at, kind, tags, content]).to_string();
+            let id = hex::encode(Sha256::digest(ser.as_bytes()));
+            NostrEventEnvelope {
+                id,
+                pubkey: pk.to_string(),
+                created_at,
+                kind,
+                tags,
+                content: content.to_string(),
+                sig: sig.to_string(),
+            }
+        };
+        let verify_sig = |ev: &NostrEventEnvelope| -> bool {
+            let ser = serde_json::json!([
+                0,
+                ev.pubkey,
+                ev.created_at,
+                ev.kind,
+                ev.tags,
+                ev.content
+            ])
+            .to_string();
+            hex::encode(Sha256::digest(ser.as_bytes())) == ev.id && ev.sig == good_sig
+        };
+        let make_inv = |net: BitcoinNetwork, raw_json: &str| {
+            let h: [u8; 32] = Sha256::digest(raw_json.as_bytes()).into();
+            encode_deterministic_bolt11_for_nip57_for_network(
+                net,
+                Some(1_000_000),
+                1_767_200_000,
+                3_600,
+                &[0x33u8; 32],
+                &h,
+                &[0x44u8; 65],
+            )
+        };
+
+        // (a) Valid signed kind:9734 with matching p-tag and matching BOLT11 h-tag -> accepted
+        let req_ev = make_ev(
+            &sender_pk,
+            9734,
+            vec![vec!["p".to_string(), own_pk.clone()]],
+            "Sats for \u{202E}<coffee>",
+            &good_sig,
+        );
+        let req_json = serde_json::to_string(&req_ev).unwrap();
+        let inv = make_inv(BitcoinNetwork::Regtest, &req_json);
+        assert_eq!(
+            extract_nip57_zap_sender_and_content(
+                &req_json,
+                &own_pk,
+                &inv,
+                BitcoinNetwork::Regtest,
+                &verify_sig,
+            ),
+            (Some(sender_pk.clone()), Some("Sats for coffee".to_string()))
+        );
+
+        // (b) Valid kind:9735 receipt wrapping valid signed kind:9734 -> accepted
+        let rcpt_ev = make_ev(
+            &srv_pk,
+            9735,
+            vec![
+                vec!["p".to_string(), own_pk.clone()],
+                vec!["bolt11".to_string(), inv.clone()],
+                vec!["description".to_string(), req_json.clone()],
+            ],
+            "",
+            &good_sig,
+        );
+        let rcpt_json = serde_json::to_string(&rcpt_ev).unwrap();
+        assert_eq!(
+            extract_nip57_from_zap_receipt(
+                &rcpt_json,
+                &own_pk,
+                &inv,
+                BitcoinNetwork::Regtest,
+                &verify_sig,
+            ),
+            (Some(sender_pk.clone()), Some("Sats for coffee".to_string()))
+        );
+
+        // (c) Forged sig or tampered content -> rejected
+        let mut tampered = req_ev.clone();
+        tampered.content = "Tampered".to_string();
+        let tampered_json = serde_json::to_string(&tampered).unwrap();
+        let tampered_inv = make_inv(BitcoinNetwork::Regtest, &tampered_json);
+        assert_eq!(
+            extract_nip57_zap_sender_and_content(
+                &tampered_json,
+                &own_pk,
+                &tampered_inv,
+                BitcoinNetwork::Regtest,
+                &verify_sig,
+            ),
+            (None, None)
+        );
+        let bad_sig_ev = make_ev(
+            &sender_pk,
+            9734,
+            vec![vec!["p".to_string(), own_pk.clone()]],
+            "Forged",
+            &bad_sig,
+        );
+        let bad_sig_json = serde_json::to_string(&bad_sig_ev).unwrap();
+        let bad_sig_inv = make_inv(BitcoinNetwork::Regtest, &bad_sig_json);
+        assert_eq!(
+            extract_nip57_zap_sender_and_content(
+                &bad_sig_json,
+                &own_pk,
+                &bad_sig_inv,
+                BitcoinNetwork::Regtest,
+                &verify_sig,
+            ),
+            (None, None)
+        );
+
+        // (d) Wrong inner kind != 9734 OR wrong outer kind != 9735 -> rejected
+        let wrong_inner = make_ev(
+            &sender_pk,
+            1,
+            vec![vec!["p".to_string(), own_pk.clone()]],
+            "not a zap",
+            &good_sig,
+        );
+        let wrong_inner_json = serde_json::to_string(&wrong_inner).unwrap();
+        let wrong_inner_inv = make_inv(BitcoinNetwork::Regtest, &wrong_inner_json);
+        assert_eq!(
+            extract_nip57_zap_sender_and_content(
+                &wrong_inner_json,
+                &own_pk,
+                &wrong_inner_inv,
+                BitcoinNetwork::Regtest,
+                &verify_sig,
+            ),
+            (None, None)
+        );
+        let wrong_outer = make_ev(
+            &srv_pk,
+            1,
+            vec![vec!["description".to_string(), req_json.clone()]],
+            "",
+            &good_sig,
+        );
+        let wrong_outer_json = serde_json::to_string(&wrong_outer).unwrap();
+        assert_eq!(
+            extract_nip57_from_zap_receipt(
+                &wrong_outer_json,
+                &own_pk,
+                &inv,
+                BitcoinNetwork::Regtest,
+                &verify_sig,
+            ),
+            (None, None)
+        );
+
+        // (e) Valid 9734 replayed to a different `own_slot_pubkey_hex64` -> rejected
+        assert_eq!(
+            extract_nip57_zap_sender_and_content(
+                &req_json,
+                &other_pk,
+                &inv,
+                BitcoinNetwork::Regtest,
+                &verify_sig,
+            ),
+            (None, None)
+        );
+
+        // (f) BOLT11 with mismatched `h`-tag, missing `h`-tag, or wrong network -> rejected
+        let wrong_h_inv = make_inv(BitcoinNetwork::Regtest, "{\"different\":true}");
+        assert_eq!(
+            extract_nip57_zap_sender_and_content(
+                &req_json,
+                &own_pk,
+                &wrong_h_inv,
+                BitcoinNetwork::Regtest,
+                &verify_sig,
+            ),
+            (None, None)
+        );
+        let no_h_inv = make_valid_regtest_bolt11("lnbcrt10u");
+        assert_eq!(
+            extract_nip57_zap_sender_and_content(
+                &req_json,
+                &own_pk,
+                &no_h_inv,
+                BitcoinNetwork::Regtest,
+                &verify_sig,
+            ),
+            (None, None)
+        );
+        assert_eq!(
+            extract_nip57_zap_sender_and_content(
+                &req_json,
+                &own_pk,
+                &inv,
+                BitcoinNetwork::Mainnet,
+                &verify_sig,
+            ),
+            (None, None)
+        );
+
+        // Address sanitization rejects whitespace and >128 chars
+        assert!(sanitize_counterparty_address("bad addr").is_none());
+        assert!(sanitize_counterparty_address(&"a".repeat(129)).is_none());
+        assert_eq!(
+            sanitize_counterparty_address("  bc1qtest  ").as_deref(),
+            Some("bc1qtest")
+        );
     }
 }
