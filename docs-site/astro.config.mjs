@@ -6,6 +6,9 @@ export default defineConfig({
   site: 'https://docs.getkijiji.com',
   compressHTML: true,
   vite: {
+    build: {
+      assetsInlineLimit: 0,
+    },
     server: {
       fs: {
         allow: ['..'],
@@ -29,6 +32,13 @@ export default defineConfig({
         dark: '../design/app-icon/definitief/svg/rounded-licht.svg',
         alt: 'kijiji',
         replacesTitle: false,
+      },
+      social: [
+        { icon: 'github', label: 'GitHub', href: 'https://github.com/Rindingvijk/Kijiji' },
+        { icon: 'external', label: 'getkijiji.com', href: 'https://getkijiji.com' },
+      ],
+      editLink: {
+        baseUrl: 'https://github.com/Rindingvijk/Kijiji/edit/master/docs-site/',
       },
       favicon: '/favicon.svg',
       head: [

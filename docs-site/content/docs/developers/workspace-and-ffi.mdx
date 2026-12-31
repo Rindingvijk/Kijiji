@@ -53,6 +53,10 @@ Workspace Clippy enforces `print_stdout = "deny"`, `print_stderr = "deny"`, `dbg
 
 ### 17 Locked Production C-ABI Exports
 
+{/* AUTO-SYNC:START ffi-exports-summary */}
+Verified directly from `crates/app-runtime/src/ffi_cabi.rs`: **17 production C-ABI exports** and **4 `test-ffi-harness`-only exports**.
+{/* AUTO-SYNC:END ffi-exports-summary */}
+
 Verified directly on compiled PE32+/ELF/Mach-O symbol tables by `scripts/check_prod_ffi_exports.mjs` (`just check-prod-ffi-exports`) across both default and `--features live-network` builds:
 
 | Group | Exported C-ABI Functions |

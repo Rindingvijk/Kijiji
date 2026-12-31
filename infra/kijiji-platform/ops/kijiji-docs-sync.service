@@ -1,0 +1,29 @@
+# Kijiji Neutral Platform VPS (`docs.getkijiji.com`) — Zero-Secret Sovereign Docs Pull-Sync Service
+# Install on Ubuntu 24.04 VPS:
+#   sudo install -m 0755 infra/kijiji-platform/ops/kijiji-docs-sync.sh /usr/local/sbin/kijiji-docs-sync.sh
+#   sudo install -m 0644 infra/kijiji-platform/ops/kijiji-docs-sync.{service,timer} /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now kijiji-docs-sync.timer
+
+[Unit]
+Description=Kijiji Sovereign Docs Pull-Sync (GitHub -> Verified Starlight Build -> Atomic Swap)
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=kijijiops
+Group=docker
+EnvironmentFile=-/etc/kijiji-platform/docs-sync.env
+ExecStart=/usr/local/sbin/kijiji-docs-sync.sh
+TimeoutStartSec=300s
+Nice=10
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ReadWritePaths=/srv/kijiji/docs-site /tmp
+StandardOutput=journal
+StandardError=journal

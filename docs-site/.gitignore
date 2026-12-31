@@ -1,6 +1,8 @@
 dist/
 .astro/
 node_modules/
+.env
+.env.*
 npm-debug.log*
 .DS_Store
 Thumbs.db

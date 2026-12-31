@@ -55,6 +55,7 @@ function parseFrontmatter(raw) {
 function stripMdxComponents(markdown) {
   return markdown
     .replace(/^import\s+.*?;?\s*$/gm, '')
+    .replace(/\{\/\*[\s\S]*?\*\/\}/g, '')
     .replace(/<StatusBadge\s+kind="([^"]+)"(?:\s+label="([^"]+)")?\s*\/>/g, (_, kind, label) => {
       const text = label || kind;
       return `**[Status: ${text}]**`;

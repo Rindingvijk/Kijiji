@@ -1,0 +1,13 @@
+# Kijiji Neutral Platform VPS (`docs.getkijiji.com`) — 5-Minute Sovereign Docs Pull-Sync Timer
+[Unit]
+Description=Check GitHub for Kijiji Docs Updates Every 5 Minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=5min
+RandomizedDelaySec=20s
+AccuracySec=30s
+Unit=kijiji-docs-sync.service
+
+[Install]
+WantedBy=timers.target

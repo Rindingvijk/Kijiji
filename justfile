@@ -98,6 +98,22 @@ test-flutter: build-ffi-test-dylib test-flutter-only
 lint-flutter:
     dart analyze --fatal-infos
 
+# Verify docs-site code-sync drift & ADR-0006 anti-poisoning lint (zero-dep, offline)
+check-docs-drift:
+    node docs-site/scripts/sync-from-code.mjs --check
+    node docs-site/scripts/lint-docs.mjs --source-only
+
+# Sync reference docs from Rust sources, verify types, build Starlight + llms mirrors, and verify Caddy CSP hashes
+docs-update:
+    node docs-site/scripts/sync-from-code.mjs
+    npm --prefix docs-site run check
+    npm --prefix docs-site run build
+    node docs-site/scripts/check-csp-hashes.mjs
+
+# Atomically deploy verified docs-site to docs.getkijiji.com (requires local gitignored docs-site/.env.deploy)
+docs-deploy:
+    powershell -ExecutionPolicy Bypass -File docs-site/scripts/deploy-docs.ps1
+
 # Full 3x repeated zero-flake R3 verification gate (Pillar R3.5 — explicit 3x execution in body!)
 verify-r3-gate: check-governance lint-rust check-zero-lopdf check-prod-ffi-exports build-ffi-test-dylib lint-flutter
     just test-rust

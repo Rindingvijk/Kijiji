@@ -74,10 +74,13 @@ jobs:
             node --test tests/admin_web_smoke.test.mjs
           done
 
-      - name: Run ADR-0006 Anti-Poisoning docs-site source lint (guarded, zero-dep)
+      - name: Run ADR-0006 Anti-Poisoning docs-site source lint & code-sync drift check (guarded, zero-dep)
         run: |
           if [ -f docs-site/package.json ] && [ -f docs-site/scripts/lint-docs.mjs ]; then
             node docs-site/scripts/lint-docs.mjs --source-only
+            if [ -f docs-site/scripts/sync-from-code.mjs ]; then
+              node docs-site/scripts/sync-from-code.mjs --check
+            fi
             if [ -d docs-site/node_modules ]; then
               (cd docs-site && npx tsc --noEmit)
             fi
@@ -283,6 +286,53 @@ jobs:
             echo "=== Flutter Test Run ${run}/3 (--no-pub --concurrency=4) ==="
             just test-flutter-only
           done
+
+  # ---------------------------------------------------------------------------
+  # Job 4: Docs Site Build, Code-Sync Drift, llms.txt Determinism & Caddy CSP
+  # ---------------------------------------------------------------------------
+  docs-site-verify:
+    name: "Job 4: Docs Site Build, Determinism & CSP Gate"
+    needs: [governance-and-hooks]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup pinned Node.js 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22.13.1"
+
+      - name: Cache docs-site npm cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.npm
+          key: ${{ runner.os }}-docs-npm-${{ hashFiles('docs-site/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-docs-npm-
+
+      - name: Install locked docs-site dependencies
+        run: npm --prefix docs-site ci --no-audit --no-fund
+
+      - name: Verify code-sync drift, Astro types, Starlight build, llms.txt mirrors & anti-poisoning lint
+        run: |
+          node docs-site/scripts/sync-from-code.mjs --check
+          npm --prefix docs-site run check
+          npm --prefix docs-site run build
+
+      - name: Verify bit-for-bit reproducibility of /llms.txt and /llms-full.txt
+        run: |
+          h1=$(sha256sum docs-site/dist/llms.txt docs-site/dist/llms-full.txt)
+          node docs-site/scripts/generate-llms.mjs
+          h2=$(sha256sum docs-site/dist/llms.txt docs-site/dist/llms-full.txt)
+          test "$h1" = "$h2"
+          echo "PASS: llms.txt and llms-full.txt are bit-for-bit deterministic"
+
+      - name: Verify docs-site inline script/style CSP hashes match infra/kijiji-platform/Caddyfile.platform
+        run: node docs-site/scripts/check-csp-hashes.mjs
 
       - name: Build offline Web Companion (--no-web-resources-cdn) & verify SHA-384 SRI + CSP
         run: just verify-web-build-sri

@@ -11,6 +11,10 @@ All boolean environment variables are parsed strictly as trimmed case-insensitiv
 
 ## Server `FF_*` Feature Flags & Kill Switches
 
+{/* AUTO-SYNC:START live-ff-summary */}
+Verified directly from `services/relay-server/src/`: **14 live server `FF_*` flags** (`FF_ADMIN_API_WRITES_ENABLED`, `FF_BLOSSOM_UPLOADS_ENABLED`, `FF_CLASSROOM_FEDERATED_SYNC`, `FF_FIAT_RATE_SECONDARY_ONLY`, `FF_INT06_STRICT_QUARANTINE`, `FF_MANAGED_TENANT_PROVISIONING`, `FF_MAP_BTCMAP_SYNC_ENABLED`, `FF_MAP_OSM_PUBLISH_ENABLED`, `FF_MAP_OSM_SYNC_ENABLED`, `FF_MAP_TILE_PROXY_ENABLED`, `FF_MERCHANT_DISCOUNT_PUBLISH`, `FF_POS_DISPLAY_ENABLED`, `FF_PUBLIC_NOSTR_SCOPE_ENABLED`, `FF_PUSH_BRIDGE_ENABLED`).
+{/* AUTO-SYNC:END live-ff-summary */}
+
 | Variable | Status | Default | Effect When Toggled |
 | :--- | :--- | :--- | :--- |
 | `FF_BLOSSOM_UPLOADS_ENABLED` | Live (`startup_preflight.rs`) | `true` | `false` freezes `PUT /blossom/upload` (`503`) while keeping reads, messaging, Wallet & Classroom online (trip at `>= 95%` disk). |
