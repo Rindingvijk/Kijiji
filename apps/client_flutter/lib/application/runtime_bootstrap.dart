@@ -298,3 +298,40 @@ Future<RuntimeBootstrapResult> bootstrapNativeRuntimeIfAndroid({
     keystoreChannel: keystoreChannel,
   );
 }
+
+/// Sprint N: Requests a zero-vault SSRF-pinned LNURL-pay invoice while locked
+/// (opens an ephemeral `pca_runtime_new(0)` without storage/vault on Android;
+/// fails closed cleanly on Web / non-Android hosts).
+Future<LockedQuickInvoiceResult> requestLockedLnurlInvoiceZeroVault({
+  required bool isWeb,
+  required String lud16,
+  required int amountSats,
+}) {
+  if (isWeb) {
+    return Future<LockedQuickInvoiceResult>.value(
+      const LockedQuickInvoiceResult(
+        success: false,
+        errorCode: 'WALLET_OFFLINE',
+        message: 'Quick Pay is available in the phone app.',
+      ),
+    );
+  }
+  return platform_bootstrap.requestPlatformLockedLnurlInvoiceZeroVault(
+    lud16: lud16,
+    amountSats: amountSats,
+  );
+}
+
+/// Sprint N: Polls an SSRF-pinned LUD-21 `verify_url` inside an ephemeral
+/// zero-vault native Rust runtime while locked (`false` on Web / non-Android).
+Future<bool> verifyLockedLnurlPaymentZeroVault({
+  required bool isWeb,
+  required String verifyUrl,
+}) {
+  if (isWeb) {
+    return Future<bool>.value(false);
+  }
+  return platform_bootstrap.verifyPlatformLockedLnurlPaymentZeroVault(
+    verifyUrl: verifyUrl,
+  );
+}

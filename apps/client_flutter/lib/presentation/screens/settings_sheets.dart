@@ -1372,6 +1372,18 @@ class _SettingsPrivacySafetySheetState
     widget.onStateChanged?.call();
   }
 
+  void _toggleLockScreenQuickPay(bool enabled) {
+    if (_isResetting || widget.isWebSurface) return;
+    final SettingsPreferencesModel updated = widget.facade
+        .updateSettingsPreferences(lockScreenQuickPayEnabled: enabled);
+    setState(() {
+      _prefs = updated;
+      _statusMessage = null;
+      _statusIsError = false;
+    });
+    widget.onStateChanged?.call();
+  }
+
   void _unmutePubkey(String pubkey) {
     if (_isResetting) return;
     widget.facade.toggleMutePubkey(pubkey: pubkey, muted: false);
@@ -1895,6 +1907,46 @@ class _SettingsPrivacySafetySheetState
                     onChanged: _biometricBusy
                         ? null
                         : (bool next) => _toggleBiometricUnlock(next).ignore(),
+                  ),
+                ),
+              ],
+              // Sprint N: Opt-in Lock-Screen Quick Pay toggle (default OFF, native-only).
+              if (!widget.isWebSurface) ...<Widget>[
+                const SizedBox(height: 10),
+                Material(
+                  color: KijijiTokens.surfacePaper,
+                  borderRadius: BorderRadius.circular(14),
+                  clipBehavior: Clip.antiAlias,
+                  child: SwitchListTile(
+                    key: const Key('settings_lock_screen_quick_pay_switch'),
+                    secondary: const KijijiStiftIcon(
+                      StiftIconId.qrCode,
+                      size: 20,
+                      color: KijijiTokens.surfaceEspresso,
+                    ),
+                    title: Text(
+                      AppStrings.t(
+                        resolveAppLanguage(context),
+                        'settings_quick_pay_title',
+                      ),
+                      style: const TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w800,
+                        color: KijijiTokens.inkPrimary,
+                      ),
+                    ),
+                    subtitle: Text(
+                      AppStrings.t(
+                        resolveAppLanguage(context),
+                        'settings_quick_pay_subtitle',
+                      ),
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        color: KijijiTokens.inkSecondary,
+                      ),
+                    ),
+                    value: _prefs.lockScreenQuickPayEnabled,
+                    onChanged: _isResetting ? null : _toggleLockScreenQuickPay,
                   ),
                 ),
               ],

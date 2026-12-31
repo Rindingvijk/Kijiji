@@ -1329,6 +1329,159 @@ class AppStrings {
       AppLanguage.sw: 'Anwani imenakiliwa',
       AppLanguage.ur: 'پتہ کاپی ہو گیا',
     },
+    // ---- Sprint N: Lock-Screen Quick Pay ----
+    'settings_quick_pay_title': <AppLanguage, String>{
+      AppLanguage.en: 'Quick Receive & Scan on Lock Screen',
+      AppLanguage.fr: 'Recevoir et scanner sur l’écran verrouillé',
+      AppLanguage.sw: 'Pokea na Skani Haraka kwenye Kifungo',
+      AppLanguage.ur: 'لاک اسکرین پر فوری وصولی اور اسکین',
+    },
+    'settings_quick_pay_subtitle': <AppLanguage, String>{
+      AppLanguage.en:
+          'Show subtle Receive and Scan shortcuts on the lock screen. Balance, history, and chats stay hidden.',
+      AppLanguage.fr:
+          'Afficher des raccourcis Recevoir et Scanner sur l’écran verrouillé. Le solde, l’historique et les discussions restent masqués.',
+      AppLanguage.sw:
+          'Onyesha njia za mkato za Pokea na Skani kwenye skrini iliyofungwa. Salio, historia na mazungumzo hubaki yamefichwa.',
+      AppLanguage.ur:
+          'لاک اسکرین پر وصولی اور اسکین کے شارٹ کٹ دکھائیں۔ بیلنس، تاریخ اور چیٹس پوشیدہ رہیں گی۔',
+    },
+    'quick_pay_receive_cta': <AppLanguage, String>{
+      AppLanguage.en: 'Receive',
+      AppLanguage.fr: 'Recevoir',
+      AppLanguage.sw: 'Pokea',
+      AppLanguage.ur: 'وصول کریں',
+    },
+    'quick_pay_scan_cta': <AppLanguage, String>{
+      AppLanguage.en: 'Scan',
+      AppLanguage.fr: 'Scanner',
+      AppLanguage.sw: 'Skani',
+      AppLanguage.ur: 'اسکین',
+    },
+    'quick_pay_back_to_unlock': <AppLanguage, String>{
+      AppLanguage.en: 'Unlock',
+      AppLanguage.fr: 'Déverrouiller',
+      AppLanguage.sw: 'Fungua',
+      AppLanguage.ur: 'ان لاک',
+    },
+    'quick_pay_slot_personal': <AppLanguage, String>{
+      AppLanguage.en: 'Personal',
+      AppLanguage.fr: 'Personnel',
+      AppLanguage.sw: 'Binafsi',
+      AppLanguage.ur: 'ذاتی',
+    },
+    'quick_pay_slot_shop': <AppLanguage, String>{
+      AppLanguage.en: 'Shop',
+      AppLanguage.fr: 'Boutique',
+      AppLanguage.sw: 'Duka',
+      AppLanguage.ur: 'دکان',
+    },
+    'quick_pay_copy_address': <AppLanguage, String>{
+      AppLanguage.en: 'Copy Address',
+      AppLanguage.fr: 'Copier l’adresse',
+      AppLanguage.sw: 'Nakili Anwani',
+      AppLanguage.ur: 'پتہ کاپی کریں',
+    },
+    'quick_pay_copied': <AppLanguage, String>{
+      AppLanguage.en: 'Copied',
+      AppLanguage.fr: 'Copié',
+      AppLanguage.sw: 'Imenakiliwa',
+      AppLanguage.ur: 'کاپی ہو گیا',
+    },
+    'quick_pay_set_amount': <AppLanguage, String>{
+      AppLanguage.en: 'Set Amount',
+      AppLanguage.fr: 'Définir le montant',
+      AppLanguage.sw: 'Weka Kiasi',
+      AppLanguage.ur: 'رقم مقرر کریں',
+    },
+    'quick_pay_no_address_hint': <AppLanguage, String>{
+      AppLanguage.en:
+          'Unlock Kijiji and set up your Lightning Address in Edit Profile first.',
+      AppLanguage.fr:
+          'Déverrouillez Kijiji et configurez d’abord votre adresse Lightning dans Modifier le profil.',
+      AppLanguage.sw:
+          'Fungua Kijiji na weka Anwani yako ya Lightning kwenye Hariri Wasifu kwanza.',
+      AppLanguage.ur:
+          'پہلے Kijiji ان لاک کریں اور پروفائل ترمیم میں اپنا لائٹننگ پتہ سیٹ کریں۔',
+    },
+    'quick_pay_back_to_qr': <AppLanguage, String>{
+      AppLanguage.en: 'Back to QR',
+      AppLanguage.fr: 'Retour au QR',
+      AppLanguage.sw: 'Rudi kwenye QR',
+      AppLanguage.ur: 'QR پر واپس',
+    },
+    'quick_pay_swap_unit': <AppLanguage, String>{
+      AppLanguage.en: 'Switch currency unit',
+      AppLanguage.fr: 'Changer d’unité',
+      AppLanguage.sw: 'Badilisha kipimo',
+      AppLanguage.ur: 'یونٹ تبدیل کریں',
+    },
+    'quick_pay_create_invoice': <AppLanguage, String>{
+      AppLanguage.en: 'Create Invoice',
+      AppLanguage.fr: 'Créer la facture',
+      AppLanguage.sw: 'Unda Ankara',
+      AppLanguage.ur: 'انوائس بنائیں',
+    },
+    'quick_pay_creating_invoice': <AppLanguage, String>{
+      AppLanguage.en: 'Creating invoice…',
+      AppLanguage.fr: 'Création de la facture…',
+      AppLanguage.sw: 'Inaunda ankara…',
+      AppLanguage.ur: 'انوائس بنائی جا رہی ہے…',
+    },
+    'quick_pay_new_amount': <AppLanguage, String>{
+      AppLanguage.en: 'New Amount',
+      AppLanguage.fr: 'Nouveau montant',
+      AppLanguage.sw: 'Kiasi Kipya',
+      AppLanguage.ur: 'نئی رقم',
+    },
+    'quick_pay_clear_amount': <AppLanguage, String>{
+      AppLanguage.en: 'Clear Amount',
+      AppLanguage.fr: 'Effacer le montant',
+      AppLanguage.sw: 'Futa Kiasi',
+      AppLanguage.ur: 'رقم صاف کریں',
+    },
+    'quick_pay_copy_invoice': <AppLanguage, String>{
+      AppLanguage.en: 'Copy Invoice',
+      AppLanguage.fr: 'Copier la facture',
+      AppLanguage.sw: 'Nakili Ankara',
+      AppLanguage.ur: 'انوائس کاپی کریں',
+    },
+    'quick_pay_waiting_payment': <AppLanguage, String>{
+      AppLanguage.en: 'Waiting for payment…',
+      AppLanguage.fr: 'En attente du paiement…',
+      AppLanguage.sw: 'Inasubiri malipo…',
+      AppLanguage.ur: 'ادائیگی کا انتظار ہے…',
+    },
+    'quick_pay_paid_title': <AppLanguage, String>{
+      AppLanguage.en: 'Paid!',
+      AppLanguage.fr: 'Payé !',
+      AppLanguage.sw: 'Imelipwa!',
+      AppLanguage.ur: 'ادائیگی ہو گئی!',
+    },
+    'quick_pay_new_payment': <AppLanguage, String>{
+      AppLanguage.en: 'New Payment',
+      AppLanguage.fr: 'Nouveau paiement',
+      AppLanguage.sw: 'Malipo Mapya',
+      AppLanguage.ur: 'نئی ادائیگی',
+    },
+    'quick_pay_back_unlock_btn': <AppLanguage, String>{
+      AppLanguage.en: 'Back to Unlock',
+      AppLanguage.fr: 'Retour au déverrouillage',
+      AppLanguage.sw: 'Rudi Kufungua',
+      AppLanguage.ur: 'ان لاک پر واپس',
+    },
+    'quick_pay_scan_ready_prefix': <AppLanguage, String>{
+      AppLanguage.en: 'Unlock to pay',
+      AppLanguage.fr: 'Déverrouillez pour payer',
+      AppLanguage.sw: 'Fungua ili kulipa',
+      AppLanguage.ur: 'ادائیگی کے لیے ان لاک کریں',
+    },
+    'quick_pay_clear_scan': <AppLanguage, String>{
+      AppLanguage.en: 'Clear scanned payment',
+      AppLanguage.fr: 'Effacer le paiement scanné',
+      AppLanguage.sw: 'Ondoa malipo yaliyoskaniwa',
+      AppLanguage.ur: 'اسکین شدہ ادائیگی ہٹائیں',
+    },
     'pay_any_amount': <AppLanguage, String>{
       AppLanguage.en: 'Any amount',
       AppLanguage.fr: 'Montant libre',
@@ -1929,6 +2082,7 @@ String friendlyWalletErrorMessage(
   switch (normalized) {
     case 'WALLET_SSP_UNREACHABLE':
     case 'RELAY_UNREACHABLE':
+    case 'WALLET_OFFLINE':
       return AppStrings.t(lang, 'err_wallet_ssp_unreachable');
     case 'WALLET_FEE_EXCEEDS_CAP':
       return AppStrings.t(lang, 'err_wallet_fee_exceeds_cap');

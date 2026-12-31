@@ -5565,5 +5565,113 @@ void main() {
         }
       },
     );
+
+    test(
+      'Sprint N live cdylib FFI parity: lock_screen_quick_pay_enabled defaults false, persists true/false across cold restarts, and zero-vault locked LNURL commands fail closed on invalid targets',
+      () async {
+        final String sandbox = _allocateM21TestSandboxDir('sprint_n_qp');
+        final String dbPath = '$sandbox${Platform.pathSeparator}kijiji_vault.db';
+        addTearDown(() {
+          final Directory d = Directory(sandbox);
+          if (d.existsSync()) {
+            d.deleteSync(recursive: true);
+          }
+        });
+
+        // Session 1: defaults to false, updates to true, persists before lockAndWipeWebSession()
+        final RustFfiRuntimeFacade rt1 = RustFfiRuntimeFacade.openVirtualForTest(
+          initialUnix: 1700010000,
+        );
+        try {
+          expect(
+            rt1
+                .configureNativeStorage(
+                  storageRootDir: sandbox,
+                  dbPath: dbPath,
+                  masterStorageKeyBytes: _deterministicTestMsk(xorMask: 0x9C),
+                )
+                .success,
+            isTrue,
+          );
+          expect(
+            rt1.loadSettingsPreferences().lockScreenQuickPayEnabled,
+            isFalse,
+          );
+          final SettingsPreferencesModel enabled =
+              rt1.updateSettingsPreferences(lockScreenQuickPayEnabled: true);
+          expect(enabled.lockScreenQuickPayEnabled, isTrue);
+          rt1.lockAndWipeWebSession();
+        } finally {
+          await rt1.disposeAndDrain();
+        }
+
+        // Session 2: cold restart hydrates true -> toggles back to false
+        final RustFfiRuntimeFacade rt2 = RustFfiRuntimeFacade.openVirtualForTest(
+          initialUnix: 1700010300,
+        );
+        try {
+          expect(
+            rt2
+                .configureNativeStorage(
+                  storageRootDir: sandbox,
+                  dbPath: dbPath,
+                  masterStorageKeyBytes: _deterministicTestMsk(xorMask: 0x9C),
+                )
+                .success,
+            isTrue,
+          );
+          expect(
+            rt2.loadSettingsPreferences().lockScreenQuickPayEnabled,
+            isTrue,
+          );
+          final SettingsPreferencesModel disabled =
+              rt2.updateSettingsPreferences(lockScreenQuickPayEnabled: false);
+          expect(disabled.lockScreenQuickPayEnabled, isFalse);
+          rt2.lockAndWipeWebSession();
+        } finally {
+          await rt2.disposeAndDrain();
+        }
+
+        // Session 3: cold restart hydrates false
+        final RustFfiRuntimeFacade rt3 = RustFfiRuntimeFacade.openVirtualForTest(
+          initialUnix: 1700010600,
+        );
+        try {
+          expect(
+            rt3
+                .configureNativeStorage(
+                  storageRootDir: sandbox,
+                  dbPath: dbPath,
+                  masterStorageKeyBytes: _deterministicTestMsk(xorMask: 0x9C),
+                )
+                .success,
+            isTrue,
+          );
+          expect(
+            rt3.loadSettingsPreferences().lockScreenQuickPayEnabled,
+            isFalse,
+          );
+        } finally {
+          await rt3.disposeAndDrain();
+        }
+
+        // Ephemeral zero-vault locked LNURL helpers fail closed on invalid/SSRF targets
+        final String dylibPath = Platform.environment['PCA_APP_RUNTIME_LIB_PATH'] ??
+            '../../target/debug/app_runtime.dll';
+        final LockedQuickInvoiceResult invalidRes =
+            await RustFfiRuntimeFacade.requestLockedLnurlInvoiceZeroVault(
+          dynamicLibraryPath: dylibPath,
+          lud16: 'invalid-no-at-sign',
+          amountSats: 500,
+        );
+        expect(invalidRes.success, isFalse);
+        final bool badVerify =
+            await RustFfiRuntimeFacade.verifyLockedLnurlPaymentZeroVault(
+          dynamicLibraryPath: dylibPath,
+          verifyUrl: 'http://127.0.0.1/lnurlp/verify/ssrf',
+        );
+        expect(badVerify, isFalse);
+      },
+    );
   });
 }

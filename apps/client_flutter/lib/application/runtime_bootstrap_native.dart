@@ -68,3 +68,33 @@ Future<RuntimeBootstrapResult> bootstrapPlatformNativeRuntime({
     },
   );
 }
+
+Future<LockedQuickInvoiceResult> requestPlatformLockedLnurlInvoiceZeroVault({
+  required String lud16,
+  required int amountSats,
+}) async {
+  if (!Platform.isAndroid) {
+    return const LockedQuickInvoiceResult(
+      success: false,
+      errorCode: 'WALLET_OFFLINE',
+      message: 'Live Quick Pay requires Android native runtime.',
+    );
+  }
+  return RustFfiRuntimeFacade.requestLockedLnurlInvoiceZeroVault(
+    dynamicLibraryPath: androidRustRuntimeLibraryName,
+    lud16: lud16,
+    amountSats: amountSats,
+  );
+}
+
+Future<bool> verifyPlatformLockedLnurlPaymentZeroVault({
+  required String verifyUrl,
+}) async {
+  if (!Platform.isAndroid) {
+    return false;
+  }
+  return RustFfiRuntimeFacade.verifyLockedLnurlPaymentZeroVault(
+    dynamicLibraryPath: androidRustRuntimeLibraryName,
+    verifyUrl: verifyUrl,
+  );
+}

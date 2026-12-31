@@ -71,6 +71,8 @@ class SovereignCommunityApp extends StatefulWidget {
     this.adminLoginDeepLinkBridge,
     this.appDeepLinkBridge,
     this.nowProvider,
+    this.initialPaymentTarget,
+    this.onInitialPaymentTargetConsumed,
   });
 
   final AppRuntimeFacade facade;
@@ -84,6 +86,11 @@ class SovereignCommunityApp extends StatefulWidget {
   final AdminLoginDeepLinkBridge? adminLoginDeepLinkBridge;
   final AppDeepLinkBridge? appDeepLinkBridge;
   final DateTime Function()? nowProvider;
+
+  /// Sprint N: Optional one-shot payment target scanned while locked and
+  /// handed off immediately after PIN/biometric unlock to open pre-filled Send.
+  final String? initialPaymentTarget;
+  final VoidCallback? onInitialPaymentTargetConsumed;
 
   @override
   State<SovereignCommunityApp> createState() => _SovereignCommunityAppState();
@@ -142,6 +149,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
   bool _syncingWalletBalance = false;
   DateTime? _lastWalletSyncAt;
   static const Duration _walletAutoSyncCooldown = Duration(seconds: 15);
+  String? _consumedInitialPaymentTarget;
 
   DateTime _now() => (widget.nowProvider ?? DateTime.now)();
 
@@ -968,6 +976,32 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
     }
   }
 
+  void _maybeConsumeInitialPaymentTarget() {
+    if (!mounted) return;
+    final String? raw = widget.initialPaymentTarget?.trim();
+    if (raw == null || raw.isEmpty) {
+      _consumedInitialPaymentTarget = null;
+      return;
+    }
+    if (raw == _consumedInitialPaymentTarget) return;
+    if (widget.facade.isWebSurface &&
+        widget.facade.webAuthMode == WebAuthMode.unauthenticatedGate) {
+      return;
+    }
+    final BuildContext? navContext =
+        _navigatorKey.currentState?.overlay?.context ??
+            _navigatorKey.currentContext;
+    if (navContext == null || !navContext.mounted) return;
+    _consumedInitialPaymentTarget = raw;
+    widget.onInitialPaymentTargetConsumed?.call();
+    _openAmountSheet(
+      navContext,
+      snapshot: widget.facade.loadHomeSnapshot(),
+      mode: BitcoinAmountSheetMode.send,
+      recipientTarget: raw,
+    );
+  }
+
   @override
   void initState() {
     super.initState();
@@ -984,6 +1018,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
         _refreshFiatRatesSilently(onlyIfStale: true).ignore();
         _consumePendingAdminLoginDeepLink().ignore();
         _consumePendingAppDeepLink().ignore();
+        _maybeConsumeInitialPaymentTarget();
         _checkForAppUpdateSilently().ignore();
       }
     });
@@ -992,6 +1027,15 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
   @override
   void didUpdateWidget(covariant SovereignCommunityApp oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (widget.initialPaymentTarget == null) {
+      _consumedInitialPaymentTarget = null;
+    } else if (widget.initialPaymentTarget != oldWidget.initialPaymentTarget) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          _maybeConsumeInitialPaymentTarget();
+        }
+      });
+    }
     if (!identical(
       oldWidget.adminLoginDeepLinkBridge,
       widget.adminLoginDeepLinkBridge,

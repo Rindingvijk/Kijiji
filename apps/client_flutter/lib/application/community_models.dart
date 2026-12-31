@@ -4474,6 +4474,7 @@ class SettingsPreferencesModel {
     this.showDockLabels = false,
     this.readNotificationIds = const <String>[],
     this.lastActiveAtUnix,
+    this.lockScreenQuickPayEnabled = false,
   });
 
   static const SettingsPreferencesModel defaults = SettingsPreferencesModel();
@@ -4541,6 +4542,8 @@ class SettingsPreferencesModel {
           : const <String>[],
       lastActiveAtUnix:
           rawLastActive != null && rawLastActive > 0 ? rawLastActive : null,
+      lockScreenQuickPayEnabled:
+          (json['lock_screen_quick_pay_enabled'] as bool?) ?? false,
     );
   }
 
@@ -4559,6 +4562,27 @@ class SettingsPreferencesModel {
   final bool showDockLabels;
   final List<String> readNotificationIds;
   final int? lastActiveAtUnix;
+  final bool lockScreenQuickPayEnabled;
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'notifications_enabled': notificationsEnabled,
+        'notify_chats': notifyChats,
+        'notify_payments': notifyPayments,
+        'notify_announcements': notifyAnnouncements,
+        'notify_market': notifyMarket,
+        'notify_classroom': notifyClassroom,
+        'hide_lockscreen_preview': hideLockscreenPreview,
+        'quiet_hours_enabled': quietHoursEnabled,
+        'quiet_start_hour': quietStartHour,
+        'quiet_end_hour': quietEndHour,
+        'auto_lock_seconds': autoLockSeconds,
+        'language_code': languageCode,
+        'show_dock_labels': showDockLabels,
+        'read_notification_ids': readNotificationIds,
+        if (lastActiveAtUnix != null && lastActiveAtUnix! > 0)
+          'last_active_at_unix': lastActiveAtUnix,
+        'lock_screen_quick_pay_enabled': lockScreenQuickPayEnabled,
+      };
 
   SettingsPreferencesModel copyWith({
     bool? notificationsEnabled,
@@ -4577,6 +4601,7 @@ class SettingsPreferencesModel {
     List<String>? readNotificationIds,
     int? lastActiveAtUnix,
     bool clearLastActiveAtUnix = false,
+    bool? lockScreenQuickPayEnabled,
   }) {
     return SettingsPreferencesModel(
       notificationsEnabled: notificationsEnabled ?? this.notificationsEnabled,
@@ -4601,8 +4626,106 @@ class SettingsPreferencesModel {
       lastActiveAtUnix: clearLastActiveAtUnix
           ? null
           : (lastActiveAtUnix ?? this.lastActiveAtUnix),
+      lockScreenQuickPayEnabled:
+          lockScreenQuickPayEnabled ?? this.lockScreenQuickPayEnabled,
     );
   }
+}
+
+/// Strictly non-secret public snapshot captured BEFORE locking the vault
+/// so the SunGold Lock Screen can offer opt-in Receive & Scan shortcuts (`Sprint N`)
+/// while keeping balance, seed, pubkey, chats, and history 100% locked & zeroized.
+class LockScreenQuickPayConfig {
+  const LockScreenQuickPayConfig({
+    this.enabled = false,
+    this.personalLud16,
+    this.shopLud16,
+    this.shopName,
+    this.fiatCurrency = 'KES',
+    this.satsPerFiatMajorX100 = 0,
+    this.rateFetchedAtUnix = 0,
+    this.fiatDisplaySuppressedByUser = false,
+    this.bitcoinNetwork = 'mainnet',
+  });
+
+  final bool enabled;
+  final String? personalLud16;
+  final String? shopLud16;
+  final String? shopName;
+  final String fiatCurrency;
+  final int satsPerFiatMajorX100;
+  final int rateFetchedAtUnix;
+  final bool fiatDisplaySuppressedByUser;
+  final String bitcoinNetwork;
+
+  /// Maximum rate age (`24 h` = `86,400 s`) matching `classifyRateFreshness`.
+  static const int maxRateAgeSeconds = 86400;
+
+  bool get hasPersonalAddress =>
+      personalLud16 != null && personalLud16!.trim().isNotEmpty;
+
+  bool get hasShopAddress =>
+      shopLud16 != null && shopLud16!.trim().isNotEmpty;
+
+  String? activeAddressForSlot({required bool isShop}) {
+    final String? raw = isShop ? shopLud16 : personalLud16;
+    if (raw == null) return null;
+    final String trimmed = raw.trim().toLowerCase();
+    return trimmed.isEmpty ? null : trimmed;
+  }
+
+  /// True strictly when fiat display is not suppressed, rate is positive,
+  /// and cached rate age is `<= 24 h` relative to [nowUnix].
+  bool canShowFiatAmount(int nowUnix) {
+    if (fiatDisplaySuppressedByUser ||
+        satsPerFiatMajorX100 <= 0 ||
+        rateFetchedAtUnix <= 0) {
+      return false;
+    }
+    final int age = nowUnix - rateFetchedAtUnix;
+    return age <= maxRateAgeSeconds;
+  }
+
+  /// Pure integer fixed-point conversion: whole fiat major unit -> sats
+  /// (matching `BitcoinAmountSheet._fiatMinorToSats`).
+  int? fiatMajorToSats(int fiatMajor) {
+    if (satsPerFiatMajorX100 <= 0 || fiatMajor <= 0) {
+      return null;
+    }
+    final int sats = (fiatMajor * satsPerFiatMajorX100 + 50) ~/ 100;
+    return sats > 0 ? sats : null;
+  }
+
+  /// Pure integer fixed-point conversion: sats -> whole fiat major unit
+  /// (matching `HomeSnapshot.fiatMajorForSats`).
+  int? satsToFiatMajor(int sats, {int? nowUnix}) {
+    if (fiatDisplaySuppressedByUser || satsPerFiatMajorX100 <= 0 || sats < 0) {
+      return null;
+    }
+    if (nowUnix != null && !canShowFiatAmount(nowUnix)) {
+      return null;
+    }
+    return (sats * 100) ~/ satsPerFiatMajorX100;
+  }
+}
+
+/// Typed result for zero-vault locked LNURL-pay invoice generation (`Sprint N`).
+class LockedQuickInvoiceResult {
+  const LockedQuickInvoiceResult({
+    required this.success,
+    this.bolt11,
+    this.verifyUrl,
+    this.amountSats = 0,
+    this.errorCode,
+    this.message,
+  });
+
+  final bool success;
+  final String? bolt11;
+  final String? verifyUrl;
+  final int amountSats;
+  final String? errorCode;
+  final String? message;
 }
 
 /// Generic status result for Settings custody/lifecycle actions (`ADR-0006` §11.2).

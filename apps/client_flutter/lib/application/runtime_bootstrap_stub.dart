@@ -13,3 +13,20 @@ Future<RuntimeBootstrapResult> bootstrapPlatformNativeRuntime({
     facade: FakeAppRuntimeFacade(isWebSurface: true),
   );
 }
+
+Future<LockedQuickInvoiceResult> requestPlatformLockedLnurlInvoiceZeroVault({
+  required String lud16,
+  required int amountSats,
+}) async {
+  return const LockedQuickInvoiceResult(
+    success: false,
+    errorCode: 'WALLET_OFFLINE',
+    message: 'Quick Pay is available in the phone app.',
+  );
+}
+
+Future<bool> verifyPlatformLockedLnurlPaymentZeroVault({
+  required String verifyUrl,
+}) async {
+  return false;
+}

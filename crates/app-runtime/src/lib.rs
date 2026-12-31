@@ -1404,6 +1404,8 @@ pub enum RuntimeCommand {
         read_notification_ids: Option<Vec<String>>,
         #[serde(default)]
         last_active_at_unix: Option<i64>,
+        #[serde(default)]
+        lock_screen_quick_pay_enabled: Option<bool>,
     },
     ChangeSpendPin {
         current_pin: RedactedPin,
@@ -1675,6 +1677,15 @@ pub enum RuntimeCommand {
         payment_ids: Vec<String>,
         #[serde(default)]
         watermark_unix: i64,
+    },
+    /// Zero-vault SSRF-pinned LUD-16/LUD-06 exact-amount invoice request for Lock-Screen Quick Pay (`Sprint N`).
+    RequestLockedLnurlInvoice {
+        lud16: String,
+        amount_sats: u64,
+    },
+    /// Zero-vault SSRF-pinned LUD-21 payment settlement poll for Lock-Screen Quick Pay (`Sprint N`).
+    VerifyLockedLnurlPayment {
+        verify_url: String,
     },
     LockAndWipeSession,
 }
@@ -2433,6 +2444,15 @@ impl fmt::Debug for RuntimeCommand {
                 .debug_struct("AcknowledgeIncomingPayments")
                 .field("payment_ids_count", &payment_ids.len())
                 .field("watermark_unix", watermark_unix)
+                .finish(),
+            Self::RequestLockedLnurlInvoice { amount_sats, .. } => f
+                .debug_struct("RequestLockedLnurlInvoice")
+                .field("lud16", &"<REDACTED_LUD16>")
+                .field("amount_sats", amount_sats)
+                .finish(),
+            Self::VerifyLockedLnurlPayment { .. } => f
+                .debug_struct("VerifyLockedLnurlPayment")
+                .field("verify_url", &"<REDACTED_URL>")
                 .finish(),
             Self::LockAndWipeSession => f.write_str("LockAndWipeSession"),
         }
@@ -9943,6 +9963,7 @@ impl AppRuntime {
                 show_dock_labels,
                 read_notification_ids,
                 last_active_at_unix,
+                lock_screen_quick_pay_enabled,
             } => self.update_settings_preferences_inner(
                 UpdateSettingsPreferencesParams {
                     notifications_enabled,
@@ -9960,6 +9981,7 @@ impl AppRuntime {
                     show_dock_labels,
                     read_notification_ids,
                     last_active_at_unix,
+                    lock_screen_quick_pay_enabled,
                 },
                 trace_id,
             ),
@@ -10285,6 +10307,21 @@ impl AppRuntime {
                 for id in &mut payment_ids {
                     id.zeroize();
                 }
+                outcome
+            }
+            RuntimeCommand::RequestLockedLnurlInvoice {
+                mut lud16,
+                amount_sats,
+            } => {
+                let outcome =
+                    self.request_locked_lnurl_invoice_inner(lud16.as_str(), amount_sats, trace_id);
+                lud16.zeroize();
+                outcome
+            }
+            RuntimeCommand::VerifyLockedLnurlPayment { mut verify_url } => {
+                let outcome =
+                    self.verify_locked_lnurl_payment_inner(verify_url.as_str(), trace_id);
+                verify_url.zeroize();
                 outcome
             }
             RuntimeCommand::LockAndWipeSession => {
@@ -18446,6 +18483,304 @@ impl AppRuntime {
             trace_id,
         )?;
         Ok(pr.as_str().to_string())
+    }
+
+    /// Zero-vault, SSRF-pinned LUD-16/LUD-06 exact-amount invoice request for Lock-Screen Quick Pay
+    /// (`Sprint N`): works while ZERO vault/seed/`nsec`/SQLite DB is loaded in RAM, enforces exact
+    /// BOLT11 amount & active Bitcoin network binding, and host-pins optional LUD-21 `verify` URLs
+    /// strictly to `lud16`'s domain or `callback`'s host (`<= 1024` bytes, dropping cross-host URLs).
+    fn request_locked_lnurl_invoice_inner(
+        &self,
+        lud16: &str,
+        amount_sats: u64,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        const MAX_LOCKED_LNURL_VERIFY_URL_BYTES: usize = 1_024;
+
+        if amount_sats == 0 || amount_sats > MAX_BOLT11_AMOUNT_SATS {
+            return Err(DomainError::new(
+                ErrorCode::WalletInvoiceMalformed,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("amount_sats must be within 1..=100_000_000 sats"));
+        }
+        let amount_msat = amount_sats.checked_mul(1_000).ok_or_else(|| {
+            DomainError::new(ErrorCode::WalletInvoiceMalformed, "app-runtime", trace_id)
+                .with_detail("locked LNURL amount_msat overflow")
+        })?;
+
+        let canonical_lud16 = Zeroizing::new(validate_lud16_format(lud16, trace_id)?);
+        let Some((local, domain)) = canonical_lud16.split_once('@') else {
+            return Err(DomainError::new(
+                ErrorCode::WalletInvoiceMalformed,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("malformed lud16 Lightning address"));
+        };
+        let lnurlp_url = Zeroizing::new(format!("https://{domain}/.well-known/lnurlp/{local}"));
+        let validated_lnurlp = validate_lnurl_https_url(lnurlp_url.as_str(), trace_id)?;
+        let canonical_lnurlp = Zeroizing::new(validated_lnurlp.canonical_url());
+
+        let mut meta_resp = self
+            .lnurl_client
+            .get_https_json(canonical_lnurlp.as_str(), trace_id)
+            .map_err(|err| {
+                if matches!(
+                    err.code,
+                    ErrorCode::WalletPlaintextHttpLnurlBlocked | ErrorCode::WalletLnurlSsrfBlocked
+                ) {
+                    stamp_trace(err, trace_id)
+                } else {
+                    DomainError::new(ErrorCode::WalletSspUnreachable, "app-runtime", trace_id)
+                        .with_detail("LNURL-pay metadata endpoint unreachable")
+                }
+            })?;
+        if meta_resp.status_code != 200 {
+            meta_resp.body.zeroize();
+            return Err(
+                DomainError::new(ErrorCode::WalletSspUnreachable, "app-runtime", trace_id)
+                    .with_detail("LNURL-pay metadata endpoint returned non-200 status"),
+            );
+        }
+        if meta_resp.body.len() > LNURL_MAX_RESPONSE_BYTES {
+            meta_resp.body.zeroize();
+            return Err(
+                DomainError::new(ErrorCode::WalletLnurlSsrfBlocked, "app-runtime", trace_id)
+                    .with_detail("LNURL-pay metadata payload exceeded 32 KiB cap"),
+            );
+        }
+        let meta_res = serde_json::from_slice::<serde_json::Value>(&meta_resp.body);
+        meta_resp.body.zeroize();
+        let meta_val = meta_res.map_err(|_| {
+            DomainError::new(ErrorCode::WalletInvoiceMalformed, "app-runtime", trace_id)
+                .with_detail("LNURL-pay metadata payload is not valid JSON")
+        })?;
+        let meta_obj = meta_val.as_object().ok_or_else(|| {
+            DomainError::new(ErrorCode::WalletInvoiceMalformed, "app-runtime", trace_id)
+                .with_detail("LNURL-pay metadata root must be a JSON object")
+        })?;
+        if meta_obj
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("ERROR"))
+        {
+            return Err(
+                DomainError::new(ErrorCode::WalletSspUnreachable, "app-runtime", trace_id)
+                    .with_detail("LNURL-pay server returned error status"),
+            );
+        }
+        if meta_obj.get("tag").and_then(serde_json::Value::as_str) != Some("payRequest") {
+            return Err(
+                DomainError::new(ErrorCode::WalletInvoiceMalformed, "app-runtime", trace_id)
+                    .with_detail("LNURL-pay tag must equal payRequest"),
+            );
+        }
+        let min_sendable = meta_obj
+            .get("minSendable")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| {
+                DomainError::new(ErrorCode::WalletInvoiceMalformed, "app-runtime", trace_id)
+                    .with_detail("LNURL-pay missing minSendable")
+            })?;
+        let max_sendable = meta_obj
+            .get("maxSendable")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| {
+                DomainError::new(ErrorCode::WalletInvoiceMalformed, "app-runtime", trace_id)
+                    .with_detail("LNURL-pay missing maxSendable")
+            })?;
+        if amount_msat < min_sendable || amount_msat > max_sendable {
+            return Err(
+                DomainError::new(ErrorCode::WalletInvoiceMalformed, "app-runtime", trace_id)
+                    .with_detail("invoice amount outside LNURL min/max bounds"),
+            );
+        }
+        let callback = meta_obj
+            .get("callback")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                DomainError::new(ErrorCode::WalletInvoiceMalformed, "app-runtime", trace_id)
+                    .with_detail("LNURL-pay missing callback")
+            })?;
+        let validated_callback = validate_lnurl_https_url(callback, trace_id)?;
+        let sep = if callback.contains('?') { '&' } else { '?' };
+        let callback_url = Zeroizing::new(format!("{callback}{sep}amount={amount_msat}"));
+        let validated_cb_req = validate_lnurl_https_url(callback_url.as_str(), trace_id)?;
+        let canonical_cb_req = Zeroizing::new(validated_cb_req.canonical_url());
+
+        let mut cb_resp = self
+            .lnurl_client
+            .get_https_json(canonical_cb_req.as_str(), trace_id)
+            .map_err(|err| {
+                if matches!(
+                    err.code,
+                    ErrorCode::WalletPlaintextHttpLnurlBlocked | ErrorCode::WalletLnurlSsrfBlocked
+                ) {
+                    stamp_trace(err, trace_id)
+                } else {
+                    DomainError::new(ErrorCode::WalletSspUnreachable, "app-runtime", trace_id)
+                        .with_detail("LNURL callback endpoint unreachable")
+                }
+            })?;
+        if cb_resp.status_code != 200 {
+            cb_resp.body.zeroize();
+            return Err(
+                DomainError::new(ErrorCode::WalletSspUnreachable, "app-runtime", trace_id)
+                    .with_detail("LNURL callback endpoint returned non-200 status"),
+            );
+        }
+        if cb_resp.body.len() > LNURL_MAX_RESPONSE_BYTES {
+            cb_resp.body.zeroize();
+            return Err(
+                DomainError::new(ErrorCode::WalletLnurlSsrfBlocked, "app-runtime", trace_id)
+                    .with_detail("LNURL callback payload exceeded 32 KiB cap"),
+            );
+        }
+        let cb_res = serde_json::from_slice::<serde_json::Value>(&cb_resp.body);
+        cb_resp.body.zeroize();
+        let cb_val = cb_res.map_err(|_| {
+            DomainError::new(ErrorCode::WalletInvoiceMalformed, "app-runtime", trace_id)
+                .with_detail("LNURL callback payload is not valid JSON")
+        })?;
+        let cb_obj = cb_val.as_object().ok_or_else(|| {
+            DomainError::new(ErrorCode::WalletInvoiceMalformed, "app-runtime", trace_id)
+                .with_detail("LNURL callback root must be a JSON object")
+        })?;
+        if cb_obj
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("ERROR"))
+        {
+            return Err(
+                DomainError::new(ErrorCode::WalletSspUnreachable, "app-runtime", trace_id)
+                    .with_detail("LNURL callback server returned error status"),
+            );
+        }
+        let raw_pr = cb_obj
+            .get("pr")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                DomainError::new(ErrorCode::WalletInvoiceMalformed, "app-runtime", trace_id)
+                    .with_detail("LNURL callback response missing non-empty pr")
+            })?;
+        let pr = Zeroizing::new(raw_pr.to_string());
+
+        validate_bolt11_amount_sats_for_network(
+            pr.as_str(),
+            amount_sats,
+            self.active_bitcoin_network(),
+            trace_id,
+        )?;
+
+        let safe_verify_url: Option<String> = cb_obj
+            .get("verify")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|raw_verify| {
+                if raw_verify.len() > MAX_LOCKED_LNURL_VERIFY_URL_BYTES {
+                    return None;
+                }
+                let validated_verify = validate_lnurl_https_url(raw_verify, trace_id).ok()?;
+                if validated_verify.fqdn.eq_ignore_ascii_case(domain)
+                    || validated_verify
+                        .fqdn
+                        .eq_ignore_ascii_case(&validated_callback.fqdn)
+                {
+                    Some(validated_verify.canonical_url())
+                } else {
+                    None
+                }
+            });
+
+        serde_json::to_string(&serde_json::json!({
+            "bolt11": pr.as_str(),
+            "verify_url": safe_verify_url,
+            "amount_sats": amount_sats,
+        }))
+        .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))
+    }
+
+    /// Zero-vault, SSRF-pinned LUD-21 payment verification poll for Lock-Screen Quick Pay (`Sprint N`):
+    /// validates `verify_url` strictly (`<= 1024` bytes, public HTTPS port 443), parses strictly
+    /// `status` and `settled` (never allocating or returning `preimage`, `pr`, or untrusted strings).
+    fn verify_locked_lnurl_payment_inner(
+        &self,
+        verify_url: &str,
+        trace_id: &str,
+    ) -> Result<String, DomainError> {
+        const MAX_LOCKED_LNURL_VERIFY_URL_BYTES: usize = 1_024;
+
+        #[derive(Deserialize)]
+        struct Lud21VerifyWire {
+            #[serde(default)]
+            status: Option<String>,
+            #[serde(default)]
+            settled: Option<bool>,
+        }
+
+        if verify_url.len() > MAX_LOCKED_LNURL_VERIFY_URL_BYTES {
+            return Err(DomainError::new(
+                ErrorCode::WalletLnurlSsrfBlocked,
+                "app-runtime",
+                trace_id,
+            )
+            .with_detail("LUD-21 verify_url exceeded 1024-byte cap"));
+        }
+        let validated = validate_lnurl_https_url(verify_url, trace_id)?;
+        let canonical_url = Zeroizing::new(validated.canonical_url());
+
+        let mut resp = self
+            .lnurl_client
+            .get_https_json(canonical_url.as_str(), trace_id)
+            .map_err(|err| {
+                if matches!(
+                    err.code,
+                    ErrorCode::WalletPlaintextHttpLnurlBlocked | ErrorCode::WalletLnurlSsrfBlocked
+                ) {
+                    stamp_trace(err, trace_id)
+                } else {
+                    DomainError::new(ErrorCode::WalletSspUnreachable, "app-runtime", trace_id)
+                        .with_detail("LUD-21 verify endpoint unreachable")
+                }
+            })?;
+        if resp.status_code != 200 {
+            resp.body.zeroize();
+            return Err(
+                DomainError::new(ErrorCode::WalletSspUnreachable, "app-runtime", trace_id)
+                    .with_detail("LUD-21 verify endpoint returned non-200 status"),
+            );
+        }
+        if resp.body.len() > LNURL_MAX_RESPONSE_BYTES {
+            resp.body.zeroize();
+            return Err(
+                DomainError::new(ErrorCode::WalletLnurlSsrfBlocked, "app-runtime", trace_id)
+                    .with_detail("LUD-21 verify payload exceeded 32 KiB cap"),
+            );
+        }
+        let wire_res = serde_json::from_slice::<Lud21VerifyWire>(&resp.body);
+        resp.body.zeroize();
+        let wire = wire_res.map_err(|_| {
+            DomainError::new(ErrorCode::WalletInvoiceMalformed, "app-runtime", trace_id)
+                .with_detail("LUD-21 verify payload is not valid JSON object")
+        })?;
+        if wire
+            .status
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("ERROR"))
+        {
+            return Err(
+                DomainError::new(ErrorCode::WalletSspUnreachable, "app-runtime", trace_id)
+                    .with_detail("LUD-21 verify server returned error status"),
+            );
+        }
+        let settled = wire.settled.unwrap_or(false);
+        serde_json::to_string(&serde_json::json!({
+            "settled": settled,
+        }))
+        .map_err(|_| DomainError::new(ErrorCode::KeystoreUnavailable, "app-runtime", trace_id))
     }
 
     fn reconcile_pending_payment_for_slot_inner(
@@ -40939,5 +41274,408 @@ mod tests {
             ),
             (None, None)
         );
+    }
+
+    #[test]
+    fn sprint_n_locked_lnurl_invoice_and_verify_work_zero_vault_with_ssrf_and_host_pinning() {
+        use core_ports::LnurlHttpResponse;
+        use core_protocol_engine::nip57::encode_deterministic_bolt11_for_nip57_for_network;
+
+        struct StubLockedLnurlClient {
+            responses: Mutex<BTreeMap<String, LnurlHttpResponse>>,
+        }
+        impl StubLockedLnurlClient {
+            fn new() -> Self {
+                Self {
+                    responses: Mutex::new(BTreeMap::new()),
+                }
+            }
+            fn insert_json(&self, url: &str, body: serde_json::Value) {
+                self.responses.lock().unwrap().insert(
+                    url.to_string(),
+                    LnurlHttpResponse {
+                        status_code: 200,
+                        body: serde_json::to_vec(&body).unwrap(),
+                    },
+                );
+            }
+        }
+        impl LnurlHttpClientPort for StubLockedLnurlClient {
+            fn get_https_json(
+                &self,
+                url: &str,
+                trace_id: &str,
+            ) -> Result<LnurlHttpResponse, DomainError> {
+                let _ = validate_lnurl_https_url(url, trace_id)?;
+                self.responses
+                    .lock()
+                    .unwrap()
+                    .get(url)
+                    .cloned()
+                    .ok_or_else(|| {
+                        DomainError::new(
+                            ErrorCode::WalletSspUnreachable,
+                            "stub-locked-lnurl",
+                            trace_id,
+                        )
+                    })
+            }
+        }
+
+        let clock = Arc::new(VirtualClock::new(1_767_410_000));
+        let rng = Arc::new(SeededDeterministicRng::new(9877));
+        let stub = Arc::new(StubLockedLnurlClient::new());
+        let rt = AppRuntime::new_with_ports(
+            false,
+            clock,
+            rng,
+            Arc::new(VolatilePersistenceStore::default()),
+            stub.clone(),
+        );
+        // CRITICAL: ZERO vault loaded in RAM!
+        assert!(!rt.security().has_loaded_vault());
+        assert!(!rt.security().has_loaded_shop_vault());
+
+        // Redacted Debug check: NEVER echoes lud16 or verify_url!
+        let req_dbg = format!(
+            "{:?}",
+            RuntimeCommand::RequestLockedLnurlInvoice {
+                lud16: "alex@getkijiji.com".to_string(),
+                amount_sats: 2_500,
+            }
+        );
+        assert!(!req_dbg.contains("alex@getkijiji.com"));
+        assert!(req_dbg.contains("<REDACTED_LUD16>"));
+        assert!(req_dbg.contains("2500"));
+        let ver_dbg = format!(
+            "{:?}",
+            RuntimeCommand::VerifyLockedLnurlPayment {
+                verify_url: "https://getkijiji.com/lnurlp/verify/secret-tok".to_string(),
+            }
+        );
+        assert!(!ver_dbg.contains("secret-tok"));
+        assert!(ver_dbg.contains("<REDACTED_URL>"));
+
+        let active_net = rt.active_bitcoin_network();
+        let wrong_net = match active_net {
+            BitcoinNetwork::Mainnet => BitcoinNetwork::Regtest,
+            _ => BitcoinNetwork::Mainnet,
+        };
+        let make_bolt11 = |net: BitcoinNetwork, sats: u64| {
+            encode_deterministic_bolt11_for_nip57_for_network(
+                net,
+                Some(sats * 1_000),
+                1_767_410_000,
+                3_600,
+                &[0x15u8; 32],
+                &[0x25u8; 32],
+                &[0x35u8; 65],
+            )
+        };
+
+        // 1. Happy path: same-host LUD-21 verify_url preserved + exact bolt11 & amount_sats!
+        let good_pr = make_bolt11(active_net, 2_500);
+        let good_verify = "https://getkijiji.com/lnurlp/verify/inv123";
+        stub.insert_json(
+            "https://getkijiji.com/.well-known/lnurlp/alex",
+            serde_json::json!({
+                "tag": "payRequest",
+                "minSendable": 1_000,
+                "maxSendable": 100_000_000,
+                "callback": "https://getkijiji.com/lnurlp/alex/cb"
+            }),
+        );
+        stub.insert_json(
+            "https://getkijiji.com/lnurlp/alex/cb?amount=2500000",
+            serde_json::json!({
+                "pr": good_pr,
+                "verify": good_verify
+            }),
+        );
+        let ok_val: serde_json::Value = match rt.execute_command(
+            serde_json::from_value(serde_json::json!({
+                "command": "request_locked_lnurl_invoice",
+                "lud16": "Alex@GetKijiji.com",
+                "amount_sats": 2_500,
+            }))
+            .unwrap(),
+            "t-n-ok",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected Ok locked LNURL invoice, got {other:?}"),
+        };
+        assert_eq!(ok_val["bolt11"], good_pr);
+        assert_eq!(ok_val["verify_url"], good_verify);
+        assert_eq!(ok_val["amount_sats"], 2_500);
+
+        // 2. Callback-host LUD-21 verify_url allowed when callback is on delegated public host,
+        //    while cross-host `verify` URL is silently stripped to `null`!
+        let cb_host_verify = "https://pay.coop-town.org/verify/ok456";
+        stub.insert_json(
+            "https://getkijiji.com/.well-known/lnurlp/cbhost",
+            serde_json::json!({
+                "tag": "payRequest",
+                "minSendable": 1_000,
+                "maxSendable": 100_000_000,
+                "callback": "https://pay.coop-town.org/cb"
+            }),
+        );
+        stub.insert_json(
+            "https://pay.coop-town.org/cb?amount=2500000",
+            serde_json::json!({
+                "pr": good_pr,
+                "verify": cb_host_verify
+            }),
+        );
+        let cb_ok: serde_json::Value = match rt.execute_command(
+            RuntimeCommand::RequestLockedLnurlInvoice {
+                lud16: "cbhost@getkijiji.com".to_string(),
+                amount_sats: 2_500,
+            },
+            "t-n-cbhost",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected Ok callback-host verify, got {other:?}"),
+        };
+        assert_eq!(cb_ok["verify_url"], cb_host_verify);
+
+        // Cross-host evil verify URL silently dropped to null while valid bolt11 still returned!
+        stub.insert_json(
+            "https://pay.coop-town.org/cb?amount=2500000",
+            serde_json::json!({
+                "pr": good_pr,
+                "verify": "https://evil-beacon.org/track?id=1"
+            }),
+        );
+        let stripped: serde_json::Value = match rt.execute_command(
+            RuntimeCommand::RequestLockedLnurlInvoice {
+                lud16: "cbhost@getkijiji.com".to_string(),
+                amount_sats: 2_500,
+            },
+            "t-n-crosshost",
+        ) {
+            RuntimeCommandResponse::Ok { message } => serde_json::from_str(&message).unwrap(),
+            other => panic!("expected Ok with stripped verify_url, got {other:?}"),
+        };
+        assert_eq!(stripped["bolt11"], good_pr);
+        assert_eq!(stripped["verify_url"], serde_json::Value::Null);
+
+        // 3. Reject invalid lud16, amount_sats == 0, out-of-range, mismatched BOLT11 amount/network,
+        //    plaintext HTTP callback, and SSRF private-IP callback!
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::RequestLockedLnurlInvoice {
+                    lud16: "not-an-address".to_string(),
+                    amount_sats: 1_000,
+                },
+                "t-n-bad-lud16",
+            ),
+            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::ProfileMetadataInvalid
+        ));
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::RequestLockedLnurlInvoice {
+                    lud16: "alex@getkijiji.com".to_string(),
+                    amount_sats: 0,
+                },
+                "t-n-zero",
+            ),
+            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::WalletInvoiceMalformed
+        ));
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::RequestLockedLnurlInvoice {
+                    lud16: "alex@getkijiji.com".to_string(),
+                    amount_sats: 500_000,
+                },
+                "t-n-oob",
+            ),
+            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::WalletInvoiceMalformed
+        ));
+
+        // Mismatched BOLT11 amount
+        let wrong_amt_pr = make_bolt11(active_net, 9_999);
+        stub.insert_json(
+            "https://getkijiji.com/lnurlp/alex/cb?amount=2500000",
+            serde_json::json!({ "pr": wrong_amt_pr }),
+        );
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::RequestLockedLnurlInvoice {
+                    lud16: "alex@getkijiji.com".to_string(),
+                    amount_sats: 2_500,
+                },
+                "t-n-wrong-amt",
+            ),
+            RuntimeCommandResponse::Err { error }
+                if error.code == ErrorCode::WalletPaymentTargetMismatch
+        ));
+
+        // Wrong Bitcoin network BOLT11
+        let wrong_net_pr = make_bolt11(wrong_net, 2_500);
+        stub.insert_json(
+            "https://getkijiji.com/lnurlp/alex/cb?amount=2500000",
+            serde_json::json!({ "pr": wrong_net_pr }),
+        );
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::RequestLockedLnurlInvoice {
+                    lud16: "alex@getkijiji.com".to_string(),
+                    amount_sats: 2_500,
+                },
+                "t-n-wrong-net",
+            ),
+            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::WalletInvoiceMalformed
+        ));
+
+        // Plaintext HTTP callback blocked
+        stub.insert_json(
+            "https://getkijiji.com/.well-known/lnurlp/httpcb",
+            serde_json::json!({
+                "tag": "payRequest",
+                "minSendable": 1_000,
+                "maxSendable": 100_000_000,
+                "callback": "http://getkijiji.com/lnurlp/cb"
+            }),
+        );
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::RequestLockedLnurlInvoice {
+                    lud16: "httpcb@getkijiji.com".to_string(),
+                    amount_sats: 2_500,
+                },
+                "t-n-http-cb",
+            ),
+            RuntimeCommandResponse::Err { error }
+                if error.code == ErrorCode::WalletPlaintextHttpLnurlBlocked
+        ));
+
+        // SSRF private-IP callback blocked
+        stub.insert_json(
+            "https://getkijiji.com/.well-known/lnurlp/ssrfcb",
+            serde_json::json!({
+                "tag": "payRequest",
+                "minSendable": 1_000,
+                "maxSendable": 100_000_000,
+                "callback": "https://127.0.0.1/lnurlp/cb"
+            }),
+        );
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::RequestLockedLnurlInvoice {
+                    lud16: "ssrfcb@getkijiji.com".to_string(),
+                    amount_sats: 2_500,
+                },
+                "t-n-ssrf-cb",
+            ),
+            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::WalletLnurlSsrfBlocked
+        ));
+
+        // 4. VerifyLockedLnurlPayment on zero-vault runtime: settled false -> true, strips preimage/pr!
+        stub.insert_json(
+            good_verify,
+            serde_json::json!({
+                "status": "OK",
+                "settled": false,
+                "preimage": serde_json::Value::Null,
+                "pr": good_pr
+            }),
+        );
+        let unpaid_raw = match rt.execute_command(
+            serde_json::from_value(serde_json::json!({
+                "command": "verify_locked_lnurl_payment",
+                "verify_url": good_verify,
+            }))
+            .unwrap(),
+            "t-n-unpaid",
+        ) {
+            RuntimeCommandResponse::Ok { message } => message,
+            other => panic!("expected Ok unpaid verify, got {other:?}"),
+        };
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&unpaid_raw).unwrap(),
+            serde_json::json!({ "settled": false })
+        );
+
+        let secret_preimage = "ab".repeat(32);
+        stub.insert_json(
+            good_verify,
+            serde_json::json!({
+                "status": "OK",
+                "settled": true,
+                "preimage": secret_preimage,
+                "pr": good_pr,
+                "extra": "should-never-appear"
+            }),
+        );
+        let paid_raw = match rt.execute_command(
+            RuntimeCommand::VerifyLockedLnurlPayment {
+                verify_url: good_verify.to_string(),
+            },
+            "t-n-paid",
+        ) {
+            RuntimeCommandResponse::Ok { message } => message,
+            other => panic!("expected Ok paid verify, got {other:?}"),
+        };
+        assert!(!paid_raw.contains(&secret_preimage));
+        assert!(!paid_raw.contains("preimage"));
+        assert!(!paid_raw.contains("should-never-appear"));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&paid_raw).unwrap(),
+            serde_json::json!({ "settled": true })
+        );
+
+        // Reject HTTP, private IP, and >1024-byte oversize verify_url!
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::VerifyLockedLnurlPayment {
+                    verify_url: "http://getkijiji.com/lnurlp/verify/1".to_string(),
+                },
+                "t-n-ver-http",
+            ),
+            RuntimeCommandResponse::Err { error }
+                if error.code == ErrorCode::WalletPlaintextHttpLnurlBlocked
+        ));
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::VerifyLockedLnurlPayment {
+                    verify_url: "https://10.0.0.1/lnurlp/verify/1".to_string(),
+                },
+                "t-n-ver-ssrf",
+            ),
+            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::WalletLnurlSsrfBlocked
+        ));
+        let oversize_verify = format!("https://getkijiji.com/v/{}", "a".repeat(1_020));
+        assert!(oversize_verify.len() > 1_024);
+        assert!(matches!(
+            rt.execute_command(
+                RuntimeCommand::VerifyLockedLnurlPayment {
+                    verify_url: oversize_verify,
+                },
+                "t-n-ver-oversize",
+            ),
+            RuntimeCommandResponse::Err { error } if error.code == ErrorCode::WalletLnurlSsrfBlocked
+        ));
+
+        // Server ERROR status fails closed without echoing attacker-controlled `reason`!
+        stub.insert_json(
+            good_verify,
+            serde_json::json!({
+                "status": "ERROR",
+                "reason": "SECRET_ATTACKER_ECHO_CANARY"
+            }),
+        );
+        match rt.execute_command(
+            RuntimeCommand::VerifyLockedLnurlPayment {
+                verify_url: good_verify.to_string(),
+            },
+            "t-n-ver-err",
+        ) {
+            RuntimeCommandResponse::Err { error } => {
+                assert_eq!(error.code, ErrorCode::WalletSspUnreachable);
+                assert!(!format!("{error:?}").contains("SECRET_ATTACKER_ECHO_CANARY"));
+            }
+            other => panic!("expected Err on LUD-21 status=ERROR, got {other:?}"),
+        }
     }
 }

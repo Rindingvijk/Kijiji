@@ -225,6 +225,14 @@ Widget buildRootAppForUri(
   BiometricAuthBridge? biometricBridge,
   bool forceOnboardingComplete = false,
   String? initialCommunityInviteUri,
+  LockScreenQuickPayConfig? lockedQuickPayConfig,
+  LockedQuickInvoiceRequester? onRequestQuickInvoice,
+  LockedQuickPaymentVerifier? onVerifyQuickPayment,
+  Future<QrScanResult> Function()? onScanLockedPaymentQr,
+  ValueChanged<String>? onUnlockWithScannedTarget,
+  String? initialPaymentTarget,
+  VoidCallback? onInitialPaymentTargetConsumed,
+  DateTime Function()? nowProvider,
 }) {
   if (isWeb && baseUri.queryParameters.containsKey('pos_display')) {
     final String posDisplayToken =
@@ -248,6 +256,9 @@ Widget buildRootAppForUri(
       onLockRequested: onLockRequested,
       onCommunityLeft: onCommunityLeft,
       onResetToOnboarding: onResetToOnboarding,
+      initialPaymentTarget: initialPaymentTarget,
+      onInitialPaymentTargetConsumed: onInitialPaymentTargetConsumed,
+      nowProvider: nowProvider,
     );
   } else if (isSessionLocked && onUnlockWithPin != null) {
     rootWidget = MaterialApp(
@@ -260,6 +271,12 @@ Widget buildRootAppForUri(
         screenSecurity: screenSecurityController,
         biometricBridge: biometricBridge,
         isWebSurface: isWeb,
+        quickPayConfig: lockedQuickPayConfig,
+        onRequestQuickInvoice: onRequestQuickInvoice,
+        onVerifyQuickPayment: onVerifyQuickPayment,
+        onScanPaymentQr: onScanLockedPaymentQr,
+        onUnlockWithScannedTarget: onUnlockWithScannedTarget,
+        nowProvider: nowProvider,
       ),
     );
   } else if (bootstrapResult != null) {
@@ -317,6 +334,9 @@ Widget buildRootAppForUri(
         onLockRequested: onLockRequested,
         onCommunityLeft: onCommunityLeft,
         onResetToOnboarding: onResetToOnboarding,
+        initialPaymentTarget: initialPaymentTarget,
+        onInitialPaymentTargetConsumed: onInitialPaymentTargetConsumed,
+        nowProvider: nowProvider,
       );
     }
   } else {
@@ -325,6 +345,9 @@ Widget buildRootAppForUri(
       onLockRequested: onLockRequested,
       onCommunityLeft: onCommunityLeft,
       onResetToOnboarding: onResetToOnboarding,
+      initialPaymentTarget: initialPaymentTarget,
+      onInitialPaymentTargetConsumed: onInitialPaymentTargetConsumed,
+      nowProvider: nowProvider,
     );
   }
 
@@ -351,6 +374,9 @@ class KijijiRootBootstrapHost extends StatefulWidget {
     this.nowProvider,
     this.appDeepLinkBridge,
     this.biometricBridge,
+    this.quickInvoiceRequester,
+    this.quickPaymentVerifier,
+    this.lockedPaymentQrScanner,
   });
 
   final Uri baseUri;
@@ -361,6 +387,9 @@ class KijijiRootBootstrapHost extends StatefulWidget {
   final DateTime Function()? nowProvider;
   final AppDeepLinkBridge? appDeepLinkBridge;
   final BiometricAuthBridge? biometricBridge;
+  final LockedQuickInvoiceRequester? quickInvoiceRequester;
+  final LockedQuickPaymentVerifier? quickPaymentVerifier;
+  final Future<QrScanResult> Function()? lockedPaymentQrScanner;
 
   @override
   State<KijijiRootBootstrapHost> createState() =>
@@ -379,6 +408,50 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost>
   bool _lockingSession = false;
   DateTime? _backgroundedAt;
   String? _pendingOnboardingInviteUri;
+  LockScreenQuickPayConfig? _lockedQuickPayConfig;
+  String? _pendingUnlockedPaymentTarget;
+
+  /// Sprint N: Captures ONLY strictly non-secret public fields BEFORE locking
+  /// & zeroizing the vault (`0` balance, `0` seed, `0` pubkey, `0` history).
+  LockScreenQuickPayConfig? _captureQuickPayConfig(AppRuntimeFacade? facade) {
+    if (widget.isWeb || facade == null) return null;
+    try {
+      final SettingsPreferencesModel prefs = facade.loadSettingsPreferences();
+      if (!prefs.lockScreenQuickPayEnabled) return null;
+      final HomeSnapshot snap = facade.loadHomeSnapshot();
+      final UserProfileModel personal = facade.loadOwnProfile(isShop: false);
+      final String? personalLud16 = AppRuntimeFacade.validateLud16FormatStrict(
+        personal.lud16 ?? '',
+      );
+      String? shopLud16;
+      String? shopName;
+      if (snap.hasShopVault) {
+        final UserProfileModel shop = facade.loadOwnProfile(isShop: true);
+        shopLud16 = AppRuntimeFacade.validateLud16FormatStrict(
+          shop.lud16 ?? '',
+        );
+        final String candidateShopName = snap.shopName.trim().isNotEmpty
+            ? snap.shopName.trim()
+            : shop.displayName.trim();
+        if (candidateShopName.isNotEmpty) {
+          shopName = candidateShopName;
+        }
+      }
+      return LockScreenQuickPayConfig(
+        enabled: true,
+        personalLud16: personalLud16,
+        shopLud16: shopLud16,
+        shopName: shopName,
+        fiatCurrency: snap.fiatCurrency,
+        satsPerFiatMajorX100: snap.satsPerFiatMajorX100,
+        rateFetchedAtUnix: snap.rateFetchedAtUnix,
+        fiatDisplaySuppressedByUser: snap.fiatDisplaySuppressedByUser,
+        bitcoinNetwork: snap.bitcoinNetwork,
+      );
+    } on Object {
+      return null;
+    }
+  }
 
   AppDeepLinkBridge get _appDeepLinkBridge =>
       widget.appDeepLinkBridge ?? AppDeepLinkBridge.shared;
@@ -527,6 +600,8 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost>
     if (initial != null) {
       if (_shouldColdStartAutoLock(initial)) {
         _acquireBootOrTeardownLockSync();
+        _lockedQuickPayConfig = _captureQuickPayConfig(initial.facade);
+        _pendingUnlockedPaymentTarget = null;
         _hasCompletedOnboarding = true;
         _isSessionLocked = true;
         _booting = false;
@@ -595,6 +670,8 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost>
     }
     if (_shouldColdStartAutoLock(res)) {
       await _acquireBootOrTeardownLock();
+      final LockScreenQuickPayConfig? capturedQuickPay =
+          _captureQuickPayConfig(res.facade);
       try {
         res.facade?.lockAndWipeWebSession();
       } on Object {
@@ -603,6 +680,8 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost>
       await res.facade?.disposeAndDrain();
       if (!mounted) return;
       setState(() {
+        _lockedQuickPayConfig = capturedQuickPay;
+        _pendingUnlockedPaymentTarget = null;
         _isSessionLocked = true;
         _hasCompletedOnboarding = true;
         _booting = false;
@@ -651,6 +730,8 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost>
     final AppRuntimeFacade? previousFacade = _result?.facade;
     if (_shouldColdStartAutoLock(next)) {
       await _acquireBootOrTeardownLock();
+      final LockScreenQuickPayConfig? capturedQuickPay =
+          _captureQuickPayConfig(next.facade);
       try {
         next.facade?.lockAndWipeWebSession();
       } on Object {
@@ -662,6 +743,8 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost>
       }
       if (!mounted) return;
       setState(() {
+        _lockedQuickPayConfig = capturedQuickPay;
+        _pendingUnlockedPaymentTarget = null;
         _isSessionLocked = true;
         _hasCompletedOnboarding = true;
         _booting = false;
@@ -763,6 +846,8 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost>
       );
       _appDeepLinkBridge.clearPendingUri().ignore();
       final AppRuntimeFacade? current = _result?.facade;
+      final LockScreenQuickPayConfig? capturedQuickPay =
+          _captureQuickPayConfig(current);
       if (current != null) {
         // SEC-SK-01: Persist an expired sentinel strictly BEFORE lockAndWipeWebSession()
         // so force-closing & immediately reopening after tapping Lock App stays locked!
@@ -780,6 +865,8 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost>
       }
       if (!mounted) return;
       setState(() {
+        _lockedQuickPayConfig = capturedQuickPay;
+        _pendingUnlockedPaymentTarget = null;
         _isSessionLocked = true;
         _result = const RuntimeBootstrapResult.failure(
           errorCode: 'PIN_LOCKED_COOLDOWN',
@@ -797,6 +884,8 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost>
     BiometricAuthBridge.shared.wipeAllSlots().ignore();
     _appDeepLinkBridge.clearPendingUri().ignore();
     _pendingOnboardingInviteUri = null;
+    _lockedQuickPayConfig = null;
+    _pendingUnlockedPaymentTarget = null;
     _appDeepLinkBridge.updateSessionGuard(
       isSessionUnlocked: false,
       isDeviceProvisioned: false,
@@ -891,6 +980,7 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost>
       _result = next;
       _hasCompletedOnboarding = true;
       _isSessionLocked = false;
+      _lockedQuickPayConfig = null;
     });
     _syncDeepLinkSessionGuard();
     if (_isUnlockedNormalShellReady()) {
@@ -944,6 +1034,7 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost>
         _result = next;
         _hasCompletedOnboarding = true;
         _isSessionLocked = false;
+        _lockedQuickPayConfig = null;
       });
       _syncDeepLinkSessionGuard();
       if (_isUnlockedNormalShellReady()) {
@@ -1020,6 +1111,32 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost>
       biometricBridge: widget.biometricBridge,
       forceOnboardingComplete: _hasCompletedOnboarding,
       initialCommunityInviteUri: _pendingOnboardingInviteUri,
+      lockedQuickPayConfig: _lockedQuickPayConfig,
+      onRequestQuickInvoice: widget.quickInvoiceRequester ??
+          ({required String lud16, required int amountSats}) =>
+              requestLockedLnurlInvoiceZeroVault(
+                isWeb: widget.isWeb,
+                lud16: lud16,
+                amountSats: amountSats,
+              ),
+      onVerifyQuickPayment: widget.quickPaymentVerifier ??
+          ({required String verifyUrl}) => verifyLockedLnurlPaymentZeroVault(
+                isWeb: widget.isWeb,
+                verifyUrl: verifyUrl,
+              ),
+      onScanLockedPaymentQr: widget.lockedPaymentQrScanner,
+      onUnlockWithScannedTarget: (String scannedTarget) {
+        if (!mounted || !_isUnlockedNormalShellReady()) return;
+        final String trimmed = scannedTarget.trim();
+        if (trimmed.isEmpty) return;
+        setState(() => _pendingUnlockedPaymentTarget = trimmed);
+      },
+      initialPaymentTarget: _pendingUnlockedPaymentTarget,
+      onInitialPaymentTargetConsumed: () {
+        if (!mounted || _pendingUnlockedPaymentTarget == null) return;
+        setState(() => _pendingUnlockedPaymentTarget = null);
+      },
+      nowProvider: widget.nowProvider,
     );
   }
 }

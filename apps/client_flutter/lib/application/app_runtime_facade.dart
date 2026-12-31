@@ -2644,6 +2644,18 @@ abstract class AppRuntimeFacade {
     bool? showDockLabels,
     List<String>? readNotificationIds,
     int? lastActiveAtUnix,
+    bool? lockScreenQuickPayEnabled,
+  });
+
+  /// Sprint N: Zero-vault SSRF-pinned LNURL-pay invoice request (`request_locked_lnurl_invoice`).
+  Future<LockedQuickInvoiceResult> requestLockedLnurlInvoice({
+    required String lud16,
+    required int amountSats,
+  });
+
+  /// Sprint N: Zero-vault SSRF-pinned LUD-21 payment status verification (`verify_locked_lnurl_payment`).
+  Future<bool> verifyLockedLnurlPayment({
+    required String verifyUrl,
   });
   SimpleActionResult changeSpendPin({
     required String currentPin,
@@ -13629,6 +13641,7 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
     bool? showDockLabels,
     List<String>? readNotificationIds,
     int? lastActiveAtUnix,
+    bool? lockScreenQuickPayEnabled,
   }) {
     final int? validatedAutoLock = (autoLockSeconds == 60 ||
             autoLockSeconds == 300 ||
@@ -13654,8 +13667,42 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
           lastActiveAtUnix != null && lastActiveAtUnix > 0
               ? lastActiveAtUnix
               : null,
+      lockScreenQuickPayEnabled: lockScreenQuickPayEnabled,
     );
     return _settingsPreferences;
+  }
+
+  @override
+  Future<LockedQuickInvoiceResult> requestLockedLnurlInvoice({
+    required String lud16,
+    required int amountSats,
+  }) async {
+    final String? cleanLud16 = AppRuntimeFacade.validateLud16FormatStrict(lud16);
+    if (cleanLud16 == null || amountSats <= 0) {
+      return const LockedQuickInvoiceResult(
+        success: false,
+        errorCode: 'WALLET_INVALID_PAYMENT_TARGET',
+        message: 'Invalid Lightning address or amount.',
+      );
+    }
+    final String domain = cleanLud16.split('@').last;
+    final String hrp = 'lnbc${amountSats * 10}n';
+    final String bolt11 = encodeBech32(hrp, const <int>[
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+    ]);
+    return LockedQuickInvoiceResult(
+      success: true,
+      bolt11: bolt11,
+      verifyUrl: 'https://$domain/lnurlp/verify/${_nextTrace('quick')}',
+      amountSats: amountSats,
+    );
+  }
+
+  @override
+  Future<bool> verifyLockedLnurlPayment({
+    required String verifyUrl,
+  }) async {
+    return false;
   }
 
   @override

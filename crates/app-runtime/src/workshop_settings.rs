@@ -409,6 +409,9 @@ pub struct SettingsPreferencesDto {
     /// Last active Unix timestamp persisted for cold close/reopen auto-lock enforcement (Sprint K Bug #2).
     #[serde(default)]
     pub last_active_at_unix: Option<i64>,
+    /// Opt-in Lock-Screen Quick Pay receive surface (Sprint N; default `false`).
+    #[serde(default)]
+    pub lock_screen_quick_pay_enabled: bool,
 }
 
 const fn default_true() -> bool {
@@ -497,6 +500,7 @@ impl Default for SettingsPreferencesDto {
             show_dock_labels: default_show_dock_labels(),
             read_notification_ids: Vec::new(),
             last_active_at_unix: None,
+            lock_screen_quick_pay_enabled: false,
         }
     }
 }
@@ -519,6 +523,7 @@ pub(crate) struct UpdateSettingsPreferencesParams {
     pub show_dock_labels: Option<bool>,
     pub read_notification_ids: Option<Vec<String>>,
     pub last_active_at_unix: Option<i64>,
+    pub lock_screen_quick_pay_enabled: Option<bool>,
 }
 
 // =========================================================================
@@ -3037,6 +3042,9 @@ impl AppRuntime {
             }
             if let Some(ts) = validated_last_active {
                 prefs.last_active_at_unix = Some(ts);
+            }
+            if let Some(v) = params.lock_screen_quick_pay_enabled {
+                prefs.lock_screen_quick_pay_enabled = v;
             }
             prefs.clone()
         };
@@ -7438,6 +7446,144 @@ mod tests {
                 serde_json::json!({ "command": "load_settings_preferences" }),
             ));
             assert_eq!(after_reopen["last_active_at_unix"], serde_json::Value::Null);
+        }
+
+        let _ = std::fs::remove_dir_all(&root_dir);
+    }
+
+    #[test]
+    fn sprint_n_lock_screen_quick_pay_setting_defaults_false_persists_and_resets() {
+        let clock = Arc::new(VirtualClock::new(1_767_400_000));
+        let rng = Arc::new(SeededDeterministicRng::new(9876));
+        let root_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("target")
+            .join("pca-test-sandboxes")
+            .join(format!("sprint-n-quickpay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root_dir);
+        std::fs::create_dir_all(&root_dir).unwrap();
+        let db_path = root_dir.join("kijiji.db");
+        let msk_hex = "9".repeat(64);
+
+        let setup_rt = || {
+            let rt = AppRuntime::new_with_entropy(false, clock.clone(), rng.clone());
+            let _ = expect_ok_json(dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "configure_native_storage",
+                    "storage_root_dir": root_dir.to_string_lossy().to_string(),
+                    "db_path": db_path.to_string_lossy().to_string(),
+                    "master_storage_key_hex": msk_hex,
+                }),
+            ));
+            rt
+        };
+
+        // 1. Default is strictly `false`; enable `true`, verify partial update preserves `true`,
+        //    and verify LockAndWipeSession resets RAM while encrypted SQLite preserves `true`.
+        {
+            let rt = setup_rt();
+            let _ = rt
+                .provision_native_account(rng.as_ref(), "123456", "t-n-prov")
+                .unwrap();
+
+            let initial = expect_ok_json(dispatch_json(
+                &rt,
+                serde_json::json!({ "command": "load_settings_preferences" }),
+            ));
+            assert_eq!(initial["lock_screen_quick_pay_enabled"], false);
+
+            let enabled = expect_ok_json(dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "update_settings_preferences",
+                    "lock_screen_quick_pay_enabled": true,
+                }),
+            ));
+            assert_eq!(enabled["lock_screen_quick_pay_enabled"], true);
+
+            // Partial update omitting `lock_screen_quick_pay_enabled` preserves `true`!
+            let partial = expect_ok_json(dispatch_json(
+                &rt,
+                serde_json::json!({
+                    "command": "update_settings_preferences",
+                    "notify_market": false,
+                }),
+            ));
+            assert_eq!(partial["lock_screen_quick_pay_enabled"], true);
+
+            assert!(matches!(
+                rt.execute_command(RuntimeCommand::LockAndWipeSession, "t-n-lock"),
+                RuntimeCommandResponse::Ok { .. }
+            ));
+            let locked_ram = expect_ok_json(dispatch_json(
+                &rt,
+                serde_json::json!({ "command": "load_settings_preferences" }),
+            ));
+            assert_eq!(locked_ram["lock_screen_quick_pay_enabled"], false);
+            rt.wal_checkpoint_full_if_configured("t-n-ckpt1").unwrap();
+        }
+
+        // 2. Cold restart hydrates `true`; toggle `true -> false` and persist across restart!
+        {
+            let rt2 = setup_rt();
+            let hydrated = expect_ok_json(dispatch_json(
+                &rt2,
+                serde_json::json!({ "command": "load_settings_preferences" }),
+            ));
+            assert_eq!(hydrated["lock_screen_quick_pay_enabled"], true);
+
+            let disabled = expect_ok_json(dispatch_json(
+                &rt2,
+                serde_json::json!({
+                    "command": "update_settings_preferences",
+                    "lock_screen_quick_pay_enabled": false,
+                }),
+            ));
+            assert_eq!(disabled["lock_screen_quick_pay_enabled"], false);
+            rt2.wal_checkpoint_full_if_configured("t-n-ckpt2").unwrap();
+        }
+        {
+            let rt3 = setup_rt();
+            let hydrated_false = expect_ok_json(dispatch_json(
+                &rt3,
+                serde_json::json!({ "command": "load_settings_preferences" }),
+            ));
+            assert_eq!(hydrated_false["lock_screen_quick_pay_enabled"], false);
+
+            // Re-enable `true`, then verify `ResetDeviceToOnboarding` wipes it back to `false`!
+            let _ = expect_ok_json(dispatch_json(
+                &rt3,
+                serde_json::json!({
+                    "command": "update_settings_preferences",
+                    "lock_screen_quick_pay_enabled": true,
+                }),
+            ));
+            let _ = expect_ok_json(dispatch_json(
+                &rt3,
+                serde_json::json!({
+                    "command": "reset_device_to_onboarding",
+                    "confirm_backup_acknowledged": true,
+                    "confirm_wipe_phrase": "RESET",
+                    "spend_pin": "123456",
+                }),
+            ));
+            let after_reset = expect_ok_json(dispatch_json(
+                &rt3,
+                serde_json::json!({ "command": "load_settings_preferences" }),
+            ));
+            assert_eq!(after_reset["lock_screen_quick_pay_enabled"], false);
+        }
+        {
+            let rt4 = setup_rt();
+            let after_reopen = expect_ok_json(dispatch_json(
+                &rt4,
+                serde_json::json!({ "command": "load_settings_preferences" }),
+            ));
+            assert_eq!(after_reopen["lock_screen_quick_pay_enabled"], false);
         }
 
         let _ = std::fs::remove_dir_all(&root_dir);

@@ -13475,6 +13475,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     bool? showDockLabels,
     List<String>? readNotificationIds,
     int? lastActiveAtUnix,
+    bool? lockScreenQuickPayEnabled,
   }) {
     _ensureOpen();
     final String? normalizedLang = languageCode != null
@@ -13512,6 +13513,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         'read_notification_ids': normalizedReadIds,
       if (normalizedLastActive != null)
         'last_active_at_unix': normalizedLastActive,
+      if (lockScreenQuickPayEnabled != null)
+        'lock_screen_quick_pay_enabled': lockScreenQuickPayEnabled,
     };
     final Map<String, dynamic> resp = _lib.dispatch(_handle, cmd, traceId);
     if (resp['status'] == 'ok') {
@@ -13534,12 +13537,18 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
               ? parsed.lastActiveAtUnix
               : (normalizedLastActive ??
                   _cachedSettingsPreferences.lastActiveAtUnix),
+          lockScreenQuickPayEnabled:
+              dto.containsKey('lock_screen_quick_pay_enabled')
+                  ? parsed.lockScreenQuickPayEnabled
+                  : (lockScreenQuickPayEnabled ??
+                      _cachedSettingsPreferences.lockScreenQuickPayEnabled),
         );
       }
     } else if (normalizedLang != null ||
         showDockLabels != null ||
         normalizedReadIds != null ||
-        normalizedLastActive != null) {
+        normalizedLastActive != null ||
+        lockScreenQuickPayEnabled != null) {
       // Graceful compatibility when running against an older DLL that rejects
       // new optional fields via serde(deny_unknown_fields).
       _cachedSettingsPreferences = _cachedSettingsPreferences.copyWith(
@@ -13547,12 +13556,14 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         showDockLabels: showDockLabels,
         readNotificationIds: normalizedReadIds,
         lastActiveAtUnix: normalizedLastActive,
+        lockScreenQuickPayEnabled: lockScreenQuickPayEnabled,
       );
       final Map<String, dynamic> legacyCmd = Map<String, dynamic>.of(cmd)
         ..remove('language_code')
         ..remove('show_dock_labels')
         ..remove('read_notification_ids')
-        ..remove('last_active_at_unix');
+        ..remove('last_active_at_unix')
+        ..remove('lock_screen_quick_pay_enabled');
       if (legacyCmd.length > 1) {
         final Map<String, dynamic> legacyResp = _lib.dispatch(
           _handle,
@@ -13570,6 +13581,8 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
               readNotificationIds:
                   _cachedSettingsPreferences.readNotificationIds,
               lastActiveAtUnix: _cachedSettingsPreferences.lastActiveAtUnix,
+              lockScreenQuickPayEnabled:
+                  _cachedSettingsPreferences.lockScreenQuickPayEnabled,
             );
           }
         }
@@ -14922,6 +14935,213 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         message: 'Could not clear queued item right now.',
         traceId: traceId,
       );
+    }
+  }
+
+  static LockedQuickInvoiceResult _parseLockedQuickInvoiceResponse(
+    Map<String, dynamic> resp, {
+    required int fallbackAmountSats,
+    required String traceId,
+  }) {
+    if (resp['status'] == 'ok') {
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+      final String bolt11 = (dto?['bolt11'] ?? '').toString().trim();
+      final String? rawVerify = dto?['verify_url']?.toString().trim();
+      final int amt =
+          (dto?['amount_sats'] as num?)?.toInt() ?? fallbackAmountSats;
+      if (bolt11.isNotEmpty) {
+        return LockedQuickInvoiceResult(
+          success: true,
+          bolt11: bolt11,
+          verifyUrl: (rawVerify != null && rawVerify.isNotEmpty)
+              ? rawVerify
+              : null,
+          amountSats: amt > 0 ? amt : fallbackAmountSats,
+        );
+      }
+      return const LockedQuickInvoiceResult(
+        success: false,
+        errorCode: 'WALLET_OFFLINE',
+        message: 'Could not create Lightning invoice right now.',
+      );
+    }
+    final ({
+      String code,
+      String message,
+      String? traceId,
+      String? pendingConfirmTargetSha256,
+    }) err = _extractError(resp);
+    return LockedQuickInvoiceResult(
+      success: false,
+      errorCode: err.code,
+      message: err.message,
+    );
+  }
+
+  static bool _parseLockedVerifyResponse(Map<String, dynamic> resp) {
+    if (resp['status'] != 'ok') {
+      return false;
+    }
+    final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+    return dto?['settled'] == true;
+  }
+
+  /// Sprint N: Opens a strictly ephemeral **zero-vault** native Rust runtime
+  /// (`pca_runtime_new(0)`, ZERO `configureNativeStorage`, ZERO SQLite/seeds)
+  /// inside a background [Isolate], dispatches a single JSON command, and drops
+  /// the handle unconditionally inside `finally`.
+  static Future<Map<String, dynamic>> dispatchEphemeralZeroVaultCommand({
+    required String dynamicLibraryPath,
+    required Map<String, dynamic> command,
+    required String traceId,
+  }) {
+    return Isolate.run<Map<String, dynamic>>(() {
+      final DynamicLibrary dylib = DynamicLibrary.open(dynamicLibraryPath);
+      final RustAppRuntimeLibrary lib = RustAppRuntimeLibrary(dylib);
+      final Pointer<Void> handle = lib.newProduction(isWeb: false);
+      try {
+        return lib.dispatch(handle, command, traceId);
+      } finally {
+        lib.dropHandle(handle);
+      }
+    });
+  }
+
+  /// Sprint N: Zero-vault SSRF-pinned LNURL-pay invoice request runnable while locked.
+  static Future<LockedQuickInvoiceResult> requestLockedLnurlInvoiceZeroVault({
+    required String dynamicLibraryPath,
+    required String lud16,
+    required int amountSats,
+  }) async {
+    final String cleanLud16 = lud16.trim().toLowerCase();
+    if (cleanLud16.isEmpty ||
+        cleanLud16.contains('\u0000') ||
+        amountSats <= 0) {
+      return const LockedQuickInvoiceResult(
+        success: false,
+        errorCode: 'WALLET_INVALID_PAYMENT_TARGET',
+        message: 'Invalid Lightning address or amount.',
+      );
+    }
+    final String traceId =
+        'dart-ffi-locked-lnurl-inv-${DateTime.now().microsecondsSinceEpoch}';
+    try {
+      final Map<String, dynamic> resp = await dispatchEphemeralZeroVaultCommand(
+        dynamicLibraryPath: dynamicLibraryPath,
+        command: <String, dynamic>{
+          'command': 'request_locked_lnurl_invoice',
+          'lud16': cleanLud16,
+          'amount_sats': amountSats,
+        },
+        traceId: traceId,
+      );
+      return _parseLockedQuickInvoiceResponse(
+        resp,
+        fallbackAmountSats: amountSats,
+        traceId: traceId,
+      );
+    } on Object {
+      return const LockedQuickInvoiceResult(
+        success: false,
+        errorCode: 'WALLET_OFFLINE',
+        message: 'Could not reach Lightning address right now.',
+      );
+    }
+  }
+
+  /// Sprint N: Zero-vault SSRF-pinned LUD-21 payment poll runnable while locked.
+  static Future<bool> verifyLockedLnurlPaymentZeroVault({
+    required String dynamicLibraryPath,
+    required String verifyUrl,
+  }) async {
+    final String cleanUrl = verifyUrl.trim();
+    if (cleanUrl.isEmpty || cleanUrl.contains('\u0000')) {
+      return false;
+    }
+    final String traceId =
+        'dart-ffi-locked-lnurl-vfy-${DateTime.now().microsecondsSinceEpoch}';
+    try {
+      final Map<String, dynamic> resp = await dispatchEphemeralZeroVaultCommand(
+        dynamicLibraryPath: dynamicLibraryPath,
+        command: <String, dynamic>{
+          'command': 'verify_locked_lnurl_payment',
+          'verify_url': cleanUrl,
+        },
+        traceId: traceId,
+      );
+      return _parseLockedVerifyResponse(resp);
+    } on Object {
+      return false;
+    }
+  }
+
+  @override
+  Future<LockedQuickInvoiceResult> requestLockedLnurlInvoice({
+    required String lud16,
+    required int amountSats,
+  }) async {
+    _ensureOpen();
+    _guardNoNul(lud16, 'lud16');
+    final String cleanLud16 = lud16.trim().toLowerCase();
+    if (cleanLud16.isEmpty || amountSats <= 0) {
+      return const LockedQuickInvoiceResult(
+        success: false,
+        errorCode: 'WALLET_INVALID_PAYMENT_TARGET',
+        message: 'Invalid Lightning address or amount.',
+      );
+    }
+    final String traceId = 'dart-ffi-locked-lnurl-inv-${_cmdCounter++}';
+    try {
+      final Map<String, dynamic> resp = await _dispatchAsyncJsonCommand(
+        <String, dynamic>{
+          'command': 'request_locked_lnurl_invoice',
+          'lud16': cleanLud16,
+          'amount_sats': amountSats,
+        },
+        traceId,
+      );
+      return _parseLockedQuickInvoiceResponse(
+        resp,
+        fallbackAmountSats: amountSats,
+        traceId: traceId,
+      );
+    } on RuntimeCommandException catch (e) {
+      return LockedQuickInvoiceResult(
+        success: false,
+        errorCode: e.errorCode,
+        message: e.message,
+      );
+    } on Object {
+      return const LockedQuickInvoiceResult(
+        success: false,
+        errorCode: 'WALLET_OFFLINE',
+        message: 'Could not reach Lightning address right now.',
+      );
+    }
+  }
+
+  @override
+  Future<bool> verifyLockedLnurlPayment({
+    required String verifyUrl,
+  }) async {
+    _ensureOpen();
+    _guardNoNul(verifyUrl, 'verifyUrl');
+    final String cleanUrl = verifyUrl.trim();
+    if (cleanUrl.isEmpty) {
+      return false;
+    }
+    final String traceId = 'dart-ffi-locked-lnurl-vfy-${_cmdCounter++}';
+    try {
+      final Map<String, dynamic> resp = await _dispatchAsyncJsonCommand(
+        <String, dynamic>{
+          'command': 'verify_locked_lnurl_payment',
+          'verify_url': cleanUrl,
+        },
+        traceId,
+      );
+      return _parseLockedVerifyResponse(resp);
+    } on Object {
+      return false;
     }
   }
 }
