@@ -446,11 +446,19 @@ void main() {
       );
       _assertZeroSlice6Jargon(tester, 'BitcoinAmountSheet 72h confirm card');
 
-      // Editing recipient clears pending confirmation card IMMEDIATELY (`SEC-P4S6-SPEC-04`)!
+      // Editing recipient via Change clears pending confirmation card IMMEDIATELY (`SEC-P4S6-SPEC-04`)!
+      await tester.tap(find.byKey(const Key('send_change_recipient_btn')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const Key('amount_sheet_payout_change_confirm_card')),
+        findsNothing,
+      );
       await tester.enterText(
         find.byKey(const Key('amount_sheet_recipient_input')),
         'another_shop@rindingvijk.com',
       );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('send_step1_continue_btn')));
       await tester.pumpAndSettle();
       expect(
         find.byKey(const Key('amount_sheet_payout_change_confirm_card')),

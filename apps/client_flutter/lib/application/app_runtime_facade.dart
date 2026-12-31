@@ -107,6 +107,7 @@ class HomeSnapshot {
     this.sparkSyncError,
     this.sparkLnurlDomain,
     this.fiatDisplaySuppressedByUser = false,
+    this.balanceDisplayInFiat = false,
     this.preferredCurrencyOverride,
     this.quickZapDefaultSats = defaultQuickZapSats,
     this.rateHistory = const <RateHistoryPoint>[],
@@ -151,6 +152,7 @@ class HomeSnapshot {
   final String? sparkSyncError;
   final String? sparkLnurlDomain;
   final bool fiatDisplaySuppressedByUser;
+  final bool balanceDisplayInFiat;
   final String? preferredCurrencyOverride;
   final int quickZapDefaultSats;
   final List<RateHistoryPoint> rateHistory;
@@ -2657,6 +2659,12 @@ abstract class AppRuntimeFacade {
   Future<bool> verifyLockedLnurlPayment({
     required String verifyUrl,
   });
+
+  /// Sprint O: Persists whether the Wallet balance header leads with local fiat (`true`) or sats (`false`).
+  bool setBalanceDisplayInFiat(bool displayInFiat);
+
+  /// Sprint O: Resolves SSRF-pinned LNURL-pay metadata (`resolve_lnurl_pay_preview`) for Send preview/fixed-amount prefill.
+  Future<LnurlPayPreviewResult> resolveLnurlPayPreview(String target);
   SimpleActionResult changeSpendPin({
     required String currentPin,
     required String newPin,
@@ -5269,6 +5277,7 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
         sparkSyncError: sparkSyncError,
         sparkLnurlDomain: sparkLnurlDomain,
         fiatDisplaySuppressedByUser: fiatDisplaySuppressedByUser,
+        balanceDisplayInFiat: _balanceDisplayInFiat,
         preferredCurrencyOverride: _preferredCurrencyOverride,
         quickZapDefaultSats: _quickZapDefaultSats,
         rateHistory: rateHistory,
@@ -5309,6 +5318,7 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
       sparkSyncError: sparkSyncError,
       sparkLnurlDomain: sparkLnurlDomain,
       fiatDisplaySuppressedByUser: fiatDisplaySuppressedByUser,
+      balanceDisplayInFiat: _balanceDisplayInFiat,
       preferredCurrencyOverride: _preferredCurrencyOverride,
       quickZapDefaultSats: _quickZapDefaultSats,
       rateHistory: rateHistory,
@@ -10589,9 +10599,20 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
       }
     }
     final String localHandle = normalized.split('@').first;
+    final String? preservedPermanent =
+        (current.permanentLud16 != null && current.permanentLud16!.trim().isNotEmpty)
+            ? current.permanentLud16
+            : ((current.lud16State == Lud16States.activeSparkBound ||
+                        current.lud16State ==
+                            Lud16States.reservedPendingBackup) &&
+                    current.lud16 != null &&
+                    current.lud16!.trim().isNotEmpty
+                ? current.lud16
+                : null);
     final UserProfileModel updated = current.copyWith(
       handle: localHandle,
       lud16: normalized,
+      permanentLud16: preservedPermanent,
       lud16State: Lud16States.activeByoOverride,
       addressRailMode: 'BYO_LIGHTNING_ADDRESS',
       payoutTargetChangedRecently:
@@ -13703,6 +13724,48 @@ Break larger yearly expenses into calm weekly milestones and keep your written 1
     required String verifyUrl,
   }) async {
     return false;
+  }
+
+  bool _balanceDisplayInFiat = false;
+
+  /// Optional test hook for deterministic offline LNURL-pay preview responses (`Sprint O`).
+  Future<LnurlPayPreviewResult> Function(String target)?
+      lnurlPayPreviewOverride;
+
+  @override
+  bool setBalanceDisplayInFiat(bool displayInFiat) {
+    _balanceDisplayInFiat = displayInFiat;
+    return _balanceDisplayInFiat;
+  }
+
+  @override
+  Future<LnurlPayPreviewResult> resolveLnurlPayPreview(String target) async {
+    final String trimmed = target.trim();
+    if (trimmed.isEmpty) {
+      return const LnurlPayPreviewResult(
+        success: false,
+        errorCode: 'WALLET_INVALID_PAYMENT_TARGET',
+      );
+    }
+    if (lnurlPayPreviewOverride != null) {
+      return lnurlPayPreviewOverride!(trimmed);
+    }
+    final String? canonicalLud16 = extractLud16FromLnurlTarget(trimmed);
+    final String? decodedHttps = trimmed.toLowerCase().startsWith('lnurl1')
+        ? decodeLnurlBech32ToHttpsUrl(trimmed)
+        : (trimmed.toLowerCase().startsWith('https://') ? trimmed : null);
+    if (canonicalLud16 == null && decodedHttps == null) {
+      return const LnurlPayPreviewResult(
+        success: false,
+        errorCode: 'WALLET_INVALID_PAYMENT_TARGET',
+      );
+    }
+    return LnurlPayPreviewResult(
+      success: true,
+      canonicalLud16: canonicalLud16,
+      minSendableSats: 1,
+      maxSendableSats: 10000000,
+    );
   }
 
   @override

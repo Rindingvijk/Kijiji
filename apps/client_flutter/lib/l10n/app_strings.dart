@@ -1482,6 +1482,201 @@ class AppStrings {
       AppLanguage.sw: 'Ondoa malipo yaliyoskaniwa',
       AppLanguage.ur: 'اسکین شدہ ادائیگی ہٹائیں',
     },
+    // ---- Sprint O: Wallet UI & UX Overhaul ----
+    'wallet_balance_unit_toggle_tooltip': <AppLanguage, String>{
+      AppLanguage.en: 'Switch between sats and local currency',
+      AppLanguage.fr: 'Basculer entre sats et devise locale',
+      AppLanguage.sw: 'Badilisha kati ya sats na sarafu ya ndani',
+      AppLanguage.ur: 'سیٹس اور مقامی کرنسی کے درمیان تبدیل کریں',
+    },
+    'wallet_action_pay': <AppLanguage, String>{
+      AppLanguage.en: 'Pay',
+      AppLanguage.fr: 'Payer',
+      AppLanguage.sw: 'Lipa',
+      AppLanguage.ur: 'ادا کریں',
+    },
+    'wallet_cashier_mode_subtitle': <AppLanguage, String>{
+      AppLanguage.en: 'Receive-only cashier mode',
+      AppLanguage.fr: 'Mode caissier (réception uniquement)',
+      AppLanguage.sw: 'Hali ya keshia (kupokea pekee)',
+      AppLanguage.ur: 'کیشیئر موڈ (صرف وصولی)',
+    },
+    'wallet_cashier_charge_cta': <AppLanguage, String>{
+      AppLanguage.en: 'Charge Customer (POS)',
+      AppLanguage.fr: 'Encaisser un client (POS)',
+      AppLanguage.sw: 'Toza Mteja (POS)',
+      AppLanguage.ur: 'گاہک سے وصول کریں (POS)',
+    },
+    'wallet_cashier_display_cta': <AppLanguage, String>{
+      AppLanguage.en: 'Customer Display',
+      AppLanguage.fr: 'Écran client',
+      AppLanguage.sw: 'Skrini ya Mteja',
+      AppLanguage.ur: 'کسٹمر ڈسپلے',
+    },
+    'wallet_cashier_card_title': <AppLanguage, String>{
+      AppLanguage.en: 'Shop Point of Sale',
+      AppLanguage.fr: 'Point de vente boutique',
+      AppLanguage.sw: 'Kituo cha Mauzo ya Duka',
+      AppLanguage.ur: 'دکان پوائنٹ آف سیل',
+    },
+    'wallet_cashier_card_body': <AppLanguage, String>{
+      AppLanguage.en:
+          'Accept customer payments directly to the shop. Shop balance and spending remain private to the owner.',
+      AppLanguage.fr:
+          'Encaissez les paiements clients directement pour la boutique. Le solde et les dépenses restent privés au propriétaire.',
+      AppLanguage.sw:
+          'Pokea malipo ya wateja moja kwa moja dukani. Salio na matumizi ya duka hubaki siri kwa mmiliki.',
+      AppLanguage.ur:
+          'گاہکوں کی ادائیگیاں براہ راست دکان میں وصول کریں۔ دکان کا بیلنس اور اخراجات مالک تک محدود رہتے ہیں۔',
+    },
+    'wallet_open_pos_cta': <AppLanguage, String>{
+      AppLanguage.en: 'Open POS',
+      AppLanguage.fr: 'Ouvrir POS',
+      AppLanguage.sw: 'Fungua POS',
+      AppLanguage.ur: 'POS کھولیں',
+    },
+    'wallet_manage_shop_cta': <AppLanguage, String>{
+      AppLanguage.en: 'Manage Shop',
+      AppLanguage.fr: 'Gérer la boutique',
+      AppLanguage.sw: 'Simamia Duka',
+      AppLanguage.ur: 'دکان کا انتظام',
+    },
+    'wallet_recent_add_contact': <AppLanguage, String>{
+      AppLanguage.en: 'Add',
+      AppLanguage.fr: 'Ajouter',
+      AppLanguage.sw: 'Ongeza',
+      AppLanguage.ur: 'شامل کریں',
+    },
+    'wallet_external_lud16_note_v2': <AppLanguage, String>{
+      AppLanguage.en:
+          'Public profile & zaps go to {external} — Receive here always adds sats to this Kijiji Wallet.',
+      AppLanguage.fr:
+          'Le profil public et les zaps vont vers {external} — Recevoir ici ajoute toujours les sats à ce portefeuille Kijiji.',
+      AppLanguage.sw:
+          'Wasifu wa umma na zaps huenda kwa {external} — Pokea hapa huongeza sats kwenye Kijiji Wallet hii kila wakati.',
+      AppLanguage.ur:
+          'عوامی پروفائل اور زَیپس {external} پر جاتے ہیں — یہاں وصولی ہمیشہ اس Kijiji والیٹ میں سیٹس شامل کرتی ہے۔',
+    },
+    'receive_instant_label': <AppLanguage, String>{
+      AppLanguage.en: 'Instant',
+      AppLanguage.fr: 'Instantané',
+      AppLanguage.sw: 'Papo Hapo',
+      AppLanguage.ur: 'فوری',
+    },
+    'receive_other_ways_btn': <AppLanguage, String>{
+      AppLanguage.en: 'Other ways to receive',
+      AppLanguage.fr: 'Autres façons de recevoir',
+      AppLanguage.sw: 'Njia zingine za kupokea',
+      AppLanguage.ur: 'وصول کرنے کے دیگر طریقے',
+    },
+    'receive_back_to_instant': <AppLanguage, String>{
+      AppLanguage.en: 'Back to Instant',
+      AppLanguage.fr: 'Retour à Instantané',
+      AppLanguage.sw: 'Rudi Papo Hapo',
+      AppLanguage.ur: 'فوری پر واپس',
+    },
+    'receive_other_onchain_label': <AppLanguage, String>{
+      AppLanguage.en: 'Bitcoin (On-Chain)',
+      AppLanguage.fr: 'Bitcoin (On-Chain)',
+      AppLanguage.sw: 'Bitcoin (On-Chain)',
+      AppLanguage.ur: 'بٹ کوائن (آن چین)',
+    },
+    'receive_other_spark_label': <AppLanguage, String>{
+      AppLanguage.en: 'Spark Address',
+      AppLanguage.fr: 'Adresse Spark',
+      AppLanguage.sw: 'Anwani ya Spark',
+      AppLanguage.ur: 'اسپارک پتہ',
+    },
+    'receive_setup_address_hint': <AppLanguage, String>{
+      AppLanguage.en:
+          'Set up a Kijiji @{domain} address to accept any-amount scans, or tap Set Amount to receive directly into this Kijiji Wallet.',
+      AppLanguage.fr:
+          'Configurez une adresse Kijiji @{domain} pour accepter tout montant, ou touchez Définir le montant pour recevoir dans ce portefeuille Kijiji.',
+      AppLanguage.sw:
+          'Weka anwani ya Kijiji @{domain} kupokea kiasi chochote, au gusa Weka Kiasi kupokea moja kwa moja kwenye Mkoba huu wa Kijiji.',
+      AppLanguage.ur:
+          'کسی بھی رقم کے اسکین قبول کرنے کے لیے Kijiji @{domain} پتہ سیٹ کریں، یا اس Kijiji والیٹ میں رقم وصول کرنے کے لیے رقم طے کریں پر ٹیپ کریں۔',
+    },
+    'receive_setup_kijiji_address_cta': <AppLanguage, String>{
+      AppLanguage.en: 'Set up @{domain} address',
+      AppLanguage.fr: 'Configurer l’adresse @{domain}',
+      AppLanguage.sw: 'Weka anwani ya @{domain}',
+      AppLanguage.ur: '@{domain} پتہ سیٹ کریں',
+    },
+    'send_step1_title': <AppLanguage, String>{
+      AppLanguage.en: 'Who are you paying?',
+      AppLanguage.fr: 'Qui payez-vous ?',
+      AppLanguage.sw: 'Unamlipa nani?',
+      AppLanguage.ur: 'آپ کس کو ادائیگی کر رہے ہیں؟',
+    },
+    'send_step1_search_hint': <AppLanguage, String>{
+      AppLanguage.en: 'Search neighbor, paste address or invoice…',
+      AppLanguage.fr: 'Chercher un voisin, coller adresse ou facture…',
+      AppLanguage.sw: 'Tafuta jirani, bandika anwani au ankara…',
+      AppLanguage.ur: 'پڑوسی تلاش کریں، پتہ یا انوائس پیسٹ کریں…',
+    },
+    'send_step1_clipboard_title': <AppLanguage, String>{
+      AppLanguage.en: 'Copied payment found',
+      AppLanguage.fr: 'Paiement copié détecté',
+      AppLanguage.sw: 'Malipo yaliyonakiliwa yamepatikana',
+      AppLanguage.ur: 'کاپی شدہ ادائیگی ملی',
+    },
+    'send_step1_continue_btn': <AppLanguage, String>{
+      AppLanguage.en: 'Continue',
+      AppLanguage.fr: 'Continuer',
+      AppLanguage.sw: 'Endelea',
+      AppLanguage.ur: 'جاری رکھیں',
+    },
+    'send_step1_add_external': <AppLanguage, String>{
+      AppLanguage.en: 'Add external contact',
+      AppLanguage.fr: 'Ajouter un contact externe',
+      AppLanguage.sw: 'Ongeza mwasiliani wa nje',
+      AppLanguage.ur: 'بیرونی رابطہ شامل کریں',
+    },
+    'send_step1_no_matches': <AppLanguage, String>{
+      AppLanguage.en:
+          'No matching neighbors — paste any Lightning address, invoice, or Bitcoin address above.',
+      AppLanguage.fr:
+          'Aucun voisin correspondant — collez une adresse Lightning, facture ou adresse Bitcoin ci-dessus.',
+      AppLanguage.sw:
+          'Hakuna jirani anayelingana — bandika anwani ya Lightning, ankara, au anwani ya Bitcoin hapo juu.',
+      AppLanguage.ur:
+          'کوئی پڑوسی نہیں ملا — اوپر کوئی بھی لائٹننگ پتہ، انوائس یا بٹ کوائن پتہ پیسٹ کریں۔',
+    },
+    'pos_delegation_unbound_error': <AppLanguage, String>{
+      AppLanguage.en:
+          'No active shop delegation is linked to this device. Ask the shop owner to pair this cashier device.',
+      AppLanguage.fr:
+          'Aucune délégation de boutique active n’est liée à cet appareil. Demandez au propriétaire de jumeler cette caisse.',
+      AppLanguage.sw:
+          'Hakuna idhini ya duka iliyounganishwa na kifaa hiki. Omba mmiliki wa duka aunganishe kifaa hiki cha keshia.',
+      AppLanguage.ur:
+          'اس آلے سے کوئی فعال دکان کی تفویض منسلک نہیں ہے۔ دکان کے مالک سے اس کیشیئر آلے کو جوڑنے کے لیے کہیں۔',
+    },
+    'send_step2_change_recipient': <AppLanguage, String>{
+      AppLanguage.en: 'Change',
+      AppLanguage.fr: 'Modifier',
+      AppLanguage.sw: 'Badilisha',
+      AppLanguage.ur: 'تبدیل کریں',
+    },
+    'fee_instant_free': <AppLanguage, String>{
+      AppLanguage.en: 'Instant · Free (0 sats)',
+      AppLanguage.fr: 'Instantané · Gratuit (0 sats)',
+      AppLanguage.sw: 'Papo Hapo · Bure (0 sats)',
+      AppLanguage.ur: 'فوری · مفت (0 sats)',
+    },
+    'fee_instant_with_fee': <AppLanguage, String>{
+      AppLanguage.en: 'Instant · Fee ~{sats} sats',
+      AppLanguage.fr: 'Instantané · Frais ~{sats} sats',
+      AppLanguage.sw: 'Papo Hapo · Ada ~{sats} sats',
+      AppLanguage.ur: 'فوری · فیس ~{sats} sats',
+    },
+    'fee_onchain_with_fee': <AppLanguage, String>{
+      AppLanguage.en: 'Bitcoin network · Fee ~{sats} sats',
+      AppLanguage.fr: 'Réseau Bitcoin · Frais ~{sats} sats',
+      AppLanguage.sw: 'Mtandao wa Bitcoin · Ada ~{sats} sats',
+      AppLanguage.ur: 'بٹ کوائن نیٹ ورک · فیس ~{sats} sats',
+    },
     'pay_any_amount': <AppLanguage, String>{
       AppLanguage.en: 'Any amount',
       AppLanguage.fr: 'Montant libre',
@@ -2152,6 +2347,8 @@ String friendlyWalletErrorMessage(
     case 'RESET_CONFIRMATION_REQUIRED':
     case 'INVALID_RESET_PHRASE':
       return AppStrings.t(lang, 'err_reset_confirmation_invalid');
+    case 'MERCHANT_DELEGATION_REVOKED':
+      return AppStrings.t(lang, 'pos_delegation_unbound_error');
     default:
       // Fail-closed: NEVER echo raw `res.message`, internal details, or `WALLET_*` codes.
       assert(fallback == null || fallback.isNotEmpty || fallback.isEmpty);

@@ -865,7 +865,13 @@ void main() {
           find.byKey(const Key('wallet_activity_network_avatar_tx_remote_avatar')),
           findsOneWidget,
         );
-        expect(find.byType(KijijiBlossomImage), findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byKey(const Key('wallet_activity_tx_remote_avatar')),
+            matching: find.byType(KijijiBlossomImage),
+          ),
+          findsOneWidget,
+        );
         expect(find.text('Baraka M.'), findsOneWidget);
         expect(tester.takeException(), isNull);
       },

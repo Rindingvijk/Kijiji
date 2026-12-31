@@ -5673,5 +5673,97 @@ void main() {
         expect(badVerify, isFalse);
       },
     );
+
+    test(
+      'Sprint O live cdylib FFI parity: setBalanceDisplayInFiat persists true/false across cold restart & resolveLnurlPayPreview fails closed on invalid/SSRF targets',
+      () async {
+        final String sandbox = _allocateM21TestSandboxDir('sprint_o_wallet');
+        final String dbPath = '$sandbox${Platform.pathSeparator}kijiji_vault.db';
+        addTearDown(() {
+          final Directory d = Directory(sandbox);
+          if (d.existsSync()) {
+            d.deleteSync(recursive: true);
+          }
+        });
+
+        // Session 1: pre-vault fail-closed -> provision vault -> set true -> lock & persist
+        final RustFfiRuntimeFacade rt1 = RustFfiRuntimeFacade.openVirtualForTest(
+          initialUnix: 1700020000,
+        );
+        try {
+          expect(
+            rt1
+                .configureNativeStorage(
+                  storageRootDir: sandbox,
+                  dbPath: dbPath,
+                  masterStorageKeyBytes: _deterministicTestMsk(xorMask: 0xA4),
+                )
+                .success,
+            isTrue,
+          );
+          // Before a vault exists, setBalanceDisplayInFiat fails closed without mutating cached state
+          expect(rt1.loadHomeSnapshot().balanceDisplayInFiat, isFalse);
+          expect(rt1.setBalanceDisplayInFiat(true), isFalse);
+          expect(rt1.loadHomeSnapshot().balanceDisplayInFiat, isFalse);
+
+          // Provision Personal Vault -> setBalanceDisplayInFiat(true) persists to encrypted SQLite
+          expect(rt1.provisionNativeAccount('246810')['status'], equals('ok'));
+          expect(rt1.setBalanceDisplayInFiat(true), isTrue);
+          expect(rt1.loadHomeSnapshot().balanceDisplayInFiat, isTrue);
+
+          // SSRF / plaintext http LNURL preview fails closed
+          final LnurlPayPreviewResult ssrfRes = await rt1.resolveLnurlPayPreview(
+            'http://127.0.0.1/.well-known/lnurlp/attacker',
+          );
+          expect(ssrfRes.success, isFalse);
+          rt1.lockAndWipeWebSession();
+        } finally {
+          await rt1.disposeAndDrain();
+        }
+
+        // Session 2: cold restart hydrates balanceDisplayInFiat == true -> flip back to false
+        final RustFfiRuntimeFacade rt2 = RustFfiRuntimeFacade.openVirtualForTest(
+          initialUnix: 1700020300,
+        );
+        try {
+          expect(
+            rt2
+                .configureNativeStorage(
+                  storageRootDir: sandbox,
+                  dbPath: dbPath,
+                  masterStorageKeyBytes: _deterministicTestMsk(xorMask: 0xA4),
+                )
+                .success,
+            isTrue,
+          );
+          expect(rt2.loadHomeSnapshot().balanceDisplayInFiat, isTrue);
+          expect(rt2.setBalanceDisplayInFiat(false), isFalse);
+          expect(rt2.loadHomeSnapshot().balanceDisplayInFiat, isFalse);
+          rt2.lockAndWipeWebSession();
+        } finally {
+          await rt2.disposeAndDrain();
+        }
+
+        // Session 3: cold restart hydrates balanceDisplayInFiat == false
+        final RustFfiRuntimeFacade rt3 = RustFfiRuntimeFacade.openVirtualForTest(
+          initialUnix: 1700020600,
+        );
+        try {
+          expect(
+            rt3
+                .configureNativeStorage(
+                  storageRootDir: sandbox,
+                  dbPath: dbPath,
+                  masterStorageKeyBytes: _deterministicTestMsk(xorMask: 0xA4),
+                )
+                .success,
+            isTrue,
+          );
+          expect(rt3.loadHomeSnapshot().balanceDisplayInFiat, isFalse);
+        } finally {
+          await rt3.disposeAndDrain();
+        }
+      },
+    );
   });
 }

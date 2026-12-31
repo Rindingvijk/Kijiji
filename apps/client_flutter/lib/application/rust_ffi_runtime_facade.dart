@@ -1137,6 +1137,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
   int? _cachedHomeCompletedLessons;
   int? _cachedHomeTotalLessons;
   bool _cachedFiatDisplaySuppressedByUser = false;
+  bool _cachedBalanceDisplayInFiat = false;
   String? _cachedPreferredCurrencyOverride;
   int _cachedQuickZapDefaultSats = defaultQuickZapSats;
   List<RateHistoryPoint> _cachedRateHistory = const <RateHistoryPoint>[];
@@ -1604,6 +1605,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
     _cachedHomeCompletedLessons = null;
     _cachedHomeTotalLessons = null;
     _cachedFiatDisplaySuppressedByUser = false;
+    _cachedBalanceDisplayInFiat = false;
     _cachedPreferredCurrencyOverride = null;
     _cachedQuickZapDefaultSats = defaultQuickZapSats;
     _cachedRateHistory = const <RateHistoryPoint>[];
@@ -2359,6 +2361,9 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       _cachedFiatDisplaySuppressedByUser =
           w['fiat_display_suppressed_by_user'] == true;
     }
+    if (w.containsKey('balance_display_in_fiat')) {
+      _cachedBalanceDisplayInFiat = w['balance_display_in_fiat'] == true;
+    }
     if (w.containsKey('preferred_currency_override')) {
       _cachedPreferredCurrencyOverride =
           _nonEmptyString(w['preferred_currency_override']);
@@ -2593,6 +2598,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
         sparkSyncError: _cachedSparkSyncError,
         sparkLnurlDomain: _cachedSparkLnurlDomain,
         fiatDisplaySuppressedByUser: _cachedFiatDisplaySuppressedByUser,
+        balanceDisplayInFiat: _cachedBalanceDisplayInFiat,
         preferredCurrencyOverride: _cachedPreferredCurrencyOverride,
         quickZapDefaultSats: _cachedQuickZapDefaultSats,
         rateHistory: _cachedRateHistory,
@@ -2677,6 +2683,7 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       sparkSyncError: _cachedSparkSyncError,
       sparkLnurlDomain: _cachedSparkLnurlDomain,
       fiatDisplaySuppressedByUser: _cachedFiatDisplaySuppressedByUser,
+      balanceDisplayInFiat: _cachedBalanceDisplayInFiat,
       preferredCurrencyOverride: _cachedPreferredCurrencyOverride,
       quickZapDefaultSats: _cachedQuickZapDefaultSats,
       rateHistory: _cachedRateHistory,
@@ -15142,6 +15149,100 @@ class RustFfiRuntimeFacade implements AppRuntimeFacade {
       return _parseLockedVerifyResponse(resp);
     } on Object {
       return false;
+    }
+  }
+
+  @override
+  bool setBalanceDisplayInFiat(bool displayInFiat) {
+    _ensureOpen();
+    final String traceId = 'dart-ffi-balance-unit-${_cmdCounter++}';
+    final Map<String, dynamic> resp = _lib.dispatch(
+      _handle,
+      <String, dynamic>{
+        'command': 'set_balance_display_in_fiat',
+        'display_in_fiat': displayInFiat,
+      },
+      traceId,
+    );
+    if (resp['status'] == 'ok') {
+      final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+      if (dto != null && dto['balance_display_in_fiat'] is bool) {
+        _cachedBalanceDisplayInFiat = dto['balance_display_in_fiat'] as bool;
+      } else {
+        _cachedBalanceDisplayInFiat = displayInFiat;
+      }
+      return _cachedBalanceDisplayInFiat;
+    }
+    // Fail closed without mutating cached Rust state when Rust rejects the command
+    // (e.g. Web companion or uninitialized vault).
+    return _cachedBalanceDisplayInFiat;
+  }
+
+  @override
+  Future<LnurlPayPreviewResult> resolveLnurlPayPreview(String target) async {
+    _ensureOpen();
+    _guardNoNul(target, 'target');
+    final String trimmed = target.trim();
+    if (trimmed.isEmpty) {
+      return const LnurlPayPreviewResult(
+        success: false,
+        errorCode: 'WALLET_INVALID_PAYMENT_TARGET',
+      );
+    }
+    final String traceId = 'dart-ffi-lnurl-preview-${_cmdCounter++}';
+    try {
+      final Map<String, dynamic> resp = await _dispatchAsyncJsonCommand(
+        <String, dynamic>{
+          'command': 'resolve_lnurl_pay_preview',
+          'target': trimmed,
+        },
+        traceId,
+      );
+      if (resp['status'] == 'ok') {
+        final Map<String, dynamic>? dto = _tryDecodeJsonMap(resp['message']);
+        final String? canonical = dto?['canonical_lud16']?.toString().trim();
+        final int minSats =
+            (dto?['min_sendable_sats'] as num?)?.toInt() ?? 0;
+        final int maxSats =
+            (dto?['max_sendable_sats'] as num?)?.toInt() ?? 0;
+        final int? fixedSats =
+            (dto?['fixed_amount_sats'] as num?)?.toInt();
+        final String? desc = dto?['description']?.toString().trim();
+        return LnurlPayPreviewResult(
+          success: true,
+          canonicalLud16: (canonical != null && canonical.isNotEmpty)
+              ? canonical
+              : extractLud16FromLnurlTarget(trimmed),
+          minSendableSats: minSats,
+          maxSendableSats: maxSats,
+          fixedAmountSats:
+              fixedSats != null && fixedSats > 0 ? fixedSats : null,
+          description: (desc != null && desc.isNotEmpty) ? desc : null,
+        );
+      }
+      final ({
+        String code,
+        String message,
+        String? traceId,
+        String? pendingConfirmTargetSha256,
+      }) err = _extractError(resp);
+      return LnurlPayPreviewResult(
+        success: false,
+        canonicalLud16: extractLud16FromLnurlTarget(trimmed),
+        errorCode: err.code,
+      );
+    } on RuntimeCommandException catch (e) {
+      return LnurlPayPreviewResult(
+        success: false,
+        canonicalLud16: extractLud16FromLnurlTarget(trimmed),
+        errorCode: e.errorCode,
+      );
+    } on Object {
+      return LnurlPayPreviewResult(
+        success: false,
+        canonicalLud16: extractLud16FromLnurlTarget(trimmed),
+        errorCode: 'WALLET_OFFLINE',
+      );
     }
   }
 }

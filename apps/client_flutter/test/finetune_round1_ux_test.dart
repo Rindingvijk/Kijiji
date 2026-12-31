@@ -405,6 +405,8 @@ void main() {
       'mama.amina@kilifi.circular.example',
     );
     await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('send_step1_continue_btn')));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('keypad_digit_3')));
     await tester.tap(find.byKey(const Key('keypad_digit_5')));
     await tester.tap(find.byKey(const Key('keypad_digit_0')));
@@ -659,6 +661,7 @@ void main() {
 
     final FakeAppRuntimeFacade facade = FakeAppRuntimeFacade(
       walletBackupState: WalletBackupState.active,
+      hasShopVault: true,
       isMerchantOrStaff: true,
     );
     await tester.pumpWidget(SovereignCommunityApp(facade: facade));
@@ -683,8 +686,10 @@ void main() {
     await tester.tap(find.byKey(const Key('shop_mgmt_close_btn')));
     await tester.pumpAndSettle();
 
-    // 2. Wallet -> Shop POS opens BitcoinAmountSheet(mode: shopPos), charges 350 KES -> 2nd-screen CustomerPosDisplayScreen!
+    // 2. Wallet -> Shop tab -> Open POS opens BitcoinAmountSheet(mode: shopPos), charges 350 KES -> 2nd-screen CustomerPosDisplayScreen!
     await tester.tap(find.byKey(const Key('dock_tab_wallet')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('wallet_slot_shop_btn')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('wallet_open_shop_pos_btn')), findsOneWidget);
     await tester.tap(find.byKey(const Key('wallet_open_shop_pos_btn')));
@@ -859,6 +864,7 @@ void main() {
 
     final FakeAppRuntimeFacade facade = FakeAppRuntimeFacade(
       walletBackupState: WalletBackupState.active,
+      hasShopVault: true,
       isMerchantOrStaff: true,
     );
     await tester.pumpWidget(SovereignCommunityApp(facade: facade));
@@ -892,6 +898,11 @@ void main() {
 
     await tester.tap(find.byKey(const Key('wallet_action_receive_btn')));
     await tester.pumpAndSettle();
+    await tester.ensureVisible(
+      find.byKey(const Key('receive_other_ways_btn')),
+    );
+    await tester.tap(find.byKey(const Key('receive_other_ways_btn')));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('receive_mode_onchain_btn')));
     await tester.pumpAndSettle();
     expect(find.text('Bitcoin Address (On-Chain)'), findsWidgets);
@@ -909,6 +920,7 @@ void main() {
 
     final FakeAppRuntimeFacade facade = FakeAppRuntimeFacade(
       walletBackupState: WalletBackupState.active,
+      hasShopVault: true,
       isMerchantOrStaff: true,
     );
     await tester.pumpWidget(SovereignCommunityApp(facade: facade));
@@ -963,6 +975,8 @@ void main() {
 
     // 5. BitcoinAmountSheet (Shop POS) + CustomerPosDisplayScreen at 320x640
     await tester.tap(find.byKey(const Key('dock_tab_wallet')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('wallet_slot_shop_btn')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('wallet_open_shop_pos_btn')));
     await tester.pumpAndSettle();
@@ -1467,6 +1481,9 @@ void main() {
       find.byKey(const Key('amount_sheet_recipient_input')),
       'amina@rindingvijk.com',
     );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('send_step1_continue_btn')));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('keypad_digit_5')));
     await tester.tap(find.byKey(const Key('keypad_digit_0')));
     await tester.pumpAndSettle();

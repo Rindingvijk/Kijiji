@@ -10,7 +10,7 @@
 ///   zero/overflow amounts; flags free-text/BiDi spoofing via `hasAmountMismatchWarning`; extracts
 ///   optional notes from both `Note: <text>` and `— <text>` without trusting free-text amounts).
 
-import 'dart:convert' show jsonDecode;
+import 'dart:convert' show jsonDecode, utf8;
 
 import 'app_runtime_facade.dart';
 
@@ -912,4 +912,174 @@ ChatPaymentCardMatch? scanLinearChatPaymentRequest(String rawBody) {
     sanitizedNote: note,
     hasAmountMismatchWarning: mismatch,
   );
+}
+
+/// Converts between bit-widths (e.g., 5-bit Bech32 words <-> 8-bit bytes)
+/// per BIP-173 (`pad: false` rejects trailing non-zero padding bits).
+List<int>? _convertBech32Bits(
+  List<int> data, {
+  required int fromBits,
+  required int toBits,
+  required bool pad,
+}) {
+  int acc = 0;
+  int bits = 0;
+  final int maxv = (1 << toBits) - 1;
+  final List<int> out = <int>[];
+  for (final int value in data) {
+    if (value < 0 || (value >> fromBits) != 0) {
+      return null;
+    }
+    acc = (acc << fromBits) | value;
+    bits += fromBits;
+    while (bits >= toBits) {
+      bits -= toBits;
+      out.add((acc >> bits) & maxv);
+    }
+  }
+  if (pad) {
+    if (bits > 0) {
+      out.add((acc << (toBits - bits)) & maxv);
+    }
+  } else if (bits >= fromBits || ((acc << (toBits - bits)) & maxv) != 0) {
+    return null;
+  }
+  return out;
+}
+
+/// Encodes an `https://` LNURL endpoint into a canonical lowercase BIP-173
+/// `lnurl1…` Bech32 string with a verified 6-character checksum (`Sprint O`).
+String encodeLnurlBech32(String httpsUrl) {
+  final List<int> bytes = utf8.encode(httpsUrl.trim());
+  final List<int>? words = _convertBech32Bits(
+    bytes,
+    fromBits: 8,
+    toBits: 5,
+    pad: true,
+  );
+  if (words == null) {
+    throw ArgumentError.value(httpsUrl, 'httpsUrl', 'Unable to encode LNURL');
+  }
+  return encodeBech32('lnurl', words);
+}
+
+/// Pure-Dart BIP-173 Bech32 decoder for `lnurl1…` payment strings (`Sprint O`).
+///
+/// Enforces uniform ASCII case, `<= 2048` length, valid BIP-173 checksum, strict
+/// UTF-8 decoding, `https://` scheme, zero userinfo/control/BiDi characters, and
+/// a valid public FQDN host (fails closed on private/loopback/IP literals).
+String? decodeLnurlBech32ToHttpsUrl(String raw) {
+  String trimmed = raw.trim();
+  if (trimmed.toLowerCase().startsWith('lightning:')) {
+    trimmed = trimmed.substring('lightning:'.length).trim();
+  }
+  if (trimmed.length < 14 || trimmed.length > maxBolt11InvoiceLength) {
+    return null;
+  }
+  bool hasLower = false;
+  bool hasUpper = false;
+  for (int i = 0; i < trimmed.length; i++) {
+    final int c = trimmed.codeUnitAt(i);
+    if (c < 33 || c > 126) return null;
+    if (c >= 97 && c <= 122) hasLower = true;
+    if (c >= 65 && c <= 90) hasUpper = true;
+  }
+  if (hasLower && hasUpper) return null;
+
+  final String lower = trimmed.toLowerCase();
+  if (!lower.startsWith('lnurl1')) return null;
+  final String dataPart = lower.substring('lnurl1'.length);
+  if (dataPart.length < 12) return null;
+
+  final List<int> data5Bit = <int>[];
+  for (int i = 0; i < dataPart.length; i++) {
+    final int idx = _bech32Charset.indexOf(dataPart[i]);
+    if (idx < 0) return null;
+    data5Bit.add(idx);
+  }
+  if (!verifyBech32Checksum('lnurl', data5Bit)) {
+    return null;
+  }
+  final List<int>? bytes = _convertBech32Bits(
+    data5Bit.sublist(0, data5Bit.length - 6),
+    fromBits: 5,
+    toBits: 8,
+    pad: false,
+  );
+  if (bytes == null || bytes.isEmpty || bytes.length > maxBolt11InvoiceLength) {
+    return null;
+  }
+  final String decoded;
+  try {
+    decoded = utf8.decode(bytes, allowMalformed: false).trim();
+  } on FormatException {
+    return null;
+  }
+  for (int i = 0; i < decoded.length; i++) {
+    if (_isBidiOrControlUnsafe(decoded.codeUnitAt(i))) {
+      return null;
+    }
+  }
+  final Uri? uri = Uri.tryParse(decoded);
+  if (uri == null ||
+      uri.scheme.toLowerCase() != 'https' ||
+      !uri.hasAuthority ||
+      uri.userInfo.isNotEmpty ||
+      (uri.hasPort && uri.port != 443)) {
+    return null;
+  }
+  final String host = uri.host.toLowerCase();
+  if (!AppRuntimeFacade.isValidPublicFqdn(host)) {
+    return null;
+  }
+  return decoded;
+}
+
+/// Extracts a canonical lowercase `local@domain` Lightning Address from any of:
+/// - `local@domain` (with optional `lightning:` prefix)
+/// - `https://<domain>/.well-known/lnurlp/<local>`
+/// - BIP-173 `lnurl1…` decoding to `https://<domain>/.well-known/lnurlp/<local>`
+///
+/// Fails closed (`null`) for invalid hosts, private IPs, or non-LNURLP paths.
+String? extractLud16FromLnurlTarget(String raw) {
+  String trimmed = raw.trim();
+  if (trimmed.isEmpty || trimmed.length > maxBolt11InvoiceLength) {
+    return null;
+  }
+  if (trimmed.toLowerCase().startsWith('lightning:')) {
+    trimmed = trimmed.substring('lightning:'.length).trim();
+  }
+  final String? directLud16 =
+      AppRuntimeFacade.validateLud16FormatStrict(trimmed);
+  if (directLud16 != null) {
+    return directLud16;
+  }
+  String? httpsUrl;
+  if (trimmed.toLowerCase().startsWith('lnurl1')) {
+    httpsUrl = decodeLnurlBech32ToHttpsUrl(trimmed);
+  } else if (trimmed.toLowerCase().startsWith('https://')) {
+    httpsUrl = trimmed;
+  }
+  if (httpsUrl == null) return null;
+  final Uri? uri = Uri.tryParse(httpsUrl);
+  if (uri == null ||
+      uri.scheme.toLowerCase() != 'https' ||
+      !uri.hasAuthority ||
+      uri.userInfo.isNotEmpty ||
+      (uri.hasPort && uri.port != 443)) {
+    return null;
+  }
+  final String host = uri.host.toLowerCase();
+  if (!AppRuntimeFacade.isValidPublicFqdn(host)) {
+    return null;
+  }
+  final List<String> segs =
+      uri.pathSegments.where((String s) => s.isNotEmpty).toList(growable: false);
+  if (segs.length != 3 ||
+      segs[0] != '.well-known' ||
+      segs[1].toLowerCase() != 'lnurlp') {
+    return null;
+  }
+  final String local = segs[2].trim().toLowerCase();
+  return AppRuntimeFacade.validateLud16FormatStrict('$local@$host');
 }

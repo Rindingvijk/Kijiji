@@ -597,7 +597,7 @@ void main() {
         );
         expect(
           find.text(
-            'Zaps and payments to your external address arrive in your external wallet.',
+            'Public profile & zaps go to alice@primal.net — Receive here always adds sats to this Kijiji Wallet.',
           ),
           findsOneWidget,
         );

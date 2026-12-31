@@ -796,10 +796,12 @@ void main() {
 
         expect(find.byType(SovereignCommunityApp), findsOneWidget);
         expect(find.byType(BitcoinAmountSheet), findsOneWidget);
-        final TextField recipientField = tester.widget<TextField>(
-          find.byKey(const Key('amount_sheet_recipient_input')),
+        expect(find.byKey(const Key('send_step2_amount_flow')), findsOneWidget);
+        expect(
+          find.byKey(const Key('send_step2_recipient_chip')),
+          findsOneWidget,
         );
-        expect(recipientField.controller?.text, equals('mama@getkijiji.com'));
+        expect(find.text('mama@getkijiji.com'), findsOneWidget);
         expect(tester.takeException(), isNull);
       },
     );

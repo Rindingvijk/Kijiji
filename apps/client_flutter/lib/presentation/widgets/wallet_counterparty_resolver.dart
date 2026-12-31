@@ -205,3 +205,216 @@ ResolvedWalletCounterparty resolveWalletCounterparty(
     memo: memo,
   );
 }
+
+/// Resolves a raw payment target (`lud16`, `lnurl1…`, `https://…/.well-known/lnurlp/…`,
+/// or `spark1…`) against known Kijiji/Nostr profiles & saved contacts (`Sprint O`).
+ResolvedWalletCounterparty resolveWalletTargetRecipient(
+  String rawTarget, {
+  List<UserProfileModel> knownProfiles = const <UserProfileModel>[],
+  List<WalletContactItem> walletContacts = const <WalletContactItem>[],
+}) {
+  final String trimmed = rawTarget.trim();
+  final String? extractedLud16 = extractLud16FromLnurlTarget(trimmed);
+  final String lookupAddress = (extractedLud16 ?? trimmed).trim();
+  final String lowerLookup = lookupAddress.toLowerCase();
+
+  UserProfileModel? matchedProfile;
+  WalletContactItem? matchedContact;
+
+  if (lowerLookup.isNotEmpty) {
+    for (final UserProfileModel profile in knownProfiles) {
+      if (_profileMatchesAddress(profile, lowerLookup)) {
+        matchedProfile = profile;
+        break;
+      }
+    }
+    for (final WalletContactItem contact in walletContacts) {
+      if (contact.lud16.trim().toLowerCase() == lowerLookup) {
+        matchedContact = contact;
+        break;
+      }
+    }
+    if (matchedProfile == null &&
+        matchedContact != null &&
+        (matchedContact.pubkey ?? '').trim().isNotEmpty) {
+      final String pk = matchedContact.pubkey!.trim().toLowerCase();
+      for (final UserProfileModel profile in knownProfiles) {
+        if (profile.pubkey.trim().toLowerCase() == pk) {
+          matchedProfile = profile;
+          break;
+        }
+      }
+    }
+  }
+
+  final String effectiveAddr =
+      extractedLud16 ?? (trimmed.isNotEmpty ? trimmed : lookupAddress);
+  final String formatted = formatCompactWalletAddress(effectiveAddr);
+
+  if (matchedProfile != null && matchedProfile.displayName.trim().isNotEmpty) {
+    return ResolvedWalletCounterparty(
+      displayName: matchedProfile.displayName.trim(),
+      hasRealCounterparty: true,
+      formattedAddress: formatted,
+      rawAddress: effectiveAddr,
+      matchedProfile: matchedProfile,
+      matchedContact: matchedContact,
+    );
+  }
+  if (matchedContact != null && matchedContact.displayName.trim().isNotEmpty) {
+    return ResolvedWalletCounterparty(
+      displayName: matchedContact.displayName.trim(),
+      hasRealCounterparty: true,
+      formattedAddress: formatted,
+      rawAddress: effectiveAddr,
+      matchedContact: matchedContact,
+    );
+  }
+  return ResolvedWalletCounterparty(
+    displayName: formatted.isNotEmpty ? formatted : trimmed,
+    hasRealCounterparty: effectiveAddr.isNotEmpty,
+    formattedAddress: formatted.isNotEmpty ? formatted : null,
+    rawAddress: effectiveAddr.isNotEmpty ? effectiveAddr : null,
+  );
+}
+
+/// Resolves the built-in Kijiji Wallet Lightning Address strictly (`Sprint O` Q5):
+/// when an external BYO override (`ActiveByoOverride`) is active for public profile/zaps,
+/// Wallet Receive & Lock-Screen Quick Pay MUST use the built-in `@getkijiji.com` address
+/// (`permanentLud16`) rather than silently sending funds to an external wallet.
+String? resolveBuiltInKijijiWalletAddress(UserProfileModel? profile) {
+  if (profile == null) return null;
+  if (profile.lud16State == Lud16States.activeByoOverride) {
+    return AppRuntimeFacade.validateLud16FormatStrict(
+      profile.permanentLud16 ?? '',
+    );
+  }
+  return AppRuntimeFacade.validateLud16FormatStrict(profile.lud16 ?? '') ??
+      AppRuntimeFacade.validateLud16FormatStrict(profile.permanentLud16 ?? '');
+}
+
+/// Compact item for the Wallet horizontal Recent People avatar row (`Sprint O`).
+class RecentWalletPerson {
+  const RecentWalletPerson({
+    required this.keyId,
+    required this.displayName,
+    required this.firstName,
+    required this.paymentTarget,
+    this.profile,
+    this.contact,
+  });
+
+  final String keyId;
+  final String displayName;
+  final String firstName;
+  final String paymentTarget;
+  final UserProfileModel? profile;
+  final WalletContactItem? contact;
+}
+
+String _extractFirstName(String displayName) {
+  final String clean = displayName.trim();
+  if (clean.isEmpty) return '?';
+  if (clean.contains('@') && !clean.contains(' ')) {
+    final String local = clean.split('@').first.trim();
+    if (local.isNotEmpty) return local;
+  }
+  final List<String> parts = clean.split(RegExp(r'\s+'));
+  return parts.first.isNotEmpty ? parts.first : clean;
+}
+
+/// Builds a deduplicated list of up to [maxCount] payable people for the Wallet
+/// horizontal Recent People avatar row (`Sprint O`): prioritizes recent transaction
+/// counterparties with valid targets/profiles, then supplements with saved contacts.
+List<RecentWalletPerson> buildRecentWalletPeople({
+  required List<WalletActivityItem> activities,
+  required List<UserProfileModel> knownProfiles,
+  required List<WalletContactItem> walletContacts,
+  String? ownPubkey,
+  int maxCount = 10,
+}) {
+  final String? ownPkLower =
+      (ownPubkey ?? '').trim().isNotEmpty ? ownPubkey!.trim().toLowerCase() : null;
+  final List<RecentWalletPerson> out = <RecentWalletPerson>[];
+  final Set<String> seenTargets = <String>{};
+  final Set<String> seenPubkeys = <String>{};
+
+  void tryAdd({
+    required String target,
+    required String displayName,
+    UserProfileModel? profile,
+    WalletContactItem? contact,
+  }) {
+    if (out.length >= maxCount) return;
+    final String cleanTarget = target.trim();
+    if (cleanTarget.isEmpty) return;
+    final String targetKey = cleanTarget.toLowerCase();
+    final String? pkKey = (profile?.pubkey ?? contact?.pubkey)?.trim().toLowerCase();
+    if (ownPkLower != null && pkKey == ownPkLower) return;
+    if (seenTargets.contains(targetKey)) return;
+    if (pkKey != null && pkKey.isNotEmpty && seenPubkeys.contains(pkKey)) return;
+
+    seenTargets.add(targetKey);
+    if (pkKey != null && pkKey.isNotEmpty) {
+      seenPubkeys.add(pkKey);
+    }
+    final String cleanName = displayName.trim().isNotEmpty
+        ? displayName.trim()
+        : formatCompactWalletAddress(cleanTarget);
+    out.add(
+      RecentWalletPerson(
+        keyId: pkKey != null && pkKey.isNotEmpty ? pkKey : targetKey,
+        displayName: cleanName,
+        firstName: _extractFirstName(cleanName),
+        paymentTarget: cleanTarget,
+        profile: profile,
+        contact: contact,
+      ),
+    );
+  }
+
+  // 1. Prioritize actual recent transactions with resolved counterparties
+  for (final WalletActivityItem tx in activities) {
+    if (out.length >= maxCount) break;
+    final ResolvedWalletCounterparty resolved = resolveWalletCounterparty(
+      tx,
+      knownProfiles: knownProfiles,
+      walletContacts: walletContacts,
+    );
+    final String? target = resolved.rawAddress?.trim();
+    if (!resolved.hasRealCounterparty || target == null || target.isEmpty) {
+      continue;
+    }
+    tryAdd(
+      target: target,
+      displayName: resolved.displayName,
+      profile: resolved.matchedProfile,
+      contact: resolved.matchedContact,
+    );
+  }
+
+  // 2. Supplement with saved wallet contacts when recent payments are few
+  for (final WalletContactItem contact in walletContacts) {
+    if (out.length >= maxCount) break;
+    final String addr = contact.lud16.trim();
+    if (addr.isEmpty) continue;
+    UserProfileModel? matched;
+    final String? contactPk = contact.pubkey?.trim().toLowerCase();
+    if (contactPk != null && contactPk.isNotEmpty) {
+      for (final UserProfileModel p in knownProfiles) {
+        if (p.pubkey.trim().toLowerCase() == contactPk) {
+          matched = p;
+          break;
+        }
+      }
+    }
+    tryAdd(
+      target: addr,
+      displayName: contact.displayName,
+      profile: matched,
+      contact: contact,
+    );
+  }
+
+  return List<RecentWalletPerson>.unmodifiable(out);
+}

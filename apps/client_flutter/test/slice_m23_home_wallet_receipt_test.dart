@@ -442,17 +442,20 @@ void main() {
       );
       expect(balText.style?.color, equals(KijijiTokens.surfaceEspresso));
 
-      // F. Outbound Shop Send displays confirmation banner & requires Shop PIN
+      // F. Outbound Shop Send: Step 1 recipient -> Step 2 displays confirmation banner & requires Shop PIN
       await tester.tap(find.byKey(const Key('wallet_action_send_btn')));
       await tester.pumpAndSettle();
-      expect(find.byKey(const Key('send_shop_wallet_confirm_banner')), findsOneWidget);
-      expect(find.textContaining('Paying from Shop Wallet'), findsOneWidget);
-
-      // Enter recipient + amount; CTA stays disabled until shop checkbox is checked
       await tester.enterText(
         find.byKey(const Key('amount_sheet_recipient_input')),
         'amina@rindingvijk.com',
       );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('send_step1_continue_btn')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('send_shop_wallet_confirm_banner')), findsOneWidget);
+      expect(find.textContaining('Paying from Shop Wallet'), findsOneWidget);
+
+      // Enter amount; CTA stays disabled until shop checkbox is checked
       await tester.tap(find.byKey(const Key('keypad_digit_5')));
       await tester.tap(find.byKey(const Key('keypad_digit_0')));
       await tester.pumpAndSettle();

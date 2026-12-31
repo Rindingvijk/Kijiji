@@ -420,16 +420,33 @@ class _KijijiRootBootstrapHostState extends State<KijijiRootBootstrapHost>
       if (!prefs.lockScreenQuickPayEnabled) return null;
       final HomeSnapshot snap = facade.loadHomeSnapshot();
       final UserProfileModel personal = facade.loadOwnProfile(isShop: false);
-      final String? personalLud16 = AppRuntimeFacade.validateLud16FormatStrict(
-        personal.lud16 ?? '',
-      );
+      // Sprint O Q5: Lock-Screen Quick Pay Receive ALWAYS targets the built-in Kijiji wallet
+      // (`permanentLud16` when an external BYO override is active for public profile/zaps).
+      final String? personalLud16 =
+          personal.lud16State == Lud16States.activeByoOverride
+              ? AppRuntimeFacade.validateLud16FormatStrict(
+                  personal.permanentLud16 ?? '',
+                )
+              : (AppRuntimeFacade.validateLud16FormatStrict(
+                    personal.lud16 ?? '',
+                  ) ??
+                  AppRuntimeFacade.validateLud16FormatStrict(
+                    personal.permanentLud16 ?? '',
+                  ));
       String? shopLud16;
       String? shopName;
       if (snap.hasShopVault) {
         final UserProfileModel shop = facade.loadOwnProfile(isShop: true);
-        shopLud16 = AppRuntimeFacade.validateLud16FormatStrict(
-          shop.lud16 ?? '',
-        );
+        shopLud16 = shop.lud16State == Lud16States.activeByoOverride
+            ? AppRuntimeFacade.validateLud16FormatStrict(
+                shop.permanentLud16 ?? '',
+              )
+            : (AppRuntimeFacade.validateLud16FormatStrict(
+                  shop.lud16 ?? '',
+                ) ??
+                AppRuntimeFacade.validateLud16FormatStrict(
+                  shop.permanentLud16 ?? '',
+                ));
         final String candidateShopName = snap.shopName.trim().isNotEmpty
             ? snap.shopName.trim()
             : shop.displayName.trim();

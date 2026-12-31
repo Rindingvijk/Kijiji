@@ -4728,6 +4728,27 @@ class LockedQuickInvoiceResult {
   final String? message;
 }
 
+/// Typed non-secret LNURL-pay preview metadata (`Sprint O`, `resolve_lnurl_pay_preview`).
+class LnurlPayPreviewResult {
+  const LnurlPayPreviewResult({
+    required this.success,
+    this.canonicalLud16,
+    this.minSendableSats = 0,
+    this.maxSendableSats = 0,
+    this.fixedAmountSats,
+    this.description,
+    this.errorCode,
+  });
+
+  final bool success;
+  final String? canonicalLud16;
+  final int minSendableSats;
+  final int maxSendableSats;
+  final int? fixedAmountSats;
+  final String? description;
+  final String? errorCode;
+}
+
 /// Generic status result for Settings custody/lifecycle actions (`ADR-0006` §11.2).
 class SimpleActionResult {
   const SimpleActionResult({

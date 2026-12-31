@@ -25,12 +25,14 @@ import '../../application/app_runtime_facade.dart';
 import '../../application/screen_security_controller.dart';
 import '../../l10n/app_strings.dart';
 import '../theme.dart';
+import '../widgets/blossom_image.dart';
 import '../widgets/empty_state_sticker.dart' show BorderlessCard;
 import '../widgets/kijiji_pin_numpad.dart';
 import '../widgets/qr_code_view.dart';
 import '../widgets/rounded_sheet.dart';
 import '../widgets/spark_network_badge.dart';
 import '../widgets/stift_icon.dart';
+import '../widgets/wallet_counterparty_resolver.dart';
 import 'customer_pos_display_screen.dart';
 import 'wallet_contacts_sheet.dart';
 import 'wallet_receipt_sheet.dart';
@@ -44,6 +46,9 @@ Future<WalletOperationResult?> showBitcoinAmountSheet({
   required AppRuntimeFacade facade,
   required HomeSnapshot snapshot,
   ProfileSlot walletSlot = ProfileSlot.personal,
+  String? posActorRole,
+  String? posShopPubkey,
+  String? posStaffPubkey,
   String? recipientTarget,
   String? recipientDisplayName,
   String? recipientPubkey,
@@ -77,6 +82,9 @@ Future<WalletOperationResult?> showBitcoinAmountSheet({
         facade: facade,
         snapshot: snapshot,
         walletSlot: walletSlot,
+        posActorRole: posActorRole,
+        posShopPubkey: posShopPubkey,
+        posStaffPubkey: posStaffPubkey,
         recipientTarget: recipientTarget,
         recipientDisplayName: recipientDisplayName,
         recipientPubkey: recipientPubkey,
@@ -113,6 +121,9 @@ class BitcoinAmountSheet extends StatefulWidget {
     required this.facade,
     required this.snapshot,
     this.walletSlot = ProfileSlot.personal,
+    this.posActorRole,
+    this.posShopPubkey,
+    this.posStaffPubkey,
     this.recipientTarget,
     this.recipientDisplayName,
     this.recipientPubkey,
@@ -143,6 +154,9 @@ class BitcoinAmountSheet extends StatefulWidget {
   final AppRuntimeFacade facade;
   final HomeSnapshot snapshot;
   final ProfileSlot walletSlot;
+  final String? posActorRole;
+  final String? posShopPubkey;
+  final String? posStaffPubkey;
   final String? recipientTarget;
   final String? recipientDisplayName;
   final String? recipientPubkey;
@@ -189,7 +203,15 @@ enum _ReceiveRailTab { lightning, spark, onChain }
 class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   late bool _isSatsPrimary;
   late _ReceiveRailTab _receiveTab;
+  bool _receiveOtherWaysOpen = false;
   bool _receiveAmountKeypadActive = false;
+  bool _sendStep1PickingRecipient = false;
+  String? _clipboardSuggestionTarget;
+  ResolvedWalletCounterparty? _clipboardSuggestionResolved;
+  int? _clipboardSuggestionSats;
+  UserProfileModel? _resolvedRecipientProfile;
+  String? _resolvedRecipientName;
+  int _lnurlPreviewEpoch = 0;
   late String _rawInput;
   late final TextEditingController _recipientController;
   late final TextEditingController _memoController;
@@ -468,36 +490,217 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
     _hasSheetSensitiveLock = true;
     _sheetSecurityController!.acquireSensitiveLock().ignore();
     _isSatsPrimary = _isSatsOnlyLocked;
-    _receiveTab =
-        (widget.mode == BitcoinAmountSheetMode.receive &&
-                widget.initialOnChainTab)
-            ? _ReceiveRailTab.onChain
-            : _ReceiveRailTab.lightning;
+    _receiveOtherWaysOpen =
+        widget.mode == BitcoinAmountSheetMode.receive && widget.initialOnChainTab;
+    _receiveTab = _receiveOtherWaysOpen
+        ? _ReceiveRailTab.onChain
+        : _ReceiveRailTab.lightning;
     _receiveAmountKeypadActive = widget.mode == BitcoinAmountSheetMode.receive &&
         widget.startInReceiveAmountKeypad;
-    _recipientController =
-        TextEditingController(text: widget.recipientTarget?.trim() ?? '');
+    final String initialTarget = widget.recipientTarget?.trim() ?? '';
+    _recipientController = TextEditingController(text: initialTarget);
     _memoController =
         TextEditingController(text: widget.itemTitle?.trim() ?? '');
     _rawInput = _initialInputFromSats(widget.initialAmountSats);
-    // R-01 (`DC-SJ-04`): Always-visible top "To:" bar on editable Send sheets.
-    _showRecipientEditor =
-        widget.mode == BitcoinAmountSheetMode.send && !widget.lockAmountToInvoice;
+    _resolvedRecipientName = widget.recipientDisplayName?.trim().isNotEmpty == true
+        ? widget.recipientDisplayName!.trim()
+        : null;
+    if ((widget.recipientPubkey ?? '').trim().isNotEmpty) {
+      _resolvedRecipientProfile =
+          widget.facade.loadPublicProfile(widget.recipientPubkey!.trim());
+    }
+    // Sprint O Pillar 5: Show Step 1 ("Who are you paying?") ONLY for editable Send
+    // when no initial recipient was provided (Avatar tap, Profile/DM pay, or QR scan skip straight to Step 2!).
+    _sendStep1PickingRecipient = widget.mode == BitcoinAmountSheetMode.send &&
+        !widget.lockAmountToInvoice &&
+        initialTarget.isEmpty;
+    _showRecipientEditor = _sendStep1PickingRecipient;
     if (widget.mode == BitcoinAmountSheetMode.send &&
-        _recipientController.text.trim().isNotEmpty) {
-      _reclassifySmartSendTarget(_recipientController.text);
+        initialTarget.isNotEmpty) {
+      _reclassifySmartSendTarget(initialTarget);
+      _hydrateResolvedRecipientFromTarget(initialTarget);
+      _maybeResolveLnurlPreview(initialTarget).ignore();
+    } else if (_sendStep1PickingRecipient) {
+      _probeClipboardPaymentSuggestion().ignore();
     }
     _biometricPinInvalidated =
         BiometricAuthBridge.shared.hasInvalidationNotice(widget.walletSlot);
     if (!widget.facade.isWebSurface) {
       _probeBiometricPinEnrollment().ignore();
     }
-    if (_receiveTab == _ReceiveRailTab.onChain) {
+    if (_receiveOtherWaysOpen && _receiveTab == _ReceiveRailTab.onChain) {
       _ensureOnChainReceiveAddressLoaded();
-    } else if (_receiveTab == _ReceiveRailTab.spark) {
+    } else if (_receiveOtherWaysOpen && _receiveTab == _ReceiveRailTab.spark) {
       _ensureSparkReceiveAddressLoaded();
     }
     _schedulePaymentQuoteIfEligible();
+  }
+
+  void _hydrateResolvedRecipientFromTarget(String rawTarget) {
+    final String trimmed = rawTarget.trim();
+    if (trimmed.isEmpty) {
+      _resolvedRecipientProfile = null;
+      _resolvedRecipientName = null;
+      return;
+    }
+    List<UserProfileModel> profiles = const <UserProfileModel>[];
+    List<WalletContactItem> contacts = const <WalletContactItem>[];
+    try {
+      profiles = widget.facade.loadKnownProfiles();
+      contacts = widget.facade.loadWalletContacts();
+    } on Object {
+      // Fall back cleanly if facade cannot list peers.
+    }
+    final ResolvedWalletCounterparty resolved = resolveWalletTargetRecipient(
+      trimmed,
+      knownProfiles: profiles,
+      walletContacts: contacts,
+    );
+    if (resolved.matchedProfile != null) {
+      _resolvedRecipientProfile = resolved.matchedProfile;
+      _resolvedRecipientName = resolved.matchedProfile!.displayName.trim();
+      _selectedContactPubkey ??= resolved.matchedProfile!.pubkey;
+      _selectedContactPayoutUpdatedAtUnix ??=
+          resolved.matchedProfile!.payoutTargetUpdatedAtUnix;
+    } else if (resolved.matchedContact != null) {
+      _resolvedRecipientProfile = null;
+      _resolvedRecipientName = resolved.matchedContact!.displayName.trim();
+      _selectedContactPubkey ??= resolved.matchedContact!.pubkey;
+    } else if (widget.recipientDisplayName != null &&
+        widget.recipientDisplayName!.trim().isNotEmpty &&
+        trimmed == (widget.recipientTarget ?? '').trim()) {
+      _resolvedRecipientName = widget.recipientDisplayName!.trim();
+    } else {
+      _resolvedRecipientProfile = null;
+      _resolvedRecipientName = null;
+    }
+  }
+
+  Future<void> _maybeResolveLnurlPreview(String rawTarget) async {
+    // `CR-SO-B1`: Always advance epoch BEFORE early returns so any prior in-flight
+    // LNURL preview is invalidated immediately when switching to a non-LNURL target.
+    final int epoch = ++_lnurlPreviewEpoch;
+    final String trimmed = rawTarget.trim();
+    if (trimmed.isEmpty) return;
+    final String lower = trimmed.toLowerCase();
+    final bool isLnurlCandidate = lower.startsWith('lnurl1') ||
+        lower.startsWith('lightning:lnurl1') ||
+        lower.startsWith('https://') ||
+        trimmed.contains('@');
+    if (!isLnurlCandidate) return;
+
+    try {
+      final LnurlPayPreviewResult preview =
+          await widget.facade.resolveLnurlPayPreview(trimmed);
+      if (!mounted ||
+          epoch != _lnurlPreviewEpoch ||
+          _recipientController.text.trim() != trimmed) {
+        return;
+      }
+      if (!preview.success) return;
+
+      bool changed = false;
+      // `SEC-SO-01`: Only bind recipient profile/pubkey when the user's target ITSELF
+      // canonically resolves to the same `local@domain` (`lud16` or
+      // `https://<domain>/.well-known/lnurlp/<local>`). NEVER trust a custom-path
+      // LNURL server's self-asserted `metadata["text/identifier"]` to spoof a neighbor!
+      final String? canonical = preview.canonicalLud16?.trim();
+      final String? targetDerivedLud16 =
+          extractLud16FromLnurlTarget(trimmed)?.trim().toLowerCase();
+      if (canonical != null &&
+          canonical.isNotEmpty &&
+          targetDerivedLud16 != null &&
+          targetDerivedLud16 == canonical.toLowerCase() &&
+          _resolvedRecipientProfile == null) {
+        final String? beforeName = _resolvedRecipientName;
+        _hydrateResolvedRecipientFromTarget(canonical);
+        if (_resolvedRecipientProfile != null ||
+            _resolvedRecipientName != beforeName) {
+          changed = true;
+        }
+      }
+      if (preview.fixedAmountSats != null &&
+          preview.fixedAmountSats! > 0 &&
+          _autoLockedBolt11Sats == null &&
+          _currentAmountSats == 0) {
+        _rawInput = _initialInputFromSats(preview.fixedAmountSats);
+        changed = true;
+        _invalidateQuoteAndDustConfirmation();
+      }
+      if (changed && mounted) {
+        setState(() {});
+      }
+    } on Object {
+      // Non-fatal: manual amount entry always remains available.
+    }
+  }
+
+  Future<void> _probeClipboardPaymentSuggestion() async {
+    try {
+      final ClipboardData? data = await Clipboard.getData(Clipboard.kTextPlain);
+      final String candidate = (data?.text ?? '').trim();
+      if (!mounted || candidate.isEmpty || candidate.length > 2048) return;
+      // `LOW-SO-02`: Never send clipboard private keys/seeds across the FFI JSON boundary.
+      if (QrScannerBridge.looksLikeSecretKeyOrSeed(candidate)) return;
+      final SmartSendClassificationResult cls =
+          widget.facade.classifyPaymentTarget(candidate);
+      if (!cls.isValid) return;
+      List<UserProfileModel> profiles = const <UserProfileModel>[];
+      List<WalletContactItem> contacts = const <WalletContactItem>[];
+      try {
+        profiles = widget.facade.loadKnownProfiles();
+        contacts = widget.facade.loadWalletContacts();
+      } on Object {
+        // Ignore if unavailable.
+      }
+      final ResolvedWalletCounterparty resolved = resolveWalletTargetRecipient(
+        candidate,
+        knownProfiles: profiles,
+        walletContacts: contacts,
+      );
+      if (!mounted) return;
+      setState(() {
+        _clipboardSuggestionTarget = candidate;
+        _clipboardSuggestionResolved = resolved;
+        _clipboardSuggestionSats = cls.embeddedAmountSats;
+      });
+    } on Object {
+      // Clipboard unavailable in headless hosts.
+    }
+  }
+
+  void _selectSendTargetAndAdvanceToAmount({
+    required String target,
+    String? displayName,
+    UserProfileModel? profile,
+    String? contactPubkey,
+    int? payoutUpdatedAtUnix,
+  }) {
+    final String clean = target.trim();
+    if (clean.isEmpty) return;
+    setState(() {
+      ++_lnurlPreviewEpoch;
+      _clearPendingPayoutConfirmation();
+      _recipientController.text = clean;
+      _selectedContactPubkey = profile?.pubkey ?? contactPubkey;
+      _selectedContactPayoutUpdatedAtUnix =
+          profile?.payoutTargetUpdatedAtUnix ?? payoutUpdatedAtUnix;
+      _resolvedRecipientProfile = profile;
+      _resolvedRecipientName =
+          (displayName != null && displayName.trim().isNotEmpty)
+              ? displayName.trim()
+              : profile?.displayName.trim();
+      _errorMessage = null;
+      _errorTraceId = null;
+      _reclassifySmartSendTarget(clean);
+      if (_resolvedRecipientProfile == null && _resolvedRecipientName == null) {
+        _hydrateResolvedRecipientFromTarget(clean);
+      }
+      _sendStep1PickingRecipient = false;
+      _showRecipientEditor = false;
+      _invalidateQuoteAndDustConfirmation();
+    });
+    _maybeResolveLnurlPreview(clean).ignore();
   }
 
   Future<void> _probeBiometricPinEnrollment() async {
@@ -522,11 +725,31 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
       final ClipboardData? data = await Clipboard.getData(Clipboard.kTextPlain);
       final String pasted = (data?.text ?? '').trim();
       if (!mounted || pasted.isEmpty) return;
+      if (QrScannerBridge.looksLikeSecretKeyOrSeed(pasted)) {
+        setState(() {
+          ++_lnurlPreviewEpoch;
+          _errorMessage = friendlyWalletErrorMessage(
+            _lang,
+            'QR_KEY_IN_WRONG_MODE',
+          );
+          _errorTraceId = null;
+        });
+        return;
+      }
+      final SmartSendClassificationResult cls =
+          widget.facade.classifyPaymentTarget(pasted);
+      if (cls.isValid) {
+        _selectSendTargetAndAdvanceToAmount(target: pasted);
+        return;
+      }
       setState(() {
+        ++_lnurlPreviewEpoch;
         _clearPendingPayoutConfirmation();
         _recipientController.text = pasted;
         _selectedContactPubkey = null;
         _selectedContactPayoutUpdatedAtUnix = null;
+        _resolvedRecipientProfile = null;
+        _resolvedRecipientName = null;
         _errorMessage = null;
         _errorTraceId = null;
         _reclassifySmartSendTarget(pasted);
@@ -554,16 +777,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
       return;
     }
     final String scanned = scan.payload!.trim();
-    setState(() {
-      _clearPendingPayoutConfirmation();
-      _recipientController.text = scanned;
-      _selectedContactPubkey = null;
-      _selectedContactPayoutUpdatedAtUnix = null;
-      _errorMessage = null;
-      _errorTraceId = null;
-      _reclassifySmartSendTarget(scanned);
-      _invalidateQuoteAndDustConfirmation();
-    });
+    _selectSendTargetAndAdvanceToAmount(target: scanned);
   }
 
   Future<void> _openNeighborsPicker() async {
@@ -575,17 +789,13 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
         final UserProfileModel? contactProfile = contact.pubkey != null
             ? widget.facade.loadPublicProfile(contact.pubkey!)
             : null;
-        setState(() {
-          _clearPendingPayoutConfirmation();
-          _recipientController.text = contact.lud16;
-          _reclassifySmartSendTarget(contact.lud16);
-          _selectedContactPubkey = contact.pubkey;
-          _selectedContactPayoutUpdatedAtUnix =
-              contactProfile?.payoutTargetUpdatedAtUnix;
-          _errorMessage = null;
-          _errorTraceId = null;
-          _invalidateQuoteAndDustConfirmation();
-        });
+        _selectSendTargetAndAdvanceToAmount(
+          target: contact.lud16,
+          displayName: contact.displayName,
+          profile: contactProfile,
+          contactPubkey: contact.pubkey,
+          payoutUpdatedAtUnix: contactProfile?.payoutTargetUpdatedAtUnix,
+        );
       },
       onOpenProfile: (_) {},
       onContactsChanged: () {
@@ -628,6 +838,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
         oldWidget.walletSlot != widget.walletSlot ||
         oldWidget.relayPayoutTargetUpdatedAtUnix !=
             widget.relayPayoutTargetUpdatedAtUnix) {
+      ++_lnurlPreviewEpoch;
       _clearPendingPayoutConfirmation();
       _selectedContactPubkey = null;
       _selectedContactPayoutUpdatedAtUnix = null;
@@ -969,6 +1180,16 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
   }
 
   String get _effectiveRecipientDisplay {
+    final String? resolvedName = _resolvedRecipientName?.trim();
+    if (resolvedName != null && resolvedName.isNotEmpty) {
+      final String? item = widget.itemTitle?.trim();
+      if (item != null &&
+          item.isNotEmpty &&
+          widget.mode == BitcoinAmountSheetMode.marketPay) {
+        return '$resolvedName · $item';
+      }
+      return resolvedName;
+    }
     final String? display = widget.recipientDisplayName?.trim();
     if (display != null && display.isNotEmpty) {
       final String? item = widget.itemTitle?.trim();
@@ -980,7 +1201,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
       return display;
     }
     final String target = _effectiveRecipientTarget;
-    return target.isEmpty ? 'Recipient' : target;
+    return target.isEmpty ? 'Recipient' : formatCompactWalletAddress(target);
   }
 
   bool get _canSubmit {
@@ -1219,11 +1440,88 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
         );
         break;
       case BitcoinAmountSheetMode.shopPos:
-        res = widget.facade.createMerchantPosInvoice(
-          shopPubkey: widget.facade.activeShopPubkey,
-          actorRole: 'merchant_owner',
-          amountSats: sats,
-        );
+        // `CR-SO-B2` (`Decision A1`): Delegated staff MUST NEVER invoice as
+        // `merchant_owner` and MUST NEVER fall back to their own Personal pubkey.
+        final String? explicitPosRole = widget.posActorRole?.trim().toLowerCase();
+        bool isCallerDelegatedStaff = explicitPosRole != null &&
+            explicitPosRole.isNotEmpty &&
+            explicitPosRole != 'merchant_owner';
+        if (!isCallerDelegatedStaff && !widget.snapshot.hasShopVault) {
+          try {
+            final List<String> roles = widget.facade.loadActiveMemberRoles();
+            isCallerDelegatedStaff = roles.any((String r) {
+              final String norm = r.trim().toLowerCase();
+              return norm == 'cashier_pos' ||
+                  norm == 'shop_manager' ||
+                  norm == 'merchant_staff';
+            });
+          } on Object {
+            isCallerDelegatedStaff = false;
+          }
+        }
+        if (isCallerDelegatedStaff) {
+          String ownPk = '';
+          try {
+            ownPk = widget.facade.loadOwnProfile(isShop: false).pubkey.trim();
+          } on Object {
+            ownPk = '';
+          }
+          final String ownPkLower = ownPk.toLowerCase();
+          final String delegatedRole = (explicitPosRole == 'shop_manager' ||
+                  explicitPosRole == 'cashier_pos')
+              ? explicitPosRole!
+              : 'cashier_pos';
+          String? boundShopPk = widget.posShopPubkey?.trim();
+          if (boundShopPk == null || boundShopPk.isEmpty) {
+            try {
+              for (final MerchantStaffMember m
+                  in widget.facade.loadMerchantStaff()) {
+                if (m.isRevoked) continue;
+                if (ownPkLower.isNotEmpty &&
+                    m.staffPubkey.trim().toLowerCase() == ownPkLower &&
+                    m.shopPubkey.trim().isNotEmpty &&
+                    m.shopPubkey.trim().toLowerCase() != ownPkLower) {
+                  boundShopPk = m.shopPubkey.trim();
+                  break;
+                }
+              }
+            } on Object {
+              boundShopPk = null;
+            }
+          }
+          final String? staffPk =
+              (widget.posStaffPubkey?.trim().isNotEmpty == true)
+                  ? widget.posStaffPubkey!.trim()
+                  : (ownPk.isNotEmpty ? ownPk : null);
+          if (boundShopPk == null ||
+              boundShopPk.isEmpty ||
+              (ownPkLower.isNotEmpty &&
+                  boundShopPk.toLowerCase() == ownPkLower)) {
+            res = WalletOperationResult(
+              success: false,
+              errorCode: 'MERCHANT_DELEGATION_REVOKED',
+              message: AppStrings.t(_lang, 'pos_delegation_unbound_error'),
+              traceId: 'pos-delegation-unbound',
+            );
+          } else {
+            res = widget.facade.createMerchantPosInvoice(
+              shopPubkey: boundShopPk,
+              actorRole: delegatedRole,
+              staffPubkey: staffPk,
+              amountSats: sats,
+            );
+          }
+        } else {
+          final String ownerShopPk =
+              (widget.posShopPubkey?.trim().isNotEmpty == true)
+                  ? widget.posShopPubkey!.trim()
+                  : widget.facade.activeShopPubkey;
+          res = widget.facade.createMerchantPosInvoice(
+            shopPubkey: ownerShopPk,
+            actorRole: 'merchant_owner',
+            amountSats: sats,
+          );
+        }
         if (res.success && res.invoiceOrReceipt != null) {
           widget.facade.publishToPosDisplay(
             amountSats: sats,
@@ -1926,13 +2224,15 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
     final bool isReceive = widget.mode == BitcoinAmountSheetMode.receive;
     final bool isDirectDmRequest =
         isReceive && widget.directDmRequestPeerPubkey != null;
+    final bool isSendStep1 =
+        widget.mode == BitcoinAmountSheetMode.send && _sendStep1PickingRecipient;
     final bool showPrimaryFooter = widget.snapshot.isWalletUnlocked &&
         _completedResult == null &&
         !_awaitingPin &&
+        !isSendStep1 &&
         (!isReceive ||
             isDirectDmRequest ||
-            (_receiveTab == _ReceiveRailTab.lightning &&
-                _receiveAmountKeypadActive));
+            (!_receiveOtherWaysOpen && _receiveAmountKeypadActive));
 
     return Focus(
       focusNode: _sheetFocus,
@@ -2121,18 +2421,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
           ),
           const SizedBox(height: 6),
         ],
-        if (isReceive && !isDirectDmRequest) ...<Widget>[
-          _buildReceiveModeToggle(),
-          const SizedBox(height: 12),
-        ],
-        if (isReceive &&
-            !isDirectDmRequest &&
-            _receiveTab == _ReceiveRailTab.onChain)
-          _buildOnChainAddressView()
-        else if (isReceive &&
-            !isDirectDmRequest &&
-            _receiveTab == _ReceiveRailTab.spark)
-          _buildSparkAddressView()
+        if (isReceive && !isDirectDmRequest && _receiveOtherWaysOpen)
+          _buildReceiveOtherWaysView()
         else if (isReceive && !isDirectDmRequest && !_receiveAmountKeypadActive)
           _buildStaticLightningAddressView(context)
         else if (isReceive)
@@ -2162,9 +2452,9 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                       foregroundColor: KijijiTokens.inkPrimary,
                     ),
                     icon: const KijijiStiftIcon(StiftIconId.arrowLeft, size: 17),
-                    label: const Text(
-                      'Back to Lightning Address',
-                      style: TextStyle(
+                    label: Text(
+                      AppStrings.t(_lang, 'receive_back_to_instant'),
+                      style: const TextStyle(
                         fontSize: 12.5,
                         fontWeight: FontWeight.w800,
                       ),
@@ -2175,6 +2465,51 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
               ],
               _buildKeypadInputFlow(context),
             ],
+          )
+        else if (widget.mode == BitcoinAmountSheetMode.send &&
+            _sendStep1PickingRecipient) ...<Widget>[
+          if (_isOutagePaused) ...<Widget>[
+            Semantics(
+              liveRegion: true,
+              child: Container(
+                key: const Key('amount_sheet_outage_notice'),
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: KijijiTokens.statusCautionTint,
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    const KijijiStiftIcon(
+                      StiftIconId.cloudOff,
+                      size: 18,
+                      color: KijijiTokens.statusCaution,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        AppStrings.t(_lang, 'wallet_outage_body'),
+                        style: const TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w700,
+                          height: 1.35,
+                          color: KijijiTokens.inkPrimary,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 10),
+          ],
+          _buildSendStep1RecipientPicker(context),
+        ]
+        else if (widget.mode == BitcoinAmountSheetMode.send)
+          KeyedSubtree(
+            key: const Key('send_step2_amount_flow'),
+            child: _buildKeypadInputFlow(context),
           )
         else
           _buildKeypadInputFlow(context),
@@ -2240,45 +2575,81 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
     );
   }
 
-  Widget _buildReceiveModeToggle() {
-    return Container(
-      padding: const EdgeInsets.all(3),
-      decoration: BoxDecoration(
-        color: KijijiTokens.surfacePaper,
-        borderRadius: BorderRadius.circular(999),
-      ),
-      child: Row(
-        children: <Widget>[
-          _buildSegmentPill(
-            key: const Key('receive_mode_lightning_btn'),
-            label: AppStrings.t(_lang, 'fee_rail_lightning'),
-            selected: _receiveTab == _ReceiveRailTab.lightning,
-            onTap: () => setState(() => _receiveTab = _ReceiveRailTab.lightning),
-          ),
-          _buildSegmentPill(
-            key: const Key('receive_mode_spark_btn'),
-            label: AppStrings.t(_lang, 'fee_rail_spark'),
-            selected: _receiveTab == _ReceiveRailTab.spark,
-            onTap: () {
+  Widget _buildReceiveOtherWaysView() {
+    final bool isOnChain = _receiveTab != _ReceiveRailTab.spark;
+    if (isOnChain) {
+      _ensureOnChainReceiveAddressLoaded();
+    } else {
+      _ensureSparkReceiveAddressLoaded();
+    }
+
+    return Column(
+      key: const Key('receive_other_ways_view'),
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        Align(
+          alignment: AlignmentDirectional.centerStart,
+          child: TextButton.icon(
+            key: const Key('receive_back_to_instant_btn'),
+            onPressed: () {
               setState(() {
-                _receiveTab = _ReceiveRailTab.spark;
-                _ensureSparkReceiveAddressLoaded();
+                _receiveOtherWaysOpen = false;
+                _receiveTab = _ReceiveRailTab.lightning;
               });
             },
+            style: TextButton.styleFrom(
+              minimumSize: const Size(44, 44),
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+              foregroundColor: KijijiTokens.inkPrimary,
+            ),
+            icon: const KijijiStiftIcon(StiftIconId.arrowLeft, size: 17),
+            label: Text(
+              AppStrings.t(_lang, 'receive_back_to_instant'),
+              style: const TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w800,
+              ),
+            ),
           ),
-          _buildSegmentPill(
-            key: const Key('receive_mode_onchain_btn'),
-            label: AppStrings.t(_lang, 'receive_rail_onchain'),
-            selected: _receiveTab == _ReceiveRailTab.onChain,
-            onTap: () {
-              setState(() {
-                _receiveTab = _ReceiveRailTab.onChain;
-                _ensureOnChainReceiveAddressLoaded();
-              });
-            },
+        ),
+        const SizedBox(height: 6),
+        Container(
+          padding: const EdgeInsets.all(3),
+          decoration: BoxDecoration(
+            color: KijijiTokens.surfacePaper,
+            borderRadius: BorderRadius.circular(999),
           ),
-        ],
-      ),
+          child: Row(
+            children: <Widget>[
+              _buildSegmentPill(
+                key: const Key('receive_mode_onchain_btn'),
+                label: AppStrings.t(_lang, 'receive_other_onchain_label'),
+                selected: isOnChain,
+                onTap: () {
+                  setState(() {
+                    _receiveTab = _ReceiveRailTab.onChain;
+                    _ensureOnChainReceiveAddressLoaded();
+                  });
+                },
+              ),
+              _buildSegmentPill(
+                key: const Key('receive_mode_spark_btn'),
+                label: AppStrings.t(_lang, 'receive_other_spark_label'),
+                selected: !isOnChain,
+                onTap: () {
+                  setState(() {
+                    _receiveTab = _ReceiveRailTab.spark;
+                    _ensureSparkReceiveAddressLoaded();
+                  });
+                },
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+        if (isOnChain) _buildOnChainAddressView() else _buildSparkAddressView(),
+      ],
     );
   }
 
@@ -2299,7 +2670,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
           onTap: onTap,
           borderRadius: BorderRadius.circular(999),
           child: ConstrainedBox(
-            constraints: const BoxConstraints(minHeight: 40),
+            constraints: const BoxConstraints(minHeight: 44),
             child: Center(
               child: Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
@@ -2334,10 +2705,14 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
 
   Widget _buildStaticLightningAddressView(BuildContext context) {
     final UserProfileModel? ownProfile = _safeOwnPersonalProfile();
-    final String ownLud16 = (ownProfile?.lud16 ?? '').trim().toLowerCase();
-    final bool hasLud16 = ownLud16.isNotEmpty;
     final bool isExternalOverride =
         ownProfile?.lud16State == Lud16States.activeByoOverride;
+    final String externalLud16 = (ownProfile?.lud16 ?? '').trim().toLowerCase();
+    // Sprint O Q5: Wallet Receive ALWAYS targets the built-in Kijiji Wallet
+    // (`permanentLud16` when an external BYO override is active for public profile/zaps!).
+    final String builtInLud16 =
+        resolveBuiltInKijijiWalletAddress(ownProfile) ?? '';
+    final bool hasBuiltInLud16 = builtInLud16.isNotEmpty;
     final double screenH = MediaQuery.sizeOf(context).height;
     final double qrSize = screenH < 660 ? 148.0 : 168.0;
 
@@ -2346,14 +2721,44 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
-        // A-P0-7: Clear destination banner above Receive QR when external LN address is active
-        if (hasLud16 && isExternalOverride) ...<Widget>[
+        Center(
+          child: Container(
+            key: const Key('receive_instant_pill'),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+            decoration: BoxDecoration(
+              color: KijijiTokens.statusPositiveTint,
+              borderRadius: BorderRadius.circular(999),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                const KijijiStiftIcon(
+                  StiftIconId.bolt,
+                  size: 14,
+                  color: KijijiTokens.statusPositiveInk,
+                ),
+                const SizedBox(width: 5),
+                Text(
+                  AppStrings.t(_lang, 'receive_instant_label'),
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w800,
+                    color: KijijiTokens.statusPositiveInk,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 10),
+        // Sprint O Q5 clarity note when user has an active external override on public profile/zaps
+        if (isExternalOverride && externalLud16.isNotEmpty) ...<Widget>[
           Container(
             key: const Key('receive_external_destination_banner'),
             margin: const EdgeInsets.only(bottom: 10),
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
             decoration: BoxDecoration(
-              color: KijijiTokens.statusCautionTint,
+              color: KijijiTokens.surfacePaper,
               borderRadius: BorderRadius.circular(14),
             ),
             child: Row(
@@ -2362,21 +2767,21 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                 const Padding(
                   padding: EdgeInsets.only(top: 1),
                   child: KijijiStiftIcon(
-                    StiftIconId.warning,
-                    size: 16,
-                    color: KijijiTokens.statusCaution,
+                    StiftIconId.info,
+                    size: 15,
+                    color: KijijiTokens.inkSecondary,
                   ),
                 ),
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    AppStrings.t(_lang, 'external_receive_banner')
-                        .replaceAll('{external}', ownLud16),
+                    AppStrings.t(_lang, 'wallet_external_lud16_note_v2')
+                        .replaceAll('{external}', externalLud16),
                     style: const TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w700,
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
                       height: 1.35,
-                      color: KijijiTokens.inkPrimary,
+                      color: KijijiTokens.inkSecondary,
                     ),
                   ),
                 ),
@@ -2393,11 +2798,11 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
               borderRadius: BorderRadius.circular(20),
               boxShadow: KijijiTokens.cardShadow,
             ),
-            child: hasLud16
+            child: hasBuiltInLud16
                 ? QrCodeView(
-                    data: 'lightning:$ownLud16',
+                    data: 'lightning:$builtInLud16',
                     size: qrSize,
-                    semanticLabel: 'Lightning Address QR code',
+                    semanticLabel: 'Kijiji Wallet Lightning Address QR code',
                   )
                 : SizedBox(
                     width: qrSize + 24,
@@ -2410,10 +2815,14 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                           color: KijijiTokens.accentBitcoinInk,
                         ),
                         const SizedBox(height: 8),
-                        const Text(
-                          'Set up your Lightning Address in Edit Profile to accept any-amount scans, or tap Set Amount to create a one-time request.',
+                        Text(
+                          AppStrings.t(_lang, 'receive_setup_address_hint')
+                              .replaceAll(
+                            '{domain}',
+                            widget.snapshot.platformLnurlDomain,
+                          ),
                           textAlign: TextAlign.center,
-                          style: TextStyle(
+                          style: const TextStyle(
                             fontSize: 12,
                             height: 1.4,
                             color: KijijiTokens.inkSecondary,
@@ -2430,7 +2839,15 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                             style: TextButton.styleFrom(
                               minimumSize: const Size(44, 44),
                             ),
-                            child: const Text('Open Edit Profile'),
+                            child: Text(
+                              AppStrings.t(
+                                _lang,
+                                'receive_setup_kijiji_address_cta',
+                              ).replaceAll(
+                                '{domain}',
+                                widget.snapshot.platformLnurlDomain,
+                              ),
+                            ),
                           ),
                         ],
                       ],
@@ -2438,7 +2855,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                   ),
           ),
         ),
-        if (hasLud16) ...<Widget>[
+        if (hasBuiltInLud16) ...<Widget>[
           const SizedBox(height: 10),
           const Text(
             'Scan to pay any amount',
@@ -2468,7 +2885,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                   child: Directionality(
                     textDirection: TextDirection.ltr,
                     child: Text(
-                      ownLud16,
+                      builtInLud16,
                       key: const Key('receive_own_lud16_text'),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
@@ -2484,29 +2901,6 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
               ],
             ),
           ),
-          if (isExternalOverride) ...<Widget>[
-            const SizedBox(height: 8),
-            Align(
-              alignment: Alignment.center,
-              child: Container(
-                key: const Key('receive_external_wallet_tag'),
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                decoration: BoxDecoration(
-                  color: KijijiTokens.statusCautionTint,
-                  borderRadius: BorderRadius.circular(999),
-                ),
-                child: const Text(
-                  'Goes to external wallet',
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    fontWeight: FontWeight.w800,
-                    color: KijijiTokens.statusCaution,
-                  ),
-                ),
-              ),
-            ),
-          ],
         ],
         const SizedBox(height: 14),
         Row(
@@ -2514,9 +2908,9 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
             Expanded(
               child: OutlinedButton.icon(
                 key: const Key('receive_copy_lud16_btn'),
-                onPressed: hasLud16
+                onPressed: hasBuiltInLud16
                     ? () {
-                        Clipboard.setData(ClipboardData(text: ownLud16))
+                        Clipboard.setData(ClipboardData(text: builtInLud16))
                             .ignore();
                         setState(() => _copiedLud16 = true);
                       }
@@ -2531,7 +2925,10 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                   size: 17,
                 ),
                 label: Text(
-                  _copiedLud16 ? 'Copied' : 'Copy Address',
+                  AppStrings.t(
+                    _lang,
+                    _copiedLud16 ? 'quick_pay_copied' : 'quick_pay_copy_address',
+                  ),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                 ),
@@ -2549,8 +2946,8 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                   });
                 },
                 style: FilledButton.styleFrom(
-                  backgroundColor: KijijiTokens.accentBitcoin,
-                  foregroundColor: KijijiTokens.surfaceEspresso,
+                  backgroundColor: KijijiTokens.surfaceEspresso,
+                  foregroundColor: const Color(0xFFFFFFFF),
                   minimumSize: const Size(44, 48),
                   padding: const EdgeInsets.symmetric(horizontal: 10),
                   shape: const StadiumBorder(),
@@ -2559,15 +2956,43 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                     fontWeight: FontWeight.w800,
                   ),
                 ),
-                icon: const KijijiStiftIcon(StiftIconId.dialpad, size: 17),
-                label: const Text(
-                  'Set Amount',
+                icon: const KijijiStiftIcon(
+                  StiftIconId.dialpad,
+                  size: 17,
+                  color: Color(0xFFFFFFFF),
+                ),
+                label: Text(
+                  AppStrings.t(_lang, 'quick_pay_set_amount'),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                 ),
               ),
             ),
           ],
+        ),
+        const SizedBox(height: 8),
+        Center(
+          child: TextButton(
+            key: const Key('receive_other_ways_btn'),
+            onPressed: () {
+              setState(() {
+                _receiveOtherWaysOpen = true;
+                _receiveTab = _ReceiveRailTab.onChain;
+                _ensureOnChainReceiveAddressLoaded();
+              });
+            },
+            style: TextButton.styleFrom(
+              minimumSize: const Size(44, 44),
+              foregroundColor: KijijiTokens.inkSecondary,
+            ),
+            child: Text(
+              AppStrings.t(_lang, 'receive_other_ways_btn'),
+              style: const TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ),
         ),
       ],
     );
@@ -3513,11 +3938,18 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
     final Color railFg = isOnChain
         ? KijijiTokens.surfaceEspresso
         : KijijiTokens.statusPositiveInk;
+    // Sprint O Pillar 5: Zero-jargon human fee label on Send confirmation card
     final String railLabel = isOnChain
-        ? AppStrings.t(_lang, 'fee_rail_onchain')
-        : (quote.isSpark
-            ? AppStrings.t(_lang, 'fee_rail_spark')
-            : AppStrings.t(_lang, 'fee_rail_lightning'));
+        ? AppStrings.t(_lang, 'fee_onchain_with_fee').replaceAll(
+            '{sats}',
+            formatGroupedInt(quote.estimatedFeeSats),
+          )
+        : (quote.estimatedFeeSats <= 0
+            ? AppStrings.t(_lang, 'fee_instant_free')
+            : AppStrings.t(_lang, 'fee_instant_with_fee').replaceAll(
+                '{sats}',
+                formatGroupedInt(quote.estimatedFeeSats),
+              ));
 
     String formatWithOptionalFiat(int sats) {
       final String satsText = '${formatGroupedInt(sats)} sats';
@@ -3535,33 +3967,40 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
           Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: <Widget>[
-              Container(
-                key: const Key('fee_summary_rail_badge'),
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                decoration: BoxDecoration(
-                  color: railBg,
-                  borderRadius: BorderRadius.circular(999),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    KijijiStiftIcon(railIcon, size: 13, color: railFg),
-                    const SizedBox(width: 4),
-                    Text(
-                      railLabel,
-                      style: TextStyle(
-                        fontSize: 11.5,
-                        fontWeight: FontWeight.w800,
-                        color: railFg,
+              Flexible(
+                child: Container(
+                  key: const Key('fee_summary_rail_badge'),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                  decoration: BoxDecoration(
+                    color: railBg,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      KijijiStiftIcon(railIcon, size: 13, color: railFg),
+                      const SizedBox(width: 4),
+                      Flexible(
+                        child: Text(
+                          railLabel,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w800,
+                            color: railFg,
+                          ),
+                        ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
-              const Spacer(),
-              if (quote.dustExitWarning)
+              if (quote.dustExitWarning) ...<Widget>[
+                const SizedBox(width: 8),
                 Container(
                   key: const Key('fee_summary_high_fee_pill'),
                   padding:
@@ -3594,6 +4033,7 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                     ],
                   ),
                 ),
+              ],
             ],
           ),
           const SizedBox(height: 6),
@@ -3710,15 +4150,561 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
     );
   }
 
+  Widget _buildMiniAvatar(
+    String displayName,
+    UserProfileModel? profile, {
+    double size = 38,
+  }) {
+    final String initial = displayName.trim().isNotEmpty
+        ? displayName.trim().substring(0, 1).toUpperCase()
+        : '?';
+    final Widget fallback = Center(
+      child: Text(
+        initial,
+        style: TextStyle(
+          fontSize: size * 0.42,
+          fontWeight: FontWeight.w800,
+          color: KijijiTokens.surfaceEspresso,
+        ),
+      ),
+    );
+    Widget core = fallback;
+    if (profile != null) {
+      if (profile.pictureBytes != null) {
+        core = Image.memory(
+          profile.pictureBytes!,
+          width: size,
+          height: size,
+          fit: BoxFit.cover,
+          gaplessPlayback: true,
+        );
+      } else if (profile.pictureAssetPath != null &&
+          profile.pictureAssetPath!.trim().isNotEmpty) {
+        core = Image.asset(
+          profile.pictureAssetPath!,
+          width: size,
+          height: size,
+          fit: BoxFit.cover,
+          errorBuilder: (_, __, ___) => fallback,
+        );
+      } else if ((profile.pictureUrl ?? '').trim().isNotEmpty) {
+        final bool allowPublic = profile.syncProfileToPublicNostr ||
+            widget.facade.showInternationalImages;
+        core = KijijiBlossomImage(
+          facade: widget.facade,
+          imageUrl: profile.pictureUrl!.trim(),
+          allowPublicHttps: allowPublic,
+          allowedBlossomOriginUrl: widget.facade.activeBlossomOriginUrl,
+          privateCommunityHosts: widget.facade.privateCommunityHosts,
+          width: size,
+          height: size,
+          fit: BoxFit.cover,
+          fallbackBuilder: (_) => fallback,
+        );
+      }
+    }
+    return ClipOval(
+      child: Container(
+        width: size,
+        height: size,
+        color: KijijiTokens.surfaceSunGold,
+        child: core,
+      ),
+    );
+  }
+
+  /// Sprint O Pillar 5 — Step 1 ("Who are you paying?"):
+  /// Search/paste input + Paste/Scan QR + automatic Clipboard Suggestion Card +
+  /// unified zero-friction Community Members & Contacts directory + Add external contact.
+  Widget _buildSendStep1RecipientPicker(BuildContext context) {
+    final String query = _recipientController.text.trim();
+    final String lowerQuery = query.toLowerCase();
+    final SmartSendClassificationResult? cls = _smartSendClassification;
+    final bool canContinueTypedTarget =
+        query.isNotEmpty && cls != null && cls.isValid;
+
+    final UserProfileModel? ownProfile = _safeOwnPersonalProfile();
+    final String? ownPk = ownProfile?.pubkey.trim().toLowerCase();
+    final List<UserProfileModel> knownProfiles =
+        widget.facade.loadKnownProfiles();
+    final List<WalletContactItem> savedContacts =
+        widget.facade.loadWalletContacts();
+
+    // Build unified deduplicated directory (community members + saved external contacts)
+    final List<({
+      String keyId,
+      String displayName,
+      String subtitle,
+      String target,
+      String? roleBadge,
+      UserProfileModel? profile,
+      WalletContactItem? contact,
+    })> directory = <({
+      String keyId,
+      String displayName,
+      String subtitle,
+      String target,
+      String? roleBadge,
+      UserProfileModel? profile,
+      WalletContactItem? contact,
+    })>[];
+    final Set<String> seenTargets = <String>{};
+    final Set<String> seenPubkeys = <String>{};
+
+    for (final UserProfileModel p in knownProfiles) {
+      final String pk = p.pubkey.trim().toLowerCase();
+      if (ownPk != null && pk == ownPk) continue;
+      final String addr = (p.lud16 ?? p.permanentLud16 ?? '').trim();
+      if (addr.isEmpty) continue;
+      final String lowerAddr = addr.toLowerCase();
+      if (seenTargets.contains(lowerAddr) ||
+          (pk.isNotEmpty && seenPubkeys.contains(pk))) {
+        continue;
+      }
+      final String name = p.displayName.trim().isNotEmpty
+          ? p.displayName.trim()
+          : formatCompactWalletAddress(addr);
+      if (lowerQuery.isNotEmpty &&
+          !name.toLowerCase().contains(lowerQuery) &&
+          !lowerAddr.contains(lowerQuery) &&
+          !(p.handle ?? '').toLowerCase().contains(lowerQuery)) {
+        continue;
+      }
+      seenTargets.add(lowerAddr);
+      if (pk.isNotEmpty) seenPubkeys.add(pk);
+      directory.add((
+        keyId: pk.isNotEmpty ? pk : lowerAddr,
+        displayName: name,
+        subtitle: formatCompactWalletAddress(addr),
+        target: addr,
+        roleBadge: p.isVerifiedMerchant ? 'Merchant' : null,
+        profile: p,
+        contact: null,
+      ));
+    }
+
+    for (final WalletContactItem c in savedContacts) {
+      final String addr = c.lud16.trim();
+      if (addr.isEmpty) continue;
+      final String lowerAddr = addr.toLowerCase();
+      final String? pk = c.pubkey?.trim().toLowerCase();
+      if (seenTargets.contains(lowerAddr) ||
+          (pk != null && pk.isNotEmpty && seenPubkeys.contains(pk))) {
+        continue;
+      }
+      if (lowerQuery.isNotEmpty &&
+          !c.displayName.toLowerCase().contains(lowerQuery) &&
+          !lowerAddr.contains(lowerQuery)) {
+        continue;
+      }
+      seenTargets.add(lowerAddr);
+      if (pk != null && pk.isNotEmpty) seenPubkeys.add(pk);
+      directory.add((
+        keyId: c.id,
+        displayName: c.displayName.trim(),
+        subtitle: formatCompactWalletAddress(addr),
+        target: addr,
+        roleBadge: c.roleBadge.trim().isNotEmpty ? c.roleBadge.trim() : null,
+        profile: null,
+        contact: c,
+      ));
+    }
+
+    final ResolvedWalletCounterparty? typedResolved = canContinueTypedTarget
+        ? resolveWalletTargetRecipient(
+            query,
+            knownProfiles: knownProfiles,
+            walletContacts: savedContacts,
+          )
+        : null;
+
+    return Column(
+      key: const Key('send_step1_recipient_picker'),
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        Text(
+          AppStrings.t(_lang, 'send_step1_title'),
+          style: const TextStyle(
+            fontSize: 18,
+            fontWeight: FontWeight.w800,
+            color: KijijiTokens.inkPrimary,
+          ),
+        ),
+        const SizedBox(height: 10),
+        Column(
+          key: const Key('send_top_recipient_bar'),
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            Row(
+              children: <Widget>[
+                Expanded(
+                  child: Directionality(
+                    textDirection: TextDirection.ltr,
+                    child: TextField(
+                      key: const Key('amount_sheet_recipient_input'),
+                      controller: _recipientController,
+                      focusNode: _recipientFocus,
+                      autocorrect: false,
+                      onChanged: (String val) => setState(() {
+                        ++_lnurlPreviewEpoch;
+                        _clearPendingPayoutConfirmation();
+                        _selectedContactPubkey = null;
+                        _selectedContactPayoutUpdatedAtUnix = null;
+                        _reclassifySmartSendTarget(val);
+                      }),
+                      onSubmitted: (String val) {
+                        final String clean = val.trim();
+                        if (clean.isNotEmpty &&
+                            _smartSendClassification?.isValid == true) {
+                          _selectSendTargetAndAdvanceToAmount(target: clean);
+                        }
+                      },
+                      decoration: InputDecoration(
+                        hintText: AppStrings.t(_lang, 'send_step1_search_hint'),
+                        filled: true,
+                        fillColor: KijijiTokens.surfacePaper,
+                        isDense: true,
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 12,
+                        ),
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(14),
+                          borderSide: BorderSide.none,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                OutlinedButton(
+                  key: const Key('send_paste_btn'),
+                  onPressed: () => _pasteRecipientFromClipboard().ignore(),
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(44, 44),
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                  ),
+                  child: Text(
+                    AppStrings.t(_lang, 'send_paste'),
+                    style: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Semantics(
+                  button: true,
+                  label: AppStrings.t(_lang, 'qr_scan_button'),
+                  child: OutlinedButton(
+                    key: const Key('send_scan_qr_btn'),
+                    onPressed: () => _scanPaymentQr().ignore(),
+                    style: OutlinedButton.styleFrom(
+                      minimumSize: const Size(44, 44),
+                      padding: EdgeInsets.zero,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                    ),
+                    child: const KijijiStiftIcon(
+                      StiftIconId.qrScan,
+                      size: 18,
+                      color: KijijiTokens.surfaceEspresso,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+        if (_errorMessage != null) ...<Widget>[
+          const SizedBox(height: 8),
+          Semantics(
+            liveRegion: true,
+            child: Container(
+              key: const Key('amount_sheet_error_banner'),
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: KijijiTokens.statusDangerTint,
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Text(
+                _errorMessage!,
+                style: const TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w700,
+                  color: KijijiTokens.statusDanger,
+                ),
+              ),
+            ),
+          ),
+        ],
+        if (canContinueTypedTarget) ...<Widget>[
+          const SizedBox(height: 10),
+          FilledButton(
+            key: const Key('send_step1_continue_btn'),
+            onPressed: () => _selectSendTargetAndAdvanceToAmount(
+              target: query,
+              displayName: typedResolved?.hasRealCounterparty == true
+                  ? typedResolved!.displayName
+                  : null,
+              profile: typedResolved?.matchedProfile,
+              contactPubkey: typedResolved?.matchedContact?.pubkey,
+            ),
+            style: FilledButton.styleFrom(
+              backgroundColor: KijijiTokens.surfaceEspresso,
+              foregroundColor: const Color(0xFFFFFFFF),
+              minimumSize: const Size(double.infinity, 48),
+              shape: const StadiumBorder(),
+            ),
+            child: Text(
+              typedResolved?.matchedProfile != null
+                  ? '${AppStrings.t(_lang, 'send_step1_continue_btn')} · ${typedResolved!.displayName}'
+                  : AppStrings.t(_lang, 'send_step1_continue_btn'),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontWeight: FontWeight.w800),
+            ),
+          ),
+        ] else if (query.isEmpty && _clipboardSuggestionTarget != null) ...<Widget>[
+          const SizedBox(height: 10),
+          BorderlessCard(
+            color: KijijiTokens.statusPositiveTint,
+            padding: EdgeInsets.zero,
+            child: InkWell(
+              key: const Key('send_clipboard_suggestion_card'),
+              borderRadius: BorderRadius.circular(KijijiTokens.cardRadius),
+              onTap: () => _selectSendTargetAndAdvanceToAmount(
+                target: _clipboardSuggestionTarget!,
+                displayName: _clipboardSuggestionResolved?.hasRealCounterparty ==
+                        true
+                    ? _clipboardSuggestionResolved!.displayName
+                    : null,
+                profile: _clipboardSuggestionResolved?.matchedProfile,
+                contactPubkey:
+                    _clipboardSuggestionResolved?.matchedContact?.pubkey,
+              ),
+              child: Padding(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                child: Row(
+                  children: <Widget>[
+                    _clipboardSuggestionResolved?.matchedProfile != null
+                        ? _buildMiniAvatar(
+                            _clipboardSuggestionResolved!.displayName,
+                            _clipboardSuggestionResolved!.matchedProfile,
+                            size: 36,
+                          )
+                        : Container(
+                            width: 36,
+                            height: 36,
+                            decoration: BoxDecoration(
+                              color: KijijiTokens.surfaceCardWhite,
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: const Center(
+                              child: KijijiStiftIcon(
+                                StiftIconId.bolt,
+                                size: 18,
+                                color: KijijiTokens.statusPositiveInk,
+                              ),
+                            ),
+                          ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          Text(
+                            AppStrings.t(_lang, 'send_step1_clipboard_title'),
+                            style: const TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w800,
+                              color: KijijiTokens.statusPositiveInk,
+                            ),
+                          ),
+                          Directionality(
+                            textDirection: TextDirection.ltr,
+                            child: Text(
+                              _clipboardSuggestionSats != null &&
+                                      _clipboardSuggestionSats! > 0
+                                  ? '${formatGroupedInt(_clipboardSuggestionSats!)} sats · ${formatCompactWalletAddress(_clipboardSuggestionTarget!)}'
+                                  : (_clipboardSuggestionResolved?.displayName ??
+                                      formatCompactWalletAddress(
+                                        _clipboardSuggestionTarget!,
+                                      )),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w800,
+                                color: KijijiTokens.inkPrimary,
+                                fontFeatures: KijijiTokens.tabularFigures,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Transform.flip(
+                      flipX: Directionality.of(context) == TextDirection.rtl,
+                      child: const KijijiStiftIcon(
+                        StiftIconId.chevronRight,
+                        size: 18,
+                        color: KijijiTokens.statusPositiveInk,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
+        const SizedBox(height: 12),
+        if (directory.isEmpty)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 12),
+            child: Text(
+              AppStrings.t(_lang, 'send_step1_no_matches'),
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                fontSize: 12.5,
+                color: KijijiTokens.inkSecondary,
+                height: 1.35,
+              ),
+            ),
+          )
+        else
+          Column(
+            key: const Key('send_step1_directory_list'),
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: List<Widget>.generate(
+              directory.length > 8 ? 8 : directory.length,
+              (int idx) {
+                final entry = directory[idx];
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: 6),
+                  child: BorderlessCard(
+                    color: KijijiTokens.surfacePaper,
+                    padding: EdgeInsets.zero,
+                    child: InkWell(
+                      key: Key('send_directory_item_$idx'),
+                      borderRadius:
+                          BorderRadius.circular(KijijiTokens.cardRadius),
+                      onTap: () => _selectSendTargetAndAdvanceToAmount(
+                        target: entry.target,
+                        displayName: entry.displayName,
+                        profile: entry.profile,
+                        contactPubkey:
+                            entry.profile?.pubkey ?? entry.contact?.pubkey,
+                        payoutUpdatedAtUnix:
+                            entry.profile?.payoutTargetUpdatedAtUnix,
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 9,
+                        ),
+                        child: Row(
+                          children: <Widget>[
+                            _buildMiniAvatar(
+                              entry.displayName,
+                              entry.profile,
+                              size: 38,
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: <Widget>[
+                                  Text(
+                                    entry.displayName,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 13.5,
+                                      fontWeight: FontWeight.w800,
+                                      color: KijijiTokens.inkPrimary,
+                                    ),
+                                  ),
+                                  Directionality(
+                                    textDirection: TextDirection.ltr,
+                                    child: Text(
+                                      entry.subtitle,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        fontSize: 11.5,
+                                        color: KijijiTokens.inkSecondary,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            if (entry.roleBadge != null) ...<Widget>[
+                              const SizedBox(width: 6),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 3,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: KijijiTokens.surfaceSunGold,
+                                  borderRadius: BorderRadius.circular(999),
+                                ),
+                                child: Text(
+                                  entry.roleBadge!,
+                                  style: const TextStyle(
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w800,
+                                    color: KijijiTokens.surfaceEspresso,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+        const SizedBox(height: 6),
+        Center(
+          child: TextButton.icon(
+            key: const Key('send_add_external_contact_btn'),
+            onPressed: () => _openNeighborsPicker().ignore(),
+            style: TextButton.styleFrom(
+              minimumSize: const Size(44, 44),
+              foregroundColor: KijijiTokens.inkSecondary,
+            ),
+            icon: const KijijiStiftIcon(StiftIconId.plus, size: 16),
+            label: Text(
+              AppStrings.t(_lang, 'send_step1_add_external'),
+              style: const TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
   Widget _buildRecipientAndNoteRow(BuildContext context) {
     final bool isEditableSend =
         widget.mode == BitcoinAmountSheetMode.send &&
         !widget.lockAmountToInvoice;
     final String recipientVal = _recipientController.text.trim();
     final String memoVal = _memoController.text.trim();
-    final List<WalletContactItem> contacts = isEditableSend
-        ? widget.facade.loadWalletContacts()
-        : const <WalletContactItem>[];
 
     if (widget.lockAmountToInvoice) {
       return Column(
@@ -3765,148 +4751,94 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
-        // R-01 (`DC-SJ-04`): Always-visible top "To:" bar on editable Send with Paste / Scan QR / Neighbors
-        if (isEditableSend) ...<Widget>[
-          Column(
-            key: const Key('send_top_recipient_bar'),
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: <Widget>[
-              Directionality(
-                textDirection: TextDirection.ltr,
-                child: TextField(
-                  key: const Key('amount_sheet_recipient_input'),
-                  controller: _recipientController,
-                  focusNode: _recipientFocus,
-                  autocorrect: false,
-                  onChanged: (String val) => setState(() {
-                    _clearPendingPayoutConfirmation();
-                    _selectedContactPubkey = null;
-                    _selectedContactPayoutUpdatedAtUnix = null;
-                    _reclassifySmartSendTarget(val);
-                    _invalidateQuoteAndDustConfirmation();
-                  }),
-                  decoration: InputDecoration(
-                    hintText: AppStrings.t(_lang, 'send_to_placeholder'),
-                    filled: true,
-                    fillColor: KijijiTokens.surfacePaper,
-                    isDense: true,
-                    contentPadding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 10,
-                    ),
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(14),
-                      borderSide: BorderSide.none,
+        // Sprint O Pillar 5 — Step 2 compact recipient chip (Avatar + Name + Address + Change)
+        if (isEditableSend && recipientVal.isNotEmpty) ...<Widget>[
+          Container(
+            key: const Key('send_step2_recipient_chip'),
+            padding: const EdgeInsetsDirectional.fromSTEB(10, 8, 6, 8),
+            decoration: BoxDecoration(
+              color: KijijiTokens.surfacePaper,
+              borderRadius: BorderRadius.circular(14),
+            ),
+            child: Row(
+              children: <Widget>[
+                _buildMiniAvatar(
+                  _effectiveRecipientDisplay,
+                  _resolvedRecipientProfile,
+                  size: 36,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text(
+                        _effectiveRecipientDisplay,
+                        key: const Key('send_step2_recipient_name'),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w800,
+                          color: KijijiTokens.inkPrimary,
+                        ),
+                      ),
+                      if (_resolvedRecipientName != null &&
+                          _resolvedRecipientName!.trim().isNotEmpty)
+                        Directionality(
+                          textDirection: TextDirection.ltr,
+                          child: Text(
+                            formatCompactWalletAddress(
+                              extractLud16FromLnurlTarget(recipientVal) ??
+                                  recipientVal,
+                            ),
+                            key: const Key('send_step2_recipient_address'),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 11.5,
+                              color: KijijiTokens.inkSecondary,
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+                TextButton(
+                  key: const Key('send_change_recipient_btn'),
+                  onPressed: () {
+                    setState(() {
+                      ++_lnurlPreviewEpoch;
+                      _clearPendingPayoutConfirmation();
+                      _recipientController.clear();
+                      _resolvedRecipientProfile = null;
+                      _resolvedRecipientName = null;
+                      _selectedContactPubkey = null;
+                      _selectedContactPayoutUpdatedAtUnix = null;
+                      _smartSendClassification = null;
+                      _sendStep1PickingRecipient = true;
+                      _showRecipientEditor = true;
+                      _invalidateQuoteAndDustConfirmation(refetch: false);
+                    });
+                    _probeClipboardPaymentSuggestion().ignore();
+                  },
+                  style: TextButton.styleFrom(
+                    minimumSize: const Size(44, 44),
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    foregroundColor: KijijiTokens.surfaceEspresso,
+                  ),
+                  child: Text(
+                    AppStrings.t(_lang, 'send_step2_change_recipient'),
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w800,
                     ),
                   ),
                 ),
-              ),
-              const SizedBox(height: 6),
-              Row(
-                children: <Widget>[
-                  Expanded(
-                    child: OutlinedButton(
-                      key: const Key('send_paste_btn'),
-                      onPressed: () => _pasteRecipientFromClipboard().ignore(),
-                      style: OutlinedButton.styleFrom(
-                        minimumSize: const Size(44, 44),
-                        padding: const EdgeInsets.symmetric(horizontal: 6),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                      ),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          const KijijiStiftIcon(StiftIconId.copy, size: 14),
-                          const SizedBox(width: 4),
-                          Flexible(
-                            child: Text(
-                              AppStrings.t(_lang, 'send_paste'),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                fontSize: 11.5,
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  Expanded(
-                    child: OutlinedButton(
-                      key: const Key('send_scan_qr_btn'),
-                      onPressed: () => _scanPaymentQr().ignore(),
-                      style: OutlinedButton.styleFrom(
-                        minimumSize: const Size(44, 44),
-                        padding: const EdgeInsets.symmetric(horizontal: 6),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                      ),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          const KijijiStiftIcon(StiftIconId.qrScan, size: 14),
-                          const SizedBox(width: 4),
-                          Flexible(
-                            child: Text(
-                              AppStrings.t(_lang, 'qr_scan_button'),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                fontSize: 11.5,
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  Expanded(
-                    child: OutlinedButton(
-                      key: const Key('send_neighbors_btn'),
-                      onPressed: () => _openNeighborsPicker().ignore(),
-                      style: OutlinedButton.styleFrom(
-                        minimumSize: const Size(44, 44),
-                        padding: const EdgeInsets.symmetric(horizontal: 6),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                      ),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          const KijijiStiftIcon(StiftIconId.people, size: 14),
-                          const SizedBox(width: 4),
-                          Flexible(
-                            child: Text(
-                              AppStrings.t(_lang, 'send_neighbors'),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                fontSize: 11.5,
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ],
+              ],
+            ),
           ),
-          const SizedBox(height: 4),
+          const SizedBox(height: 6),
         ],
         Wrap(
           spacing: 8,
@@ -3943,162 +4875,115 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
             ),
           ],
         ),
-        if (isEditableSend) ...<Widget>[
-          if (_smartSendClassification != null) ...<Widget>[
-            const SizedBox(height: 6),
-            if (_smartSendClassification!.isValid &&
-                _smartSendClassification!.targetKind != null)
-              Align(
-                alignment: AlignmentDirectional.centerStart,
-                child: Container(
-                  key: const Key('smart_send_detected_rail_pill'),
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                  decoration: BoxDecoration(
-                    color: KijijiTokens.statusPositiveTint,
-                    borderRadius: BorderRadius.circular(999),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: <Widget>[
-                      const KijijiStiftIcon(
-                        StiftIconId.bolt,
-                        size: 13,
-                        color: KijijiTokens.statusPositive,
-                      ),
-                      const SizedBox(width: 5),
-                      Text(
-                        _smartSendClassification!.targetKind!.displayLabel,
-                        style: const TextStyle(
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w800,
-                          color: KijijiTokens.statusPositive,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              )
-            else
-              Container(
-                key: const Key('smart_send_invalid_target_banner'),
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-                decoration: BoxDecoration(
-                  color: KijijiTokens.statusDangerTint,
-                  borderRadius: BorderRadius.circular(10),
-                ),
-                child: Text(
-                  _smartSendClassification!.errorMessage ??
-                      'Invalid payment target.',
-                  style: const TextStyle(
-                    fontSize: 11.5,
-                    fontWeight: FontWeight.w700,
-                    color: KijijiTokens.statusDanger,
-                  ),
-                ),
-              ),
-          ],
-          if (contacts.isNotEmpty && recipientVal.isEmpty) ...<Widget>[
-            const SizedBox(height: 6),
-            SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: Row(
-                children: contacts.take(6).map((WalletContactItem c) {
-                  return Padding(
-                    padding: const EdgeInsetsDirectional.only(end: 6),
-                    child: ActionChip(
-                      key: Key('amount_quick_contact_${c.id}'),
-                      backgroundColor: KijijiTokens.surfaceEditorialTint,
-                      side: BorderSide.none,
-                      label: Text(
-                        c.displayName,
-                        style: const TextStyle(
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w700,
-                          color: KijijiTokens.inkPrimary,
-                        ),
-                      ),
-                      onPressed: () {
-                        final UserProfileModel? contactProfile =
-                            c.pubkey != null
-                                ? widget.facade.loadPublicProfile(c.pubkey!)
-                                : null;
-                        setState(() {
-                          _clearPendingPayoutConfirmation();
-                          _recipientController.text = c.lud16;
-                          _reclassifySmartSendTarget(c.lud16);
-                          _selectedContactPubkey = c.pubkey;
-                          _selectedContactPayoutUpdatedAtUnix =
-                              contactProfile?.payoutTargetUpdatedAtUnix;
-                          _showRecipientEditor = false;
-                          _invalidateQuoteAndDustConfirmation();
-                        });
-                      },
-                    ),
-                  );
-                }).toList(),
+        if (isEditableSend &&
+            _smartSendClassification != null &&
+            !_smartSendClassification!.isValid) ...<Widget>[
+          const SizedBox(height: 6),
+          Container(
+            key: const Key('smart_send_invalid_target_banner'),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+            decoration: BoxDecoration(
+              color: KijijiTokens.statusDangerTint,
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Text(
+              _smartSendClassification!.errorMessage ??
+                  'Invalid payment target.',
+              style: const TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w700,
+                color: KijijiTokens.statusDanger,
               ),
             ),
-          ],
+          ),
         ],
       ],
     );
   }
 
   Widget _buildNumericKeypad({required double keyHeight}) {
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      children: <Widget>[
-        _buildKeypadRow(
-          keyHeight: keyHeight,
-          children: <Widget>[
-            _buildDigitKey('1', keyHeight),
-            _buildDigitKey('2', keyHeight),
-            _buildDigitKey('3', keyHeight),
-          ],
-        ),
-        const SizedBox(height: 6),
-        _buildKeypadRow(
-          keyHeight: keyHeight,
-          children: <Widget>[
-            _buildDigitKey('4', keyHeight),
-            _buildDigitKey('5', keyHeight),
-            _buildDigitKey('6', keyHeight),
-          ],
-        ),
-        const SizedBox(height: 6),
-        _buildKeypadRow(
-          keyHeight: keyHeight,
-          children: <Widget>[
-            _buildDigitKey('7', keyHeight),
-            _buildDigitKey('8', keyHeight),
-            _buildDigitKey('9', keyHeight),
-          ],
-        ),
-        const SizedBox(height: 6),
-        _buildKeypadRow(
-          keyHeight: keyHeight,
-          children: <Widget>[
-            // Decimal dot key stays in place at 0.32 opacity in sats mode
-            Expanded(
-              child: Opacity(
-                opacity: _isSatsPrimary ? 0.32 : 1.0,
+    return Directionality(
+      textDirection: TextDirection.ltr,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          _buildKeypadRow(
+            keyHeight: keyHeight,
+            children: <Widget>[
+              _buildDigitKey('1', keyHeight),
+              _buildDigitKey('2', keyHeight),
+              _buildDigitKey('3', keyHeight),
+            ],
+          ),
+          const SizedBox(height: 6),
+          _buildKeypadRow(
+            keyHeight: keyHeight,
+            children: <Widget>[
+              _buildDigitKey('4', keyHeight),
+              _buildDigitKey('5', keyHeight),
+              _buildDigitKey('6', keyHeight),
+            ],
+          ),
+          const SizedBox(height: 6),
+          _buildKeypadRow(
+            keyHeight: keyHeight,
+            children: <Widget>[
+              _buildDigitKey('7', keyHeight),
+              _buildDigitKey('8', keyHeight),
+              _buildDigitKey('9', keyHeight),
+            ],
+          ),
+          const SizedBox(height: 6),
+          _buildKeypadRow(
+            keyHeight: keyHeight,
+            children: <Widget>[
+              // Decimal dot key stays in place at 0.32 opacity in sats mode
+              Expanded(
+                child: Opacity(
+                  opacity: _isSatsPrimary ? 0.32 : 1.0,
+                  child: Material(
+                    color: KijijiTokens.surfacePaper,
+                    borderRadius: BorderRadius.circular(16),
+                    child: InkWell(
+                      key: const Key('keypad_dot'),
+                      onTap: _isSatsPrimary ? null : _pressDot,
+                      borderRadius: BorderRadius.circular(16),
+                      child: SizedBox(
+                        height: keyHeight,
+                        child: const Center(
+                          child: Text(
+                            '.',
+                            style: TextStyle(
+                              fontSize: 22,
+                              fontWeight: FontWeight.w800,
+                              color: KijijiTokens.inkPrimary,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              _buildDigitKey('0', keyHeight),
+              Expanded(
                 child: Material(
                   color: KijijiTokens.surfacePaper,
                   borderRadius: BorderRadius.circular(16),
                   child: InkWell(
-                    key: const Key('keypad_dot'),
-                    onTap: _isSatsPrimary ? null : _pressDot,
+                    key: const Key('keypad_backspace'),
+                    onTap: _pressBackspace,
+                    onLongPress: _clearAmount,
                     borderRadius: BorderRadius.circular(16),
-                    child: SizedBox(
-                      height: keyHeight,
-                      child: const Center(
-                        child: Text(
-                          '.',
-                          style: TextStyle(
-                            fontSize: 22,
-                            fontWeight: FontWeight.w800,
+                    child: Semantics(
+                      button: true,
+                      label: 'Delete digit, hold to clear',
+                      child: SizedBox(
+                        height: keyHeight,
+                        child: const Center(
+                          child: KijijiStiftIcon(
+                            StiftIconId.backspace,
+                            size: 20,
                             color: KijijiTokens.inkPrimary,
                           ),
                         ),
@@ -4107,37 +4992,10 @@ class _BitcoinAmountSheetState extends State<BitcoinAmountSheet> {
                   ),
                 ),
               ),
-            ),
-            _buildDigitKey('0', keyHeight),
-            Expanded(
-              child: Material(
-                color: KijijiTokens.surfacePaper,
-                borderRadius: BorderRadius.circular(16),
-                child: InkWell(
-                  key: const Key('keypad_backspace'),
-                  onTap: _pressBackspace,
-                  onLongPress: _clearAmount,
-                  borderRadius: BorderRadius.circular(16),
-                  child: Semantics(
-                    button: true,
-                    label: 'Delete digit, hold to clear',
-                    child: SizedBox(
-                      height: keyHeight,
-                      child: const Center(
-                        child: KijijiStiftIcon(
-                          StiftIconId.backspace,
-                          size: 20,
-                          color: KijijiTokens.inkPrimary,
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ],
-        ),
-      ],
+            ],
+          ),
+        ],
+      ),
     );
   }
 

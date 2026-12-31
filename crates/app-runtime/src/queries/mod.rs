@@ -82,6 +82,8 @@ pub struct PersistedWalletPrefsDto {
     pub acknowledged_incoming_payment_ids: Vec<String>,
     #[serde(default)]
     pub acknowledged_incoming_watermark_unix: i64,
+    #[serde(default)]
+    pub balance_display_in_fiat: bool,
 }
 
 impl Default for PersistedWalletPrefsDto {
@@ -92,6 +94,7 @@ impl Default for PersistedWalletPrefsDto {
             active_wallet_slot: ProfileSlot::Personal,
             acknowledged_incoming_payment_ids: Vec::new(),
             acknowledged_incoming_watermark_unix: 0,
+            balance_display_in_fiat: false,
         }
     }
 }
@@ -189,6 +192,8 @@ pub struct WalletSnapshotDto {
     pub acknowledged_incoming_payment_ids: Vec<String>,
     #[serde(default)]
     pub acknowledged_incoming_watermark_unix: i64,
+    #[serde(default)]
+    pub balance_display_in_fiat: bool,
 }
 
 /// Pre-broadcast Bitcoin-only payment fee quote DTO returned by `RuntimeCommand::PreparePaymentQuote`
@@ -251,6 +256,7 @@ pub fn build_wallet_snapshot(
         spark_lnurl_domain: None,
         acknowledged_incoming_payment_ids: Vec::new(),
         acknowledged_incoming_watermark_unix: 0,
+        balance_display_in_fiat: false,
     }
 }
 

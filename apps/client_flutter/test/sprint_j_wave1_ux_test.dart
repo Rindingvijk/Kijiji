@@ -521,17 +521,22 @@ void main() {
         await tester.tap(find.byKey(const Key('dock_tab_wallet')));
         await tester.pumpAndSettle();
 
-        // Tap Pay / Scan -> invokes QrScannerBridge and opens Send prefilled!
+        // Tap Pay -> invokes QrScannerBridge and opens Send prefilled at Step 2!
         await tester.tap(find.byKey(const Key('wallet_action_qr_btn')));
         await tester.pumpAndSettle();
         expect(find.byKey(const Key('bitcoin_amount_sheet')), findsOneWidget);
-        expect(find.byKey(const Key('send_top_recipient_bar')), findsOneWidget);
+        expect(find.byKey(const Key('send_step2_amount_flow')), findsOneWidget);
         expect(find.text('amina@getkijiji.com'), findsWidgets);
+
+        // Tap Change -> returns to Step 1 with >=44x44 Paste, Scan QR, & Add external contact!
+        await tester.tap(find.byKey(const Key('send_change_recipient_btn')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('send_top_recipient_bar')), findsOneWidget);
 
         for (final Key btnKey in const <Key>[
           Key('send_paste_btn'),
           Key('send_scan_qr_btn'),
-          Key('send_neighbors_btn'),
+          Key('send_add_external_contact_btn'),
         ]) {
           final Size sz = tester.getSize(find.byKey(btnKey));
           expect(sz.width, greaterThanOrEqualTo(44));
@@ -1483,7 +1488,10 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(find.byKey(const Key('receive_static_ln_view')), findsOneWidget);
-        expect(find.byKey(const Key('receive_external_wallet_tag')), findsOneWidget);
+        expect(
+          find.byKey(const Key('receive_external_destination_banner')),
+          findsOneWidget,
+        );
         expect(find.textContaining('grace@strike.me'), findsWidgets);
         expect(tester.takeException(), isNull);
       },

@@ -28,6 +28,7 @@ import 'screens/classroom_lesson_sheet.dart';
 import 'screens/communities_relays_sheet.dart';
 import 'screens/compose_sheets.dart';
 import 'screens/create_group_chat_sheet.dart';
+import 'screens/customer_pos_display_screen.dart';
 import 'screens/group_chat_sheet.dart';
 import 'screens/international_profile_search_sheet.dart';
 import 'screens/local_merchant_map_sheet.dart';
@@ -150,6 +151,95 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
   DateTime? _lastWalletSyncAt;
   static const Duration _walletAutoSyncCooldown = Duration(seconds: 15);
   String? _consumedInitialPaymentTarget;
+  bool _delegatedShopTabSelected = false;
+
+  bool _isDelegatedShopStaff(HomeSnapshot snapshot) {
+    if (snapshot.hasShopVault) return false;
+    try {
+      final List<String> roles = widget.facade.loadActiveMemberRoles();
+      return roles.any((String r) {
+        final String norm = r.trim().toLowerCase();
+        return norm == 'cashier_pos' ||
+            norm == 'shop_manager' ||
+            norm == 'merchant_staff';
+      });
+    } on Object {
+      return false;
+    }
+  }
+
+  /// Resolves explicit POS delegation context (`CR-SO-B2` / `Decision A1`):
+  /// Delegated staff NEVER pass `actorRole: 'merchant_owner'` and NEVER fall back
+  /// to their own Personal pubkey when no merchant shop delegation is bound.
+  ({String actorRole, String? shopPubkey, String? staffPubkey})
+      _resolvePosDelegationContext(HomeSnapshot snapshot) {
+    if (!_isDelegatedShopStaff(snapshot)) {
+      return (
+        actorRole: 'merchant_owner',
+        shopPubkey: widget.facade.activeShopPubkey,
+        staffPubkey: null,
+      );
+    }
+    String ownPk = '';
+    try {
+      ownPk = widget.facade.loadOwnProfile(isShop: false).pubkey.trim();
+    } on Object {
+      ownPk = '';
+    }
+    final String ownPkLower = ownPk.toLowerCase();
+    MerchantStaffMember? binding;
+    try {
+      final List<MerchantStaffMember> staffList =
+          widget.facade.loadMerchantStaff();
+      for (final MerchantStaffMember m in staffList) {
+        if (m.isRevoked) continue;
+        final String staffPk = m.staffPubkey.trim().toLowerCase();
+        final String merchantPk = m.shopPubkey.trim();
+        if (merchantPk.isEmpty) continue;
+        if (ownPkLower.isNotEmpty && merchantPk.toLowerCase() == ownPkLower) {
+          continue;
+        }
+        if (ownPkLower.isNotEmpty && staffPk == ownPkLower) {
+          binding = m;
+          break;
+        }
+      }
+    } on Object {
+      binding = null;
+    }
+    String delegatedRole = 'cashier_pos';
+    final String? bindingRole = binding?.role.trim().toLowerCase();
+    if (bindingRole == 'shop_manager' || bindingRole == 'cashier_pos') {
+      delegatedRole = bindingRole!;
+    } else {
+      try {
+        final List<String> roles = widget.facade.loadActiveMemberRoles();
+        if (roles.any((String r) => r.trim().toLowerCase() == 'shop_manager')) {
+          delegatedRole = 'shop_manager';
+        }
+      } on Object {
+        delegatedRole = 'cashier_pos';
+      }
+    }
+    return (
+      actorRole: delegatedRole,
+      shopPubkey: binding?.shopPubkey.trim(),
+      staffPubkey: ownPk.isNotEmpty ? ownPk : null,
+    );
+  }
+
+  void _openCustomerDisplayPreview(BuildContext context) {
+    Navigator.of(context)
+        .push<void>(
+          MaterialPageRoute<void>(
+            builder: (BuildContext routeContext) => CustomerPosDisplayScreen(
+              facade: widget.facade,
+              isPreviewMode: true,
+            ),
+          ),
+        )
+        .ignore();
+  }
 
   DateTime _now() => (widget.nowProvider ?? DateTime.now)();
 
@@ -1049,6 +1139,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
       _attachAppDeepLinkBridge();
     }
     if (!identical(oldWidget.facade, widget.facade)) {
+      _delegatedShopTabSelected = false;
       _hydratePreferencesFromFacade(allowInitialLanguageOverride: true);
       _seedIncomingWalletActivityBaseline();
       _lastWalletSyncAt = null;
@@ -1290,9 +1381,18 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
         // Sprint K Bug #1: Dock labels default OFF (`false`) and strictly obey persisted SQLite preference.
         final bool effectiveShowDockLabels = _showDockLabels;
 
+        final bool isDelegatedStaff = _isDelegatedShopStaff(snapshot);
+        if (!isDelegatedStaff && _delegatedShopTabSelected) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted && _delegatedShopTabSelected) {
+              setState(() => _delegatedShopTabSelected = false);
+            }
+          });
+        }
         final bool isShopWalletHeader = _activeTab == AppTab.wallet &&
-            snapshot.hasShopVault &&
-            snapshot.activeWalletSlot == ProfileSlot.shop;
+            ((snapshot.hasShopVault &&
+                    snapshot.activeWalletSlot == ProfileSlot.shop) ||
+                (isDelegatedStaff && _delegatedShopTabSelected));
         final double systemNavBarBottom =
             isDesktop ? 0.0 : effectiveBottomSafeInset(context);
         int unreadNotificationsCount = 0;
@@ -2686,9 +2786,14 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
     BuildContext context,
     HomeSnapshot snapshot,
   ) {
-    final bool isShopActive =
+    final bool isDelegatedStaff = _isDelegatedShopStaff(snapshot);
+    final bool isDelegatedCashierActive =
+        isDelegatedStaff && _delegatedShopTabSelected;
+    final bool isShopVaultActive =
         snapshot.hasShopVault && snapshot.activeWalletSlot == ProfileSlot.shop;
-    final bool activeSlotLocked = isShopActive
+    final bool isShopActive = isShopVaultActive || isDelegatedCashierActive;
+    final bool showWalletSwitcher = snapshot.hasShopVault || isDelegatedStaff;
+    final bool activeSlotLocked = isShopVaultActive
         ? widget.facade.shopBackupState != WalletBackupState.active
         : !snapshot.isWalletUnlocked;
     final int activeSats = snapshot.activeBalanceSats;
@@ -2705,50 +2810,68 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
-        // Personal vs. Shop Wallet Switcher (visible strictly for Verified Merchants with Shop Vault)
-        if (snapshot.hasShopVault) ...<Widget>[
+        // Personal vs. Shop Wallet Switcher (`Sprint O` Pillar 2):
+        // Visible strictly for Owners with a Shop Vault OR delegated CashierPos/ShopManager staff!
+        if (showWalletSwitcher) ...<Widget>[
           Row(
             children: <Widget>[
-              Container(
-                key: const Key('wallet_slot_switcher'),
-                padding: const EdgeInsets.all(3),
-                decoration: BoxDecoration(
-                  color: isShopActive
-                      ? const Color(0x241E1512)
-                      : KijijiTokens.surfaceEspressoElevated,
-                  borderRadius: BorderRadius.circular(999),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    _buildWalletSlotPill(
-                      key: const Key('wallet_slot_personal_btn'),
-                      label: 'Personal',
-                      selected: !isShopActive,
-                      onSunGold: isShopActive,
-                      onTap: () {
-                        if (!isShopActive) return;
-                        widget.facade.setActiveWalletSlot(ProfileSlot.personal);
-                        setState(() {});
-                      },
+              Flexible(
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: AlignmentDirectional.centerStart,
+                  child: Container(
+                    key: const Key('wallet_slot_switcher'),
+                    padding: const EdgeInsets.all(3),
+                    decoration: BoxDecoration(
+                      color: isShopActive
+                          ? const Color(0x241E1512)
+                          : KijijiTokens.surfaceEspressoElevated,
+                      borderRadius: BorderRadius.circular(999),
                     ),
-                    const SizedBox(width: 2),
-                    _buildWalletSlotPill(
-                      key: const Key('wallet_slot_shop_btn'),
-                      label: 'Shop',
-                      selected: isShopActive,
-                      onSunGold: isShopActive,
-                      onTap: () {
-                        if (isShopActive) return;
-                        widget.facade.setActiveWalletSlot(ProfileSlot.shop);
-                        setState(() {});
-                      },
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        _buildWalletSlotPill(
+                          key: const Key('wallet_slot_personal_btn'),
+                          label: AppStrings.t(
+                            _language,
+                            'quick_pay_slot_personal',
+                          ),
+                          selected: !isShopActive,
+                          onSunGold: isShopActive,
+                          onTap: () {
+                            if (!isShopActive) return;
+                            if (snapshot.hasShopVault) {
+                              widget.facade
+                                  .setActiveWalletSlot(ProfileSlot.personal);
+                            }
+                            setState(() => _delegatedShopTabSelected = false);
+                          },
+                        ),
+                        const SizedBox(width: 2),
+                        _buildWalletSlotPill(
+                          key: const Key('wallet_slot_shop_btn'),
+                          label: AppStrings.t(_language, 'quick_pay_slot_shop'),
+                          selected: isShopActive,
+                          onSunGold: isShopActive,
+                          onTap: () {
+                            if (isShopActive) return;
+                            if (snapshot.hasShopVault) {
+                              widget.facade
+                                  .setActiveWalletSlot(ProfileSlot.shop);
+                              setState(() => _delegatedShopTabSelected = false);
+                            } else {
+                              setState(() => _delegatedShopTabSelected = true);
+                            }
+                          },
+                        ),
+                      ],
                     ),
-                  ],
+                  ),
                 ),
               ),
-              const SizedBox(width: 8),
-              if (isShopActive)
+              if (isShopActive) ...<Widget>[
+                const SizedBox(width: 8),
                 Flexible(
                   child: Container(
                     key: const Key('wallet_active_shop_badge'),
@@ -2761,7 +2884,9 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
                       borderRadius: BorderRadius.circular(999),
                     ),
                     child: Text(
-                      'SHOP WALLET · ${snapshot.shopName}',
+                      isDelegatedCashierActive
+                          ? 'SHOP POS · ${snapshot.shopName}'
+                          : 'SHOP WALLET · ${snapshot.shopName}',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
@@ -2773,11 +2898,65 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
                     ),
                   ),
                 ),
+              ],
             ],
           ),
           const SizedBox(height: 10),
         ],
-        if (activeSlotLocked) ...<Widget>[
+        if (isDelegatedCashierActive) ...<Widget>[
+          // Sprint O Pillar 2 (`Decision A1`): Strict receive-only Cashier header (NO total shop balance, NO Send!)
+          Text(
+            snapshot.shopName,
+            key: const Key('wallet_cashier_shop_title'),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 22,
+              fontWeight: FontWeight.w800,
+              color: primaryInk,
+              letterSpacing: -0.3,
+            ),
+          ),
+          const SizedBox(height: 2),
+          Text(
+            AppStrings.t(_language, 'wallet_cashier_mode_subtitle'),
+            key: const Key('wallet_cashier_mode_subtitle'),
+            style: TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.w700,
+              color: mutedInk,
+            ),
+          ),
+          const SizedBox(height: 12),
+          Row(
+            children: <Widget>[
+              Expanded(
+                child: EspressoActionPill(
+                  key: const Key('wallet_cashier_charge_btn'),
+                  icon: StiftIconId.pos,
+                  label: AppStrings.t(_language, 'wallet_cashier_charge_cta'),
+                  isPrimary: true,
+                  onSunGold: true,
+                  onPressed: () => _openAmountSheet(
+                    context,
+                    snapshot: snapshot,
+                    mode: BitcoinAmountSheetMode.shopPos,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: EspressoActionPill(
+                  key: const Key('wallet_cashier_display_btn'),
+                  icon: StiftIconId.display,
+                  label: AppStrings.t(_language, 'wallet_cashier_display_cta'),
+                  onSunGold: true,
+                  onPressed: () => _openCustomerDisplayPreview(context),
+                ),
+              ),
+            ],
+          ),
+        ] else if (activeSlotLocked) ...<Widget>[
           Container(
             key: const Key('wallet_header_locked_banner'),
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
@@ -2843,6 +3022,26 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
           Builder(
             builder: (BuildContext headerCtx) {
               final bool outagePaused = snapshot.isLiveSparkOutage;
+              final bool canSwapUnit =
+                  balanceFiat != null && !outagePaused && !_hideBalance;
+              final bool leadWithFiat =
+                  snapshot.balanceDisplayInFiat && balanceFiat != null;
+              final String primaryBalanceLabel = outagePaused
+                  ? '— sats'
+                  : (_hideBalance
+                      ? (leadWithFiat
+                          ? '•••••• ${snapshot.fiatCurrency}'
+                          : '•••••• sats')
+                      : (leadWithFiat
+                          ? '${formatGroupedInt(balanceFiat)} ${snapshot.fiatCurrency}'
+                          : '${formatGroupedInt(activeSats)} sats'));
+              final String? secondaryBalanceLabel =
+                  (balanceFiat != null && !_hideBalance)
+                      ? (leadWithFiat
+                          ? '≈ ${formatGroupedInt(activeSats)} sats'
+                          : '≈ ${formatGroupedInt(balanceFiat)} ${snapshot.fiatCurrency}')
+                      : null;
+
               return Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: <Widget>[
@@ -2863,11 +3062,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
                                 fit: BoxFit.scaleDown,
                                 alignment: AlignmentDirectional.centerStart,
                                 child: Text(
-                                  outagePaused
-                                      ? '— sats'
-                                      : (_hideBalance
-                                          ? '•••••• sats'
-                                          : '${formatGroupedInt(activeSats)} sats'),
+                                  primaryBalanceLabel,
                                   key: const Key('wallet_tab_balance_ltr'),
                                   style: TextStyle(
                                     fontSize: 26,
@@ -2882,6 +3077,30 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
                           ),
                         ),
                       ),
+                      if (canSwapUnit)
+                        IconButton(
+                          key: const Key('wallet_balance_unit_toggle'),
+                          tooltip: AppStrings.t(
+                            _language,
+                            'wallet_balance_unit_toggle_tooltip',
+                          ),
+                          constraints: const BoxConstraints(
+                            minWidth: 44,
+                            minHeight: 44,
+                          ),
+                          padding: EdgeInsets.zero,
+                          icon: KijijiStiftIcon(
+                            StiftIconId.swap,
+                            color: toggleIconInk,
+                            size: 20,
+                          ),
+                          onPressed: () {
+                            widget.facade.setBalanceDisplayInFiat(
+                              !snapshot.balanceDisplayInFiat,
+                            );
+                            setState(() {});
+                          },
+                        ),
                       IconButton(
                         key: const Key('wallet_hide_balance_toggle'),
                         tooltip: _hideBalance ? 'Show balance' : 'Hide balance',
@@ -2908,11 +3127,11 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
                         color: mutedInk,
                       ),
                     )
-                  else if (balanceFiat != null && !_hideBalance)
+                  else if (secondaryBalanceLabel != null)
                     Directionality(
                       textDirection: TextDirection.ltr,
                       child: Text(
-                        '≈ ${formatGroupedInt(balanceFiat)} ${snapshot.fiatCurrency}',
+                        secondaryBalanceLabel,
                         key: const Key('wallet_tab_fiat_ltr'),
                         style: TextStyle(
                           fontSize: 13,
@@ -2927,13 +3146,14 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
             },
           ),
           const SizedBox(height: 12),
+          // Sprint O Pillar 1: 3 Equal-Width Primary Buttons (`Send` · `Pay` · `Receive`)
           Row(
             children: <Widget>[
               Expanded(
                 child: EspressoActionPill(
                   key: const Key('wallet_action_send_btn'),
                   icon: StiftIconId.arrowUp,
-                  label: 'Send',
+                  label: AppStrings.t(_language, 'send'),
                   isPrimary: true,
                   onSunGold: isShopActive,
                   onPressed: () => _openAmountSheet(
@@ -2947,9 +3167,20 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
               const SizedBox(width: 8),
               Expanded(
                 child: EspressoActionPill(
+                  key: const Key('wallet_action_qr_btn'),
+                  icon: StiftIconId.qrScan,
+                  label: AppStrings.t(_language, 'wallet_action_pay'),
+                  onSunGold: isShopActive,
+                  onPressed: () =>
+                      _handleWalletScanAndPay(context, snapshot).ignore(),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: EspressoActionPill(
                   key: const Key('wallet_action_receive_btn'),
                   icon: StiftIconId.arrowDown,
-                  label: 'Receive',
+                  label: AppStrings.t(_language, 'receive'),
                   onSunGold: isShopActive,
                   onPressed: () => _openAmountSheet(
                     context,
@@ -2958,15 +3189,6 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
                     walletSlot: snapshot.activeWalletSlot,
                   ),
                 ),
-              ),
-              const SizedBox(width: 8),
-              EspressoActionPill(
-                key: const Key('wallet_action_qr_btn'),
-                icon: StiftIconId.qrScan,
-                label: 'Pay / Scan',
-                onSunGold: isShopActive,
-                onPressed: () =>
-                    _handleWalletScanAndPay(context, snapshot).ignore(),
               ),
             ],
           ),
@@ -3699,6 +3921,9 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
               _openWorkshopTool(context, tool, workshopSnapshot),
         );
       case AppTab.wallet:
+        final bool isDelegatedStaff = _isDelegatedShopStaff(snapshot);
+        final bool isDelegatedCashierActive =
+            isDelegatedStaff && _delegatedShopTabSelected;
         final bool isShopSlot =
             snapshot.hasShopVault && snapshot.activeWalletSlot == ProfileSlot.shop;
         final String? lockCode = isShopSlot
@@ -3722,6 +3947,8 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
           personalProfile: slotProfile,
           knownProfiles: knownProfiles,
           walletContacts: walletContacts,
+          isShopWalletActive: isShopSlot,
+          isDelegatedCashierMode: isDelegatedCashierActive,
           fallbackNotice: widget.facade.fallbackNotice,
           onDismissFallbackNotice: () => setState(() {
             widget.facade.clearFallbackNotice();
@@ -3771,13 +3998,35 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
             context,
             initialShopTab: isShopSlot,
           ),
-          onOpenShopPos: snapshot.isMerchantOrStaff
+          onOpenShopPos: (isShopSlot || isDelegatedCashierActive)
               ? () => _openAmountSheet(
                     context,
                     snapshot: snapshot,
                     mode: BitcoinAmountSheetMode.shopPos,
                   )
               : null,
+          onOpenShopManagement: isShopSlot
+              ? () => _openShopManagementSheet(context, snapshot)
+              : null,
+          onOpenCustomerDisplay: isDelegatedCashierActive
+              ? () => _openCustomerDisplayPreview(context)
+              : null,
+          onQuickPayPerson: ({
+            required String target,
+            required String displayName,
+            UserProfileModel? profile,
+          }) =>
+              _openAmountSheet(
+                context,
+                snapshot: snapshot,
+                mode: BitcoinAmountSheetMode.send,
+                walletSlot: snapshot.activeWalletSlot,
+                recipientTarget: target,
+                recipientDisplayName: displayName,
+                recipientPubkey: profile?.pubkey,
+                relayPayoutTargetUpdatedAtUnix:
+                    profile?.payoutTargetUpdatedAtUnix,
+              ),
         );
       case AppTab.settings:
         return SettingsTabBody(
@@ -3800,6 +4049,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
                     widget.facade.lockAndWipeWebSession();
                     _seenIncomingActivityIds.clear();
                     _acknowledgedIncomingWatermarkUnix = 0;
+                    _delegatedShopTabSelected = false;
                     _lastWalletOperation = null;
                     _marketQuery = '';
                     _marketSearchController.clear();
@@ -3819,6 +4069,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
           onCommunityLeft: () {
             _resetTownsquareHeader(animate: false);
             setState(() {
+              _delegatedShopTabSelected = false;
               _lastWalletOperation = null;
               _marketQuery = '';
               _marketSearchController.clear();
@@ -4389,6 +4640,7 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
         if (!mounted) return;
         _townsquareSearchController.clear();
         setState(() {
+          _delegatedShopTabSelected = false;
           _townsquareQuery = '';
           _townsquareSearchOpen = false;
         });
@@ -4532,6 +4784,9 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
     required HomeSnapshot snapshot,
     required BitcoinAmountSheetMode mode,
     ProfileSlot walletSlot = ProfileSlot.personal,
+    String? posActorRole,
+    String? posShopPubkey,
+    String? posStaffPubkey,
     String? recipientTarget,
     String? recipientDisplayName,
     String? recipientPubkey,
@@ -4546,12 +4801,19 @@ class _SovereignCommunityAppState extends State<SovereignCommunityApp>
     bool initialOnChainTab = false,
     bool payoutTargetChangedRecently = false,
   }) {
+    final ({String actorRole, String? shopPubkey, String? staffPubkey})?
+        posCtx = mode == BitcoinAmountSheetMode.shopPos
+            ? _resolvePosDelegationContext(snapshot)
+            : null;
     showBitcoinAmountSheet(
       context: context,
       mode: mode,
       facade: widget.facade,
       snapshot: snapshot,
       walletSlot: walletSlot,
+      posActorRole: posActorRole ?? posCtx?.actorRole,
+      posShopPubkey: posShopPubkey ?? posCtx?.shopPubkey,
+      posStaffPubkey: posStaffPubkey ?? posCtx?.staffPubkey,
       recipientTarget: recipientTarget,
       recipientDisplayName: recipientDisplayName,
       recipientPubkey: recipientPubkey,

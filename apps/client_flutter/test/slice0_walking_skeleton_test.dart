@@ -145,12 +145,17 @@ void main() {
       expect(innerDir.textDirection, TextDirection.ltr);
     }
 
-    // Wallet tab -> Receive opens Static Lightning Address QR by default; 1 tap on On-Chain reveals chunked L1 address in LTR
+    // Wallet tab -> Receive opens Instant Lightning QR by default; Other ways -> On-Chain reveals chunked L1 address in LTR
     await tester.tap(find.byKey(const Key('dock_tab_wallet')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('wallet_action_receive_btn')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('receive_static_ln_view')), findsOneWidget);
+    await tester.ensureVisible(
+      find.byKey(const Key('receive_other_ways_btn')),
+    );
+    await tester.tap(find.byKey(const Key('receive_other_ways_btn')));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('receive_mode_onchain_btn')));
     await tester.pumpAndSettle();
     final Finder addrFinder = find.byKey(const Key('chunked_l1_address_ltr'));

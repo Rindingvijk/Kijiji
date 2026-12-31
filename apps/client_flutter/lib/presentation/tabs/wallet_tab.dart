@@ -38,9 +38,14 @@ class WalletTabBody extends StatelessWidget {
     this.personalProfile,
     this.knownProfiles = const <UserProfileModel>[],
     this.walletContacts = const <WalletContactItem>[],
+    this.isShopWalletActive = false,
+    this.isDelegatedCashierMode = false,
     this.onOpenContacts,
     this.onOpenProfiles,
     this.onOpenShopPos,
+    this.onOpenShopManagement,
+    this.onOpenCustomerDisplay,
+    this.onQuickPayPerson,
     this.onSelectActivity,
     this.onCopyLud16,
     this.fallbackNotice,
@@ -53,7 +58,7 @@ class WalletTabBody extends StatelessWidget {
   final String? lockCode;
 
   /// Retained optional parameter for backward compatibility; On-Chain Bitcoin address
-  /// lives cleanly inside `BitcoinAmountSheet(mode: receive)` -> `On-Chain`.
+  /// lives cleanly inside `BitcoinAmountSheet(mode: receive)` -> `Other ways to receive`.
   final String chunkedL1Address;
   final List<WalletActivityItem> activities;
 
@@ -66,9 +71,18 @@ class WalletTabBody extends StatelessWidget {
   final UserProfileModel? personalProfile;
   final List<UserProfileModel> knownProfiles;
   final List<WalletContactItem> walletContacts;
+  final bool isShopWalletActive;
+  final bool isDelegatedCashierMode;
   final VoidCallback? onOpenContacts;
   final VoidCallback? onOpenProfiles;
   final VoidCallback? onOpenShopPos;
+  final VoidCallback? onOpenShopManagement;
+  final VoidCallback? onOpenCustomerDisplay;
+  final void Function({
+    required String target,
+    required String displayName,
+    UserProfileModel? profile,
+  })? onQuickPayPerson;
   final ValueChanged<WalletActivityItem>? onSelectActivity;
   final ValueChanged<String>? onCopyLud16;
   final String? fallbackNotice;
@@ -126,9 +140,320 @@ class WalletTabBody extends StatelessWidget {
     );
   }
 
+  Widget _buildRecentPeopleRow(
+    BuildContext context,
+    List<RecentWalletPerson> recentPeople,
+  ) {
+    final int itemCount =
+        recentPeople.length + (onOpenContacts != null ? 1 : 0);
+    if (itemCount == 0) return const SizedBox.shrink();
+
+    Widget buildPersonAvatar(RecentWalletPerson person) {
+      final UserProfileModel? p = person.profile;
+      final String initial = person.displayName.trim().isNotEmpty
+          ? person.displayName.trim().substring(0, 1).toUpperCase()
+          : '?';
+      final Widget fallback = Center(
+        child: Text(
+          initial,
+          style: const TextStyle(
+            fontSize: 18,
+            fontWeight: FontWeight.w800,
+            color: KijijiTokens.surfaceEspresso,
+          ),
+        ),
+      );
+      Widget core = fallback;
+      if (p != null) {
+        if (p.pictureBytes != null) {
+          core = Image.memory(
+            p.pictureBytes!,
+            width: 48,
+            height: 48,
+            fit: BoxFit.cover,
+            gaplessPlayback: true,
+          );
+        } else if (p.pictureAssetPath != null &&
+            p.pictureAssetPath!.trim().isNotEmpty) {
+          core = Image.asset(
+            p.pictureAssetPath!,
+            width: 48,
+            height: 48,
+            fit: BoxFit.cover,
+            errorBuilder: (_, __, ___) => fallback,
+          );
+        } else if (facade != null && (p.pictureUrl ?? '').trim().isNotEmpty) {
+          final bool allowPublic =
+              p.syncProfileToPublicNostr || facade!.showInternationalImages;
+          core = KijijiBlossomImage(
+            facade: facade!,
+            imageUrl: p.pictureUrl!.trim(),
+            allowPublicHttps: allowPublic,
+            allowedBlossomOriginUrl: facade!.activeBlossomOriginUrl,
+            privateCommunityHosts: facade!.privateCommunityHosts,
+            width: 48,
+            height: 48,
+            fit: BoxFit.cover,
+            fallbackBuilder: (_) => fallback,
+          );
+        }
+      }
+      return ClipOval(
+        child: Container(
+          width: 44,
+          height: 44,
+          color: KijijiTokens.surfaceSunGold,
+          child: core,
+        ),
+      );
+    }
+
+    final Widget addContactButton = Semantics(
+      button: true,
+      label: AppStrings.t(language, 'wallet_contacts'),
+      child: InkWell(
+        key: const Key('wallet_open_contacts_btn'),
+        borderRadius: BorderRadius.circular(14),
+        onTap: onOpenContacts,
+        child: SizedBox(
+          width: 60,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Container(
+                width: 44,
+                height: 44,
+                decoration: BoxDecoration(
+                  color: KijijiTokens.surfacePaper,
+                  shape: BoxShape.circle,
+                  border: Border.all(
+                    color: KijijiTokens.surfaceCappuccino,
+                    width: 1.2,
+                  ),
+                ),
+                child: const Center(
+                  child: KijijiStiftIcon(
+                    StiftIconId.plus,
+                    size: 20,
+                    color: KijijiTokens.surfaceEspresso,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                AppStrings.t(language, 'wallet_recent_add_contact'),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w700,
+                  color: KijijiTokens.inkSecondary,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+
+    final double recentRowHeight =
+        52.0 + (MediaQuery.textScalerOf(context).scale(11.5) * 1.65);
+
+    if (recentPeople.isEmpty) {
+      return SizedBox(
+        key: const Key('wallet_recent_people_row'),
+        height: recentRowHeight,
+        child: Align(
+          alignment: AlignmentDirectional.centerStart,
+          child: addContactButton,
+        ),
+      );
+    }
+
+    return SizedBox(
+      key: const Key('wallet_recent_people_row'),
+      height: recentRowHeight,
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Expanded(
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              itemCount: recentPeople.length,
+              separatorBuilder: (_, __) => const SizedBox(width: 12),
+              itemBuilder: (BuildContext itemCtx, int index) {
+                final RecentWalletPerson person = recentPeople[index];
+                return Semantics(
+                  button: true,
+                  label: person.displayName,
+                  child: InkWell(
+                    key: Key('wallet_recent_person_$index'),
+                    borderRadius: BorderRadius.circular(14),
+                    onTap: onQuickPayPerson != null
+                        ? () => onQuickPayPerson!(
+                              target: person.paymentTarget,
+                              displayName: person.displayName,
+                              profile: person.profile,
+                            )
+                        : null,
+                    child: SizedBox(
+                      width: 60,
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          buildPersonAvatar(person),
+                          const SizedBox(height: 4),
+                          Text(
+                            person.firstName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w700,
+                              color: KijijiTokens.inkPrimary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+          if (onOpenContacts != null) ...<Widget>[
+            const SizedBox(width: 8),
+            addContactButton,
+          ],
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final bool showShopPos = snapshot.isMerchantOrStaff && onOpenShopPos != null;
+    // Sprint O Pillar 2: Strict Delegated CashierPos / ShopManager receive-only view
+    // (`Decision A1`: zero Personal activities, zero owner Shop vault balance!).
+    if (isDelegatedCashierMode) {
+      return ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsetsDirectional.fromSTEB(16, 14, 16, 116),
+        children: <Widget>[
+          BorderlessCard(
+            key: const Key('wallet_delegated_cashier_card'),
+            color: KijijiTokens.surfaceCardWhite,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                Row(
+                  children: <Widget>[
+                    Container(
+                      width: 42,
+                      height: 42,
+                      decoration: BoxDecoration(
+                        color: KijijiTokens.surfaceSunGold,
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      child: const Center(
+                        child: KijijiStiftIcon(
+                          StiftIconId.pos,
+                          size: 22,
+                          color: KijijiTokens.surfaceEspresso,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          Text(
+                            AppStrings.t(language, 'wallet_cashier_card_title'),
+                            style: const TextStyle(
+                              fontSize: 15.5,
+                              fontWeight: FontWeight.w800,
+                              color: KijijiTokens.inkPrimary,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            snapshot.shopName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w700,
+                              color: KijijiTokens.inkSecondary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  AppStrings.t(language, 'wallet_cashier_card_body'),
+                  style: const TextStyle(
+                    fontSize: 13,
+                    height: 1.4,
+                    color: KijijiTokens.inkSecondary,
+                  ),
+                ),
+                if (onOpenShopPos != null) ...<Widget>[
+                  const SizedBox(height: 14),
+                  FilledButton.icon(
+                    key: const Key('wallet_open_shop_pos_btn'),
+                    onPressed: onOpenShopPos,
+                    style: FilledButton.styleFrom(
+                      backgroundColor: KijijiTokens.surfaceEspresso,
+                      foregroundColor: const Color(0xFFFFFFFF),
+                      minimumSize: const Size(double.infinity, 48),
+                      shape: const StadiumBorder(),
+                    ),
+                    icon: const KijijiStiftIcon(
+                      StiftIconId.pos,
+                      size: 18,
+                      color: Color(0xFFFFFFFF),
+                    ),
+                    label: Text(
+                      AppStrings.t(language, 'wallet_cashier_charge_cta'),
+                      style: const TextStyle(fontWeight: FontWeight.w800),
+                    ),
+                  ),
+                ],
+                if (onOpenCustomerDisplay != null) ...<Widget>[
+                  const SizedBox(height: 8),
+                  OutlinedButton.icon(
+                    key: const Key('wallet_cashier_body_display_btn'),
+                    onPressed: onOpenCustomerDisplay,
+                    style: OutlinedButton.styleFrom(
+                      minimumSize: const Size(double.infinity, 46),
+                      shape: const StadiumBorder(),
+                    ),
+                    icon: const KijijiStiftIcon(
+                      StiftIconId.display,
+                      size: 18,
+                      color: KijijiTokens.surfaceEspresso,
+                    ),
+                    label: Text(
+                      AppStrings.t(language, 'wallet_cashier_display_cta'),
+                      style: const TextStyle(fontWeight: FontWeight.w800),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ],
+      );
+    }
+
+    // Sprint O Pillar 2: Shop POS / Manage Shop strip lives STRICTLY inside Shop Wallet!
+    final bool showShopOwnerStrip =
+        isShopWalletActive && (onOpenShopPos != null || onOpenShopManagement != null);
     final String? activeLud16 = personalProfile?.lud16?.trim();
     final bool hasLud16 = activeLud16 != null && activeLud16.isNotEmpty;
     final bool isExternalLud16 =
@@ -138,6 +463,12 @@ class WalletTabBody extends StatelessWidget {
         lockCode == null && snapshot.isLiveSparkOutage;
     final bool isRtl =
         language.isRtl || Directionality.of(context) == TextDirection.rtl;
+    final List<RecentWalletPerson> recentPeople = buildRecentWalletPeople(
+      activities: activities,
+      knownProfiles: knownProfiles,
+      walletContacts: walletContacts,
+      ownPubkey: personalProfile?.pubkey,
+    );
 
     return RefreshIndicator(
       key: const Key('wallet_refresh_indicator'),
@@ -431,19 +762,22 @@ class WalletTabBody extends StatelessWidget {
                         color: KijijiTokens.surfacePaper,
                         borderRadius: BorderRadius.circular(10),
                       ),
-                      child: const Row(
+                      child: Row(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: <Widget>[
-                          KijijiStiftIcon(
+                          const KijijiStiftIcon(
                             StiftIconId.externalLink,
                             size: 14,
                             color: KijijiTokens.inkSecondary,
                           ),
-                          SizedBox(width: 6),
+                          const SizedBox(width: 6),
                           Expanded(
                             child: Text(
-                              'Zaps and payments to your external address arrive in your external wallet.',
-                              style: TextStyle(
+                              AppStrings.t(
+                                language,
+                                'wallet_external_lud16_note_v2',
+                              ).replaceAll('{external}', activeLud16),
+                              style: const TextStyle(
                                 fontSize: 11.5,
                                 height: 1.32,
                                 fontWeight: FontWeight.w600,
@@ -461,59 +795,12 @@ class WalletTabBody extends StatelessWidget {
           const SizedBox(height: 10),
         ],
 
-        // Row 2: Equal-Width Quick Actions (Contacts + Sun-Gold Shop POS for merchants/staff)
-        if (onOpenContacts != null || showShopPos) ...<Widget>[
+        // Shop Owner Management & POS strip (strictly inside Shop Wallet — NEVER Personal!)
+        if (showShopOwnerStrip) ...<Widget>[
           Row(
+            key: const Key('wallet_shop_management_strip'),
             children: <Widget>[
-              if (onOpenContacts != null)
-                Expanded(
-                  child: BorderlessCard(
-                    padding: EdgeInsets.zero,
-                    child: InkWell(
-                      key: const Key('wallet_open_contacts_btn'),
-                      onTap: onOpenContacts,
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(
-                          minWidth: 44,
-                          minHeight: 44,
-                        ),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 12,
-                          ),
-                          child: Row(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: <Widget>[
-                              const KijijiStiftIcon(
-                                StiftIconId.contacts,
-                                size: 18,
-                                color: KijijiTokens.surfaceEspresso,
-                              ),
-                              const SizedBox(width: 7),
-                              Flexible(
-                                child: Text(
-                                  AppStrings.t(language, 'wallet_contacts'),
-                                  maxLines: 1,
-                                  softWrap: false,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    fontSize: 13,
-                                    fontWeight: FontWeight.w800,
-                                    color: KijijiTokens.inkPrimary,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              if (onOpenContacts != null && showShopPos)
-                const SizedBox(width: 10),
-              if (showShopPos)
+              if (onOpenShopPos != null)
                 Expanded(
                   child: BorderlessCard(
                     color: KijijiTokens.surfaceSunGold,
@@ -521,6 +808,8 @@ class WalletTabBody extends StatelessWidget {
                     child: InkWell(
                       key: const Key('wallet_open_shop_pos_btn'),
                       onTap: onOpenShopPos,
+                      borderRadius:
+                          BorderRadius.circular(KijijiTokens.cardRadius),
                       child: ConstrainedBox(
                         constraints: const BoxConstraints(
                           minWidth: 44,
@@ -542,7 +831,60 @@ class WalletTabBody extends StatelessWidget {
                               const SizedBox(width: 7),
                               Flexible(
                                 child: Text(
-                                  AppStrings.t(language, 'shop_pos'),
+                                  AppStrings.t(language, 'wallet_open_pos_cta'),
+                                  maxLines: 1,
+                                  softWrap: false,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w800,
+                                    color: KijijiTokens.surfaceEspresso,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              if (onOpenShopPos != null && onOpenShopManagement != null)
+                const SizedBox(width: 10),
+              if (onOpenShopManagement != null)
+                Expanded(
+                  child: BorderlessCard(
+                    padding: EdgeInsets.zero,
+                    child: InkWell(
+                      key: const Key('wallet_manage_shop_btn'),
+                      onTap: onOpenShopManagement,
+                      borderRadius:
+                          BorderRadius.circular(KijijiTokens.cardRadius),
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(
+                          minWidth: 44,
+                          minHeight: 44,
+                        ),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 12,
+                          ),
+                          child: Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: <Widget>[
+                              const KijijiStiftIcon(
+                                StiftIconId.marketStall,
+                                size: 18,
+                                color: KijijiTokens.surfaceEspresso,
+                              ),
+                              const SizedBox(width: 7),
+                              Flexible(
+                                child: Text(
+                                  AppStrings.t(
+                                    language,
+                                    'wallet_manage_shop_cta',
+                                  ),
                                   maxLines: 1,
                                   softWrap: false,
                                   overflow: TextOverflow.ellipsis,
@@ -562,6 +904,12 @@ class WalletTabBody extends StatelessWidget {
                 ),
             ],
           ),
+          const SizedBox(height: 10),
+        ],
+
+        // Sprint O Pillar 3: Horizontal Recent People Avatars Row + `+` Add Contact Circle
+        if (recentPeople.isNotEmpty || onOpenContacts != null) ...<Widget>[
+          _buildRecentPeopleRow(context, recentPeople),
           const SizedBox(height: 8),
         ],
 
@@ -590,7 +938,7 @@ class WalletTabBody extends StatelessWidget {
             onCtaPressed: snapshot.isWalletUnlocked
                 ? onOpenReceive
                 : onGoToBackupKit,
-            imageSize: 108,
+            imageSize: 80,
             compact: true,
           )
         else
