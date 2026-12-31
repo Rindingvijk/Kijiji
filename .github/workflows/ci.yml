@@ -287,6 +287,9 @@ jobs:
             just test-flutter-only
           done
 
+      - name: Build offline Web Companion (--no-web-resources-cdn) & verify SHA-384 SRI + CSP
+        run: just verify-web-build-sri
+
   # ---------------------------------------------------------------------------
   # Job 4: Docs Site Build, Code-Sync Drift, llms.txt Determinism & Caddy CSP
   # ---------------------------------------------------------------------------
@@ -333,6 +336,3 @@ jobs:
 
       - name: Verify docs-site inline script/style CSP hashes match infra/kijiji-platform/Caddyfile.platform
         run: node docs-site/scripts/check-csp-hashes.mjs
-
-      - name: Build offline Web Companion (--no-web-resources-cdn) & verify SHA-384 SRI + CSP
-        run: just verify-web-build-sri
