@@ -2059,7 +2059,6 @@ async fn phase5_slice51_healthz_readyz_loopback_metrics_redaction_halt_and_live_
     assert!(m0.contains("pca_feature_flag_enabled{flag=\"FF_MERCHANT_DISCOUNT_PUBLISH\"} 1\n"));
     assert!(m0.contains("pca_feature_flag_enabled{flag=\"FF_PUSH_BRIDGE_ENABLED\"} 1\n"));
     assert!(m0.contains("pca_feature_flag_enabled{flag=\"FF_CLASSROOM_FEDERATED_SYNC\"} 1\n"));
-    assert!(m0.contains("pca_feature_flag_enabled{flag=\"FF_MANAGED_TENANT_PROVISIONING\"} 0\n"));
     assert!(m0.contains("pca_feature_flag_enabled{flag=\"FF_PUBLIC_NOSTR_SCOPE_ENABLED\"} 1\n"));
     assert!(m0.contains("pca_feature_flag_enabled{flag=\"FF_FIAT_RATE_SECONDARY_ONLY\"} 0\n"));
     assert!(m0.contains("pca_build_info{db_backend=\"sqlite\"} 1\n"));
@@ -2797,7 +2796,6 @@ async fn phase5_slice51_ops_constructor_trusted_proxy_xff_isolation_and_error_me
         merchant_discount_publish: false,
         push_bridge_enabled: false,
         classroom_federated_sync: false,
-        managed_tenant_provisioning: true,
         public_nostr_scope_enabled: false,
         fiat_rate_secondary_only: true,
     };
@@ -2852,7 +2850,7 @@ async fn phase5_slice51_ops_constructor_trusted_proxy_xff_isolation_and_error_me
         m_boot.contains("pca_feature_flag_enabled{flag=\"FF_MERCHANT_DISCOUNT_PUBLISH\"} 0\n")
     );
     assert!(
-        m_boot.contains("pca_feature_flag_enabled{flag=\"FF_MANAGED_TENANT_PROVISIONING\"} 1\n")
+        m_boot.contains("pca_feature_flag_enabled{flag=\"FF_PUBLIC_NOSTR_SCOPE_ENABLED\"} 0\n")
     );
     assert!(m_boot.contains("pca_feature_flag_enabled{flag=\"FF_FIAT_RATE_SECONDARY_ONLY\"} 1\n"));
 

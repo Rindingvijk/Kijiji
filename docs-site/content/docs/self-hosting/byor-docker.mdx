@@ -1,16 +1,16 @@
 ---
-title: BYOR Docker Compose
-description: Deploy a self-hosted Kijiji Community Relay, Caddy edge proxy, and optional services on a small VPS using SQLite WAL or Managed PostgreSQL.
+title: Self-Hosted Docker Compose
+description: Deploy a self-hosted Kijiji Community Relay, Caddy edge proxy, and optional services on own hardware or a ~$5/mo VPS using SQLite WAL or PostgreSQL 16+ & Observability.
 ---
 
 import StatusBadge from '../../../src/components/StatusBadge.astro';
 
-<StatusBadge kind="implemented" label="Implemented · BYOR & Managed Compose" />
+<StatusBadge kind="implemented" label="Implemented · BYOR & PostgreSQL + Observability Compose" />
 
-Kijiji supports two production Docker Compose topologies inside `infra/compose/`:
+Kijiji is 100% free, MIT-licensed self-hosted FOSS (`ADR-0008`) with zero paid tiers and zero managed hosting (`$0` on own hardware or `~$5/mo` paid directly to your chosen Linux VPS provider). It ships two production Docker Compose topologies inside `infra/compose/`:
 
-- **Path A — BYOR (`infra/compose/docker-compose.byor.yml`):** Single-community deployment backed by embedded SQLite WAL (`relay.db`) targeting a `1–2 vCPU`, `1–2 GB` RAM VPS (recommended for Pilot communities: `2 vCPU / 4 GB RAM / 40 GB NVMe`).
-- **Path B — Managed (`infra/compose/docker-compose.managed.yml`):** Adds PostgreSQL `16.8` over mandatory TLS `>= 1.2` (`pg_hba.conf` SCRAM-SHA-256), internal Prometheus `/metrics`, OpenTelemetry Collector Stage-2 redaction, and VictoriaLogs (`30d` retention).
+- **Path A — BYOR (`infra/compose/docker-compose.byor.yml`):** Lightweight single-community deployment backed by embedded SQLite WAL (`relay.db`) targeting own hardware or a `1–2 vCPU`, `1–2 GB` RAM VPS (recommended for pilot communities: `2 vCPU / 4 GB RAM / 40 GB NVMe`).
+- **Path B — Self-Hosted PostgreSQL + Observability (`infra/compose/docker-compose.postgres-observability.yml`):** Adds self-hosted PostgreSQL `16.8` over mandatory TLS `>= 1.2` (`pg_hba.conf` SCRAM-SHA-256), internal Prometheus `/metrics`, OpenTelemetry Collector Stage-2 redaction, and VictoriaLogs (`30d` retention), configured via `infra/compose/.env.postgres-observability.example`.
 
 ## Container Hardening Baseline
 
@@ -123,9 +123,9 @@ docker compose -f infra/compose/docker-compose.byor.yml exec relay-server \
 
 The command prints JSON containing `invite_code` (`inv_<32hex>`), `code_sha256`, `expires_at_unix`, and `invite_uri` (`nostr+community://relay.example.org?invite=inv_...`). Only the SHA-256 hash is stored in `admission_invites`.
 
-## Managed Stack Differences (`docker-compose.managed.yml`)
+## PostgreSQL + Observability Stack Differences (`docker-compose.postgres-observability.yml`)
 
-Use `docker-compose.managed.yml` when operating multi-node or high-observability deployments:
+Use `docker-compose.postgres-observability.yml` (seeded from `infra/compose/.env.postgres-observability.example`) when self-hosting high-observability or PostgreSQL-backed community nodes:
 
 - **PostgreSQL `16.8` (`db_net`, internal):** Custom entrypoint copies TLS certificates into a `0700` `tmpfs` directory (`/tmp/pg-tls`) and enforces `ssl=on`, `ssl_min_protocol_version=TLSv1.2`, and `pg_hba.conf` (`hostnossl` reject; `hostssl ... scram-sha-256`).
 - **Separate Metrics Listener (`ops_net`):** `relay-server` binds Prometheus metrics exclusively to `172.28.0.10:9090` (`PCA_METRICS_ALLOW_PRIVATE_BIND=true`) — never exposed on the primary router.

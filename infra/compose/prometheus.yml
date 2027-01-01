@@ -1,4 +1,4 @@
-# Project_Communty_App — Sovereign Prometheus Configuration (Managed Relay-in-a-Box)
+# Project_Communty_App — Sovereign Prometheus Configuration (Self-Hosted PostgreSQL + Observability Stack)
 # Scrapes zero-PII internal `/metrics` strictly over isolated `ops_net` (`internal: true`).
 
 global:

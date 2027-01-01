@@ -7,7 +7,7 @@ import StatusBadge from '../../../src/components/StatusBadge.astro';
 
 <StatusBadge kind="implemented" label="Implemented · Core Stack & Relay" />
 
-**Kijiji** (`org.kijiji.community`) is an open-source, neutral circular-economy platform for local communities built on Nostr relays, non-custodial Bitcoin (Spark + Lightning), and isolated Blossom media hosting.
+**Kijiji** (`org.kijiji.community`) is a 100% free, MIT-licensed open-source (`ADR-0008`), neutral circular-economy platform for local communities built on Nostr relays, non-custodial Bitcoin (Spark + Lightning), and isolated Blossom media hosting. There are zero paid tiers and zero managed hosting — communities self-host for `$0` on their own hardware (Umbrel/Start9/mini-PC) or `~$5/mo` paid directly to any chosen Linux VPS provider.
 
 Every community runs its own closed, authenticated Community Relay (`services/relay-server`) with no central account server and no server-side custody of member wallet seeds or personal signing keys.
 
@@ -44,7 +44,7 @@ Every community runs its own closed, authenticated Community Relay (`services/re
                                   v
 +-------------------------------------------------------------------+
 |          Community Relay Server (services/relay-server)           |
-|  Axum + sqlx (SQLite WAL for BYOR | PostgreSQL 16+ for Managed)   |
+|  Axum + sqlx (SQLite WAL BYOR | PostgreSQL 16+ & Observability)   |
 |  - Closed NIP-42/NIP-43 membership & NIP-29 channel ACLs          |
 |  - Embedded Blossom (Class A / B-1 / B-2) + Tombstone Ledger      |
 |  - Live WebSocket revocation + Sovereign Exit bundle export       |
@@ -58,5 +58,5 @@ Every community runs its own closed, authenticated Community Relay (`services/re
 2. **Separated Key Custody (`crates/core-custody`):** Personal and Verified Shop identities run as independent vaults (`shop_pubkey != personal_pubkey`). Within each vault, the 12-word BIP-39 Bitcoin wallet seed and the secp256k1 Nostr signing key are generated from separate entropy streams.
 3. **Closed Community Scope Firewall (`NIP-70`):** Local community events carry `["-"]` and cannot be serialized to public `NIP-65` international relays (`RELAY_SCOPE_LEAK_BLOCKED`). Legacy `NIP-04` (`kind:4`) is unconditionally banned across the entire stack.
 4. **Dual-Origin Media Isolation:** User-uploaded images, audio, and PDFs are served exclusively from a distinct media host (`PCA_MEDIA_HOST != PCA_RELAY_HOST`) with `Content-Security-Policy: default-src 'none'; sandbox` and `X-Content-Type-Options: nosniff`.
-5. **Dual-Engine Persistence & 1-Click Exit:** The exact same relay binary runs on SQLite WAL (`BYOR` `$5–$10/mo` VPS) or PostgreSQL `16.8` over TLS (`Managed`), with verified cross-engine migration via `sovereign_export.rs`.
+5. **Dual-Engine Persistence & 1-Click Exit:** The exact same MIT-licensed relay binary runs on SQLite WAL (`docker-compose.byor.yml`, `$0` on own hardware or `~$5/mo` paid directly to your chosen VPS provider) or self-hosted PostgreSQL `16.8` over TLS + Observability (`docker-compose.postgres-observability.yml`), with verified cross-engine migration via `sovereign_export.rs`.
 6. **Zero-Network Deterministic Verification:** Core Rust tests, Flutter widget tests, governance hooks, and this documentation portal build and verify offline without external SaaS dependencies.

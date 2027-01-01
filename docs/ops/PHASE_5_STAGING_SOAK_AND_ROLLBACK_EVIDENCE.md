@@ -54,7 +54,7 @@ Built cleanly from committed [`infra/pdf-sandbox/Dockerfile`](../../infra/pdf-sa
 
 ### 3.1 Live Defect Caught & Remediated
 - **Observed Live Failure:** `clamav/clamav:1.4.2` returned `not found` on Docker Hub.
-- **Remediation:** Updated [`infra/compose/docker-compose.byor.yml`](../../infra/compose/docker-compose.byor.yml) and [`infra/compose/docker-compose.managed.yml`](../../infra/compose/docker-compose.managed.yml) to verified **`clamav/clamav:1.5.5-debian13-slim`** (multi-arch manifest digest **`sha256:e079692100c1c8b4d615dcecf9f198f192193cd384c66575680859823868676a`**).
+- **Remediation:** Updated [`infra/compose/docker-compose.byor.yml`](../../infra/compose/docker-compose.byor.yml) and `infra/compose/docker-compose.managed.yml` *(renamed to [`docker-compose.postgres-observability.yml`](../../infra/compose/docker-compose.postgres-observability.yml) per `ADR-0008`)* to verified **`clamav/clamav:1.5.5-debian13-slim`** (multi-arch manifest digest **`sha256:e079692100c1c8b4d615dcecf9f198f192193cd384c66575680859823868676a`**).
 
 ### 3.2 Live Offline Verification Results
 - **Confinement & Runtime Config:** `CLAMAV_NO_FRESHCLAMD=true` (offline bundled CVD signatures), `--memory=1536m --cpus=1.0`, exact 5 Linux capabilities (`CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETGID`, `SETUID` after `cap_drop: ALL`), `--security-opt no-new-privileges:true`.
@@ -90,7 +90,7 @@ Executed against real `pca-relay-server:slice54` constrained strictly to **`--cp
 
 ### 5.1 Live Defect Caught & Remediated
 - **Observed Live Failure:** During BYOR Compose bring-up, `relay-server` booted before `caddy` and claimed IPAM address `172.29.0.2` (`172.30.0.2` in Managed), causing `caddy`'s static IP assignment to fail with `Address already in use`.
-- **Remediation:** Pinned explicit static IPs (`caddy .2`, `relay-server .10`, `ntfy .20`) and reserved dynamic IPAM range `ip_range: .64/26` on `edge_net` / `ops_net` across both [`infra/compose/docker-compose.byor.yml`](../../infra/compose/docker-compose.byor.yml) and [`infra/compose/docker-compose.managed.yml`](../../infra/compose/docker-compose.managed.yml) (`docker compose config -q` passed on both).
+- **Remediation:** Pinned explicit static IPs (`caddy .2`, `relay-server .10`, `ntfy .20`) and reserved dynamic IPAM range `ip_range: .64/26` on `edge_net` / `ops_net` across both [`infra/compose/docker-compose.byor.yml`](../../infra/compose/docker-compose.byor.yml) and `infra/compose/docker-compose.managed.yml` *(renamed to [`docker-compose.postgres-observability.yml`](../../infra/compose/docker-compose.postgres-observability.yml) per `ADR-0008`)* (`docker compose config -q` passed on both).
 
 ### 5.2 Live Caddy Edge Security Verification (`caddy:2.9.1-alpine` + `Caddyfile.local`)
 - **Pinned Proxy IP:** Verified `caddy` assigned `172.29.0.2` matching `PCA_TRUSTED_PROXY_IP`.

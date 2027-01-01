@@ -74,10 +74,11 @@ export function globToRegExp(glob) {
   return new RegExp(alts.join("|"), "i");
 }
 
-// Explicit Tier-1 immutable globs per BOUNDED_CONTEXTS_AND_TIER_MAP.md §4 & ADR-0006 §6.3 (evaluated BEFORE Tier 2/3)
+// Explicit Tier-1 immutable globs per BOUNDED_CONTEXTS_AND_TIER_MAP.md §4 & ADR-0006 §6.3 & ADR-0008 (evaluated BEFORE Tier 2/3)
 const TIER_1_EXPLICIT_GLOBS = [
   "AGENTS.md",
   "GEMINI.md",
+  "LICENSE",
   ".gitattributes",
   ".agents/rules/**",
   ".agents/agents/**",
@@ -258,7 +259,7 @@ export function evaluateHookPayload(payload, env = process.env) {
         {
           systemMessage: {
             systemMessage:
-              "Phase 5 Active (Phases 0–4 & ADR-0001..ADR-0007 Signed Off; Tier-1 HITL & Prod Go-Live Human-gated). Blast-Radius Default-Deny guard enabled (unmapped paths -> Tier 1 HITL_REQUIRED; zero deprecated .agents/workflows/**; <24KB rule cap; zero real secrets).",
+              "Phase 5 Active (Phases 0–4 & ADR-0001..ADR-0008 Signed Off; Tier-1 HITL & Prod Go-Live Human-gated). Blast-Radius Default-Deny guard enabled (unmapped paths -> Tier 1 HITL_REQUIRED; zero deprecated .agents/workflows/**; <24KB rule cap; zero real secrets).",
           },
         },
       ],

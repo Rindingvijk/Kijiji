@@ -1,10 +1,12 @@
 # ADR-0004: Community Relay, Dual Persistence (BYOR / Managed) & Embedded Blossom Stack
 
-- **Status:** `Accepted` *(Option B Rust Selected; Phase 3 Gate Unanimous PASS; Approved by Human Operator Ramon Korpel — 2026-12-10)*
+- **Status:** `Accepted` *(Option B Rust Selected; Phase 3 Gate Unanimous PASS; Approved by Human Operator Ramon Korpel — 2026-12-10; Partially superseded on commercial Managed Relay-in-a-Box framing by [`ADR-0008`](ADR-0008-pure-foss-self-hosting-and-local-ai-scope.md) — 2027-01-01)*
 - **Date:** `2026-12-10`
 - **Authors:** `architect`
 - **Reviewers:** `security-auditor`, `qa-strategist`, `deploy-ops`, `code-reviewer`
 - **Phase:** `Phase 3 (Architecture & Tech-Stack Decision Gates)`
+
+> **Partial Superseding Note ([`ADR-0008`](ADR-0008-pure-foss-self-hosting-and-local-ai-scope.md), `2027-01-01`):** Historical `Accepted` prose below is preserved verbatim per `docs/workflow/COORDINATION_AND_GATES.md` §4.5. All commercial **Path B — Managed Relay-in-a-Box** / managed hosting provisions in §1 and §4 are formally superseded by **`ADR-0008`** (100% free pure MIT FOSS, dual self-hosted persistence: **Self-Hosted SQLite WAL [BYOR]** & **Self-Hosted PostgreSQL 16.8 TLS + Observability** [`docker-compose.postgres-observability.yml`], permanent removal of `FF_MANAGED_TENANT_PROVISIONING`, and `1-Click Sovereign Exit` reframed strictly for hardware-/VPS-migration & disaster recovery). All Rust/`Axum`/`sqlx`/Blossom/jailed-PDF/security invariants remain `100%` active.
 
 ---
 

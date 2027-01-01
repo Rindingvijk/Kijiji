@@ -5,14 +5,14 @@ description: Complete inventory of all server FF_* kill switches, ADR-0007 map v
 
 import StatusBadge from '../../../src/components/StatusBadge.astro';
 
-<StatusBadge kind="implemented" label="14 Live Server Flags · 3 Planned ADR-0006 Flags" />
+<StatusBadge kind="implemented" label="13 Live Server Flags · 3 Planned ADR-0006 Flags" />
 
 All boolean environment variables are parsed strictly as trimmed case-insensitive `"true"` or `"false"`. Empty strings or numeric booleans (`"1"`/`"0"`) fail closed at boot (`RELAY_FAIL_CLOSED_MISCONFIGURED`).
 
 ## Server `FF_*` Feature Flags & Kill Switches
 
 {/* AUTO-SYNC:START live-ff-summary */}
-Verified directly from `services/relay-server/src/`: **14 live server `FF_*` flags** (`FF_ADMIN_API_WRITES_ENABLED`, `FF_BLOSSOM_UPLOADS_ENABLED`, `FF_CLASSROOM_FEDERATED_SYNC`, `FF_FIAT_RATE_SECONDARY_ONLY`, `FF_INT06_STRICT_QUARANTINE`, `FF_MANAGED_TENANT_PROVISIONING`, `FF_MAP_BTCMAP_SYNC_ENABLED`, `FF_MAP_OSM_PUBLISH_ENABLED`, `FF_MAP_OSM_SYNC_ENABLED`, `FF_MAP_TILE_PROXY_ENABLED`, `FF_MERCHANT_DISCOUNT_PUBLISH`, `FF_POS_DISPLAY_ENABLED`, `FF_PUBLIC_NOSTR_SCOPE_ENABLED`, `FF_PUSH_BRIDGE_ENABLED`).
+Verified directly from `services/relay-server/src/`: **13 live server `FF_*` flags** (`FF_ADMIN_API_WRITES_ENABLED`, `FF_BLOSSOM_UPLOADS_ENABLED`, `FF_CLASSROOM_FEDERATED_SYNC`, `FF_FIAT_RATE_SECONDARY_ONLY`, `FF_INT06_STRICT_QUARANTINE`, `FF_MAP_BTCMAP_SYNC_ENABLED`, `FF_MAP_OSM_PUBLISH_ENABLED`, `FF_MAP_OSM_SYNC_ENABLED`, `FF_MAP_TILE_PROXY_ENABLED`, `FF_MERCHANT_DISCOUNT_PUBLISH`, `FF_POS_DISPLAY_ENABLED`, `FF_PUBLIC_NOSTR_SCOPE_ENABLED`, `FF_PUSH_BRIDGE_ENABLED`).
 {/* AUTO-SYNC:END live-ff-summary */}
 
 | Variable | Status | Default | Effect When Toggled |
@@ -23,7 +23,6 @@ Verified directly from `services/relay-server/src/`: **14 live server `FF_*` fla
 | `FF_MERCHANT_DISCOUNT_PUBLISH` | Live (`startup_preflight.rs`) | `true` | `false` pauses new `verified_merchant_discount` publishes. |
 | `FF_PUSH_BRIDGE_ENABLED` | Live (`startup_preflight.rs`) | `true` | `false` disables `INT-02` blind push wakeups. |
 | `FF_CLASSROOM_FEDERATED_SYNC` | Live (`startup_preflight.rs`) | `true` | `false` pauses upstream canonical Classroom pull-mirroring. |
-| `FF_MANAGED_TENANT_PROVISIONING` | Live (`startup_preflight.rs`) | `false` (`true` Managed) | Gates Managed self-service tenant provisioning (`INT-08`). |
 | `FF_PUBLIC_NOSTR_SCOPE_ENABLED` | Live (`startup_preflight.rs`) | `true` | Controls public International `NIP-65` scope policy advertisement. |
 | `FF_FIAT_RATE_SECONDARY_ONLY` | Live (`startup_preflight.rs`) | `false` | `true` bypasses degraded or divergent (`> 5%`) primary fiat rate source. |
 | `FF_MAP_TILE_PROXY_ENABLED` | Live (`map_tiles.rs`, `ADR-0007`) | `false` | `true` enables `/tiles/{z}/{x}/{y}.png` (requires `PCA_MAP_BBOX`). |
@@ -31,11 +30,11 @@ Verified directly from `services/relay-server/src/`: **14 live server `FF_*` fla
 | `FF_MAP_OSM_SYNC_ENABLED` | Live (`map_tiles.rs`, `ADR-0007`) | `true` | Controls pure OpenStreetMap Overpass merchant sync (`PinnedHttpsOsmOverpassSync`, `ADR-0007` §9.1). |
 | `FF_MAP_OSM_PUBLISH_ENABLED` | Live (`map_tiles.rs`, `ADR-0007`) | `false` | `true` enables Admin OSM OAuth2 PKCE publishing (requires `PCA_MAP_BBOX`, `PCA_OSM_CLIENT_ID`, `PCA_OSM_TOKEN_ENCRYPTION_KEY_HEX`). |
 | `FF_ADMIN_API_WRITES_ENABLED` | Live (`admin_api/mod.rs`, `ADR-0006` §4.3) | `true` | Kill switch (`503`) for mutating `/api/v1/admin/*` endpoints (validated fail-closed pre-DB/pre-bind). |
-| `FF_PHYSICAL_QR_INVITES_ENABLED` | Planned (`ADR-0006` §4.3) | `true` | Gates `90 s` ephemeral physical QR invite issuance & claim. |
+| `FF_PHYSICAL_QR_INVITES_ENABLED` | Planned env toggle (`ADR-0006` §4.3) | `true` | `90 s` Physical QR invite issuance & claim (`PHYSICAL_QR_TTL_SECONDS = 90`) is **already live in `services/relay-server/src/admission.rs`**; the dedicated `FF_PHYSICAL_QR_INVITES_ENABLED` env kill-switch is not yet wired in `startup_preflight.rs`. |
 | `FF_TOURIST_POP_ADMISSION_ENABLED` | Planned (`ADR-0006` §4.3) | `true` | Gates Mode A settlement-bound Merchant Proof-of-Presence (`Visitor`). |
 | `FF_ADMIN_AI_INTEGRATIONS_ENABLED` | Planned (`ADR-0006` §4.3) | `false` | Gates opt-in read-only HTTP LAN AI / MCP (requires valid `PCA_AI_ALLOWED_UPSTREAMS`). |
 
-*(Client-side only: `FF_RECEIPT_PRINTER_ENABLED`, default `false`, governs per-device Classic Bluetooth ESC/POS printing inside the Flutter client runtime and is never a relay server flag.)*
+*(Per `ADR-0008`, `FF_MANAGED_TENANT_PROVISIONING` has been permanently removed alongside managed multi-tenant hosting. Client-side only: `FF_RECEIPT_PRINTER_ENABLED`, default `false`, governs per-device Classic Bluetooth ESC/POS printing inside the Flutter client runtime and is never a relay server flag.)*
 
 ## Core Relay, Map, LNURL & Edge Environment Variables
 
@@ -53,8 +52,8 @@ Verified directly from `services/relay-server/src/`: **14 live server `FF_*` fla
 | `PCA_BLOSSOM_URL` | **Required** | `https://media.example.org` (host must differ from WSS host) |
 | `OWNER_PUBKEY` | **Required** | 64-char lowercase hex Nostr public key |
 | `REQUIRE_RELAY_MEMBERSHIP`, `NIP42_ENFORCE_READ`, `NIP42_ENFORCE_WRITE`, `REJECT_LEGACY_NIP04`, `PCA_RATE_LIMITER_ENABLED` | **Required** | All five must be exact `"true"` |
-| `PCA_TRUSTED_PROXY_IP` | Optional | Single loopback / RFC1918 / ULA IP (`172.29.0.2` BYOR, `172.30.0.2` Managed) |
-| `PCA_METRICS_BIND_ADDR` / `PCA_METRICS_ALLOW_PRIVATE_BIND` | Optional | Unset / `false` in BYOR; `172.28.0.10:9090` / `true` in Managed |
+| `PCA_TRUSTED_PROXY_IP` | Optional | Single loopback / RFC1918 / ULA IP (`172.29.0.2` BYOR, `172.30.0.2` PostgreSQL + Observability stack) |
+| `PCA_METRICS_BIND_ADDR` / `PCA_METRICS_ALLOW_PRIVATE_BIND` | Optional | Unset / `false` in BYOR; `172.28.0.10:9090` / `true` in PostgreSQL + Observability stack |
 
 ### ADR-0007 Map Variables
 

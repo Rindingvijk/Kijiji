@@ -62,7 +62,7 @@ function createCleanNeutralFixture() {
   );
   writeRel(
     tmp,
-    "infra/compose/.env.managed.example",
+    "infra/compose/.env.postgres-observability.example",
     'PCA_COMMUNITY_SLUG=kijiji-community\nPCA_COMMUNITY_NAME="Kijiji Community"\n',
   );
   writeRel(
@@ -94,7 +94,7 @@ test("NEG-19: rejects hardcoded pilot branding, legacy symbols, and legacy packa
     ["apps/client_flutter/android/app/src/main/kotlin/org/kijiji/community/MainActivity.kt", 'const val CH = "org.bitcoinbabies.community/sec"', "org.bitcoinbabies.community"],
     ["crates/app-runtime/src/lib.rs", 'const RELAY: &str = "wss://kimbo.bitcoinbabies.org";', "bitcoinbabies.org"],
     ["infra/compose/.env.byor.example", 'PCA_COMMUNITY_SLUG=bitcoin-babies-pilot\n', "Bitcoin Babies"],
-    ["infra/compose/.env.managed.example", 'PCA_COMMUNITY_NAME="Bitcoin Babies Community"\n', "Bitcoin Babies"],
+    ["infra/compose/.env.postgres-observability.example", 'PCA_COMMUNITY_NAME="Bitcoin Babies Community"\n', "Bitcoin Babies"],
   ];
 
   for (const [rel, content, expectedToken] of cases) {

@@ -715,7 +715,7 @@ export function checkNeutralKijijiHygiene(repoRoot) {
     "apps/client_flutter/android/app/src/main/AndroidManifest.xml",
     "crates/app-runtime/src/lib.rs",
     "infra/compose/.env.byor.example",
-    "infra/compose/.env.managed.example",
+    "infra/compose/.env.postgres-observability.example",
   ];
   for (const rel of requiredSingleFiles) {
     const full = path.join(repoRoot, rel);

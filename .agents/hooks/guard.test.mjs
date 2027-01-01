@@ -10,6 +10,8 @@ test("Tier-1 explicit paths, case-variant NTFS protection & Default-Deny unmappe
     "AGENTS.md",
     "agents.md",
     "GEMINI.md",
+    "LICENSE",
+    "license",
     ".agents/rules/00-core-governance.md",
     ".agents/agents/implementer.md",
     ".agents/skills/security-review/SKILL.md",
@@ -214,7 +216,7 @@ test("SessionStart emits Phase 5 Active banner with HITL/Go-Live guard summary",
   assert.equal(typeof msg, "string");
   assert.match(
     msg,
-    /^Phase 5 Active \(Phases 0–4 & ADR-0001\.\.ADR-0007 Signed Off; Tier-1 HITL & Prod Go-Live Human-gated\)\./
+    /^Phase 5 Active \(Phases 0–4 & ADR-0001\.\.ADR-0008 Signed Off; Tier-1 HITL & Prod Go-Live Human-gated\)\./
   );
   assert.match(msg, /Blast-Radius Default-Deny guard enabled/);
   assert.doesNotMatch(msg, /\bPhase 4 Active\b/);

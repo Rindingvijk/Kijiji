@@ -1,13 +1,13 @@
-# Project_Communty_App — Path B: Managed Relay-in-a-Box (`ADR-0004`, `ADR-0005`)
-# Multi-tenant community relay + PostgreSQL 16 + Hardened Caddy Edge + Jailed PDF Worker
+# Project_Communty_App — Self-Hosted PostgreSQL 16.8 TLS + Observability Stack (`ADR-0004`, `ADR-0005`, `ADR-0008`)
+# Single-community or self-hosted high-observability community relay + PostgreSQL 16.8 TLS + Hardened Caddy Edge + Jailed PDF Worker
 # + Sovereign FOSS Observability (OTel Collector R3.3 Stage-2 Redaction -> VictoriaLogs + Prometheus SLO Alerts).
 #
 # Quick Start:
-#   cp infra/compose/.env.managed.example infra/compose/.env   # Replace all <REDACTED_SECRET> placeholders
-#   docker compose -f infra/compose/docker-compose.managed.yml --env-file infra/compose/.env up -d --build
+#   cp infra/compose/.env.postgres-observability.example infra/compose/.env   # Replace all <REDACTED_SECRET> placeholders
+#   docker compose -f infra/compose/docker-compose.postgres-observability.yml --env-file infra/compose/.env up -d --build
 #
-# Production Managed nodes MUST enable ClamAV scanning (`--profile scan`, requires >= 1.5 GB additional RAM):
-#   docker compose -f infra/compose/docker-compose.managed.yml --env-file infra/compose/.env --profile scan up -d
+# High-assurance self-hosted nodes can enable ClamAV scanning (`--profile scan`, requires >= 1.5 GB additional RAM):
+#   docker compose -f infra/compose/docker-compose.postgres-observability.yml --env-file infra/compose/.env --profile scan up -d
 #
 # Staging / Production Immutable Digest Pinning (R3.6 <60s rollback):
 #   Resolve real multi-arch digests with `docker buildx imagetools inspect <image>:<tag>`
@@ -44,7 +44,7 @@ services:
       # Internal RFC1918 ops_net-only Prometheus listener (never published to host 0.0.0.0)
       PCA_METRICS_BIND_ADDR: "${PCA_METRICS_BIND_ADDR:-172.28.0.10:9090}"
       PCA_METRICS_ALLOW_PRIVATE_BIND: "${PCA_METRICS_ALLOW_PRIVATE_BIND:-true}"
-      # Slice 5.2 Managed Path B uses PostgreSQL 16+ over TLS 1.2+ on internal `db_net` (fail-closed if omitted)
+      # Self-hosted PostgreSQL 16.8+ over mandatory TLS 1.2+ on internal `db_net` (fail-closed if omitted)
       PCA_DATABASE_URL: "${PCA_DATABASE_URL:?set PCA_DATABASE_URL in .env}"
       PCA_COMMUNITY_SLUG: "${PCA_COMMUNITY_SLUG:?set PCA_COMMUNITY_SLUG in .env}"
       PCA_COMMUNITY_NAME: "${PCA_COMMUNITY_NAME:-Community}"
@@ -67,7 +67,6 @@ services:
       FF_MERCHANT_DISCOUNT_PUBLISH: "${FF_MERCHANT_DISCOUNT_PUBLISH:-true}"
       FF_PUSH_BRIDGE_ENABLED: "${FF_PUSH_BRIDGE_ENABLED:-true}"
       FF_CLASSROOM_FEDERATED_SYNC: "${FF_CLASSROOM_FEDERATED_SYNC:-true}"
-      FF_MANAGED_TENANT_PROVISIONING: "${FF_MANAGED_TENANT_PROVISIONING:-true}"
       FF_PUBLIC_NOSTR_SCOPE_ENABLED: "${FF_PUBLIC_NOSTR_SCOPE_ENABLED:-true}"
       FF_FIAT_RATE_SECONDARY_ONLY: "${FF_FIAT_RATE_SECONDARY_ONLY:-false}"
       # Optional ADR-0006 §12 Admin Dashboard, ADR-0007 OSM Tile Proxy/Overpass/Publish & Blossom Quota
@@ -226,7 +225,7 @@ services:
         max-file: "5"
 
   # On-demand jailed stdin->stdout CLI worker (never `restart: always`):
-  #   docker compose -f infra/compose/docker-compose.managed.yml --env-file infra/compose/.env --profile pdf-worker run --rm -T pdf-sanitizer-worker < lesson.pdf > clean.pdf
+  #   docker compose -f infra/compose/docker-compose.postgres-observability.yml --env-file infra/compose/.env --profile pdf-worker run --rm -T pdf-sanitizer-worker < lesson.pdf > clean.pdf
   pdf-sanitizer-worker:
     build:
       context: ../..
@@ -253,7 +252,7 @@ services:
         max-size: "10m"
         max-file: "3"
 
-  # Mandatory on Production Managed hosts via `--profile scan` (requires >= 1.5 GB RAM for ClamAV DB;
+  # Opt-in ClamAV scanning for high-assurance self-hosted nodes via `--profile scan` (requires >= 1.5 GB RAM for ClamAV DB;
   # profile-gated so memory-constrained local Docker Desktop tests stay lightweight).
   # Bundled-signature image boots cleanly offline on `scan_net` (`internal: true`) with freshclam disabled.
   clamav:

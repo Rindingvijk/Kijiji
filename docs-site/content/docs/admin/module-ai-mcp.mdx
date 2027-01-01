@@ -1,17 +1,17 @@
 ---
-title: "Module 4: Opt-In LAN AI & MCP"
-description: Strictly opt-in read-only HTTP LAN AI and MCP integration controls for stewards, SSRF allowlist validation, and Privacy Firewall guarantees.
+title: "Module 4: Opt-In Local AI & MCP"
+description: Strictly opt-in read-only HTTP local open-weights AI (Ollama / llama.cpp) and MCP integration controls, SSRF allowlist validation, and Privacy Firewall guarantees.
 ---
 
 import StatusBadge from '../../../src/components/StatusBadge.astro';
 
-<StatusBadge kind="planned" label="Planned · Milestone 3 (Disabled by Default)" />
+<StatusBadge kind="planned" label="Planned · Release 1.1 (Disabled by Default)" />
 
 **Access:** `Owner` and `BoardAdmin` only (`Educator`, `Moderator`, and all member roles receive `403`).
 
-Module 4 enables community stewards to connect an opt-in local LAN LLM (such as a self-hosted Ollama/vLLM node on the community's own network) or an allowlisted HTTPS endpoint for read-only operational drafting and Q&A — without ever exposing member secrets, DMs, or wallet data.
+Module 4 enables communities to optionally connect a **locally hosted open-weights LLM** (**Ollama** or **`llama.cpp`**, typically paired with an **Umbrel**, **Start9**, or local community workstation) for read-only operational drafting, the planned **Workshop Personal Assistant**, and the planned **Townsquare Community Assistant** — with **zero cloud AI dependency** so community data stays inside the community, without ever exposing member secrets, DMs, or wallet data.
 
-## Hard Safety Defaults (`ADR-0006` §4.3 #3)
+## Hard Safety Defaults (`ADR-0006` §4.3 #3 & `ADR-0008`)
 
 - **Off by Default:** Controlled by `FF_ADMIN_AI_INTEGRATIONS_ENABLED` (default **`false`**).
 - **Zero `reqwest` & Offline R3 Builds:** Implemented behind an opt-in Cargo feature using pure-Rust `hyper`/`tokio` (`0` `reqwest` per `deny.toml`), paired with deterministic offline `MockAiUpstreamClient` for CI and R3 replay tests.
@@ -33,8 +33,8 @@ The allowlist guard unconditionally blocks:
 
 Every outbound request passes through three mandatory layers before leaving `relay-server`:
 
-1. **Typed `AiContextRef` Allowlist:** Only explicitly sanitized Classroom lessons, public Community News/Events, and Verified Merchant profiles may be attached.
+1. **Typed `AiContextRef` Allowlist:** In `crates/core-types/src/models.rs`, `AiContextRef` currently defines **3 public allowlisted variants**: `PublicClassroomLesson`, `CommunityCalendarEvent`, and `VerifiedMerchantDirectoryEntry`. General public Townsquare posts (`PublicTownsquarePost`) are planned as a Tier-1 extension in Release 1.1 (`ADR-0008`) and are not yet shipped.
 2. **Tier-1 `crates/adapter-ai-firewall` + 16-Class `core-redaction`:** Fails closed with `AI_PRIVACY_FIREWALL_BLOCKED` on any raw DM, seed, wallet balance, private channel, homework submission, or PII leak.
-3. **Plain-Text Output & Disclosure (`SEC-EXP-03`):** Responses render strictly as non-clickable plain text with explicit UI disclosure of the inference destination. Optional managed AI proxies enforce zero cross-tenant prompt or KV caching.
+3. **Plain-Text Output & Disclosure (`SEC-EXP-03`):** Responses render strictly as non-clickable plain text with explicit UI disclosure of the local inference destination.
 
 For developers building the companion member-facing **Workshop AI** feature in Flutter, see [Building Workshop AI](/developers/workshop-ai/).

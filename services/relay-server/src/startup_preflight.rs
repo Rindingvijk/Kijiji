@@ -259,8 +259,8 @@ pub struct ParsedLnurlEnv {
     pub platform_lnurl_nostr_pubkey: Option<String>,
 }
 
-/// Complete fail-closed runtime kill-switch & feature-flag configuration (`PHASE_5_EXECUTION_PLAN.md` §2.3).
-/// Covers all 9 canonical `FF_*` flags; unset variables default safely while any invalid/empty
+/// Complete fail-closed runtime kill-switch & feature-flag configuration (`PHASE_5_EXECUTION_PLAN.md` §2.3, `ADR-0008`).
+/// Covers all 8 canonical `FF_*` flags; unset variables default safely while any invalid/empty
 /// string fails closed at boot with `ErrorCode::RelayFailClosedMisconfigured` and zero raw echo.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelayFeatureFlagsConfig {
@@ -270,7 +270,6 @@ pub struct RelayFeatureFlagsConfig {
     pub merchant_discount_publish: bool,
     pub push_bridge_enabled: bool,
     pub classroom_federated_sync: bool,
-    pub managed_tenant_provisioning: bool,
     pub public_nostr_scope_enabled: bool,
     pub fiat_rate_secondary_only: bool,
 }
@@ -284,14 +283,13 @@ impl Default for RelayFeatureFlagsConfig {
             merchant_discount_publish: true,
             push_bridge_enabled: true,
             classroom_federated_sync: true,
-            managed_tenant_provisioning: false,
             public_nostr_scope_enabled: true,
             fiat_rate_secondary_only: false,
         }
     }
 }
 
-/// Pure, fail-closed parser for all 9 canonical `FF_*` runtime kill-switch environment variables.
+/// Pure, fail-closed parser for all 8 canonical `FF_*` runtime kill-switch environment variables.
 /// - Unset (`None`) variables inherit [`RelayFeatureFlagsConfig::default`].
 /// - Set (`Some`) variables MUST be strictly `"true"` or `"false"` (case-insensitive trimmed);
 ///   empty or non-boolean values fail closed (`RelayFailClosedMisconfigured`) with ZERO raw echo.
@@ -338,11 +336,6 @@ pub fn parse_feature_flags_env_config<F: Fn(&str) -> Option<String>>(
             "FF_CLASSROOM_FEDERATED_SYNC",
             defaults.classroom_federated_sync,
             "FF_CLASSROOM_FEDERATED_SYNC must be strictly 'true' or 'false'",
-        )?,
-        managed_tenant_provisioning: parse_flag(
-            "FF_MANAGED_TENANT_PROVISIONING",
-            defaults.managed_tenant_provisioning,
-            "FF_MANAGED_TENANT_PROVISIONING must be strictly 'true' or 'false'",
         )?,
         public_nostr_scope_enabled: parse_flag(
             "FF_PUBLIC_NOSTR_SCOPE_ENABLED",
@@ -1513,11 +1506,10 @@ mod tests {
         assert!(parsed_default.merchant_discount_publish);
         assert!(parsed_default.push_bridge_enabled);
         assert!(parsed_default.classroom_federated_sync);
-        assert!(!parsed_default.managed_tenant_provisioning);
         assert!(parsed_default.public_nostr_scope_enabled);
         assert!(!parsed_default.fiat_rate_secondary_only);
 
-        // Toggle all 9 flags to their opposite values
+        // Toggle all 8 flags to their opposite values
         let toggled_env = env_from_pairs(&[
             ("FF_BLOSSOM_UPLOADS_ENABLED", "false"),
             ("FF_INT06_STRICT_QUARANTINE", "true"),
@@ -1525,7 +1517,6 @@ mod tests {
             ("FF_MERCHANT_DISCOUNT_PUBLISH", " false "),
             ("FF_PUSH_BRIDGE_ENABLED", "false"),
             ("FF_CLASSROOM_FEDERATED_SYNC", "false"),
-            ("FF_MANAGED_TENANT_PROVISIONING", "TRUE"),
             ("FF_PUBLIC_NOSTR_SCOPE_ENABLED", "false"),
             ("FF_FIAT_RATE_SECONDARY_ONLY", " true "),
         ]);
@@ -1537,11 +1528,10 @@ mod tests {
         assert!(!parsed_toggled.merchant_discount_publish);
         assert!(!parsed_toggled.push_bridge_enabled);
         assert!(!parsed_toggled.classroom_federated_sync);
-        assert!(parsed_toggled.managed_tenant_provisioning);
         assert!(!parsed_toggled.public_nostr_scope_enabled);
         assert!(parsed_toggled.fiat_rate_secondary_only);
 
-        // Invalid or empty values fail closed with zero secret canary echo across ALL 9 vars
+        // Invalid or empty values fail closed with zero secret canary echo across ALL 8 vars
         let secret_canary = "FF_SECRET_CANARY_DO_NOT_ECHO_424242";
         for var in [
             "FF_BLOSSOM_UPLOADS_ENABLED",
@@ -1550,7 +1540,6 @@ mod tests {
             "FF_MERCHANT_DISCOUNT_PUBLISH",
             "FF_PUSH_BRIDGE_ENABLED",
             "FF_CLASSROOM_FEDERATED_SYNC",
-            "FF_MANAGED_TENANT_PROVISIONING",
             "FF_PUBLIC_NOSTR_SCOPE_ENABLED",
             "FF_FIAT_RATE_SECONDARY_ONLY",
         ] {

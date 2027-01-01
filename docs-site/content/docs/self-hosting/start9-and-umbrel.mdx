@@ -7,10 +7,14 @@ import StatusBadge from '../../../src/components/StatusBadge.astro';
 
 <StatusBadge kind="planned" label="Planned · ADR-0006 §4.6 Spec" />
 
-Start9 (`infra/start9/**`) and Umbrel (`infra/umbrel/**`) packages wrap the **exact same `@sha256:` digest-pinned OCI images** used by BYOR Docker Compose — zero fork of `relay-server`, zero custom database schema, and full parity with 1-Click Sovereign Exit.
+Start9 (`infra/start9/**`) and Umbrel (`infra/umbrel/**`) packages wrap the **exact same `@sha256:` digest-pinned OCI images** used by BYOR Docker Compose — zero fork of `relay-server`, zero custom database schema, `$0` Kijiji platform fees (`ADR-0008`, pure MIT FOSS), and full parity with 1-Click Sovereign Exit.
 
 :::note
-`infra/start9/**` and `infra/umbrel/**` are classified as **Tier 1 (`HITL_REQUIRED`)** in `docs/architecture/BOUNDED_CONTEXTS_AND_TIER_MAP.md`. Until the official `.s9pk` and Umbrel app manifests ship, home-server operators can run the standard BYOR stack via Docker Compose (`infra/compose/docker-compose.byor.yml`).
+`infra/start9/**` and `infra/umbrel/**` are classified as **Tier 1 (`HITL_REQUIRED`)** in `docs/architecture/BOUNDED_CONTEXTS_AND_TIER_MAP.md`. Until the official `.s9pk` and Umbrel app manifests ship, home-server operators can run the standard BYOR stack via Docker Compose (`infra/compose/docker-compose.byor.yml`) at `$0` software cost on their own hardware.
+:::
+
+:::tip
+Start9 and Umbrel home nodes are also the natural local-hardware pairing for Kijiji's planned opt-in Release 1.1 local open-weights AI assistants (**Ollama** / **`llama.cpp`**, disabled by default via `FF_ADMIN_AI_INTEGRATIONS_ENABLED = false`), keeping community prompts strictly inside the local network with zero cloud AI dependency.
 :::
 
 ## Core Packaging Constraints (`ADR-0006` §4.6)

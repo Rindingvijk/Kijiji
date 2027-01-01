@@ -5,20 +5,24 @@ description: Managing community NIP-11 metadata, runtime policy caps, LNURL mode
 
 import StatusBadge from '../../../src/components/StatusBadge.astro';
 
-<StatusBadge kind="planned" label="Planned · ADR-0006 §4.3 & ADR-0007" />
+<StatusBadge kind="implemented" label="Profile & Map Config Live · Runtime Policy & Browser Export Planned" />
 
 **Access:** `Owner` (full) and `BoardAdmin` (full except `Owner`-only transfer and last-owner protection `MODERATION_LAST_OWNER_BLOCKED`).
 
-Module 1 centralizes community-level identity, runtime policy parameters, map integration controls, and sovereign data portability.
+Module 1 centralizes community-level identity, map integration controls, runtime policy parameters, and sovereign data portability. Community Profile (`community_profile_config`) and Local Merchant Map configuration (`community_map_config`) are **live** inside the Operations Desk (`/admin/`); dynamic `community_runtime_policy` controls and browser-side client-signed Sovereign Exit export remain planned per `ADR-0006` §4.3.
 
-## Managed Surfaces
+## Configured Surfaces
 
 ### 1. Community Profile (`kind:0`) & 7-Field `NIP-11` Directory Card
+
+<StatusBadge kind="implemented" label="Live · Operations Desk (/admin/)" />
 
 - Edits the community's non-PII `DirectoryCard7Fields` (`community_name`, `community_slug`, `welcome_summary`, `local_currency`, etc.) validated against `validate_directory_card` and `CircularEconomyNip11V1`.
 - Rejects personal contact details or raw coordinates (`DIRECTORY_PII_SCHEMA_VIOLATION` / `ZERO_GPS_VIOLATION`).
 
 ### 2. Runtime Policy (`community_runtime_policy`)
+
+<StatusBadge kind="planned" label="Planned · ADR-0006 §4.3 Spec" />
 
 Configures per-community operational guardrails stored in `community_runtime_policy` (`policy_key`, `policy_json`, `updated_by_pubkey`, `updated_at_unix`):
 
@@ -31,6 +35,8 @@ Configures per-community operational guardrails stored in `community_runtime_pol
 
 ### 3. Local Merchant Map & OSM OAuth Connection (`ADR-0007`)
 
+<StatusBadge kind="implemented" label="Live · Map Config & Inspector · OSM OAuth Opt-In" />
+
 When `FF_MAP_OSM_PUBLISH_ENABLED=true`, `Owner` and `BoardAdmin` manage the single community OpenStreetMap connection:
 
 - Initiates OAuth 2.0 + PKCE (`S256`, `write_api read_prefs` scope only, `<= 16` pending RAM states, `300 s` TTL).
@@ -41,6 +47,8 @@ When `FF_MAP_OSM_PUBLISH_ENABLED=true`, `Owner` and `BoardAdmin` manage the sing
 
 ### 4. 1-Click Sovereign Exit Export (`Owner` Only)
 
+<StatusBadge kind="planned" label="Planned · Browser UI (Backend Live in sovereign_export.rs)" />
+
 - Requests the deterministic `SovereignExportPayload` and `manifest_sha256` from `relay-server`.
 - Signs the `kind:30078` `manifest_event` **strictly client-side in the Owner's browser** via `NIP-07` or `NIP-46` (zero server custody of `OWNER_PUBKEY`'s private key).
-- Downloads the verifiable bundle ready for `import_community_bundle_into_fresh_db` on any BYOR, Start9, Umbrel, or Managed node.
+- Downloads the verifiable bundle ready for `import_community_bundle_into_fresh_db` on any BYOR, Start9, Umbrel, or PostgreSQL + Observability self-hosted node.

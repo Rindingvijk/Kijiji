@@ -5,9 +5,9 @@ description: Step-by-step developer guide to extending Kijiji's Workshop AI help
 
 import StatusBadge from '../../../src/components/StatusBadge.astro';
 
-<StatusBadge kind="implemented" label="Client Seam & Placeholder Live" /> <StatusBadge kind="planned" label="Live Inference · Release 1.1 / Milestone 3" />
+<StatusBadge kind="implemented" label="Client Seam & Placeholder Live" /> <StatusBadge kind="planned" label="Live Local AI · Release 1.1 (ADR-0008)" />
 
-The **Workshop** tab hosts two community-scoped extensions: a **Community Tools Hub** and an opt-in, privacy-first **Community AI Helper**. Because Kijiji holds non-custodial Bitcoin seeds and E2EE community conversations on the same device, Workshop AI is governed by strict compile-time and runtime isolation walls.
+The **Workshop** tab hosts two community-scoped extensions: a **Community Tools Hub** and an opt-in, privacy-first local AI layer. In Release 1.1 (`ADR-0008`, disabled by default via `FF_ADMIN_AI_INTEGRATIONS_ENABLED = false`), Kijiji plans two read-only assistants running over **locally hosted open-weights LLMs** (**Ollama** or **`llama.cpp`** on an **Umbrel**, **Start9**, or local community workstation — `0` cloud AI dependency, `0` autonomous writes): a **Workshop Personal Assistant** and a **Townsquare Community Assistant**. Because Kijiji holds non-custodial Bitcoin seeds and E2EE community conversations on the same device, all AI code is governed by strict compile-time and runtime isolation walls.
 
 Read this guide end-to-end before writing code for the Workshop AI feature.
 
@@ -23,7 +23,8 @@ Three foundational pieces are already implemented and tested in the repository:
    - Strictly Tier 3 (`DAG-03`: zero `lib/core/security/` or `dart:ffi` imports).
    - Displays quick-prompt preview state and delegates rendering to `WorkshopReservedPlaceholder`.
 3. **Core Rust Types & Ports (`crates/core-types/` & `crates/core-ports/`):**
-   - Typed `AiContextRef` allowlist struct and reserved `AiAssistantPort` trait.
+   - Typed `AiContextRef` allowlist enum (`crates/core-types/src/models.rs`) with **3 current variants**: `PublicClassroomLesson`, `CommunityCalendarEvent`, and `VerifiedMerchantDirectoryEntry` *(a 4th variant for general public Townsquare posts — `PublicTownsquarePost` — is a planned Release 1.1 Tier-1 extension per `ADR-0008` and is NOT shipped today)*.
+   - Reserved `AiAssistantPort` trait in `crates/core-ports/`.
    - Canonical error codes already defined in `crates/core-types/src/error.rs`:
      - `AI_PRIVACY_FIREWALL_BLOCKED` (`ErrorCode::AiPrivacyFirewallBlocked`)
      - `AI_PROVIDER_UNAVAILABLE` (`ErrorCode::AiProviderUnavailable`)
@@ -36,16 +37,16 @@ Any PR adding live Workshop AI inference or tools **must** preserve all five inv
 | Invariant | Exact Rule |
 | :--- | :--- |
 | **`DAG-02` Compile-Time Isolation** | `lib/features/workshop/**` and `crates/adapter-ai-assistant/**` must never import `core-custody`, `adapter-wallet-spark`, `lib/core/security/`, `NIP-17` DM stores, `NIP-78` learner progress, or homework repositories. |
-| **Strict Read-Only `AiContextRef` Allowlist** | Outbound context may contain **ONLY**: (1) sanitized open/allowlisted `NIP-23` Classroom lessons, (2) sanitized `NIP-52` Community Events & `NIP-23` Community News (never `kind:31925` RSVPs!), (3) public Verified Merchant Directory profiles & active public deals, and (4) the user's explicit current prompt. |
+| **Strict Read-Only `AiContextRef` Allowlist** | Today `crates/core-types/src/models.rs` allows **ONLY** 3 typed variants: (1) `PublicClassroomLesson` (sanitized open/allowlisted `NIP-23` Classroom lessons), (2) `CommunityCalendarEvent` (sanitized `NIP-52` Community Events — never `kind:31925` RSVPs!), and (3) `VerifiedMerchantDirectoryEntry` (public Verified Merchant Directory profiles & active public deals), alongside the user's explicit current prompt. General public Townsquare posts (`PublicTownsquarePost`) require a planned Release 1.1 Tier-1 extension (`ADR-0008`). |
 | **16-Class Redaction Firewall (`crates/adapter-ai-firewall`)** | Every outbound prompt and context slice passes through Tier-1 `crates/adapter-ai-firewall` + `crates/core-redaction` (`RedactionGate`). If any of the 16 R3.3 classes trigger (seeds, Spark shares, `nsec`, `BOLT11`, DMs, homework, member PII, IPs, coordinates, etc.), the request **fails closed** with `AI_PRIVACY_FIREWALL_BLOCKED`. |
-| **`SEC-EXP-03` Plain-Text Rendering** | AI responses must render **strictly as non-clickable plain text** with an explicit UI disclosure showing *where* inference ran (on-device vs. community LAN relay vs. opt-in HTTPS endpoint). Zero clickable Markdown links, zero auto-linked `lightning:` invoices, zero tool-initiated wallet prompts. |
+| **`SEC-EXP-03` Plain-Text Rendering** | AI responses must render **strictly as non-clickable plain text** with an explicit UI disclosure showing *where* inference ran (local device vs. community LAN Ollama/`llama.cpp` node on Umbrel/Start9/workstation). Zero clickable Markdown links, zero auto-linked `lightning:` invoices, zero tool-initiated wallet prompts. |
 | **Zero Autonomous Writes & Zero `stdio` MCP** | On the relay/admin side (`ADR-0006` §4.3 Module 4), MCP integrations are strictly **read-only HTTP**. Zero `stdio` subprocess execution inside `relay-server` and zero autonomous write/mutation MCP tools. |
 
 ## 3. Target Implementation Architecture (Release 1.1)
 
 ```text
-Flutter UI (Tier 3: workshop_tab.dart)
-  |  plain-text prompt + explicit inference destination badge
+Flutter UI (Tier 3: workshop_tab.dart / townsquare_tab.dart)
+  |  plain-text prompt + explicit local inference destination badge
   v
 Workshop Feature (Tier 2: lib/features/workshop/, DAG-02 isolated)
   |  AppRuntimeFacade -> Rust C-ABI command
@@ -53,14 +54,14 @@ Workshop Feature (Tier 2: lib/features/workshop/, DAG-02 isolated)
 AiAssistantPort (Tier 1 trait in crates/core-ports)
   |
   +---> Tier 1: crates/adapter-ai-firewall (HITL_REQUIRED)
-  |       1. Verifies AiContextRef allowlist (drops kind:31925, DMs, homework, wallet)
+  |       1. Verifies AiContextRef allowlist (3 live variants; PublicTownsquarePost planned v1.1; drops kind:31925, DMs, homework, wallet)
   |       2. Runs 16-class core-redaction scrubber -> AI_PRIVACY_FIREWALL_BLOCKED on leak
   |       3. Enforces PCA_AI_ALLOWED_UPSTREAMS + SSRF pinning (hyper/tokio, 0 reqwest)
   |
-  +---> Tier 2: crates/adapter-ai-assistant (swappable provider)
+  +---> Tier 2: crates/adapter-ai-assistant (swappable local open-weights provider)
           - MockAiUpstreamClient (default offline / CI / R3 deterministic replay)
-          - Local LAN HTTP upstream (e.g., Ollama / llama.cpp on community LAN)
-          - Opt-in HTTPS upstream (max_redirects=0, <= 256 KiB response, <= 30 s timeout)
+          - Local LAN HTTP upstream (Ollama / llama.cpp on Umbrel, Start9, or community workstation)
+          - Opt-in private HTTPS upstream (max_redirects=0, <= 256 KiB response, <= 30 s timeout)
 ```
 
 ## 4. Network & Dependency Rules for Contributors

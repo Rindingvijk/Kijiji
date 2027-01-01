@@ -58,7 +58,7 @@ docker run --rm --network=none --read-only --cap-drop=ALL --user 65534:65534 \
 restic -r s3:https://s3.example.org/kijiji-backups backup /var/backups/kijiji-stage
 ```
 
-### Turnkey BYOR Ops Scripts & `systemd` Timers (`infra/`)
+### Automated BYOR Ops Scripts & `systemd` Timers (`infra/`)
 
 Self-hosters can automate backups, verified restores, and periodic node healthchecks using the repo's BYOR operations scripts and `systemd` timer units:
 
@@ -80,9 +80,9 @@ Self-hosters can automate backups, verified restores, and periodic node healthch
   - **Class `B-2` E2EE blobs:** Enforced against the canonical **`90 d`** hard TTL (`HOMEWORK_CLASS_B2_HARD_TTL_DAYS = 90`).
 - **Storage Circuit-Breaker (`507 Insufficient Storage`):** Once Blossom storage usage reaches or exceeds **`>= 95%`** of the configured quota (`PCA_BLOSSOM_DISK_CIRCUIT_BREAKER_PCT`, default `95`, configurable `50..=99` against `PCA_BLOSSOM_MAX_BYTES` [default `2 GiB`] and optional `PCA_DATA_DIR_MAX_BYTES`), new uploads fail closed with **`HTTP 507 Insufficient Storage`** while reads, messaging, Wallet, and Classroom remain online.
 
-## Path B: Managed PostgreSQL 16+ Backup
+## Path B: Self-Hosted PostgreSQL 16+ Backup
 
-Managed deployments run PostgreSQL `16.8` with mandatory TLS `>= 1.2` and SCRAM-SHA-256 (`infra/compose/pg_hba.conf`). Configure continuous WAL archiving with **`pgBackRest`**:
+Self-hosted PostgreSQL + Observability deployments (`docker-compose.postgres-observability.yml`) run PostgreSQL `16.8` with mandatory TLS `>= 1.2` and SCRAM-SHA-256 (`infra/compose/pg_hba.conf`). Configure continuous WAL archiving with **`pgBackRest`**:
 
 - `archive_mode = on`, `archive_timeout = 900` (`15 min` RPO ceiling)
 - `aes-256-cbc` off-host S3 repository

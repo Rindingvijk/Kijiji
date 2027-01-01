@@ -1,9 +1,9 @@
 # Project_Communty_App — Opt-In Community LNURL-Pay & NIP-57 Zap Compose Override (`ADR-0004`, `SEC-P4S5-CODE-06`)
 #
-# Base BYOR and Managed Compose files intentionally omit `PCA_LNURL_*` because `relay-server` fails
+# Base BYOR and PostgreSQL + Observability Compose files intentionally omit `PCA_LNURL_*` because `relay-server` fails
 # closed if ANY single `PCA_LNURL_*` variable is set with an empty or mode-incompatible value.
 #
-# Usage (BYOR or Managed):
+# Usage (BYOR or PostgreSQL + Observability):
 #   docker compose \
 #     -f infra/compose/docker-compose.byor.yml \
 #     -f infra/compose/docker-compose.lnurl.override.yml \

@@ -28,7 +28,7 @@ Every failure crossing a bounded-context seam returns a sanitized `DomainError {
 
 ## 16 Pillar R3.3 Pre-Egress Redaction Classes (`crates/core-redaction`)
 
-All telemetry records pass through **two synchronized scrubbing stages**: Stage 1 in Tier-1 Rust (`crates/core-redaction`, linear-time ReDoS-immune, replaces leaks with `<REDACTED_R3_3>`) and Stage 2 in Managed `infra/compose/otel-collector.yaml` OTTL. If a leak ever slips past a boundary into `RedactionGate`, it trips `pca_telemetry_redaction_halt = 1` (`TELEMETRY_REDACTION_BREACH`, P0 alert).
+All telemetry records pass through **two synchronized scrubbing stages**: Stage 1 in Tier-1 Rust (`crates/core-redaction`, linear-time ReDoS-immune, replaces leaks with `<REDACTED_R3_3>`) and Stage 2 in `infra/compose/otel-collector.yaml` OTTL (PostgreSQL + Observability stack). If a leak ever slips past a boundary into `RedactionGate`, it trips `pca_telemetry_redaction_halt = 1` (`TELEMETRY_REDACTION_BREACH`, P0 alert).
 
 | # | Enum Variant (`RedactionClass`) | Scrubbed Patterns & Keys |
 | :--- | :--- | :--- |

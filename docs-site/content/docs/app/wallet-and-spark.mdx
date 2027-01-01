@@ -34,11 +34,11 @@ New vaults boot in `WalletBackupState::LockedUnbacked`.
 
 ## Bitcoin-Only Spark Hardening (`live_spark.rs`)
 
-`crates/adapter-wallet-spark/src/live_spark.rs` is the **sole module** in the entire workspace allowed to import `breez_sdk_spark` (gated behind opt-in `--features live-spark-sdk` with `default-features = false, features = ["sqlite"]`). `scripts/check_spark_bitcoin_only.mjs` audits the dependency graph and verifies all seven hard-locked config fields:
+`crates/adapter-wallet-spark/src/live_spark.rs` is the **sole module** in the entire workspace allowed to import `breez_sdk_spark` (gated behind opt-in `--features live-spark-sdk` with `default-features = false, features = ["sqlite"]`). `scripts/check_spark_bitcoin_only.mjs` audits the dependency graph and verifies all seven Bitcoin-only / sovereignty config fields (six unconditionally hard-locked, plus fail-closed `lnurl_domain` validation):
 
-| Config Field (`build_bitcoin_only_spark_config`) | Locked Value |
+| Config Field (`build_bitcoin_only_spark_config`) | Locked / Validated Value |
 | :--- | :--- |
-| `config.lnurl_domain` | `None` |
+| `config.lnurl_domain` | `None` on `LiveSparkNetwork::Regtest`; defaults to `Some("getkijiji.com")` (`DEFAULT_PLATFORM_LNURL_DOMAIN` / `DEFAULT_FALLBACK_LNURL_DOMAIN` in `crates/core-types/src/constants.rs`) under `Mainnet` (`--features live-spark-mainnet`) or explicit `with_lnurl_domain(...)` override, strictly validated fail-closed by `validate_optional_spark_lnurl_domain` in `crates/adapter-wallet-spark/src/live_spark.rs` (banning `breez.tips`, `.example`, `.test`, `.invalid`, and non-FQDN values). |
 | `config.stable_balance_config` | `None` |
 | `config.cross_chain_config` | `None` |
 | `config.token_optimization_config.auto_enabled` | `false` |

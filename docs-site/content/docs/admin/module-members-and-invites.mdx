@@ -5,11 +5,11 @@ description: Managing community roles, Host Direct NIP-43 invites, live WebSocke
 
 import StatusBadge from '../../../src/components/StatusBadge.astro';
 
-<StatusBadge kind="implemented" label="Backend Live · Admin SPA Planned" />
+<StatusBadge kind="implemented" label="Implemented · Live in Operations Desk (/admin/)" />
 
 **Access:** `Owner` and `BoardAdmin` (full non-`Owner` management); `Moderator` (**non-Steward moderation only** — cannot edit or revoke `Owner`, `BoardAdmin`, or `Moderator`).
 
-The underlying admission and revocation backend (`services/relay-server/src/admission.rs` and `live_revocation.rs`) is implemented and tested today; the visual Module 2 UI ships inside `apps/admin_web/**` per `ADR-0006` §4.3.
+The Member Roster, role edits, bans, live WebSocket revocation, and Host Direct `NIP-43` invite APIs (`services/relay-server/src/admission.rs`, `live_revocation.rs`, `admin_api/`) are **live** inside the Operations Desk SPA (`apps/admin_web/**`). Cycle-proof subtree revocation and `NIP-58` Builder Stamps remain planned contracts per `ADR-0006` §4.2.
 
 ## Member Roster & Live Role Revocation
 
@@ -32,6 +32,8 @@ Stewards can issue single-use or cohort batch invite codes (`inv_<32hex>`):
 
 ## Cycle-Proof `invited_by` Subtree Revocation (`ADR-0006` §4.2)
 
+<StatusBadge kind="planned" label="Planned · ADR-0006 §4.2 Spec" />
+
 To stop coordinated invite abuse (`3^k` Sybil chains) without collateral privilege escalation:
 
 - Stewards can revoke an abusive inviter and their entire downstream `invited_by` subtree in one audited transaction using a **cycle-proof recursive CTE** (`visited` guard).
@@ -43,5 +45,7 @@ To stop coordinated invite abuse (`3^k` Sybil chains) without collateral privile
 - **Accountability Pause:** Banning an abusive member automatically triggers a **`30 d` accountability pause** (`WOT_ACCOUNTABILITY_PAUSE_DAYS = 30`) on their inviter's physical QR-issuance and vouch privileges (`VOUCHER_ACCOUNTABILITY_PAUSED`).
 
 ## Community Builder Stamps (`NIP-58`)
+
+<StatusBadge kind="planned" label="Planned · ADR-0006 §4.2 Spec" />
 
 Non-monetary `NIP-58` visual stamps (for example *Community Welcomer*) count an invitee **only after** `14 d` (`WOT_NEWCOMER_COOLDOWN_DAYS = 14`) in good standing (non-banned, non-revoked). Zero satoshi signup bounties exist in core protocol.

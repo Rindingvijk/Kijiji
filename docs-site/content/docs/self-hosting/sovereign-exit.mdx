@@ -7,7 +7,7 @@ import StatusBadge from '../../../src/components/StatusBadge.astro';
 
 <StatusBadge kind="implemented" label="Implemented · sovereign_export.rs" />
 
-Every Kijiji community can leave a managed host or migrate hardware at any time without losing its history, member governance, handles, or media. The full export/import contract lives in `services/relay-server/src/sovereign_export.rs` and is tested across engines (`Managed PostgreSQL 16 -> Fresh BYOR SQLite WAL`) in `just test-storage-parity`.
+Every Kijiji community can migrate hardware, move between VPS providers, or recover from host failure at any time without vendor lock-in and without losing its history, member governance, handles, or media. The full export/import contract lives in `services/relay-server/src/sovereign_export.rs` and is tested across engines (`Self-Hosted PostgreSQL 16+ <-> Fresh BYOR SQLite WAL`) in `just test-storage-parity`.
 
 ## Bundle Structure & Cryptographic Manifest
 
@@ -42,6 +42,7 @@ A `SovereignExportBundle` contains three top-level fields:
 | `blossom_denylist` | Permanently blocked SHA-256 hashes (`denylist_sha256`). |
 | `community_members` | Roles, `enrolled_cohorts`, `pinned_payout_target`, `payout_target_updated_at_unix`, `delegated_shop_pubkey`, timestamps, and `is_banned`. |
 | `community_handles` & `released_handle_cooldowns` | Normalized handles, confusable skeletons, profile slots (`personal` / `shop`), and active cooldown records. |
+| `community_profile_config` | Community display profile, currency, language, market categories, avatar/banner URLs, and pinned announcement IDs. |
 | `zap_receipt_payments` | Verified `kind:9735` zap payment rows (excluding tombstoned receipt IDs). |
 | `moderation_audit_log` | Complete SHA-256 hash-chained audit history (`verify_audit_chain`). |
 | `backup_tombstone_ledger` | Append-only purge tombstones guaranteeing non-resurrection on restore/import. |

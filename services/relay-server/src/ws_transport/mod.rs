@@ -821,8 +821,8 @@ impl PublicIpRateLimiter {
     }
 }
 
-/// Lock-free atomic runtime feature-flag & emergency kill-switch store (`PHASE_5_EXECUTION_PLAN.md` §2.3).
-/// Exposes all 9 canonical `FF_*` flags so internal circuit breakers or tests can latch kill switches
+/// Lock-free atomic runtime feature-flag & emergency kill-switch store (`PHASE_5_EXECUTION_PLAN.md` §2.3, `ADR-0008`).
+/// Exposes all 8 canonical `FF_*` flags so internal circuit breakers or tests can latch kill switches
 /// instantaneously without restarting the relay.
 pub struct RuntimeFeatureFlags {
     blossom_uploads_enabled: AtomicBool,
@@ -831,7 +831,6 @@ pub struct RuntimeFeatureFlags {
     merchant_discount_publish: AtomicBool,
     push_bridge_enabled: AtomicBool,
     classroom_federated_sync: AtomicBool,
-    managed_tenant_provisioning: AtomicBool,
     public_nostr_scope_enabled: AtomicBool,
     fiat_rate_secondary_only: AtomicBool,
 }
@@ -846,7 +845,6 @@ impl RuntimeFeatureFlags {
             merchant_discount_publish: AtomicBool::new(cfg.merchant_discount_publish),
             push_bridge_enabled: AtomicBool::new(cfg.push_bridge_enabled),
             classroom_federated_sync: AtomicBool::new(cfg.classroom_federated_sync),
-            managed_tenant_provisioning: AtomicBool::new(cfg.managed_tenant_provisioning),
             public_nostr_scope_enabled: AtomicBool::new(cfg.public_nostr_scope_enabled),
             fiat_rate_secondary_only: AtomicBool::new(cfg.fiat_rate_secondary_only),
         }
@@ -909,16 +907,6 @@ impl RuntimeFeatureFlags {
     }
 
     #[must_use]
-    pub fn managed_tenant_provisioning(&self) -> bool {
-        self.managed_tenant_provisioning.load(Ordering::SeqCst)
-    }
-
-    pub fn set_managed_tenant_provisioning(&self, enabled: bool) {
-        self.managed_tenant_provisioning
-            .store(enabled, Ordering::SeqCst);
-    }
-
-    #[must_use]
     pub fn public_nostr_scope_enabled(&self) -> bool {
         self.public_nostr_scope_enabled.load(Ordering::SeqCst)
     }
@@ -938,9 +926,9 @@ impl RuntimeFeatureFlags {
             .store(enabled, Ordering::SeqCst);
     }
 
-    /// Returns all 9 canonical `(env_name, enabled)` flag tuples in deterministic order.
+    /// Returns all 8 canonical `(env_name, enabled)` flag tuples in deterministic order.
     #[must_use]
-    pub fn entries(&self) -> [(&'static str, bool); 9] {
+    pub fn entries(&self) -> [(&'static str, bool); 8] {
         [
             ("FF_BLOSSOM_UPLOADS_ENABLED", self.blossom_uploads_enabled()),
             ("FF_INT06_STRICT_QUARANTINE", self.int06_strict_quarantine()),
@@ -953,10 +941,6 @@ impl RuntimeFeatureFlags {
             (
                 "FF_CLASSROOM_FEDERATED_SYNC",
                 self.classroom_federated_sync(),
-            ),
-            (
-                "FF_MANAGED_TENANT_PROVISIONING",
-                self.managed_tenant_provisioning(),
             ),
             (
                 "FF_PUBLIC_NOSTR_SCOPE_ENABLED",
@@ -984,7 +968,6 @@ impl RuntimeFeatureFlags {
             merchant_discount_publish: self.merchant_discount_publish(),
             push_bridge_enabled: self.push_bridge_enabled(),
             classroom_federated_sync: self.classroom_federated_sync(),
-            managed_tenant_provisioning: self.managed_tenant_provisioning(),
             public_nostr_scope_enabled: self.public_nostr_scope_enabled(),
             fiat_rate_secondary_only: self.fiat_rate_secondary_only(),
         }

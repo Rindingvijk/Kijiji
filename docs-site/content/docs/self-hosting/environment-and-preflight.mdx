@@ -38,8 +38,8 @@ All `FF_*` server kill switches and boolean env vars are parsed strictly as case
 
 | Variable | Default | Rules |
 | :--- | :--- | :--- |
-| `PCA_TRUSTED_PROXY_IP` | Unset (loopback XFF only) | Must be a single loopback, RFC1918, or IPv6 ULA IP (BYOR Compose pins `172.29.0.2`; Managed pins `172.30.0.2`). Rejects CIDR, wildcards, ports, public IPs, link-local, CG-NAT, multicast, and IPv4-mapped IPv6. Reads only the **rightmost `X-Forwarded-For` hop**; ignores `X-Real-IP`. |
-| `PCA_METRICS_BIND_ADDR` | Unset (disabled in BYOR) | Managed default: `172.28.0.10:9090`. Loopback is always permitted; RFC1918/ULA requires `PCA_METRICS_ALLOW_PRIVATE_BIND=true`. Wildcards (`0.0.0.0`, `::`) and public IPs are always rejected. |
+| `PCA_TRUSTED_PROXY_IP` | Unset (loopback XFF only) | Must be a single loopback, RFC1918, or IPv6 ULA IP (BYOR Compose pins `172.29.0.2`; PostgreSQL + Observability stack pins `172.30.0.2`). Rejects CIDR, wildcards, ports, public IPs, link-local, CG-NAT, multicast, and IPv4-mapped IPv6. Reads only the **rightmost `X-Forwarded-For` hop**; ignores `X-Real-IP`. |
+| `PCA_METRICS_BIND_ADDR` | Unset (disabled in BYOR) | PostgreSQL + Observability stack default: `172.28.0.10:9090`. Loopback is always permitted; RFC1918/ULA requires `PCA_METRICS_ALLOW_PRIVATE_BIND=true`. Wildcards (`0.0.0.0`, `::`) and public IPs are always rejected. |
 | `PCA_METRICS_ALLOW_PRIVATE_BIND` | `false` | Set to `true` only when scraping `/metrics` over an internal Docker network (`ops_net`). |
 
 ## Hardcoded Relay Socket & Rate Limits (`main.rs`)

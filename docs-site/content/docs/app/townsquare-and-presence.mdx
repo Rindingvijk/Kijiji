@@ -5,7 +5,7 @@ description: Dual-scope NIP-29 channels vs. NIP-65 International feed, NIP-17 E2
 
 import StatusBadge from '../../../src/components/StatusBadge.astro';
 
-<StatusBadge kind="implemented" label="Channels & DMs Live · 90s QR / Visitor Planned" />
+<StatusBadge kind="implemented" label="Channels, DMs & 90s Physical QR Live · 7-Day Visitor Planned" />
 
 **Townsquare** keeps local neighborhood discussions separated from public global Nostr using a hard compile-time and relay-level scope firewall (`crates/core-protocol-engine/src/scope_firewall.rs`).
 
@@ -36,9 +36,11 @@ import StatusBadge from '../../../src/components/StatusBadge.astro';
 
 ## Face-to-Face `90 s` QR Invites & 7-Day Visitor Mode (`ADR-0006` §4.2)
 
-<StatusBadge kind="planned" label="Planned · ADR-0006 §4.2 Spec" />
+### `90 s` Ephemeral Physical QR Invites
 
-### `90 s` Ephemeral Physical QR Invites (`FF_PHYSICAL_QR_INVITES_ENABLED`)
+<StatusBadge kind="implemented" label="Implemented · services/relay-server/src/admission.rs" />
+
+Live in `services/relay-server/src/admission.rs` (`PHYSICAL_QR_TTL_SECONDS = 90`, `MAX_ACTIVE_PHYSICAL_QR_INVITES = 500`, `PHYSICAL_QR_RATE_LIMIT_MAX = 5 / h`, hash-chained `PHYSICAL_QR_INVITE_ISSUED` audit log). *(The dedicated `FF_PHYSICAL_QR_INVITES_ENABLED` runtime env kill-switch is not yet wired in `services/relay-server/src/startup_preflight.rs`.)*
 
 1. Eligible inviter (`>= 14 d` post-admission cooldown, `WOT_NEWCOMER_COOLDOWN_DAYS = 14`, max `3 / day` and `15 / month`) requests a single-use 128-bit `pqr_<32hex>` nonce from their relay (max `1` active unconsumed nonce per inviter).
 2. Inviter's device signs a canonical JSON payload (`domain: "kijiji:physical-qr:v1"`) with `expires_at_unix = issued_at_unix + 90` and renders a live `90 s` countdown bar (turning `#C62828` at `<= 15 s`).
@@ -46,6 +48,8 @@ import StatusBadge from '../../../src/components/StatusBadge.astro';
 4. Relay enforces bidirectional server clock check (`server_now >= issued_at && server_now <= expires_at`, defeating screenshot forwarding), constant-time `nonce_sha256` consumption, and uniform `ADMISSION_INVITE_INVALID` on any failure.
 
 ### Settlement-Bound Merchant Proof-of-Presence (`Visitor` vs. `Move`)
+
+<StatusBadge kind="planned" label="Planned · ADR-0006 §4.2 Spec" />
 
 Gated by `FF_TOURIST_POP_ADMISSION_ENABLED`. Applies strictly to **Mode A / relay-tracked POS-settled payments** (`>= POP_MIN_SETTLED_SATS`, default `100` sats, `MERCHANT_POP_RECEIPT_TTL_SECONDS = 300`). Mode B/C merchants fall back to the `90 s` physical QR.
 

@@ -5,11 +5,11 @@ description: DOM-safe Markdown course authoring, same-origin PDF sanitization up
 
 import StatusBadge from '../../../src/components/StatusBadge.astro';
 
-<StatusBadge kind="implemented" label="Live · Classroom Studio (Sprint I-2 Drip & Prereqs Planned)" />
+<StatusBadge kind="implemented" label="Live · Complete Course Creator Studio (Sprint I-2)" />
 
 **Access:** `Owner`, `BoardAdmin`, and `Educator`. (`Moderator` and all non-educator roles receive `403`.)
 
-Module 3 (Course & Lesson Studio, **LIVE** in `apps/admin_web/` & `services/relay-server/src/admin_api/classroom.rs`) replaces external LMS spreadsheets with an offline-first Nostr Classroom authoring desk that keeps **zero shared community `nsec` keys** on the server — every lesson (`kind:30023`) and curriculum (`kind:30004`) is signed individually by an allowlisted Educator or Owner via `NIP-07`, `NIP-46`, or 1-tap Phone Signing (`srq_`). *(Fase B / `Sprint I-2` enhancements — including unlock/drip scheduling and lesson prerequisite gating — remain planned.)*
+Module 3 (**Sprint I-2 Complete Course Creator Studio**, **LIVE** in `apps/admin_web/` & `services/relay-server/src/admin_api/classroom.rs`) replaces external LMS spreadsheets with an offline-first Nostr Classroom authoring desk supporting drip unlock scheduling, lesson prerequisites, role gating, Blossom cover/media uploads, and embedded quizzes while keeping **zero shared community `nsec` keys** on the server — every lesson (`kind:30023`) and curriculum (`kind:30004`) is signed individually by an allowlisted Educator or Owner via `NIP-07`, `NIP-46`, or 1-tap Phone Signing (`srq_`). *(Cross-community Shared Course Library auto-mirroring remains planned.)*
 
 ## Safe Markdown & Quiz Authoring
 
@@ -28,6 +28,8 @@ To keep `{$PCA_MEDIA_HOST}` free of wildcard CORS headers, Module 3 uploads Clas
 4. Opt-in `["kijiji_library", "public_opt_in"]` is **fail-closed rejected** if any referenced lesson or attachment is `Class B-1` or `NIP-70` private.
 
 ## Shared Kijiji Course Library Importer
+
+<StatusBadge kind="planned" label="Planned · Cross-Community Auto-Mirror" />
 
 Educators can import public courses from other communities in two distinct modes (tracked in `classroom_import_provenance`):
 

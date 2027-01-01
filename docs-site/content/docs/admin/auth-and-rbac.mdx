@@ -5,20 +5,20 @@ description: Passwordless NIP-07/NIP-46 login, same-origin /admin/ packaging, Ti
 
 import StatusBadge from '../../../src/components/StatusBadge.astro';
 
-<StatusBadge kind="planned" label="Planned · ADR-0006 §4.3 Spec" />
+<StatusBadge kind="implemented" label="Live · Operations Desk (/admin/)" />
 
-The Kijiji Community Admin Dashboard (`/admin/`) is designed as an **immutable, edge-baked static SPA** (`apps/admin_web/**`, **Tier 1 `HITL_REQUIRED`**) served strictly same-origin on `https://relay.example.org/admin/` with `~0 MB` extra steady-state server RAM and zero server custody of steward private keys.
+The Kijiji Community Admin Dashboard **"Operations Desk"** (`/admin/`) is an **immutable, edge-baked static SPA** (`apps/admin_web/**`, **Tier 1 `HITL_REQUIRED`**) served strictly same-origin on `https://relay.example.org/admin/` with `~0 MB` extra steady-state server RAM and zero server custody of steward private keys.
 
 ## Origin & CSP Hardening
 
 - **Single Canonical Origin:** `/admin/` lives exclusively under `{$PCA_RELAY_HOST}/admin/`. On the isolated media origin `{$PCA_MEDIA_HOST}`, `/admin` and `/admin/*` return `404`.
-- **Tighter CSP than `/app/`:** Zero `'wasm-unsafe-eval'`, zero `'unsafe-inline'`, zero `'unsafe-eval'`, zero wildcard CORS, and build-time **SHA-384 SRI** verified by `scripts/verify_web_sri_and_csp.mjs`:
+- **Tighter CSP than `/app/` (`ADR-0006` §16):** Zero `'wasm-unsafe-eval'`, zero `'unsafe-inline'`, zero `'unsafe-eval'`, zero wildcard CORS, same-origin avatar proxying (`img-src 'self' data:` — never loading third-party avatar URLs directly from browsers), and build-time **SHA-384 SRI** verified by `scripts/verify_web_sri_and_csp.mjs`:
 
 ```text
 default-src 'self';
 script-src 'self';
 style-src 'self';
-img-src 'self' https://media.example.org data:;
+img-src 'self' data:;
 connect-src 'self' wss://relay.example.org;
 object-src 'none';
 base-uri 'none';
@@ -30,7 +30,7 @@ form-action 'self'
 
 ## Passwordless Authentication & Session Model
 
-There are **zero passwords, zero email accounts, and zero `nsec` paste inputs**. Stewards authenticate exclusively via **`NIP-07`** browser extension or **`NIP-46`** mobile companion signer (`NIP-44` encryption only; mobile Spend PIN confirmation on Tier-1 mutations).
+There are **zero passwords, zero email accounts, and zero `nsec` paste inputs**. Stewards authenticate exclusively via **`NIP-07`** browser extension, **`NIP-46`** mobile companion signer (`NIP-44` encryption only; mobile Spend PIN confirmation on Tier-1 mutations), or **1-tap Phone Signing** (`srq_` classroom signing requests and `gsq_` governance signing requests approved directly inside the Kijiji mobile app).
 
 ### Mutating Endpoints (`/api/v1/admin/*` — `POST`/`PUT`/`PATCH`/`DELETE`)
 

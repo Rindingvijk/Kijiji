@@ -16,7 +16,7 @@ User-uploaded media and executable web surfaces **never** share an origin:
 | Origin | Env Var | Allowed Routes | Hard-Blocked (`404`) |
 | :--- | :--- | :--- | :--- |
 | **Primary Relay & App** | `PCA_RELAY_HOST` (e.g. `relay.example.org`) | `/`, `/ws`, `/.well-known/nostr.json`, `/.well-known/lnurlp/*`, `/api/v1/*`, `/app/*`, `/tiles/{z}/{x}/{y}.png` | `/health*`, `/healthz*`, `/readyz*`, `/metrics*`, `/blossom*`, and all unmapped paths |
-| **Isolated Blossom Media** | `PCA_MEDIA_HOST` (e.g. `media.example.org`) | `/blossom/upload`, `/blossom/*`, BUD-01 `/<64hex>` rewrite -> `/blossom/<64hex>` (`max_size 16MB`) | `/`, `/ws*`, `/api*`, `/tiles*`, `/app*`, `/health*`, `/readyz*`, `/metrics*`, `/.well-known/*` *(and planned `/admin*`)* |
+| **Isolated Blossom Media** | `PCA_MEDIA_HOST` (e.g. `media.example.org`) | `/blossom/upload`, `/blossom/*`, BUD-01 `/<64hex>` rewrite -> `/blossom/<64hex>` (`max_size 16MB`) | `/`, `/ws*`, `/api*`, `/tiles*`, `/app*`, `/admin*`, `/health*`, `/readyz*`, `/metrics*`, `/.well-known/*` |
 | **Optional Push Bridge** | `PCA_NTFY_HOST` (e.g. `push.example.org`) | Proxies to `ntfy:2586` (uncomment Section 3 in `Caddyfile` when `--profile push` is active) | Static CSP `default-src 'none'; frame-ancestors 'none'` |
 
 :::note
@@ -30,7 +30,7 @@ Authenticated BUD-11 `GET` and `DELETE` requests must target `/blossom/<sha256>`
 | `{$PCA_RELAY_HOST}` default | Live | `default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self' wss:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'` |
 | `{$PCA_RELAY_HOST}/app/*` | Live | Same baseline plus `img-src 'self' data: https:` and `frame-src https://www.youtube-nocookie.com` for privacy-enhanced Classroom video embeds |
 | `{$PCA_MEDIA_HOST}` | Live | `default-src 'none'; sandbox` (forces neutral execution isolation for all served blobs; PDFs also emit `Content-Disposition: attachment`) |
-| `{$PCA_RELAY_HOST}/admin/*` | Planned (`ADR-0006` §4.3) | `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' https://{$PCA_MEDIA_HOST} data:; connect-src 'self' wss://{$PCA_RELAY_HOST}; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'` — zero `'wasm-unsafe-eval'`, zero `'unsafe-inline'`, SHA-384 SRI verified |
+| `{$PCA_RELAY_HOST}/admin/*` | Live (`ADR-0006` §16) | `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' wss://{$PCA_RELAY_HOST}; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'` — same-origin avatar proxying, zero `'wasm-unsafe-eval'`, zero `'unsafe-inline'`, SHA-384 SRI verified |
 
 ### Access-Log OAuth Hygiene (`SEC-ADR07-02`)
 
@@ -52,7 +52,7 @@ Base Compose files omit `PCA_LNURL_*` variables. Attach `infra/compose/docker-co
 | Mode | `PCA_LNURL_MODE` Value | Who Serves `/.well-known/lnurlp/{handle}` | `PCA_LNURL_ZAP_PUBLISHER_PUBKEY` |
 | :--- | :--- | :--- | :--- |
 | **Mode A** | `mode_a` (`self_hosted_community_lnurl`) | This community relay directly (`allowsNostr: true`, `commentAllowed: 140`) | **Required** (64-hex, `!= OWNER_PUBKEY`) |
-| **Mode B** | `mode_b` (`breez_managed_custom_domain`) | External Breez-managed custom domain | **Forbidden** (even empty string fails closed) |
+| **Mode B** | `mode_b` (`breez_managed_custom_domain`) | Breez LNURL reverse-proxy custom domain | **Forbidden** (even empty string fails closed) |
 | **Mode C** | `mode_c` (`shared_fallback_domain`) | Shared fallback domain | **Forbidden** (even empty string fails closed) |
 
 **Strict mode trigger:** Setting *any* single `PCA_LNURL_*` variable activates full strict validation across `PCA_LNURL_MODE`, `PCA_LNURL_DOMAIN` (public lowercase FQDN, no `.onion`/`.local`/punycode/IP), `PCA_LNURL_NOSTR_PUBKEY`, and sendable sat bounds.

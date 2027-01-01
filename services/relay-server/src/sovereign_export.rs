@@ -1,4 +1,8 @@
-//! Tier-1 Sovereign Exit Export & Fresh-Node Round-Trip Verifier (`ADR-0004` §1, §7 #2, `NEG-11`, `SEC-P4S1-10`, `CR-P4S1-06`).
+//! Tier-1 Sovereign Exit Export & Fresh-Node Round-Trip Verifier (`ADR-0004` §1, §7 #2, `ADR-0008`, `NEG-11`, `SEC-P4S1-10`, `CR-P4S1-06`).
+//!
+//! Provides 1-click cryptographically signed community backup, hardware-/VPS-migration, disaster
+//! recovery, and full cross-engine data portability (`SQLite WAL <-> PostgreSQL 16+`) with zero
+//! vendor lock-in.
 //!
 //! Zero silent `unwrap_or` fallbacks; verifies exact manifest `kind`/`d`-tag/`content`/single-hash-tag,
 //! canonical lowercase hex, `size_bytes == raw_bytes.len()`, `NIP-04`/`NIP-70`/`Zero-GPS`/`NIP-40`
@@ -145,7 +149,9 @@ pub struct SovereignExportPayload {
     pub tombstones: Vec<TombstoneEntry>,
 }
 
-/// Complete 1-click signed Sovereign Exit Export bundle (`manifest.json` + `manifest.sig`).
+/// Complete 1-click signed Sovereign Exit Export bundle (`manifest.json` + `manifest.sig`) for
+/// hardware-/VPS-migration, disaster recovery, and cross-engine portability (`SQLite WAL <-> PostgreSQL 16+`)
+/// without vendor lock-in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SovereignExportBundle {
     pub payload: SovereignExportPayload,
@@ -313,7 +319,9 @@ pub fn parse_nip40_expiration(
     Ok(Some(ts))
 }
 
-/// Exports the full community state from SQLite WAL or PostgreSQL 16+ into a signed Sovereign Exit Bundle.
+/// Exports the full community state from SQLite WAL or PostgreSQL 16+ into a cryptographically
+/// signed Sovereign Exit Bundle for hardware-/VPS-migration, disaster recovery, and full
+/// cross-engine data portability (`SQLite WAL <-> PostgreSQL 16+`) without vendor lock-in.
 pub async fn export_community_bundle<'a>(
     pool: impl Into<RelayDbPoolRef<'a>>,
     community_slug: &str,

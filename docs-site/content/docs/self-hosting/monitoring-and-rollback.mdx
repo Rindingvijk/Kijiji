@@ -7,7 +7,7 @@ import StatusBadge from '../../../src/components/StatusBadge.astro';
 
 <StatusBadge kind="implemented" label="Implemented · ws_transport/mod.rs & slo_rules.yml" />
 
-In BYOR deployments, Prometheus metrics are disabled by default (`PCA_METRICS_BIND_ADDR` unset) to keep RAM usage minimal. In Managed deployments (`docker-compose.managed.yml`), `relay-server` binds a **separate metrics listener** on internal `ops_net` (`172.28.0.10:9090`) that is never mounted on the primary HTTP router and is hard-blocked (`404`) by Caddy.
+In BYOR deployments, Prometheus metrics are disabled by default (`PCA_METRICS_BIND_ADDR` unset) to keep RAM usage minimal. In PostgreSQL + Observability deployments (`docker-compose.postgres-observability.yml`), `relay-server` binds a **separate metrics listener** on internal `ops_net` (`172.28.0.10:9090`) that is never mounted on the primary HTTP router and is hard-blocked (`404`) by Caddy.
 
 ## Prometheus `/metrics` Inventory
 
@@ -21,7 +21,7 @@ All metric labels use strictly `&'static str` values — zero IP addresses, zero
 | `pca_ws_unauth_connections` | Gauge | Pre-`NIP-42` unauthenticated sockets (hard cap `100`) |
 | `pca_ws_active_subscriptions` | Gauge | Active `REQ` subscriptions across open sockets |
 | `pca_pos_display_active_sessions` | Gauge | Active RAM-only `?pos_display=` sessions (global cap `1_000`) |
-| `pca_feature_flag_enabled{flag}` | Gauge (`0\|1`) | Live state of all 9 `RelayFeatureFlagsConfig` kill switches |
+| `pca_feature_flag_enabled{flag}` | Gauge (`0\|1`) | Live state of all 8 `RelayFeatureFlagsConfig` kill switches |
 | `pca_build_info{db_backend}` | Gauge (`1`) | Active engine (`sqlite` or `postgres`) |
 | `pca_map_tile_cache_bytes` | Gauge | Current `/tiles/*` disk/RAM LRU footprint |
 | `pca_map_tile_cache_files` | Gauge | Cached tile count (hard cap `4_096`) |
